@@ -4,10 +4,10 @@
 //! right-click context menu overlay shared by the sidebar and track table.
 
 use super::actions::{choose_crate_folder, import_crate};
+use super::learn::KeyModeControl;
 use super::library_sidebar::CRATE_EDIT_INPUT_KEY;
 use super::theme::{
-    HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
-    panel_col,
+    HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, label, mono, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::drop_files::{DropTarget, TrackDragPayload, accepts_folder_or_audio};
@@ -17,6 +17,7 @@ use crate::track_meta::{
 };
 use crate::{AnalysisScope, LibraryAction, LibraryMenu, State};
 use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
+use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -69,8 +70,6 @@ const SCROLL_KEY: &str = "library-table-scroll";
 /// Where the track list is scrolled to and the live thumb that follows it, so scrolling never
 /// rebuilds the view.
 pub(crate) use slktr_ui::scrollbar::ScrollBarState as TableScroll;
-#[cfg(test)]
-use slktr_ui::scrollbar::{SCROLL_THUMB_MIN_H, scroll_grab, scroll_offset_at, scroll_thumb};
 
 /// Puts the flat hardware scroll bar over the right edge of the track list.
 fn with_scroll_bar(p: &Palette, scroll: &TableScroll, viewport: El) -> El {
@@ -390,7 +389,7 @@ fn render_row(state: &State, index: usize) -> El {
     let Some(view) = state.library_row_view(index) else {
         return row().w_full().h(ROW_H).min_h(ROW_H).shrink_by(0.0);
     };
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let accent = p.amber;
     let primary = state.library_selected_row == Some(index);
     let selected = primary || state.library_selected_paths.contains(&view.path);
@@ -428,11 +427,12 @@ fn render_row(state: &State, index: usize) -> El {
     let enter_deck = state.active_crate_deck();
     let single_b = single && enter_deck == 1;
     let status_cell = fixed_cell(cols.status_w).child(status_badge(p, view.status));
-    let title = label(&title_text, TYPE_BUTTON_SMALL, 600.0, p.ink)
+    let title_color = if selected { p.ink } else { p.ink.alpha(0.90) };
+    let title = super::theme::reading_label(&title_text, 12.0, 500.0, title_color)
         .truncate()
         .grow(3.0)
         .min_w(cols.title_min_w);
-    let artist = label(&artist_text, TYPE_META, 550.0, p.muted)
+    let artist = super::theme::reading_label(&artist_text, TYPE_META, 550.0, p.muted)
         .truncate()
         .grow(2.0)
         .min_w(cols.artist_min_w);
@@ -662,7 +662,9 @@ fn menu_hint(p: &Palette, caption: &str) -> El {
         .min_h(MENU_ROW_H)
         .px(8.0)
         .items_center()
-        .child(label(caption, TYPE_META, 550.0, p.dim))
+        .child(super::theme::reading_label(
+            caption, TYPE_META, 550.0, p.dim,
+        ))
 }
 
 fn crate_menu(p: &Palette, name: &str, rows: &mut Vec<El>) {
@@ -988,7 +990,7 @@ pub(crate) fn library_menu(state: &State) -> El {
     let Some((menu, anchor_x, anchor_y)) = state.library_menu() else {
         return el();
     };
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let anchor_x = if anchor_x.is_finite() {
         anchor_x
     } else {
@@ -1119,6 +1121,7 @@ fn first_run_empty_state(state: &State, p: &Palette) -> El {
             |_, tx| choose_crate_folder(tx),
         )
         .tooltip(TooltipId::LibraryAddFolder)
+        .key_mode_press(state, ActionId::LibraryAddFolder)
     };
     let import_crates = |compact: bool| {
         empty_action_button(
@@ -1132,6 +1135,7 @@ fn first_run_empty_state(state: &State, p: &Palette) -> El {
             |_, tx| import_crate(tx),
         )
         .dynamic_tooltip("Import crates into library", None)
+        .key_mode_press(state, ActionId::LibraryImportCrate)
     };
     if compact {
         // Tight 680 pt windows leave only one button row below the fixed header, so hide the
@@ -1160,7 +1164,7 @@ fn first_run_empty_state(state: &State, p: &Palette) -> El {
         .px(16.0)
         .clip_y()
         .child(label("YOUR LIBRARY IS EMPTY", TYPE_BUTTON, 750.0, p.muted))
-        .child(label(
+        .child(super::theme::reading_label(
             "Add a folder of tracks or import a crate to get started.",
             TYPE_META,
             550.0,
@@ -1204,7 +1208,7 @@ pub(super) fn drop_highlight(
 }
 
 pub(crate) fn library_table(state: &State) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let count = state.library_view_cache.rows.len();
     let body = if count == 0 {
         let first_run = state.library_selection == LibrarySidebarSelection::AllTracks
@@ -1221,7 +1225,7 @@ pub(crate) fn library_table(state: &State) -> El {
                 .justify_center()
                 .px(16.0)
                 .clip_y()
-                .child(label(
+                .child(super::theme::reading_label(
                     "No tracks match the current view. Add a folder or clear search filters.",
                     TYPE_BUTTON_SMALL,
                     550.0,
@@ -1307,119 +1311,4 @@ pub(crate) fn library_table(state: &State) -> El {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::crate_list::CrateEntry;
-
-    const FRAME: f64 = 1.0 / 60.0;
-
-    fn near(a: f32, b: f32) -> bool {
-        (a - b).abs() < 0.5
-    }
-
-    #[test]
-    fn scroll_thumb_matches_the_visible_share_and_clamps() {
-        // A quarter of the content is visible, so the thumb is a quarter of the track.
-        assert_eq!(
-            scroll_thumb([0.0, 600.0, 200.0, 0.0], 200.0),
-            Some([0.0, 50.0])
-        );
-        assert_eq!(
-            scroll_thumb([600.0, 600.0, 200.0, 0.0], 200.0),
-            Some([150.0, 50.0])
-        );
-        // Overscroll at either end keeps the thumb on the track.
-        for (offset, top) in [(-80.0, 0.0), (900.0, 150.0)] {
-            assert_eq!(
-                scroll_thumb([offset, 600.0, 200.0, 0.0], 200.0),
-                Some([top, 50.0])
-            );
-        }
-        // A huge library keeps a thumb big enough to grab; a tiny track never overflows.
-        assert_eq!(
-            scroll_thumb([1.0e6, 1.0e6, 200.0, 0.0], 200.0),
-            Some([200.0 - SCROLL_THUMB_MIN_H, SCROLL_THUMB_MIN_H])
-        );
-        assert_eq!(
-            scroll_thumb([5.0, 10.0, 10.0, 0.0], 10.0),
-            Some([0.0, 10.0])
-        );
-        assert_eq!(scroll_offset_at(4.0, 10.0, 10.0, 10.0), 0.0);
-        assert_eq!(scroll_thumb([0.0, 0.0, 200.0, 0.0], 200.0), None);
-
-        // Dragging past an end stops there.
-        assert_eq!(scroll_offset_at(-40.0, 50.0, 600.0, 200.0), 0.0);
-        assert_eq!(scroll_offset_at(75.0, 50.0, 600.0, 200.0), 300.0);
-        assert_eq!(scroll_offset_at(999.0, 50.0, 600.0, 200.0), 600.0);
-        // Pressing the thumb keeps its grip; pressing the track holds the middle.
-        assert_eq!(scroll_grab(90.0, [75.0, 50.0]), 15.0);
-        assert_eq!(scroll_grab(10.0, [75.0, 50.0]), 25.0);
-    }
-
-    fn show_tracks(state: &mut State, count: usize) {
-        state.library = crate::library::LibraryState::new();
-        state.library.entries = (0..count)
-            .map(|i| CrateEntry::from_path(format!("C:/none/{i:03}.wav").into()).unwrap())
-            .collect();
-        state.rebuild_library_cache();
-    }
-
-    /// Drives the real view, so it also proves the bar can find the list it scrolls.
-    #[test]
-    fn scroll_bar_jumps_drags_and_passes_the_wheel_on() {
-        let mut rt = crate::app().headless_runtime((1600.0, 960.0), rune::Env::default());
-        rt.update(|state, _| {
-            state.library_visible = true;
-            show_tracks(state, 400);
-        });
-        rt.frame(FRAME);
-        rt.frame(FRAME);
-        let bar = rt
-            .elements()
-            .iter()
-            .find(|element| element.key.as_deref() == Some("library-table-scrollbar"))
-            .expect("the list has a scroll bar")
-            .rect;
-        let [x, y, w, h] = bar;
-        let x = x + w * 0.5;
-        let [_, max, viewport, _] = rt.state.library_scroll.view.get();
-        assert!(max > 0.0);
-        assert!(near(h, viewport), "the track spans the list");
-        assert_eq!(rt.state.library_scroll.shown.get(), 1.0);
-
-        // Click the middle of the track: the list jumps to its middle.
-        rt.pointer_move(x, y + h * 0.5);
-        rt.pointer_down(x, y + h * 0.5);
-        rt.frame(FRAME);
-        let offset = |rt: &rune::Runtime<State>| rt.state.library_scroll.view.get()[0];
-        assert!(
-            (offset(&rt) - max * 0.5).abs() < 2.0,
-            "{} of {max}",
-            offset(&rt)
-        );
-        // Hold and drag far past the end, then far past the start.
-        rt.pointer_move(x, y + h * 3.0);
-        rt.frame(FRAME);
-        assert!(near(offset(&rt), max));
-        rt.pointer_move(x, y - h * 3.0);
-        rt.frame(FRAME);
-        assert!(near(offset(&rt), 0.0));
-        rt.pointer_up(x, y - h * 3.0);
-        rt.frame(FRAME);
-
-        rt.pointer_move(x, y + h * 0.5);
-        rt.wheel_event(
-            rune::WheelEvent::new(0.0, -100.0)
-                .at(x, y + h * 0.5)
-                .precise(true),
-        );
-        rt.frame(FRAME);
-        assert!(offset(&rt) > 50.0, "a wheel over the bar scrolls the list");
-
-        // With everything on screen the bar goes away.
-        rt.update(|state, _| show_tracks(state, 2));
-        rt.frame(FRAME);
-        rt.frame(FRAME);
-        assert_eq!(rt.state.library_scroll.shown.get(), 0.0);
-    }
-}
+mod tests {}

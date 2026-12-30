@@ -10,7 +10,7 @@ use slktr_core::midi::mapping::{
 use slktr_core::midi::output::{MidiOutHub, MidiOutMessage};
 use slktr_core::midi::presets::{builtin_presets, find_builtin_preset, validate_preset_name};
 use slktr_core::midi::{AssembledEvent, Cc14Assembler, MidiEvent, MidiHub};
-use slktr_core::params::IsolatorMode;
+use slktr_core::params::{IsolatorMode, ParamKind};
 use slktr_core::preset::{self, MidiSettings};
 use slktr_ipc::protocol::{
     INVALID_PARAMS, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
@@ -105,6 +105,114 @@ impl MidiMonitor {
     }
 }
 
+/// The latest MIDI message received, for the Controller Check card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MidiActivity {
+    /// 1..=16.
+    pub channel: u8,
+    pub kind: BindingKind,
+    /// CC or note number; the MSB controller for 14-bit CC. Zero for pitch bend.
+    pub number: u8,
+    /// 0..=127, or 0..=16383 for pitch bend and 14-bit CC.
+    pub value: u16,
+    pub fourteen_bit: bool,
+    /// What the control is mapped to.
+    pub target: Option<LearnTarget>,
+}
+
+#[allow(dead_code)] // Read by the MIDI settings tab.
+impl MidiActivity {
+    fn from_event(event: MidiEvent, target: Option<LearnTarget>) -> Self {
+        let (kind, number, value) = match event {
+            MidiEvent::Control {
+                controller, value, ..
+            } => (BindingKind::Cc, controller, u16::from(value)),
+            MidiEvent::Note { note, velocity, .. } => {
+                (BindingKind::Note, note, u16::from(velocity))
+            }
+            MidiEvent::PitchBend { value, .. } => (BindingKind::PitchBend, 0, value),
+        };
+        Self {
+            channel: event.channel(),
+            kind,
+            number,
+            value,
+            fourteen_bit: false,
+            target,
+        }
+    }
+
+    pub(crate) fn control_label(&self) -> String {
+        match self.kind {
+            BindingKind::Cc => format!("CC {}", self.number),
+            BindingKind::Note => format!("Note {}", self.number),
+            BindingKind::PitchBend => "Pitch bend".to_owned(),
+        }
+    }
+
+    pub(crate) fn target_label(&self) -> Option<&'static str> {
+        self.target.map(|target| match target {
+            LearnTarget::Param(id) => id.name(),
+            LearnTarget::Action(action) => action_label(action),
+        })
+    }
+
+    /// The value over its own range, 0..=1.
+    pub(crate) fn normalized(&self) -> f32 {
+        let max = if self.fourteen_bit || self.kind == BindingKind::PitchBend {
+            16_383.0
+        } else {
+            127.0
+        };
+        (f32::from(self.value) / max).clamp(0.0, 1.0)
+    }
+}
+
+/// Choices the next learned mapping takes. Pickup follows the global setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LearnOptions {
+    /// A fine message that follows the learned CC raises the mapping to 14-bit.
+    pub fourteen_bit: bool,
+    /// The control is an endless encoder that sends this step format.
+    pub relative: Option<RelativeEncoding>,
+}
+
+impl Default for LearnOptions {
+    fn default() -> Self {
+        Self {
+            fourteen_bit: true,
+            relative: None,
+        }
+    }
+}
+
+/// Binds `event` to `target`, as an endless encoder where the options and the target allow it.
+fn learn_mapping(
+    mapping: &mut MappingTable,
+    target: LearnTarget,
+    event: MidiEvent,
+    options: LearnOptions,
+) {
+    match target {
+        LearnTarget::Param(id) => mapping.learn_binding(id, event),
+        LearnTarget::Action(action) => mapping.learn_action_binding(action, event),
+    }
+    let steps = match target {
+        LearnTarget::Param(id) => id.spec().kind == ParamKind::Continuous,
+        LearnTarget::Action(action) => {
+            matches!(action, MidiAction::CrateNext | MidiAction::CratePrev)
+        }
+    };
+    if let Some(encoding) = options.relative
+        && steps
+        && matches!(event, MidiEvent::Control { .. })
+    {
+        // A refusal leaves the plain binding made above.
+        let _ =
+            mapping.learn_binding_ex(target, event, BindingResolution::SevenBit, Some(encoding));
+    }
+}
+
 pub(crate) struct MidiHost {
     pub out: MidiOutHub,
     pub feedback: FeedbackEngine,
@@ -112,6 +220,10 @@ pub(crate) struct MidiHost {
     pub soft_takeover: SoftTakeoverTracker,
     pub active_preset: String,
     pub last_dropped_in: u64,
+    pub learn_options: LearnOptions,
+    last_message: Option<MidiActivity>,
+    /// Set by a new message so the next housekeeping tick redraws.
+    activity_changed: bool,
     monitor: MidiMonitor,
     last_learn_timeout_secs: Option<u64>,
     out_batch: Vec<MidiOutMessage>,
@@ -142,10 +254,23 @@ impl MidiHost {
             soft_takeover: SoftTakeoverTracker::new(),
             active_preset,
             last_dropped_in: 0,
+            learn_options: LearnOptions::default(),
+            last_message: None,
+            activity_changed: false,
             monitor: MidiMonitor::new(),
             last_learn_timeout_secs: None,
             out_batch: Vec::with_capacity(64),
         }
+    }
+
+    #[allow(dead_code)] // Read by the MIDI settings tab.
+    pub(crate) fn last_message(&self) -> Option<MidiActivity> {
+        self.last_message
+    }
+
+    fn note_activity(&mut self, activity: MidiActivity) {
+        self.last_message = Some(activity);
+        self.activity_changed = true;
     }
 
     pub(crate) fn all_off(&mut self) {
@@ -250,6 +375,8 @@ impl State {
     /// Resets stateful MIDI processors (14-bit assembler, soft-takeover pickup, LED feedback rules)
     /// whenever the active mapping table or preset changes.
     pub(crate) fn on_mapping_changed(&mut self, preset_name: Option<String>) {
+        // While the old rules are still loaded, or lights only they drive would stay lit.
+        self.midi_host.all_off();
         self.midi_host
             .feedback
             .set_rules(self.mapping.leds().to_vec());
@@ -371,14 +498,41 @@ impl State {
         }
     }
 
+    /// Records that the chosen MIDI input is not open.
+    pub(crate) fn log_missing_midi_input(&self) {
+        if self.midi.wanted_port().is_some() && self.midi.port().is_none() {
+            self.diagnostics_log
+                .warn(crate::diagnostics::LogCategory::Midi, self.midi.status());
+        }
+    }
+
     /// Periodic MIDI housekeeping: port hot-plug checks, drop recovery, learn expiry, and LED sync.
     pub(crate) fn poll_midi_host(&mut self) -> bool {
-        let mut changed = self.midi.poll_health();
+        let mut changed = std::mem::take(&mut self.midi_host.activity_changed);
+        let input_changed = self.midi.poll_health();
+        changed |= input_changed;
+        if input_changed {
+            self.log_missing_midi_input();
+        }
+        // A replugged controller has dark LEDs, even if the output never looked disconnected.
+        if input_changed && self.midi.active_port().is_some() {
+            self.midi_host.feedback.invalidate();
+        }
         if self.midi_host.out.poll_health() {
+            if self.midi_host.out.wanted_port().is_some() && self.midi_host.out.port().is_none() {
+                self.diagnostics_log.warn(
+                    crate::diagnostics::LogCategory::Midi,
+                    self.midi_host.out.status(),
+                );
+            }
             self.midi_host.feedback.invalidate();
             changed = true;
         }
         if self.midi.take_connection_lost() {
+            self.diagnostics_log.warn(
+                crate::diagnostics::LogCategory::Midi,
+                "MIDI input connection lost.",
+            );
             self.reset_midi_input_state();
             changed = true;
         }
@@ -406,9 +560,17 @@ impl State {
         changed
     }
 
+    fn learn_options(&self) -> LearnOptions {
+        self.midi_host.learn_options
+    }
+
     /// Processes one incoming MIDI event through held releases, MIDI Learn (with 14-bit upgrade),
     /// explicit 14-bit CC assembly, soft-takeover pickup, and parameter/action dispatch.
     pub(crate) fn handle_midi_event(&mut self, event: MidiEvent, tx: &mut Tx) -> bool {
+        let target = self.mapping.target_for_event(event);
+        self.midi_host
+            .note_activity(MidiActivity::from_event(event, target));
+
         // Before MIDI Learn, which would swallow or bind the release.
         let held_release = if self.midi_host.monitor.is_recording() {
             let target = self.mapping.target_for_event(event);
@@ -435,7 +597,9 @@ impl State {
 
         // If a 14-bit LSB arrives right after learning an MSB CC, promote the binding to 14-bit.
         let pending_msb = self.learn.pending_msb();
-        if self.learn.try_upgrade_14bit(event, &mut self.mapping) {
+        if self.learn_options().fourteen_bit
+            && self.learn.try_upgrade_14bit(event, &mut self.mapping)
+        {
             let saved = persist_default_mapping(&self.mapping);
             let upgraded = pending_msb.map(|msb| BindingKey {
                 kind: BindingKind::Cc,
@@ -459,15 +623,11 @@ impl State {
             if matches!(event, MidiEvent::Note { velocity: 0, .. }) {
                 return true;
             }
+            let options = self.learn_options();
+            learn_mapping(&mut self.mapping, target, event, options);
             let name = match target {
-                LearnTarget::Param(id) => {
-                    self.mapping.learn_binding(id, event);
-                    id.name().to_owned()
-                }
-                LearnTarget::Action(action) => {
-                    self.mapping.learn_action_binding(action, event);
-                    action_label(action).to_owned()
-                }
+                LearnTarget::Param(id) => id.name(),
+                LearnTarget::Action(action) => action_label(action),
             };
             let saved = persist_default_mapping(&self.mapping);
             self.learn.confirm(event, saved.is_ok());
@@ -502,6 +662,12 @@ impl State {
                     controller,
                     value: (value >> 7) as u8,
                 };
+                let target = self.mapping.target_for_event(probe);
+                self.midi_host.note_activity(MidiActivity {
+                    value,
+                    fourteen_bit: true,
+                    ..MidiActivity::from_event(probe, target)
+                });
                 let Some(resolved) = self.mapping.resolve_14bit(
                     channel,
                     controller,
@@ -547,6 +713,11 @@ impl State {
                 }
             }
             AssembledEvent::Raw(raw) => {
+                if learned {
+                    let target = self.mapping.target_for_event(raw);
+                    self.midi_host
+                        .note_activity(MidiActivity::from_event(raw, target));
+                }
                 let input = MidiMonitorInput::Raw(raw);
                 let resolved = self.mapping.resolve(
                     raw,
@@ -1044,161 +1215,211 @@ mod tests {
     };
 
     #[test]
-    fn ipc_midi_set_learn_and_preset_load_round_trip() {
-        let mut state = State::new();
-        let mut changed = false;
+    fn midi_learn_presets_and_light_feedback_round_trip() {
+        // Ipc midi set learn and preset load round trip.
+        {
+            let mut state = State::new();
+            let mut changed = false;
 
-        // Empty midi.set must be rejected with INVALID_PARAMS (-32602).
-        let err = state
-            .ipc_midi_set(MidiSetParams::default(), &mut changed)
-            .expect_err("empty midi.set must fail");
-        assert_eq!(err.code, INVALID_PARAMS);
+            // Empty midi.set must be rejected with INVALID_PARAMS (-32602).
+            let err = state
+                .ipc_midi_set(MidiSetParams::default(), &mut changed)
+                .expect_err("empty midi.set must fail");
+            assert_eq!(err.code, INVALID_PARAMS);
 
-        // Toggle soft-takeover and feedback.
-        let status = state
-            .ipc_midi_set(
-                MidiSetParams {
-                    input_port: None,
-                    output_port: None,
-                    feedback_enabled: Some(true),
-                    soft_takeover: Some(true),
-                },
-                &mut changed,
-            )
-            .expect("midi.set should succeed");
-        assert!(changed);
-        assert!(status.soft_takeover);
-        assert!(status.feedback_enabled);
+            // Toggle soft-takeover and feedback.
+            let status = state
+                .ipc_midi_set(
+                    MidiSetParams {
+                        input_port: None,
+                        output_port: None,
+                        feedback_enabled: Some(true),
+                        soft_takeover: Some(true),
+                    },
+                    &mut changed,
+                )
+                .expect("midi.set should succeed");
+            assert!(changed);
+            assert!(status.soft_takeover);
+            assert!(status.feedback_enabled);
 
-        // List built-in presets and load Reloop RP-8000 MK2.
-        let list = state.ipc_midi_preset_list();
-        assert!(
-            list.presets
+            // List built-in presets and load Reloop RP-8000 MK2.
+            let list = state.ipc_midi_preset_list();
+            assert!(
+                list.presets
+                    .iter()
+                    .any(|p| p.builtin && p.name == "Reloop RP-8000 MK2"),
+                "starter preset list should include Reloop RP-8000 MK2"
+            );
+            assert!(
+                list.presets
+                    .iter()
+                    .any(|p| p.builtin && p.name == "Generic 2-Deck Controller"),
+                "starter preset list should include Generic 2-Deck Controller"
+            );
+
+            let loaded = state
+                .ipc_midi_preset_load(
+                    MidiPresetLoadParams {
+                        name: "Reloop RP-8000 MK2".into(),
+                    },
+                    &mut changed,
+                )
+                .expect("loading Reloop RP-8000 MK2 should succeed");
+            assert_eq!(loaded.active_preset, "Reloop RP-8000 MK2");
+            assert!(loaded.binding_count > 0);
+            assert!(loaded.led_rule_count > 0);
+
+            // MIDI Learn start/status/cancel lifecycle.
+            let started = state
+                .ipc_midi_learn_start(
+                    MidiLearnStartParams {
+                        target: "action:dvs_mode:a:rel".into(),
+                        timeout_ms: Some(5_000),
+                    },
+                    &mut changed,
+                )
+                .expect("learn_start should arm DVS mode action");
+            assert!(started.active);
+            assert_eq!(
+                started.armed_target.as_deref(),
+                Some("action:dvs_mode:a:rel")
+            );
+            assert!(started.timeout_remaining_ms.is_some());
+
+            let cancelled = state.ipc_midi_learn_cancel(&mut changed);
+            assert!(!cancelled.active);
+            assert!(cancelled.armed_target.is_none());
+
+            // Explicit bind with relative encoder & sensitivity validation.
+            let bad_bind = state
+                .ipc_midi_learn_bind(
+                    MidiLearnBindParams {
+                        target: "param:deck_a_pitch".into(),
+                        channel: Some(1),
+                        cc: None,
+                        note: None,
+                        pitch_bend: None,
+                        fourteen_bit: None,
+                        relative: None,
+                        sensitivity: None,
+                        invert: None,
+                    },
+                    &mut changed,
+                )
+                .expect_err("bind without control must fail");
+            assert_eq!(bad_bind.code, INVALID_PARAMS);
+
+            let bound = state
+                .ipc_midi_learn_bind(
+                    MidiLearnBindParams {
+                        target: "param:deck_a_pitch".into(),
+                        channel: Some(2),
+                        cc: Some(10),
+                        note: None,
+                        pitch_bend: None,
+                        fourteen_bit: None,
+                        relative: Some(MidiRelativeEncoding::BinaryOffset),
+                        sensitivity: Some(1.5),
+                        invert: Some(false),
+                    },
+                    &mut changed,
+                )
+                .expect("explicit relative bind should succeed");
+            assert_eq!(
+                bound.last_mapped_target.as_deref(),
+                Some("param:deck_a_pitch")
+            );
+            assert_eq!(bound.last_mapped_source.as_deref(), Some("ch2:cc10"));
+        }
+
+        // Learn options shape the new binding and survive a save.
+        {
+            let id = ParamId::ECHO_FEEDBACK;
+            let learn = |state: &mut State| {
+                assert!(state.learn.arm_with_timeout(id.into(), None));
+                send(state, cc(1, 10, 64));
+                let mut tx = Tx::default();
+                state.handle_midi_event(cc(1, 42, 1), &mut tx);
+            };
+
+            let mut state = State::new();
+            state.midi_host.learn_options.fourteen_bit = false;
+            learn(&mut state);
+            assert!(!state.mapping.is_14bit_cc(1, 10));
+
+            state.midi_host.learn_options.relative = Some(RelativeEncoding::BinaryOffset);
+            learn(&mut state);
+            let saved = state.mapping.to_profile("saved");
+            let loaded = MappingTable::from_profile(&saved).unwrap();
+            let binding = loaded
+                .bindings()
                 .iter()
-                .any(|p| p.builtin && p.name == "Reloop RP-8000 MK2"),
-            "starter preset list should include Reloop RP-8000 MK2"
-        );
-        assert!(
-            list.presets
-                .iter()
-                .any(|p| p.builtin && p.name == "Generic 2-Deck Controller"),
-            "starter preset list should include Generic 2-Deck Controller"
-        );
+                .find(|binding| binding.target() == id.into())
+                .unwrap();
+            assert_eq!(binding.encoding, Some(RelativeEncoding::BinaryOffset));
+            assert_eq!(binding.mode, BindingMode::Relative);
+        }
 
-        let loaded = state
-            .ipc_midi_preset_load(
-                MidiPresetLoadParams {
-                    name: "Reloop RP-8000 MK2".into(),
-                },
-                &mut changed,
-            )
-            .expect("loading Reloop RP-8000 MK2 should succeed");
-        assert_eq!(loaded.active_preset, "Reloop RP-8000 MK2");
-        assert!(loaded.binding_count > 0);
-        assert!(loaded.led_rule_count > 0);
+        // A preset switch turns the old lights off first.
+        {
+            let mut state = State::new();
+            state.midi_host.out = MidiOutHub::new_mock();
+            let mut old = FeedbackEngine::new(state.mapping.leds().to_vec());
+            let mut off = Vec::new();
+            old.all_off(&mut off);
+            assert!(!off.is_empty());
+            state.sync_midi_feedback();
+            state.midi_host.out.take_mock_sent();
 
-        // MIDI Learn start/status/cancel lifecycle.
-        let started = state
-            .ipc_midi_learn_start(
-                MidiLearnStartParams {
-                    target: "action:dvs_mode:a:rel".into(),
-                    timeout_ms: Some(5_000),
-                },
-                &mut changed,
-            )
-            .expect("learn_start should arm DVS mode action");
-        assert!(started.active);
-        assert_eq!(
-            started.armed_target.as_deref(),
-            Some("action:dvs_mode:a:rel")
-        );
-        assert!(started.timeout_remaining_ms.is_some());
+            let profile = find_builtin_preset("Reloop RP-8000 MK2").unwrap();
+            state.mapping = MappingTable::from_profile(&profile).unwrap();
+            state.on_mapping_changed(None);
+            assert_eq!(state.midi_host.out.take_mock_sent(), off);
+            state.sync_midi_feedback();
+            assert!(!state.midi_host.out.take_mock_sent().is_empty());
+        }
 
-        let cancelled = state.ipc_midi_learn_cancel(&mut changed);
-        assert!(!cancelled.active);
-        assert!(cancelled.armed_target.is_none());
+        // Dvs mode feedback drives mock midi out on state change.
+        {
+            let mut state = State::new();
+            let mut changed = false;
+            state
+                .ipc_midi_preset_load(
+                    MidiPresetLoadParams {
+                        name: "Reloop RP-8000 MK2".into(),
+                    },
+                    &mut changed,
+                )
+                .expect("load Reloop preset");
 
-        // Explicit bind with relative encoder & sensitivity validation.
-        let bad_bind = state
-            .ipc_midi_learn_bind(
-                MidiLearnBindParams {
-                    target: "param:deck_a_pitch".into(),
-                    channel: Some(1),
-                    cc: None,
-                    note: None,
-                    pitch_bend: None,
-                    fourteen_bit: None,
-                    relative: None,
-                    sensitivity: None,
-                    invert: None,
-                },
-                &mut changed,
-            )
-            .expect_err("bind without control must fail");
-        assert_eq!(bad_bind.code, INVALID_PARAMS);
+            state.midi_host.out = MidiOutHub::new_mock();
+            state.midi_host.out.set_enabled(true);
+            state.midi_host.feedback.invalidate();
 
-        let bound = state
-            .ipc_midi_learn_bind(
-                MidiLearnBindParams {
-                    target: "param:deck_a_pitch".into(),
-                    channel: Some(2),
-                    cc: Some(10),
-                    note: None,
-                    pitch_bend: None,
-                    fourteen_bit: None,
-                    relative: Some(MidiRelativeEncoding::BinaryOffset),
-                    sensitivity: Some(1.5),
-                    invert: Some(false),
-                },
-                &mut changed,
-            )
-            .expect("explicit relative bind should succeed");
-        assert_eq!(
-            bound.last_mapped_target.as_deref(),
-            Some("param:deck_a_pitch")
-        );
-        assert_eq!(bound.last_mapped_source.as_deref(), Some("ch2:cc10"));
-    }
+            // Initial sync should emit the current LED states.
+            state.sync_midi_feedback();
+            let initial = state.midi_host.out.take_mock_sent();
+            assert!(!initial.is_empty(), "initial LED sync must emit messages");
 
-    #[test]
-    fn dvs_mode_feedback_drives_mock_midi_out_on_state_change() {
-        let mut state = State::new();
-        let mut changed = false;
-        state
-            .ipc_midi_preset_load(
-                MidiPresetLoadParams {
-                    name: "Reloop RP-8000 MK2".into(),
-                },
-                &mut changed,
-            )
-            .expect("load Reloop preset");
+            // Second sync with unchanged state must emit nothing (state diffing).
+            state.sync_midi_feedback();
+            assert!(
+                state.midi_host.out.take_mock_sent().is_empty(),
+                "unchanged state must not resend LED messages"
+            );
 
-        state.midi_host.out = MidiOutHub::new_mock();
-        state.midi_host.out.set_enabled(true);
-        state.midi_host.feedback.invalidate();
-
-        // Initial sync should emit the current LED states.
-        state.sync_midi_feedback();
-        let initial = state.midi_host.out.take_mock_sent();
-        assert!(!initial.is_empty(), "initial LED sync must emit messages");
-
-        // Second sync with unchanged state must emit nothing (state diffing).
-        state.sync_midi_feedback();
-        assert!(
-            state.midi_host.out.take_mock_sent().is_empty(),
-            "unchanged state must not resend LED messages"
-        );
-
-        // Switching Deck A DVS mode to REL must emit LED updates.
-        let mut dvs = state.dvs_settings(0);
-        dvs.mode = DvsMode::Rel;
-        state.apply_dvs_settings(0, dvs);
-        state.sync_midi_feedback();
-        let diff = state.midi_host.out.take_mock_sent();
-        assert!(
-            !diff.is_empty(),
-            "changing DVS mode must emit updated DVS mode LED messages"
-        );
+            // Switching Deck A DVS mode to REL must emit LED updates.
+            let mut dvs = state.dvs_settings(0);
+            dvs.mode = DvsMode::Rel;
+            state.apply_dvs_settings(0, dvs);
+            state.sync_midi_feedback();
+            let diff = state.midi_host.out.take_mock_sent();
+            assert!(
+                !diff.is_empty(),
+                "changing DVS mode must emit updated DVS mode LED messages"
+            );
+        }
     }
 
     fn cc(channel: u8, controller: u8, value: u8) -> MidiEvent {
@@ -1219,441 +1440,407 @@ mod tests {
     }
 
     #[test]
-    fn pickup_gates_autodj_stop_for_faders_crossfader_and_14bit() {
-        // 7-bit fader with PICKUP on: away from its value changes nothing and keeps AutoDJ.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = true;
-        let fader = ParamId::DECK_A_ECHO_SEND; // built-in CC 16
-        set_mid(&mut state, fader);
-        state.autodj.config.auto_enabled = true;
-        let before = state.params.get(fader);
-        send(&mut state, cc(1, 16, 0));
-        assert!(state.autodj.config.auto_enabled);
-        assert_eq!(state.params.get(fader), before);
-        send(&mut state, cc(1, 16, 100));
-        assert!(!state.autodj.config.auto_enabled);
-        let expected = fader.spec().denormalize(100.0 / 127.0);
-        assert!((state.params.get(fader) - expected).abs() < 1.0e-4);
-
-        // With PICKUP off the same movement stops AutoDJ at once.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = false;
-        set_mid(&mut state, fader);
-        state.autodj.config.auto_enabled = true;
-        send(&mut state, cc(1, 16, 0));
-        assert!(!state.autodj.config.auto_enabled);
-        assert_eq!(state.params.get(fader), fader.spec().denormalize(0.0));
-
-        // Crossfader with PICKUP on: only the accepted crossing takes over.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = true;
-        state.params.set(ParamId::CROSSFADER, 0.0);
-        state.autodj.config.auto_enabled = true;
-        send(&mut state, cc(1, 1, 127));
-        assert!(state.autodj.config.auto_enabled);
-        assert_ne!(state.status, "AUTO: MANUAL TAKEOVER");
-        send(&mut state, cc(1, 1, 0));
-        assert!(!state.autodj.config.auto_enabled);
-        assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
-        assert_eq!(state.params.get(ParamId::CROSSFADER), -1.0);
-
-        // Crossfader with PICKUP off.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = false;
-        state.params.set(ParamId::CROSSFADER, 0.0);
-        state.autodj.config.auto_enabled = true;
-        send(&mut state, cc(1, 1, 127));
-        assert!(!state.autodj.config.auto_enabled);
-        assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
-        assert_eq!(state.params.get(ParamId::CROSSFADER), 1.0);
-
-        // 14-bit control needs its own pickup before it stops AutoDJ.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = true;
-        let id = ParamId::DECK_A_ECHO_SEND;
-        state
-            .mapping
-            .learn_binding_ex(
-                id.into(),
-                cc(1, 10, 0),
-                BindingResolution::FourteenBit,
-                None,
-            )
-            .unwrap();
-        set_mid(&mut state, id);
-        state.autodj.config.auto_enabled = true;
-        let before = state.params.get(id);
-        send(&mut state, cc(1, 10, 0));
-        assert!(state.autodj.config.auto_enabled);
-        assert_eq!(state.params.get(id), before);
-        send(&mut state, cc(1, 10, 127));
-        assert!(!state.autodj.config.auto_enabled);
-        let expected = id.spec().denormalize((127_u16 << 7) as f32 / 16_383.0);
-        assert!((state.params.get(id) - expected).abs() < 1.0e-4);
-
-        // 14-bit control with PICKUP off stops AutoDJ at once.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = false;
-        state
-            .mapping
-            .learn_binding_ex(
-                id.into(),
-                cc(1, 10, 0),
-                BindingResolution::FourteenBit,
-                None,
-            )
-            .unwrap();
-        set_mid(&mut state, id);
-        state.autodj.config.auto_enabled = true;
-        send(&mut state, cc(1, 10, 0));
-        assert!(!state.autodj.config.auto_enabled);
-        assert_eq!(state.params.get(id), id.spec().denormalize(0.0));
-
-        // A hidden SUB gain in Standard mode is ignored and must not stop AutoDJ.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = false;
-        state.set_isolator_mode(IsolatorMode::Standard);
-        let sub = ParamId::BAND_GAIN[0];
-        state.params.set(sub, 0.0);
-        state.autodj.config.auto_enabled = true;
-        send(&mut state, cc(1, 19, 100));
-        assert!(state.autodj.config.auto_enabled);
-        assert_eq!(state.params.get(sub), 0.0);
-    }
-
-    #[test]
-    fn pickup_resets_for_changed_controls_and_keeps_unrelated_pickups() {
-        // Isolator mode change forgets every band gain but keeps unrelated pickup.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = true;
-        let band = ParamId::BAND_GAIN[1]; // built-in CC 23
-        state.params.set(
-            band,
-            band_fader_to_db(0.5, IsolatorMode::SoundSystem.cap_db()),
-        );
-        let other = ParamId::DECK_A_ECHO_SEND; // built-in CC 16
-        set_mid(&mut state, other);
-        send(&mut state, cc(1, 23, 64));
-        send(&mut state, cc(1, 16, 64));
-        state.set_isolator_mode(IsolatorMode::Club);
-        let band_before = state.params.get(band);
-        send(&mut state, cc(1, 23, 0));
-        assert_eq!(state.params.get(band), band_before);
-        send(&mut state, cc(1, 23, 127));
-        assert!((state.params.get(band) - 6.0).abs() < 1.0e-4);
-        send(&mut state, cc(1, 16, 0));
-        assert_eq!(state.params.get(other), other.spec().denormalize(0.0));
-
-        // Preset load forgets all pickups.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = true;
-        set_mid(&mut state, other);
-        send(&mut state, cc(1, 16, 64));
-        let before = state.params.get(other);
-        let mut changed = false;
-        state
-            .ipc_midi_preset_load(
-                MidiPresetLoadParams {
-                    name: "8-Fader Console".into(),
-                },
-                &mut changed,
-            )
-            .expect("load built-in profile");
-        send(&mut state, cc(1, 16, 0));
-        assert_eq!(state.params.get(other), before);
-        send(&mut state, cc(1, 16, 100));
-        assert!((state.params.get(other) - other.spec().denormalize(100.0 / 127.0)).abs() < 1.0e-4);
-
-        // Learning the same control again clears its pickup but keeps an unrelated pickup.
-        let learned = ParamId::ECHO_FEEDBACK; // built-in CC 21
-        set_mid(&mut state, learned);
-        send(&mut state, cc(1, 16, 64)); // unrelated picked up again
-        send(&mut state, cc(1, 21, 64)); // learned target picked up
-        assert!(state.learn.arm_with_timeout(learned.into(), None));
-        send(&mut state, cc(1, 21, 0)); // re-learn same address, far value
-        let learned_before = state.params.get(learned);
-        assert!(
-            (learned_before - learned.spec().denormalize(64.0 / 127.0)).abs() < 1.0e-4,
-            "re-learned binding must start without pickup"
-        );
-        send(&mut state, cc(1, 16, 0));
-        assert_eq!(state.params.get(other), other.spec().denormalize(0.0));
-
-        // A new IPC bind replaces the target's binding with a fresh pickup.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = true;
-        let bound = ParamId::DECK_B_ECHO_SEND; // built-in CC 24
-        set_mid(&mut state, bound);
-        send(&mut state, cc(1, 24, 64));
-        let bound_before = state.params.get(bound);
-        state
-            .ipc_midi_learn_bind(
-                MidiLearnBindParams {
-                    target: "param:deck_b_echo_send".into(),
-                    channel: Some(1),
-                    cc: Some(70),
-                    note: None,
-                    pitch_bend: None,
-                    fourteen_bit: None,
-                    relative: None,
-                    sensitivity: None,
-                    invert: None,
-                },
-                &mut changed,
-            )
-            .expect("rebind should succeed");
-        send(&mut state, cc(1, 70, 0));
-        assert_eq!(state.params.get(bound), bound_before);
-
-        // Reconnect and port changes forget all pickups; crossing works again.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = true;
-        set_mid(&mut state, other);
-        send(&mut state, cc(1, 16, 64));
-        let before = state.params.get(other);
-        state.reset_midi_input_state();
-        send(&mut state, cc(1, 16, 0));
-        assert_eq!(state.params.get(other), before);
-        send(&mut state, cc(1, 16, 100));
-        assert!((state.params.get(other) - other.spec().denormalize(100.0 / 127.0)).abs() < 1.0e-4);
-
-        // A 14-bit upgrade of the just-learned control clears its pickup.
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = true;
-        let learned = ParamId::ECHO_FEEDBACK;
-        set_mid(&mut state, learned);
-        assert!(state.learn.arm_with_timeout(learned.into(), None));
-        send(&mut state, cc(1, 10, 64)); // learn CC 10; target picks up near 0.5
-        let picked = state.params.get(learned);
-        send(&mut state, cc(1, 42, 1)); // LSB within the pair window upgrades to 14-bit
-        assert!(state.mapping.is_14bit_cc(1, 10));
-        send(&mut state, cc(1, 10, 0)); // far from picked value: must wait for pickup
-        assert_eq!(state.params.get(learned), picked);
-        send(&mut state, cc(1, 10, 127)); // crosses picked value: applies
-        assert_ne!(state.params.get(learned), picked);
-    }
-
-    #[test]
-    fn midi_targets_lists_omni_bindings_and_relative_encoders() {
-        let mut state = State::new();
-        let targets = state.ipc_midi_targets();
-        assert_eq!(targets.targets.len(), state.mapping.bindings().len());
-        assert!(targets.targets.iter().any(|target| {
-            target.source == "any:cc1" && target.target == "param:crossfader" && !target.relative
-        }));
-
-        let mut changed = false;
-        state
-            .ipc_midi_learn_bind(
-                MidiLearnBindParams {
-                    target: "param:deck_a_pitch".into(),
-                    channel: Some(2),
-                    cc: Some(10),
-                    note: None,
-                    pitch_bend: None,
-                    fourteen_bit: None,
-                    relative: Some(MidiRelativeEncoding::BinaryOffset),
-                    sensitivity: None,
-                    invert: None,
-                },
-                &mut changed,
-            )
-            .expect("relative bind");
-        state.mapping.learn_action_binding(
-            MidiAction::PlayPause,
-            MidiEvent::PitchBend {
-                channel: 3,
-                value: 8192,
-            },
-        );
-        let targets = state.ipc_midi_targets();
-        assert!(targets.targets.iter().any(|target| {
-            target.source == "ch2:cc10" && target.target == "param:deck_a_pitch" && target.relative
-        }));
-        assert!(targets.targets.iter().any(|target| {
-            target.source == "ch3:pitch_bend"
-                && target.target == "action:play_pause"
-                && !target.relative
-        }));
-    }
-
-    #[test]
-    fn midi_monitor_is_off_until_asked_and_keeps_numbers_rising() {
-        let mut state = State::new();
-        send(&mut state, cc(1, 16, 100));
-        let first = state.ipc_midi_monitor(MidiMonitorParams { after: None });
-        assert_eq!(first.latest, 0);
-        assert_eq!(first.missed, 0);
-        assert!(first.events.is_empty());
-
-        send(&mut state, cc(1, 16, 100));
-        let events = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
-        assert_eq!(events.latest, 1);
-        assert_eq!(events.events.len(), 1);
-        assert_eq!(events.events[0].number, 1);
-
-        // The window ran out: the next call starts again with no events.
-        state.midi_host.monitor.recording_until = None;
-        send(&mut state, cc(1, 16, 80));
-        let resumed = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
-        assert_eq!(resumed.latest, 1);
-        assert!(resumed.events.is_empty());
-        send(&mut state, cc(1, 16, 60));
-        let next = state.ipc_midi_monitor(MidiMonitorParams { after: Some(1) });
-        assert_eq!(next.latest, 2);
-        assert_eq!(next.events.len(), 1);
-        assert_eq!(next.events[0].number, 2);
-
-        // A number from another app run is ahead of this one.
-        let ahead = state.ipc_midi_monitor(MidiMonitorParams { after: Some(99) });
-        assert_eq!(ahead.latest, 2);
-        assert!(ahead.events.is_empty());
-    }
-
-    #[test]
-    fn midi_monitor_reports_fader_before_after_and_target() {
-        let mut state = State::new();
-        state.params.set(ParamId::DECK_B_FADER, -60.0);
-        let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
-        send(&mut state, cc(1, 2, 127));
-        let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
-        assert_eq!(result.latest, 1);
-        let event = &result.events[0];
-        assert_eq!(event.source, "ch1:cc2");
-        assert_eq!(event.value, 127);
-        assert_eq!(event.target.as_deref(), Some("param:deck_b_fader"));
-        assert_eq!(event.before, Some(-60.0));
-        assert_eq!(event.after, Some(state.params.get(ParamId::DECK_B_FADER)));
-        assert!(event.after.unwrap() > -60.0);
-        assert!(!event.waiting);
-    }
-
-    #[test]
-    fn midi_monitor_reports_playing_band_gain_and_ignores_hidden_bands() {
-        let mut state = State::new();
-        state.set_isolator_mode(IsolatorMode::Standard);
-        state.params.set(ParamId::BAND_GAINS[0][1], 10.0);
-        let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
-        send(&mut state, cc(1, 23, 64));
-        let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
-        let event = &result.events[0];
-        assert_eq!(event.before, Some(6.0));
-        assert_eq!(event.after, Some(state.params.effective_band_db(0, 1)));
-        assert!(!event.waiting);
-
-        // A hidden SUB gain in Standard mode is ignored, not waiting for pickup.
-        state.params.set(ParamId::BAND_GAIN[0], 0.0);
-        let low = state.params.effective_band_db(0, 0);
-        send(&mut state, cc(1, 19, 100));
-        let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(1) });
-        let event = &result.events[0];
-        assert_eq!(event.target.as_deref(), Some("param:sub_gain"));
-        assert_eq!(event.before, Some(low));
-        assert_eq!(event.after, Some(low));
-        assert!(!event.waiting);
-        assert_eq!(state.params.get(ParamId::BAND_GAIN[0]), 0.0);
-    }
-
-    #[test]
-    fn midi_monitor_reports_pickup_waiting_without_changing_the_value() {
-        let mut state = State::new();
-        state.settings.midi.soft_takeover = true;
-        let fader = ParamId::DECK_A_ECHO_SEND; // built-in CC 16
-        set_mid(&mut state, fader);
-        let before = state.params.get(fader);
-        let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
-        send(&mut state, cc(1, 16, 0));
-        let waiting = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
-        let event = &waiting.events[0];
-        assert!(event.waiting);
-        assert_eq!(event.before, Some(before));
-        assert_eq!(event.after, Some(before));
-        assert_eq!(event.target.as_deref(), Some("param:deck_a_echo_send"));
-        assert_eq!(state.params.get(fader), before);
-
-        send(&mut state, cc(1, 16, 100));
-        let applied = state.ipc_midi_monitor(MidiMonitorParams { after: Some(1) });
-        let event = &applied.events[0];
-        assert!(!event.waiting);
-        assert_eq!(event.before, Some(before));
-        assert_eq!(event.after, Some(state.params.get(fader)));
-        assert_ne!(event.after, Some(before));
-    }
-
-    #[test]
-    fn midi_monitor_does_not_change_what_messages_do() {
-        #[allow(clippy::type_complexity)]
-        fn run(record: bool) -> (Vec<(ParamId, f32)>, Vec<bool>, bool, Option<BindingKey>) {
+    fn pickup_never_jumps_a_control() {
+        // Pickup gates autodj stop for faders crossfader and 14bit.
+        {
+            // 7-bit fader with PICKUP on: away from its value changes nothing and keeps AutoDJ.
             let mut state = State::new();
             state.settings.midi.soft_takeover = true;
-            state.set_isolator_mode(IsolatorMode::Standard);
-            state.params.set(ParamId::DECK_B_FADER, -40.0);
-            let mut tx = Tx::default();
-            let events = [
-                cc(1, 2, 100),
-                cc(1, 16, 0),
-                cc(1, 16, 64),
-                cc(1, 23, 127),
-                MidiEvent::Note {
-                    channel: 1,
-                    note: 37,
-                    velocity: 127,
-                },
-                MidiEvent::Note {
-                    channel: 1,
-                    note: 29,
-                    velocity: 127,
-                },
-                MidiEvent::Note {
-                    channel: 1,
-                    note: 29,
-                    velocity: 0,
-                },
-                cc(1, 1, 12),
-            ];
-            if record {
-                let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
-            }
-            let mut results = Vec::new();
-            for event in events {
-                results.push(state.handle_midi_event(event, &mut tx));
-                if record {
-                    let _ = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
-                }
-            }
-            let armed = state
-                .learn
-                .arm_with_timeout(ParamId::DECK_A_ECHO_SEND.into(), None);
-            results.push(state.handle_midi_event(cc(1, 40, 50), &mut tx));
-            let bound = state
+            let fader = ParamId::DECK_A_ECHO_SEND; // built-in CC 16
+            set_mid(&mut state, fader);
+            state.autodj.config.auto_enabled = true;
+            let before = state.params.get(fader);
+            send(&mut state, cc(1, 16, 0));
+            assert!(state.autodj.config.auto_enabled);
+            assert_eq!(state.params.get(fader), before);
+            send(&mut state, cc(1, 16, 100));
+            assert!(!state.autodj.config.auto_enabled);
+            let expected = fader.spec().denormalize(100.0 / 127.0);
+            assert!((state.params.get(fader) - expected).abs() < 1.0e-4);
+
+            // With PICKUP off the same movement stops AutoDJ at once.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = false;
+            set_mid(&mut state, fader);
+            state.autodj.config.auto_enabled = true;
+            send(&mut state, cc(1, 16, 0));
+            assert!(!state.autodj.config.auto_enabled);
+            assert_eq!(state.params.get(fader), fader.spec().denormalize(0.0));
+
+            // Crossfader with PICKUP on: only the accepted crossing takes over.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = true;
+            state.params.set(ParamId::CROSSFADER, 0.0);
+            state.autodj.config.auto_enabled = true;
+            send(&mut state, cc(1, 1, 127));
+            assert!(state.autodj.config.auto_enabled);
+            assert_ne!(state.status, "AUTO: MANUAL TAKEOVER");
+            send(&mut state, cc(1, 1, 0));
+            assert!(!state.autodj.config.auto_enabled);
+            assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
+            assert_eq!(state.params.get(ParamId::CROSSFADER), -1.0);
+
+            // Crossfader with PICKUP off.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = false;
+            state.params.set(ParamId::CROSSFADER, 0.0);
+            state.autodj.config.auto_enabled = true;
+            send(&mut state, cc(1, 1, 127));
+            assert!(!state.autodj.config.auto_enabled);
+            assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
+            assert_eq!(state.params.get(ParamId::CROSSFADER), 1.0);
+
+            // 14-bit control needs its own pickup before it stops AutoDJ.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = true;
+            let id = ParamId::DECK_A_ECHO_SEND;
+            state
                 .mapping
-                .binding_key_for_target(ParamId::DECK_A_ECHO_SEND.into());
-            (state.params.snapshot(), results, armed, bound)
+                .learn_binding_ex(
+                    id.into(),
+                    cc(1, 10, 0),
+                    BindingResolution::FourteenBit,
+                    None,
+                )
+                .unwrap();
+            set_mid(&mut state, id);
+            state.autodj.config.auto_enabled = true;
+            let before = state.params.get(id);
+            send(&mut state, cc(1, 10, 0));
+            assert!(state.autodj.config.auto_enabled);
+            assert_eq!(state.params.get(id), before);
+            send(&mut state, cc(1, 10, 127));
+            assert!(!state.autodj.config.auto_enabled);
+            let expected = id.spec().denormalize((127_u16 << 7) as f32 / 16_383.0);
+            assert!((state.params.get(id) - expected).abs() < 1.0e-4);
+
+            // 14-bit control with PICKUP off stops AutoDJ at once.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = false;
+            state
+                .mapping
+                .learn_binding_ex(
+                    id.into(),
+                    cc(1, 10, 0),
+                    BindingResolution::FourteenBit,
+                    None,
+                )
+                .unwrap();
+            set_mid(&mut state, id);
+            state.autodj.config.auto_enabled = true;
+            send(&mut state, cc(1, 10, 0));
+            assert!(!state.autodj.config.auto_enabled);
+            assert_eq!(state.params.get(id), id.spec().denormalize(0.0));
+
+            // A hidden SUB gain in Standard mode is ignored and must not stop AutoDJ.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = false;
+            state.set_isolator_mode(IsolatorMode::Standard);
+            let sub = ParamId::BAND_GAIN[0];
+            state.params.set(sub, 0.0);
+            state.autodj.config.auto_enabled = true;
+            send(&mut state, cc(1, 19, 100));
+            assert!(state.autodj.config.auto_enabled);
+            assert_eq!(state.params.get(sub), 0.0);
         }
-        assert_eq!(run(true), run(false));
+
+        // Pickup resets for changed controls and keeps unrelated pickups.
+        {
+            // Isolator mode change forgets every band gain but keeps unrelated pickup.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = true;
+            let band = ParamId::BAND_GAIN[1]; // built-in CC 23
+            state.params.set(
+                band,
+                band_fader_to_db(0.5, IsolatorMode::SoundSystem.cap_db()),
+            );
+            let other = ParamId::DECK_A_ECHO_SEND; // built-in CC 16
+            set_mid(&mut state, other);
+            send(&mut state, cc(1, 23, 64));
+            send(&mut state, cc(1, 16, 64));
+            state.set_isolator_mode(IsolatorMode::Club);
+            let band_before = state.params.get(band);
+            send(&mut state, cc(1, 23, 0));
+            assert_eq!(state.params.get(band), band_before);
+            send(&mut state, cc(1, 23, 127));
+            assert!((state.params.get(band) - 6.0).abs() < 1.0e-4);
+            send(&mut state, cc(1, 16, 0));
+            assert_eq!(state.params.get(other), other.spec().denormalize(0.0));
+
+            // Preset load forgets all pickups.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = true;
+            set_mid(&mut state, other);
+            send(&mut state, cc(1, 16, 64));
+            let before = state.params.get(other);
+            let mut changed = false;
+            state
+                .ipc_midi_preset_load(
+                    MidiPresetLoadParams {
+                        name: "8-Fader Console".into(),
+                    },
+                    &mut changed,
+                )
+                .expect("load built-in profile");
+            send(&mut state, cc(1, 16, 0));
+            assert_eq!(state.params.get(other), before);
+            send(&mut state, cc(1, 16, 100));
+            assert!(
+                (state.params.get(other) - other.spec().denormalize(100.0 / 127.0)).abs() < 1.0e-4
+            );
+
+            // Learning the same control again clears its pickup but keeps an unrelated pickup.
+            let learned = ParamId::ECHO_FEEDBACK; // built-in CC 21
+            set_mid(&mut state, learned);
+            send(&mut state, cc(1, 16, 64)); // unrelated picked up again
+            send(&mut state, cc(1, 21, 64)); // learned target picked up
+            assert!(state.learn.arm_with_timeout(learned.into(), None));
+            send(&mut state, cc(1, 21, 0)); // re-learn same address, far value
+            let learned_before = state.params.get(learned);
+            assert!(
+                (learned_before - learned.spec().denormalize(64.0 / 127.0)).abs() < 1.0e-4,
+                "re-learned binding must start without pickup"
+            );
+            send(&mut state, cc(1, 16, 0));
+            assert_eq!(state.params.get(other), other.spec().denormalize(0.0));
+
+            // A new IPC bind replaces the target's binding with a fresh pickup.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = true;
+            let bound = ParamId::DECK_B_ECHO_SEND; // built-in CC 24
+            set_mid(&mut state, bound);
+            send(&mut state, cc(1, 24, 64));
+            let bound_before = state.params.get(bound);
+            state
+                .ipc_midi_learn_bind(
+                    MidiLearnBindParams {
+                        target: "param:deck_b_echo_send".into(),
+                        channel: Some(1),
+                        cc: Some(70),
+                        note: None,
+                        pitch_bend: None,
+                        fourteen_bit: None,
+                        relative: None,
+                        sensitivity: None,
+                        invert: None,
+                    },
+                    &mut changed,
+                )
+                .expect("rebind should succeed");
+            send(&mut state, cc(1, 70, 0));
+            assert_eq!(state.params.get(bound), bound_before);
+
+            // Reconnect and port changes forget all pickups; crossing works again.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = true;
+            set_mid(&mut state, other);
+            send(&mut state, cc(1, 16, 64));
+            let before = state.params.get(other);
+            state.reset_midi_input_state();
+            send(&mut state, cc(1, 16, 0));
+            assert_eq!(state.params.get(other), before);
+            send(&mut state, cc(1, 16, 100));
+            assert!(
+                (state.params.get(other) - other.spec().denormalize(100.0 / 127.0)).abs() < 1.0e-4
+            );
+
+            // A 14-bit upgrade of the just-learned control clears its pickup.
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = true;
+            let learned = ParamId::ECHO_FEEDBACK;
+            set_mid(&mut state, learned);
+            assert!(state.learn.arm_with_timeout(learned.into(), None));
+            send(&mut state, cc(1, 10, 64)); // learn CC 10; target picks up near 0.5
+            let picked = state.params.get(learned);
+            send(&mut state, cc(1, 42, 1)); // LSB within the pair window upgrades to 14-bit
+            assert!(state.mapping.is_14bit_cc(1, 10));
+            send(&mut state, cc(1, 10, 0)); // far from picked value: must wait for pickup
+            assert_eq!(state.params.get(learned), picked);
+            send(&mut state, cc(1, 10, 127)); // crosses picked value: applies
+            assert_ne!(state.params.get(learned), picked);
+        }
     }
 
     #[test]
-    fn midi_monitor_ring_overflow_counts_missed_entries() {
-        let mut state = State::new();
-        let start = state.ipc_midi_monitor(MidiMonitorParams { after: None });
-        assert_eq!(start.latest, 0);
-        let mut tx = Tx::default();
-        for i in 0..300u32 {
-            let value = (i % 128) as u8;
-            assert!(state.handle_midi_event(cc(1, 2, value), &mut tx));
-        }
-        let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
-        assert_eq!(result.latest, 300);
-        assert_eq!(result.events.len(), 256);
-        assert_eq!(result.missed, 44);
-        assert_eq!(result.events.first().unwrap().number, 45);
-        assert_eq!(result.events.last().unwrap().number, 300);
-        assert!(serde_json::to_vec(&result).unwrap().len() < slktr_ipc::MAX_FRAME_BYTES / 2);
+    fn midi_monitor_reports_without_changing_behaviour() {
+        // Midi monitor is off until asked and keeps numbers rising.
+        {
+            let mut state = State::new();
+            send(&mut state, cc(1, 16, 100));
+            let first = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+            assert_eq!(first.latest, 0);
+            assert_eq!(first.missed, 0);
+            assert!(first.events.is_empty());
 
-        let rest = state.ipc_midi_monitor(MidiMonitorParams { after: Some(300) });
-        assert_eq!(rest.latest, 300);
-        assert_eq!(rest.missed, 0);
-        assert!(rest.events.is_empty());
+            send(&mut state, cc(1, 16, 100));
+            let events = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+            assert_eq!(events.latest, 1);
+            assert_eq!(events.events.len(), 1);
+            assert_eq!(events.events[0].number, 1);
+
+            // The window ran out: the next call starts again with no events.
+            state.midi_host.monitor.recording_until = None;
+            send(&mut state, cc(1, 16, 80));
+            let resumed = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+            assert_eq!(resumed.latest, 1);
+            assert!(resumed.events.is_empty());
+            send(&mut state, cc(1, 16, 60));
+            let next = state.ipc_midi_monitor(MidiMonitorParams { after: Some(1) });
+            assert_eq!(next.latest, 2);
+            assert_eq!(next.events.len(), 1);
+            assert_eq!(next.events[0].number, 2);
+
+            // A number from another app run is ahead of this one.
+            let ahead = state.ipc_midi_monitor(MidiMonitorParams { after: Some(99) });
+            assert_eq!(ahead.latest, 2);
+            assert!(ahead.events.is_empty());
+        }
+
+        // Midi monitor reports fader before after and target.
+        {
+            let mut state = State::new();
+            state.params.set(ParamId::DECK_B_FADER, -60.0);
+            let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+            send(&mut state, cc(1, 2, 127));
+            let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+            assert_eq!(result.latest, 1);
+            let event = &result.events[0];
+            assert_eq!(event.source, "ch1:cc2");
+            assert_eq!(event.value, 127);
+            assert_eq!(event.target.as_deref(), Some("param:deck_b_fader"));
+            assert_eq!(event.before, Some(-60.0));
+            assert_eq!(event.after, Some(state.params.get(ParamId::DECK_B_FADER)));
+            assert!(event.after.unwrap() > -60.0);
+            assert!(!event.waiting);
+        }
+
+        // Midi monitor reports playing band gain and ignores hidden bands.
+        {
+            let mut state = State::new();
+            state.set_isolator_mode(IsolatorMode::Standard);
+            state.params.set(ParamId::BAND_GAINS[0][1], 10.0);
+            let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+            send(&mut state, cc(1, 23, 64));
+            let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+            let event = &result.events[0];
+            assert_eq!(event.before, Some(6.0));
+            assert_eq!(event.after, Some(state.params.effective_band_db(0, 1)));
+            assert!(!event.waiting);
+
+            // A hidden SUB gain in Standard mode is ignored, not waiting for pickup.
+            state.params.set(ParamId::BAND_GAIN[0], 0.0);
+            let low = state.params.effective_band_db(0, 0);
+            send(&mut state, cc(1, 19, 100));
+            let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(1) });
+            let event = &result.events[0];
+            assert_eq!(event.target.as_deref(), Some("param:sub_gain"));
+            assert_eq!(event.before, Some(low));
+            assert_eq!(event.after, Some(low));
+            assert!(!event.waiting);
+            assert_eq!(state.params.get(ParamId::BAND_GAIN[0]), 0.0);
+        }
+
+        // Midi monitor reports pickup waiting without changing the value.
+        {
+            let mut state = State::new();
+            state.settings.midi.soft_takeover = true;
+            let fader = ParamId::DECK_A_ECHO_SEND; // built-in CC 16
+            set_mid(&mut state, fader);
+            let before = state.params.get(fader);
+            let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+            send(&mut state, cc(1, 16, 0));
+            let waiting = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+            let event = &waiting.events[0];
+            assert!(event.waiting);
+            assert_eq!(event.before, Some(before));
+            assert_eq!(event.after, Some(before));
+            assert_eq!(event.target.as_deref(), Some("param:deck_a_echo_send"));
+            assert_eq!(state.params.get(fader), before);
+
+            send(&mut state, cc(1, 16, 100));
+            let applied = state.ipc_midi_monitor(MidiMonitorParams { after: Some(1) });
+            let event = &applied.events[0];
+            assert!(!event.waiting);
+            assert_eq!(event.before, Some(before));
+            assert_eq!(event.after, Some(state.params.get(fader)));
+            assert_ne!(event.after, Some(before));
+        }
+
+        // Midi monitor does not change what messages do.
+        {
+            #[allow(clippy::type_complexity)]
+            fn run(record: bool) -> (Vec<(ParamId, f32)>, Vec<bool>, bool, Option<BindingKey>) {
+                let mut state = State::new();
+                state.settings.midi.soft_takeover = true;
+                state.set_isolator_mode(IsolatorMode::Standard);
+                state.params.set(ParamId::DECK_B_FADER, -40.0);
+                let mut tx = Tx::default();
+                let events = [
+                    cc(1, 2, 100),
+                    cc(1, 16, 0),
+                    cc(1, 16, 64),
+                    cc(1, 23, 127),
+                    MidiEvent::Note {
+                        channel: 1,
+                        note: 37,
+                        velocity: 127,
+                    },
+                    MidiEvent::Note {
+                        channel: 1,
+                        note: 29,
+                        velocity: 127,
+                    },
+                    MidiEvent::Note {
+                        channel: 1,
+                        note: 29,
+                        velocity: 0,
+                    },
+                    cc(1, 1, 12),
+                ];
+                if record {
+                    let _ = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+                }
+                let mut results = Vec::new();
+                for event in events {
+                    results.push(state.handle_midi_event(event, &mut tx));
+                    if record {
+                        let _ = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+                    }
+                }
+                let armed = state
+                    .learn
+                    .arm_with_timeout(ParamId::DECK_A_ECHO_SEND.into(), None);
+                results.push(state.handle_midi_event(cc(1, 40, 50), &mut tx));
+                let bound = state
+                    .mapping
+                    .binding_key_for_target(ParamId::DECK_A_ECHO_SEND.into());
+                (state.params.snapshot(), results, armed, bound)
+            }
+            assert_eq!(run(true), run(false));
+        }
+
+        // Midi monitor ring overflow counts missed entries.
+        {
+            let mut state = State::new();
+            let start = state.ipc_midi_monitor(MidiMonitorParams { after: None });
+            assert_eq!(start.latest, 0);
+            let mut tx = Tx::default();
+            for i in 0..300u32 {
+                let value = (i % 128) as u8;
+                assert!(state.handle_midi_event(cc(1, 2, value), &mut tx));
+            }
+            let result = state.ipc_midi_monitor(MidiMonitorParams { after: Some(0) });
+            assert_eq!(result.latest, 300);
+            assert_eq!(result.events.len(), 256);
+            assert_eq!(result.missed, 44);
+            assert_eq!(result.events.first().unwrap().number, 45);
+            assert_eq!(result.events.last().unwrap().number, 300);
+            assert!(serde_json::to_vec(&result).unwrap().len() < slktr_ipc::MAX_FRAME_BYTES / 2);
+
+            let rest = state.ipc_midi_monitor(MidiMonitorParams { after: Some(300) });
+            assert_eq!(rest.latest, 300);
+            assert_eq!(rest.missed, 0);
+            assert!(rest.events.is_empty());
+        }
     }
 }

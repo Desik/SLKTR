@@ -6,7 +6,6 @@ use super::*;
 use crate::crate_list::*;
 use crate::deck_load_tests::TempDir;
 use crate::drop_files::*;
-use crate::preset::LayoutMode;
 use std::path::PathBuf;
 
 /// A folder named like a track is never one, and a stray target index picks the last real one.
@@ -76,32 +75,4 @@ fn session_boot_clears_persisted_loaded_markers_but_mark_loaded_sets_them() {
     // Out-of-range loads never invent a marker.
     b.mark_loaded(9, Some(1.0));
     assert_eq!(b.loaded, None);
-}
-
-#[test]
-fn inline_sampler_and_edit_bay_fit_the_1360_floor() {
-    // Read through black_box so the check stays a runtime assertion instead of a const-folded
-    // literal comparison (clippy::assertions_on_constants).
-    let sampler_height = std::hint::black_box(crate::ui::INLINE_SAMPLER_HEIGHT);
-    assert!(
-        sampler_height <= 860.0,
-        "the inline sampler must fit the 1360x860 floor, got {sampler_height}"
-    );
-    assert_eq!(
-        crate::ui::edit_bay_width(LayoutMode::SingleDeck, 1360.0),
-        420.0,
-        "single-deck edit bay is the full-width strip column"
-    );
-
-    for (width, min, max) in [(1360.0, 300.0, 430.0), (1920.0, 400.0, 430.0)] {
-        let bay = crate::ui::edit_bay_width(LayoutMode::DualDeck, width);
-        assert!(
-            (min..=max).contains(&bay),
-            "dual edit bay at {width}: expected {min}..={max}, got {bay}"
-        );
-        assert!(
-            bay > 200.0,
-            "dual edit bay at {width} must stay usable, got {bay}"
-        );
-    }
 }

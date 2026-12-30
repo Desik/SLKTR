@@ -294,105 +294,119 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_start_records_the_driver_and_removes_it_again() {
-        let dir = Dir::new("clean");
-        for _ in 0..2 {
-            let Launch::Start(Some(guard)) = begin(&dir.0, &studio()) else {
-                panic!("a clean launch starts the driver");
-            };
-            assert!(std::fs::metadata(dir.start()).unwrap().len() > 0);
-            // A second SLKTR starting now is not a crash, and must not remove our record.
-            assert!(matches!(begin(&dir.0, &studio()), Launch::Start(None)));
-            assert!(dir.start().exists());
-            drop(guard);
+    fn driver_skip_lasts_until_an_output_is_applied() {
+        // A clean start records the driver and removes it again.
+        {
+            let dir = Dir::new("clean");
+            for _ in 0..2 {
+                let Launch::Start(Some(guard)) = begin(&dir.0, &studio()) else {
+                    panic!("a clean launch starts the driver");
+                };
+                assert!(std::fs::metadata(dir.start()).unwrap().len() > 0);
+                // A second SLKTR starting now is not a crash, and must not remove our record.
+                assert!(matches!(begin(&dir.0, &studio()), Launch::Start(None)));
+                assert!(dir.start().exists());
+                drop(guard);
+                assert!(!dir.start().exists());
+                assert!(!dir.skipped().exists());
+            }
+        }
+
+        // A crashed driver stays skipped until the user applies an output.
+        {
+            let dir = Dir::crashed("sticky", &studio());
+            assert!(dir.skips(&studio()), "first launch after the crash");
             assert!(!dir.start().exists());
-            assert!(!dir.skipped().exists());
+            assert!(dir.skipped().exists());
+            for _ in 0..3 {
+                assert!(dir.skips(&studio()), "every later launch");
+            }
+
+            // APPLY on the driver itself: a crash before it plays must leave it skipped.
+            let mut reset = SkipReset::new(Some(dir.0.clone()));
+            reset.settle(true, 90.0);
+            assert!(dir.skips(&studio()), "nothing was applied yet");
+            reset.applied(100.0);
+            reset.settle(true, 100.2);
+            assert!(reset.is_pending() && dir.skips(&studio()));
+            reset.settle(true, 100.6);
+            assert!(!reset.is_pending() && !dir.skipped().exists());
+            assert!(dir.starts(&studio()));
+        }
+
+        // Applying another output clears the skip at once.
+        {
+            let dir = Dir::crashed("switch", &studio());
+            assert!(dir.skips(&studio()));
+            let mut reset = SkipReset::new(Some(dir.0.clone()));
+            reset.applied(3.0);
+            reset.settle(false, 3.0);
+            assert!(dir.starts(&studio()));
         }
     }
 
     #[test]
-    fn a_crashed_driver_stays_skipped_until_the_user_applies_an_output() {
-        let dir = Dir::crashed("sticky", &studio());
-        assert!(dir.skips(&studio()), "first launch after the crash");
-        assert!(!dir.start().exists());
-        assert!(dir.skipped().exists());
-        for _ in 0..3 {
-            assert!(dir.skips(&studio()), "every later launch");
+    fn unclear_or_unwritable_records_fail_safe() {
+        // Drivers are told apart by id and not by name.
+        {
+            let dir = Dir::crashed("identity", &studio());
+            assert!(dir.skips(&studio()));
+            assert!(dir.skips(&DeviceRef::with_id("asionew:1", "Renamed")));
+            let twin = DeviceRef::with_id("asionew:2", "Studio ASIO");
+            assert!(dir.starts(&twin), "another driver is not blocked");
+            assert!(dir.skips(&studio()), "and does not clear the skip");
+
+            // A crash record of one driver does not block another one either, but is not lost.
+            let dir = Dir::crashed("identity-start", &studio());
+            assert!(dir.starts(&twin));
+            assert!(dir.skips(&studio()));
         }
 
-        // APPLY on the driver itself: a crash before it plays must leave it skipped.
-        let mut reset = SkipReset::new(Some(dir.0.clone()));
-        reset.settle(true, 90.0);
-        assert!(dir.skips(&studio()), "nothing was applied yet");
-        reset.applied(100.0);
-        reset.settle(true, 100.2);
-        assert!(reset.is_pending() && dir.skips(&studio()));
-        reset.settle(true, 100.6);
-        assert!(!reset.is_pending() && !dir.skipped().exists());
-        assert!(dir.starts(&studio()));
-    }
+        // Damaged records skip the driver until an output is applied.
+        {
+            for damage in ["", "  ", "{\"name\":", "{\"name\":\"\"}", "Studio ASIO"] {
+                let dir = Dir::new("damaged");
+                std::fs::create_dir_all(&dir.0).unwrap();
+                std::fs::write(dir.skipped(), damage).unwrap();
+                assert!(dir.skips(&studio()), "{damage:?}");
+                let mut reset = SkipReset::new(Some(dir.0.clone()));
+                reset.applied(0.0);
+                reset.settle(false, 0.0);
+                assert!(dir.starts(&studio()), "{damage:?}");
 
-    #[test]
-    fn applying_another_output_clears_the_skip_at_once() {
-        let dir = Dir::crashed("switch", &studio());
-        assert!(dir.skips(&studio()));
-        let mut reset = SkipReset::new(Some(dir.0.clone()));
-        reset.applied(3.0);
-        reset.settle(false, 3.0);
-        assert!(dir.starts(&studio()));
-    }
+                // An empty start file means that the driver was not loaded yet.
+                std::fs::write(dir.start(), damage).unwrap();
+                assert_eq!(dir.skips(&studio()), !damage.is_empty(), "{damage:?}");
+            }
+        }
 
-    #[test]
-    fn drivers_are_told_apart_by_id_and_not_by_name() {
-        let dir = Dir::crashed("identity", &studio());
-        assert!(dir.skips(&studio()));
-        assert!(dir.skips(&DeviceRef::with_id("asionew:1", "Renamed")));
-        let twin = DeviceRef::with_id("asionew:2", "Studio ASIO");
-        assert!(dir.starts(&twin), "another driver is not blocked");
-        assert!(dir.skips(&studio()), "and does not clear the skip");
+        // A skip that cannot be recorded keeps the crash record.
+        {
+            let dir = Dir::crashed("unrecorded", &studio());
+            // A folder in its place makes the final rename fail.
+            std::fs::create_dir_all(dir.skipped().join("in the way")).unwrap();
+            let Ok(Launch::Skip) = try_begin(&dir.0, &studio()) else {
+                panic!("the crash is still known");
+            };
+            assert!(dir.start().exists());
+            std::fs::remove_dir_all(dir.skipped()).unwrap();
+            assert!(dir.skips(&studio()));
 
-        // A crash record of one driver does not block another one either, but is not lost.
-        let dir = Dir::crashed("identity-start", &studio());
-        assert!(dir.starts(&twin));
-        assert!(dir.skips(&studio()));
-    }
-
-    #[test]
-    fn damaged_records_skip_the_driver_until_an_output_is_applied() {
-        for damage in ["", "  ", "{\"name\":", "{\"name\":\"\"}", "Studio ASIO"] {
-            let dir = Dir::new("damaged");
-            std::fs::create_dir_all(&dir.0).unwrap();
-            std::fs::write(dir.skipped(), damage).unwrap();
-            assert!(dir.skips(&studio()), "{damage:?}");
+            // Applying clears a crash record that stayed behind as well.
+            std::fs::write(dir.start(), "left behind").unwrap();
             let mut reset = SkipReset::new(Some(dir.0.clone()));
             reset.applied(0.0);
             reset.settle(false, 0.0);
-            assert!(dir.starts(&studio()), "{damage:?}");
-
-            // An empty start file means that the driver was not loaded yet.
-            std::fs::write(dir.start(), damage).unwrap();
-            assert_eq!(dir.skips(&studio()), !damage.is_empty(), "{damage:?}");
+            assert!(dir.starts(&studio()));
         }
-    }
 
-    #[test]
-    fn a_skip_that_cannot_be_recorded_keeps_the_crash_record() {
-        let dir = Dir::crashed("unrecorded", &studio());
-        // A folder in its place makes the final rename fail.
-        std::fs::create_dir_all(dir.skipped().join("in the way")).unwrap();
-        let Ok(Launch::Skip) = try_begin(&dir.0, &studio()) else {
-            panic!("the crash is still known");
-        };
-        assert!(dir.start().exists());
-        std::fs::remove_dir_all(dir.skipped()).unwrap();
-        assert!(dir.skips(&studio()));
-
-        // Applying clears a crash record that stayed behind as well.
-        std::fs::write(dir.start(), "left behind").unwrap();
-        let mut reset = SkipReset::new(Some(dir.0.clone()));
-        reset.applied(0.0);
-        reset.settle(false, 0.0);
-        assert!(dir.starts(&studio()));
+        // A folder that cannot be written does not block the start.
+        {
+            let dir = Dir::new("blocked");
+            std::fs::write(&dir.0, "a file where the folder should be").unwrap();
+            assert!(matches!(begin(&dir.0, &studio()), Launch::Start(None)));
+            std::fs::remove_file(&dir.0).unwrap();
+        }
     }
 
     #[test]
@@ -407,13 +421,5 @@ mod tests {
             }
         });
         assert!(dir.skips(&studio()));
-    }
-
-    #[test]
-    fn a_folder_that_cannot_be_written_does_not_block_the_start() {
-        let dir = Dir::new("blocked");
-        std::fs::write(&dir.0, "a file where the folder should be").unwrap();
-        assert!(matches!(begin(&dir.0, &studio()), Launch::Start(None)));
-        std::fs::remove_file(&dir.0).unwrap();
     }
 }

@@ -1300,130 +1300,200 @@ mod tests {
     }
 
     #[test]
-    fn thru_is_clean_and_riaa_follows_the_curve_at_every_ratio() {
-        for rate in [48_000, 96_000] {
-            for (eq, hz, expected_db) in [
-                (PhonoEq::Line, 1_000.0, 0.0),
-                (PhonoEq::Line, 100.0, 0.0),
-                (PhonoEq::Riaa, 100.0, 13.09),
-                (PhonoEq::Riaa, 1_000.0, 0.0),
-                (PhonoEq::Riaa, 10_000.0, -13.73),
-            ] {
-                let mut thru = ThruProcessor::new(rate, DvsConfig::default());
-                thru.set_config(DvsConfig {
-                    phono_eq: eq,
-                    ..DvsConfig::default()
-                });
-                let heard = play(&mut thru, hz, 0.1);
-                for side in 0..2 {
-                    let db = 20.0 * (rms(&heard[24_000..], side) / (0.1 / 2.0_f32.sqrt())).log10();
-                    assert!(
-                        (db - expected_db).abs() < 0.15,
-                        "{rate} Hz, {eq:?}, {hz} Hz: {db} dB"
-                    );
+    fn thru_signal_path_follows_riaa_and_survives_hostile_input() {
+        // Thru is clean and riaa follows the curve at every ratio.
+        {
+            for rate in [48_000, 96_000] {
+                for (eq, hz, expected_db) in [
+                    (PhonoEq::Line, 1_000.0, 0.0),
+                    (PhonoEq::Line, 100.0, 0.0),
+                    (PhonoEq::Riaa, 100.0, 13.09),
+                    (PhonoEq::Riaa, 1_000.0, 0.0),
+                    (PhonoEq::Riaa, 10_000.0, -13.73),
+                ] {
+                    let mut thru = ThruProcessor::new(rate, DvsConfig::default());
+                    thru.set_config(DvsConfig {
+                        phono_eq: eq,
+                        ..DvsConfig::default()
+                    });
+                    let heard = play(&mut thru, hz, 0.1);
+                    for side in 0..2 {
+                        let db =
+                            20.0 * (rms(&heard[24_000..], side) / (0.1 / 2.0_f32.sqrt())).log10();
+                        assert!(
+                            (db - expected_db).abs() < 0.15,
+                            "{rate} Hz, {eq:?}, {hz} Hz: {db} dB"
+                        );
+                    }
                 }
             }
-        }
 
-        // Line at 1:1 adds no latency: frames line up with the input.
-        let mut thru = ThruProcessor::new(48_000, DvsConfig::default());
-        let heard = play(&mut thru, 1_000.0, 0.5);
-        let input = tone(48_000, 1_000.0, 0.5, 0..heard.len());
-        for (out, raw) in heard.iter().zip(input.as_chunks::<2>().0).skip(24_000) {
-            assert!((out[0] - raw[0]).abs() < 0.01 && (out[1] - raw[1]).abs() < 0.01);
-        }
-    }
-
-    #[test]
-    fn thru_swaps_scales_and_silences_bad_samples() {
-        let mut thru = ThruProcessor::new(
-            48_000,
-            DvsConfig {
-                swap_channels: true,
-                input_gain_db: 20.0,
-                ..DvsConfig::default()
-            },
-        );
-        let input: Vec<f32> = tone(48_000, 1_000.0, 0.05, 0..4_800)
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|frame| [frame[0], frame[1] * 0.5])
-            .collect();
-        let mut out = vec![[0.0; 2]; 4_800];
-        assert_eq!(thru.process_block(&input, &mut out), 4_800);
-        let peak = 1.0 / 2.0_f32.sqrt();
-        assert!((rms(&out[960..], 0) / (0.25 * peak) - 1.0).abs() < 0.02);
-        assert!((rms(&out[960..], 1) / (0.5 * peak) - 1.0).abs() < 0.02);
-
-        let mut thru = ThruProcessor::new(
-            48_000,
-            DvsConfig {
-                input_gain_db: f32::NAN,
-                ..DvsConfig::default()
-            },
-        );
-        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN].repeat(64);
-        let mut out = [[1.0; 2]; 128];
-        assert_eq!(thru.process_block(&bad, &mut out), 128);
-        assert_eq!(out, [[0.0; 2]; 128]);
-    }
-
-    #[test]
-    fn thru_fades_through_underruns_and_then_rides_out_the_same_jitter() {
-        let mut thru = ThruProcessor::new(48_000, DvsConfig::default());
-        let mut heard = Vec::new();
-        let mut late_dropouts = 0;
-        // Capture packets of 480 frames against output blocks of 256.
-        let (mut sent, mut rendered) = (0, 0);
-        for block in 0..1_000 {
-            let mut input = Vec::new();
-            while sent + 480 <= rendered + 256 {
-                input.extend(tone(48_000, 200.0, 0.5, sent..sent + 480));
-                sent += 480;
+            // Line at 1:1 adds no latency: frames line up with the input.
+            let mut thru = ThruProcessor::new(48_000, DvsConfig::default());
+            let heard = play(&mut thru, 1_000.0, 0.5);
+            let input = tone(48_000, 1_000.0, 0.5, 0..heard.len());
+            for (out, raw) in heard.iter().zip(input.as_chunks::<2>().0).skip(24_000) {
+                assert!((out[0] - raw[0]).abs() < 0.01 && (out[1] - raw[1]).abs() < 0.01);
             }
-            let mut out = [[0.0; 2]; 256];
-            let live = thru.process_block(&input, &mut out);
-            rendered += 256;
-            late_dropouts += usize::from(block > 50 && live < 256);
-            heard.extend(out);
         }
-        assert_eq!(late_dropouts, 0);
-        assert!(rms(&heard[200_000..], 0) > 0.34);
 
-        // The device goes away: a fade, then exact silence.
-        let mut out = [[9.0; 2]; 256];
-        for _ in 0..20 {
-            thru.process_block(&[], &mut out);
-            heard.extend(out);
+        // Thru swaps scales and silences bad samples.
+        {
+            let mut thru = ThruProcessor::new(
+                48_000,
+                DvsConfig {
+                    swap_channels: true,
+                    input_gain_db: 20.0,
+                    ..DvsConfig::default()
+                },
+            );
+            let input: Vec<f32> = tone(48_000, 1_000.0, 0.05, 0..4_800)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|frame| [frame[0], frame[1] * 0.5])
+                .collect();
+            let mut out = vec![[0.0; 2]; 4_800];
+            assert_eq!(thru.process_block(&input, &mut out), 4_800);
+            let peak = 1.0 / 2.0_f32.sqrt();
+            assert!((rms(&out[960..], 0) / (0.25 * peak) - 1.0).abs() < 0.02);
+            assert!((rms(&out[960..], 1) / (0.5 * peak) - 1.0).abs() < 0.02);
+
+            let mut thru = ThruProcessor::new(
+                48_000,
+                DvsConfig {
+                    input_gain_db: f32::NAN,
+                    ..DvsConfig::default()
+                },
+            );
+            let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN].repeat(64);
+            let mut out = [[1.0; 2]; 128];
+            assert_eq!(thru.process_block(&bad, &mut out), 128);
+            assert_eq!(out, [[0.0; 2]; 128]);
         }
-        assert_eq!(out, [[0.0; 2]; 256]);
-        assert!(largest_step(&heard) < 0.08, "{}", largest_step(&heard));
+
+        // Thru survives hostile samples odd lengths and empty blocks.
+        {
+            let hostile = [
+                f32::NAN,
+                f32::INFINITY,
+                f32::MAX,
+                f32::MIN,
+                f32::from_bits(1),
+            ];
+            for rate in [44_100, 48_000, 96_000] {
+                let config = DvsConfig {
+                    phono_eq: PhonoEq::Riaa,
+                    input_gain_db: 48.0,
+                    ..DvsConfig::default()
+                };
+                let mut thru = ThruProcessor::new(rate, config);
+                for length in [0, 1, 2, 3, 127, 1_024] {
+                    let input: Vec<f32> = (0..length).map(|n| hostile[n % hostile.len()]).collect();
+                    assert_eq!(thru.process_block(&input, &mut []), 0);
+                    let mut out = [[9.0; 2]; 33];
+                    thru.process_block(&input, &mut out);
+                    assert!(out.iter().flatten().all(|sample| sample.abs() <= 256.0));
+                }
+
+                // Silence settles to exact zero, with no subnormal values on the way.
+                let mut out = [[9.0; 2]; 256];
+                let silence = vec![0.0; 256 * rate as usize / ENGINE_RATE as usize * 2 + 2];
+                for _ in 0..1_000 {
+                    thru.process_block(&silence, &mut out);
+                    assert!(out.iter().flatten().all(|sample| !sample.is_subnormal()));
+                }
+                assert_eq!(out, [[0.0; 2]; 256], "{rate} Hz");
+            }
+        }
     }
 
     #[test]
-    fn thru_does_not_keep_old_backlog_as_latency() {
-        let mut thru = ThruProcessor::new(48_000, DvsConfig::default());
-        let mut sent = 12_000;
-        let mut out = [[0.0; 2]; 256];
-        thru.process_block(&tone(48_000, 200.0, 0.5, 0..sent), &mut out);
-        let mut heard = Vec::new();
-        for _ in 0..200 {
-            let input = tone(48_000, 200.0, 0.5, sent..sent + 256);
-            sent += 256;
-            assert_eq!(thru.process_block(&input, &mut out), 256);
-            heard.extend(out);
-        }
-        assert!(
-            thru.len <= 48 * (MIN_CUSHION_MS + EXCESS_MS),
-            "{}",
-            thru.len
-        );
-        assert!(largest_step(&heard) < 0.08);
+    fn thru_timing_survives_underruns_backlog_and_resampling() {
+        // Thru fades through underruns and then rides out the same jitter.
+        {
+            let mut thru = ThruProcessor::new(48_000, DvsConfig::default());
+            let mut heard = Vec::new();
+            let mut late_dropouts = 0;
+            // Capture packets of 480 frames against output blocks of 256.
+            let (mut sent, mut rendered) = (0, 0);
+            for block in 0..1_000 {
+                let mut input = Vec::new();
+                while sent + 480 <= rendered + 256 {
+                    input.extend(tone(48_000, 200.0, 0.5, sent..sent + 480));
+                    sent += 480;
+                }
+                let mut out = [[0.0; 2]; 256];
+                let live = thru.process_block(&input, &mut out);
+                rendered += 256;
+                late_dropouts += usize::from(block > 50 && live < 256);
+                heard.extend(out);
+            }
+            assert_eq!(late_dropouts, 0);
+            assert!(rms(&heard[200_000..], 0) > 0.34);
 
-        // More than the whole queue at once keeps the newest audio and stays in bounds.
-        let flood = tone(48_000, 200.0, 0.5, 0..60_000);
-        assert_eq!(thru.process_block(&flood, &mut out), 256);
+            // The device goes away: a fade, then exact silence.
+            let mut out = [[9.0; 2]; 256];
+            for _ in 0..20 {
+                thru.process_block(&[], &mut out);
+                heard.extend(out);
+            }
+            assert_eq!(out, [[0.0; 2]; 256]);
+            assert!(largest_step(&heard) < 0.08, "{}", largest_step(&heard));
+        }
+
+        // Thru does not keep old backlog as latency.
+        {
+            let mut thru = ThruProcessor::new(48_000, DvsConfig::default());
+            let mut sent = 12_000;
+            let mut out = [[0.0; 2]; 256];
+            thru.process_block(&tone(48_000, 200.0, 0.5, 0..sent), &mut out);
+            let mut heard = Vec::new();
+            for _ in 0..200 {
+                let input = tone(48_000, 200.0, 0.5, sent..sent + 256);
+                sent += 256;
+                assert_eq!(thru.process_block(&input, &mut out), 256);
+                heard.extend(out);
+            }
+            assert!(
+                thru.len <= 48 * (MIN_CUSHION_MS + EXCESS_MS),
+                "{}",
+                thru.len
+            );
+            assert!(largest_step(&heard) < 0.08);
+
+            // More than the whole queue at once keeps the newest audio and stays in bounds.
+            let flood = tone(48_000, 200.0, 0.5, 0..60_000);
+            assert_eq!(thru.process_block(&flood, &mut out), 256);
+        }
+
+        // Thru resamples to both engine rates and starvation is time based.
+        {
+            for (capture_rate, engine_rate) in [
+                (44_100, 44_100),
+                (44_100, 48_000),
+                (48_000, 44_100),
+                (48_000, 48_000),
+                (96_000, 44_100),
+                (96_000, 48_000),
+            ] {
+                let measured = thru_tone_hz(capture_rate, engine_rate, 1_000.0);
+                assert!(
+                    (measured - 1_000.0).abs() < 1.0,
+                    "{capture_rate} -> {engine_rate}: tone {measured} Hz"
+                );
+            }
+            let starved_44 = starvation_reported_ms(44_100);
+            let starved_48 = starvation_reported_ms(48_000);
+            assert!(
+                (starved_44 - 160.0).abs() < 1.0,
+                "44.1 kHz starvation at {starved_44} ms"
+            );
+            assert!(
+                (starved_48 - 160.0).abs() < 1.0,
+                "48 kHz starvation at {starved_48} ms"
+            );
+        }
     }
 
     struct Rig {
@@ -1470,182 +1540,132 @@ mod tests {
     }
 
     #[test]
-    fn a_deck_decodes_passes_through_and_notices_lost_audio() {
-        let ([mut slot, mut other], mut control) = dvs_bus();
-        let (mut rig, capture) = Rig::new(96_000);
-        let format = TimecodeId::SeratoVinylA.format();
-        assert!(slot.process_block(256, None).is_none());
+    fn deck_decodes_and_returns_replaced_resources() {
+        // A deck decodes passes through and notices lost audio.
+        {
+            let ([mut slot, mut other], mut control) = dvs_bus();
+            let (mut rig, capture) = Rig::new(96_000);
+            let format = TimecodeId::SeratoVinylA.format();
+            assert!(slot.process_block(256, None).is_none());
 
-        // THRU needs no decoder.
-        sent(control.attach_capture(0, capture));
-        slot.drain_commands();
-        let mut out = vec![[9.0; 2]; 300];
-        rig.feed(512);
-        assert!(slot.process_block(256, Some(&mut out)).is_none());
-        assert!(rms(&out[32..256], 0) > 0.3);
-        assert!(out[256..].iter().all(|frame| *frame == [0.0; 2]));
-
-        let (decoder, thru) = DvsBusControl::prepare_decoder(96_000, &format, DvsConfig::default());
-        sent(control.set_decoder(0, decoder, thru));
-        slot.drain_commands();
-        let mut block = DvsBlock::default();
-        for index in 0..200 {
+            // THRU needs no decoder.
+            sent(control.attach_capture(0, capture));
+            slot.drain_commands();
+            let mut out = vec![[9.0; 2]; 300];
             rig.feed(512);
-            let thru_out = (index >= 100).then_some(&mut out[..]);
-            block = slot.process_block(256, thru_out).expect("active");
+            assert!(slot.process_block(256, Some(&mut out)).is_none());
+            assert!(rms(&out[32..256], 0) > 0.3);
+            assert!(out[256..].iter().all(|frame| *frame == [0.0; 2]));
+
+            let (decoder, thru) =
+                DvsBusControl::prepare_decoder(96_000, &format, DvsConfig::default());
+            sent(control.set_decoder(0, decoder, thru));
+            slot.drain_commands();
+            let mut block = DvsBlock::default();
+            for index in 0..200 {
+                rig.feed(512);
+                let thru_out = (index >= 100).then_some(&mut out[..]);
+                block = slot.process_block(256, thru_out).expect("active");
+            }
+            assert!((block.velocity.abs() - 1.0).abs() < 0.01, "{block:?}");
+            assert!(rms(&out[..256], 0) > 0.3);
+            let telemetry = control.telemetry(0);
+            assert_eq!(telemetry.snapshot().velocity, block.velocity);
+            let sequence = telemetry.snapshot().sequence;
+
+            // Reading does not use the points up, and other readers see the same ones.
+            control.drain_retired();
+            let points = control.read_scope_points(0, 128);
+            assert_eq!(points.len(), 128);
+            assert_eq!(control.scope_reader(0).read_points(128), points);
+            assert!(points.iter().any(|point| point[0].hypot(point[1]) > 0.5));
+            assert!(control.read_scope_points(1, 128).is_empty());
+
+            // A full ring loses audio, which reaches both the block and telemetry. The surviving
+            // audio is longer than one scratch slice.
+            for _ in 0..60 {
+                rig.feed(512);
+            }
+            let block = slot.process_block(256, None).expect("active");
+            assert!(block.discontinuity);
+            assert!(telemetry.snapshot().dropped_frames > 0);
+            assert!(telemetry.snapshot().sequence > sequence);
+
+            // A stalled device must not look like a record that keeps turning.
+            let mut block = block;
+            for _ in 0..400 {
+                block = slot.process_block(256, None).expect("active");
+            }
+            assert!(
+                block.confidence < 0.1 && block.velocity.abs() < 0.1,
+                "{block:?}"
+            );
+            assert!(other.process_block(256, None).is_none());
         }
-        assert!((block.velocity.abs() - 1.0).abs() < 0.01, "{block:?}");
-        assert!(rms(&out[..256], 0) > 0.3);
-        let telemetry = control.telemetry(0);
-        assert_eq!(telemetry.snapshot().velocity, block.velocity);
-        let sequence = telemetry.snapshot().sequence;
 
-        // Reading does not use the points up, and other readers see the same ones.
-        control.drain_retired();
-        let points = control.read_scope_points(0, 128);
-        assert_eq!(points.len(), 128);
-        assert_eq!(control.scope_reader(0).read_points(128), points);
-        assert!(points.iter().any(|point| point[0].hypot(point[1]) > 0.5));
-        assert!(control.read_scope_points(1, 128).is_empty());
+        // Replaced resources always return to the control side.
+        {
+            let ([mut slot, other], mut control) = dvs_bus();
+            // No other test may share this table, because its references are counted.
+            let format = TimecodeId::SeratoVinylB.format();
+            let config = DvsConfig::default();
+            let table = lfsr_table(&format);
+            let kinds = |control: &mut DvsBusControl| -> String {
+                control
+                    .drain_retired()
+                    .iter()
+                    .map(|resource| match resource {
+                        RetiredDvsResource::Capture(_) => 'c',
+                        RetiredDvsResource::Decoder(_) => 'd',
+                        RetiredDvsResource::Thru(_) => 't',
+                        RetiredDvsResource::Scope(_) => 's',
+                    })
+                    .collect()
+            };
 
-        // A full ring loses audio, which reaches both the block and telemetry. The surviving
-        // audio is longer than one scratch slice.
-        for _ in 0..60 {
-            rig.feed(512);
-        }
-        let block = slot.process_block(256, None).expect("active");
-        assert!(block.discontinuity);
-        assert!(telemetry.snapshot().dropped_frames > 0);
-        assert!(telemetry.snapshot().sequence > sequence);
+            let decoders = Arc::strong_count(&table);
+            for _ in 0..2 {
+                let (decoder, thru) = DvsBusControl::prepare_decoder(48_000, &format, config);
+                sent(control.set_decoder(0, decoder, thru));
+                sent(control.attach_capture(0, dvs_ring(48_000).1));
+            }
+            assert_eq!(Arc::strong_count(&table), decoders + 2, "one shared table");
+            sent(control.set_scope_enabled(0, true));
+            slot.drain_commands();
+            assert_eq!(Arc::strong_count(&table), decoders + 2, "nothing freed yet");
+            assert_eq!(kinds(&mut control), "tdtcts");
+            assert_eq!(Arc::strong_count(&table), decoders + 1);
 
-        // A stalled device must not look like a record that keeps turning.
-        let mut block = block;
-        for _ in 0..400 {
-            block = slot.process_block(256, None).expect("active");
-        }
-        assert!(
-            block.confidence < 0.1 && block.velocity.abs() < 0.1,
-            "{block:?}"
-        );
-        assert!(other.process_block(256, None).is_none());
-    }
+            sent(control.detach_capture(0));
+            slot.drain_commands();
+            assert!(slot.process_block(64, None).is_none());
+            assert_eq!(kinds(&mut control), "c");
 
-    #[test]
-    fn replaced_resources_always_return_to_the_control_side() {
-        let ([mut slot, other], mut control) = dvs_bus();
-        // No other test may share this table, because its references are counted.
-        let format = TimecodeId::SeratoVinylB.format();
-        let config = DvsConfig::default();
-        let table = lfsr_table(&format);
-        let kinds = |control: &mut DvsBusControl| -> String {
-            control
-                .drain_retired()
-                .iter()
-                .map(|resource| match resource {
-                    RetiredDvsResource::Capture(_) => 'c',
-                    RetiredDvsResource::Decoder(_) => 'd',
-                    RetiredDvsResource::Thru(_) => 't',
-                    RetiredDvsResource::Scope(_) => 's',
-                })
-                .collect()
-        };
+            // With no room to retire, commands wait. A full command ring hands the command back.
+            for _ in 0..2 {
+                for _ in 0..COMMAND_SLOTS {
+                    sent(control.attach_capture(0, dvs_ring(8_000).1));
+                }
+                slot.drain_commands();
+            }
+            assert!(!slot.commands.is_empty());
+            while control.reset_decoder(0).is_ok() {}
+            assert!(
+                control
+                    .attach_capture(0, dvs_ring(8_000).1)
+                    .is_err_and(|command| matches!(command, DvsAudioCommand::AttachCapture { .. }))
+            );
+            control.drain_retired();
+            slot.drain_commands();
+            control.drain_retired();
 
-        let decoders = Arc::strong_count(&table);
-        for _ in 0..2 {
+            // Teardown returns what is attached and what never got installed.
             let (decoder, thru) = DvsBusControl::prepare_decoder(48_000, &format, config);
             sent(control.set_decoder(0, decoder, thru));
-            sent(control.attach_capture(0, dvs_ring(48_000).1));
-        }
-        assert_eq!(Arc::strong_count(&table), decoders + 2, "one shared table");
-        sent(control.set_scope_enabled(0, true));
-        slot.drain_commands();
-        assert_eq!(Arc::strong_count(&table), decoders + 2, "nothing freed yet");
-        assert_eq!(kinds(&mut control), "tdtcts");
-        assert_eq!(Arc::strong_count(&table), decoders + 1);
-
-        sent(control.detach_capture(0));
-        slot.drain_commands();
-        assert!(slot.process_block(64, None).is_none());
-        assert_eq!(kinds(&mut control), "c");
-
-        // With no room to retire, commands wait. A full command ring hands the command back.
-        for _ in 0..2 {
-            for _ in 0..COMMAND_SLOTS {
-                sent(control.attach_capture(0, dvs_ring(8_000).1));
-            }
-            slot.drain_commands();
-        }
-        assert!(!slot.commands.is_empty());
-        while control.reset_decoder(0).is_ok() {}
-        assert!(
-            control
-                .attach_capture(0, dvs_ring(8_000).1)
-                .is_err_and(|command| matches!(command, DvsAudioCommand::AttachCapture { .. }))
-        );
-        control.drain_retired();
-        slot.drain_commands();
-        control.drain_retired();
-
-        // Teardown returns what is attached and what never got installed.
-        let (decoder, thru) = DvsBusControl::prepare_decoder(48_000, &format, config);
-        sent(control.set_decoder(0, decoder, thru));
-        drop(slot);
-        drop(other);
-        assert_eq!(kinds(&mut control), "cdtsdts");
-        assert_eq!(Arc::strong_count(&table), decoders);
-    }
-
-    #[test]
-    fn configure_machine_publishes_the_clamped_sticker_lock_offset() {
-        let ([mut slot, _other], mut control) = dvs_bus();
-        let mut settings = DvsDeckSettings {
-            mode: DvsMode::Abs,
-            ..DvsDeckSettings::default()
-        };
-        for (sent_offset, expected) in [(-4.0, 0.0), (12.5, 12.5), (99_999.0, 3_600.0)] {
-            settings.lead_in_offset_secs = sent_offset;
-            sent(control.configure_machine(0, settings));
-            slot.drain_commands();
-            assert_eq!(
-                control.read_handles().status[0].lead_in_offset_secs(),
-                expected,
-                "{sent_offset}"
-            );
-        }
-    }
-
-    #[test]
-    fn thru_survives_hostile_samples_odd_lengths_and_empty_blocks() {
-        let hostile = [
-            f32::NAN,
-            f32::INFINITY,
-            f32::MAX,
-            f32::MIN,
-            f32::from_bits(1),
-        ];
-        for rate in [44_100, 48_000, 96_000] {
-            let config = DvsConfig {
-                phono_eq: PhonoEq::Riaa,
-                input_gain_db: 48.0,
-                ..DvsConfig::default()
-            };
-            let mut thru = ThruProcessor::new(rate, config);
-            for length in [0, 1, 2, 3, 127, 1_024] {
-                let input: Vec<f32> = (0..length).map(|n| hostile[n % hostile.len()]).collect();
-                assert_eq!(thru.process_block(&input, &mut []), 0);
-                let mut out = [[9.0; 2]; 33];
-                thru.process_block(&input, &mut out);
-                assert!(out.iter().flatten().all(|sample| sample.abs() <= 256.0));
-            }
-
-            // Silence settles to exact zero, with no subnormal values on the way.
-            let mut out = [[9.0; 2]; 256];
-            let silence = vec![0.0; 256 * rate as usize / ENGINE_RATE as usize * 2 + 2];
-            for _ in 0..1_000 {
-                thru.process_block(&silence, &mut out);
-                assert!(out.iter().flatten().all(|sample| !sample.is_subnormal()));
-            }
-            assert_eq!(out, [[0.0; 2]; 256], "{rate} Hz");
+            drop(slot);
+            drop(other);
+            assert_eq!(kinds(&mut control), "cdtsdts");
+            assert_eq!(Arc::strong_count(&table), decoders);
         }
     }
 
@@ -1707,33 +1727,5 @@ mod tests {
             }
         }
         panic!("starvation never reported at {engine_rate} Hz");
-    }
-
-    #[test]
-    fn thru_resamples_to_both_engine_rates_and_starvation_is_time_based() {
-        for (capture_rate, engine_rate) in [
-            (44_100, 44_100),
-            (44_100, 48_000),
-            (48_000, 44_100),
-            (48_000, 48_000),
-            (96_000, 44_100),
-            (96_000, 48_000),
-        ] {
-            let measured = thru_tone_hz(capture_rate, engine_rate, 1_000.0);
-            assert!(
-                (measured - 1_000.0).abs() < 1.0,
-                "{capture_rate} -> {engine_rate}: tone {measured} Hz"
-            );
-        }
-        let starved_44 = starvation_reported_ms(44_100);
-        let starved_48 = starvation_reported_ms(48_000);
-        assert!(
-            (starved_44 - 160.0).abs() < 1.0,
-            "44.1 kHz starvation at {starved_44} ms"
-        );
-        assert!(
-            (starved_48 - 160.0).abs() < 1.0,
-            "48 kHz starvation at {starved_48} ms"
-        );
     }
 }

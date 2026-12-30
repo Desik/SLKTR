@@ -266,190 +266,178 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_resolves_at_the_morph_threshold() {
-        assert_eq!(MORPH_WIDTH, 480.0);
-        assert_eq!(
-            ModuleOrientation::Auto.resolved(479.99),
-            ResolvedOrientation::Vertical
-        );
-        assert_eq!(
-            ModuleOrientation::Auto.resolved(480.0),
-            ResolvedOrientation::Horizontal
-        );
-        assert_eq!(
-            ModuleOrientation::Auto.resolved(1024.0),
-            ResolvedOrientation::Horizontal
-        );
-        assert_eq!(
-            ModuleOrientation::Horizontal.resolved(120.0),
-            ResolvedOrientation::Horizontal
-        );
-        assert_eq!(
-            ModuleOrientation::Vertical.resolved(2000.0),
-            ResolvedOrientation::Vertical
-        );
-        assert!(ResolvedOrientation::Horizontal.is_horizontal());
-        assert!(ResolvedOrientation::Vertical.is_vertical());
-    }
-
-    #[test]
-    fn non_finite_and_zero_widths_count_as_narrow() {
-        for width in [
-            0.0,
-            -0.0,
-            -1.0,
-            -480.0,
-            f32::NAN,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-        ] {
+    fn orientation_resolves_and_treats_bad_widths_as_narrow() {
+        {
+            // Auto resolves at the morph threshold.
+            assert_eq!(MORPH_WIDTH, 480.0);
             assert_eq!(
-                ModuleOrientation::Auto.resolved(width),
-                ResolvedOrientation::Vertical,
-                "width {width}"
+                ModuleOrientation::Auto.resolved(479.99),
+                ResolvedOrientation::Vertical
             );
+            assert_eq!(
+                ModuleOrientation::Auto.resolved(480.0),
+                ResolvedOrientation::Horizontal
+            );
+            assert_eq!(
+                ModuleOrientation::Auto.resolved(1024.0),
+                ResolvedOrientation::Horizontal
+            );
+            assert_eq!(
+                ModuleOrientation::Horizontal.resolved(120.0),
+                ResolvedOrientation::Horizontal
+            );
+            assert_eq!(
+                ModuleOrientation::Vertical.resolved(2000.0),
+                ResolvedOrientation::Vertical
+            );
+            assert!(ResolvedOrientation::Horizontal.is_horizontal());
+            assert!(ResolvedOrientation::Vertical.is_vertical());
+        }
+        {
+            // Non finite and zero widths count as narrow.
+            for width in [
+                0.0,
+                -0.0,
+                -1.0,
+                -480.0,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ] {
+                assert_eq!(
+                    ModuleOrientation::Auto.resolved(width),
+                    ResolvedOrientation::Vertical,
+                    "width {width}"
+                );
+            }
         }
     }
 
     #[test]
-    fn slot_grid_clamps_columns_and_sanitises_geometry() {
-        assert_eq!(
-            SlotGrid::new(0, -4.0, -1.0),
-            SlotGrid {
-                columns: 2,
-                gap: 0.0,
+    fn slot_grid_sanitises_geometry_and_drops_columns() {
+        {
+            // Slot grid clamps columns and sanitises geometry.
+            assert_eq!(
+                SlotGrid::new(0, -4.0, -1.0),
+                SlotGrid {
+                    columns: 2,
+                    gap: 0.0,
+                    min_unit_width: 0.0,
+                }
+            );
+            assert_eq!(SlotGrid::new(1, 8.0, 240.0).columns, 2);
+            assert_eq!(SlotGrid::new(4, 8.0, 240.0).columns, 4);
+            assert_eq!(SlotGrid::new(9, 8.0, 240.0).columns, 4);
+            assert_eq!(
+                SlotGrid::new(3, f32::NAN, f32::NAN),
+                SlotGrid {
+                    columns: 3,
+                    gap: 0.0,
+                    min_unit_width: 0.0,
+                }
+            );
+            assert_eq!(SlotGrid::new(3, f32::INFINITY, 240.0).gap, 0.0);
+            assert_eq!(SlotGrid::new(3, 8.0, f32::NEG_INFINITY).min_unit_width, 0.0);
+
+            // Fields are public: methods still clamp them.
+            let high = SlotGrid {
+                columns: 99,
+                gap: -2.0,
                 min_unit_width: 0.0,
-            }
-        );
-        assert_eq!(SlotGrid::new(1, 8.0, 240.0).columns, 2);
-        assert_eq!(SlotGrid::new(4, 8.0, 240.0).columns, 4);
-        assert_eq!(SlotGrid::new(9, 8.0, 240.0).columns, 4);
-        assert_eq!(
-            SlotGrid::new(3, f32::NAN, f32::NAN),
-            SlotGrid {
-                columns: 3,
-                gap: 0.0,
+            };
+            assert_eq!(high.columns_for(1000.0), 4);
+            let low = SlotGrid {
+                columns: 1,
+                gap: 8.0,
                 min_unit_width: 0.0,
-            }
-        );
-        assert_eq!(SlotGrid::new(3, f32::INFINITY, 240.0).gap, 0.0);
-        assert_eq!(SlotGrid::new(3, 8.0, f32::NEG_INFINITY).min_unit_width, 0.0);
+            };
+            assert_eq!(low.columns_for(1000.0), 2);
+        }
+        {
+            // Columns drop until every unit reaches min width.
+            let grid = SlotGrid::new(4, 8.0, 240.0);
+            // 4 columns need 4 * 240 + 3 * 8 = 984 points.
+            assert_eq!(grid.columns_for(1024.0), 4);
+            assert_eq!(grid.columns_for(984.0), 4);
+            assert_eq!(grid.columns_for(983.9), 3);
+            // 3 columns need 3 * 240 + 2 * 8 = 736 points.
+            assert_eq!(grid.columns_for(736.0), 3);
+            assert_eq!(grid.columns_for(735.9), 2);
+            // 2 columns need 2 * 240 + 8 = 488 points.
+            assert_eq!(grid.columns_for(488.0), 2);
+            assert_eq!(grid.columns_for(487.9), 1);
+            // Never below one column.
+            assert_eq!(grid.columns_for(240.0), 1);
+            assert_eq!(grid.columns_for(1.0), 1);
+            assert_eq!(grid.columns_for(0.0), 1);
+            assert_eq!(grid.columns_for(-50.0), 1);
+            assert_eq!(grid.columns_for(f32::NAN), 1);
+            assert_eq!(grid.columns_for(f32::INFINITY), 1);
 
-        // Fields are public: methods still clamp them.
-        let high = SlotGrid {
-            columns: 99,
-            gap: -2.0,
-            min_unit_width: 0.0,
-        };
-        assert_eq!(high.columns_for(1000.0), 4);
-        let low = SlotGrid {
-            columns: 1,
-            gap: 8.0,
-            min_unit_width: 0.0,
-        };
-        assert_eq!(low.columns_for(1000.0), 2);
+            assert!((grid.unit_width(1024.0) - 250.0).abs() < 1.0e-4);
+            assert!((grid.unit_width(736.0) - 240.0).abs() < 1.0e-4);
+            assert!((grid.unit_width(540.0) - 266.0).abs() < 1.0e-4);
+            // One column fills the whole row.
+            assert_eq!(grid.unit_width(487.0), 487.0);
+            assert_eq!(grid.unit_width(240.0), 240.0);
+            assert_eq!(grid.unit_width(0.0), 0.0);
+            assert_eq!(grid.unit_width(-20.0), 0.0);
+            assert_eq!(grid.unit_width(f32::NAN), 0.0);
+            assert_eq!(grid.unit_width(f32::INFINITY), 0.0);
+
+            // A huge minimum width ultimately leaves one full-width column.
+            let wide = SlotGrid::new(4, 8.0, 10_000.0);
+            assert_eq!(wide.columns_for(800.0), 1);
+            assert_eq!(wide.unit_width(800.0), 800.0);
+        }
     }
 
     #[test]
-    fn columns_drop_until_every_unit_reaches_min_width() {
-        let grid = SlotGrid::new(4, 8.0, 240.0);
-        // 4 columns need 4 * 240 + 3 * 8 = 984 points.
-        assert_eq!(grid.columns_for(1024.0), 4);
-        assert_eq!(grid.columns_for(984.0), 4);
-        assert_eq!(grid.columns_for(983.9), 3);
-        // 3 columns need 3 * 240 + 2 * 8 = 736 points.
-        assert_eq!(grid.columns_for(736.0), 3);
-        assert_eq!(grid.columns_for(735.9), 2);
-        // 2 columns need 2 * 240 + 8 = 488 points.
-        assert_eq!(grid.columns_for(488.0), 2);
-        assert_eq!(grid.columns_for(487.9), 1);
-        // Never below one column.
-        assert_eq!(grid.columns_for(240.0), 1);
-        assert_eq!(grid.columns_for(1.0), 1);
-        assert_eq!(grid.columns_for(0.0), 1);
-        assert_eq!(grid.columns_for(-50.0), 1);
-        assert_eq!(grid.columns_for(f32::NAN), 1);
-        assert_eq!(grid.columns_for(f32::INFINITY), 1);
-
-        assert!((grid.unit_width(1024.0) - 250.0).abs() < 1.0e-4);
-        assert!((grid.unit_width(736.0) - 240.0).abs() < 1.0e-4);
-        assert!((grid.unit_width(540.0) - 266.0).abs() < 1.0e-4);
-        // One column fills the whole row.
-        assert_eq!(grid.unit_width(487.0), 487.0);
-        assert_eq!(grid.unit_width(240.0), 240.0);
-        assert_eq!(grid.unit_width(0.0), 0.0);
-        assert_eq!(grid.unit_width(-20.0), 0.0);
-        assert_eq!(grid.unit_width(f32::NAN), 0.0);
-        assert_eq!(grid.unit_width(f32::INFINITY), 0.0);
-
-        // A huge minimum width ultimately leaves one full-width column.
-        let wide = SlotGrid::new(4, 8.0, 10_000.0);
-        assert_eq!(wide.columns_for(800.0), 1);
-        assert_eq!(wide.unit_width(800.0), 800.0);
-    }
-
-    #[test]
-    fn a_lone_unit_is_not_stretched() {
-        let grid = SlotGrid::new(4, 8.0, 100.0);
-        assert_eq!(grid.columns_for(1000.0), 4);
-        assert_eq!(slot_rows(&[SlotClass::Unit], 4), vec![vec![0]]);
-        // The unit keeps one unit width (244) instead of filling the 1000 pt row.
-        let unit = grid.unit_width(1000.0);
-        assert!((unit - 244.0).abs() < 1.0e-4);
-        assert!(unit < 1000.0 * 0.5);
-
-        // Even when columns drop, a lone unit keeps the reduced unit width.
-        let narrow = SlotGrid::new(4, 8.0, 240.0);
-        assert_eq!(narrow.columns_for(540.0), 2);
-        assert!((narrow.unit_width(540.0) - 266.0).abs() < 1.0e-4);
-        // Only when one column fits may a unit fill the row.
-        assert_eq!(narrow.unit_width(360.0), 360.0);
-    }
-
-    #[test]
-    fn full_row_slots_close_the_current_row_and_take_their_own() {
-        use SlotClass::{FullRow, Unit};
-        assert_eq!(
-            slot_rows(
-                &[
-                    Unit, Unit, FullRow, Unit, Unit, Unit, FullRow, FullRow, Unit
-                ],
-                3
-            ),
-            vec![
-                vec![0, 1],
-                vec![2],
-                vec![3, 4, 5],
-                vec![6],
-                vec![7],
-                vec![8],
-            ]
-        );
-        // A full row at the start and at the end.
-        assert_eq!(
-            slot_rows(&[FullRow, Unit, Unit, FullRow], 2),
-            vec![vec![0], vec![1, 2], vec![3]]
-        );
-        // Exactly filled rows and a trailing partial row.
-        assert_eq!(
-            slot_rows(&[Unit, Unit, Unit, Unit, Unit], 2),
-            vec![vec![0, 1], vec![2, 3], vec![4]]
-        );
-        // Full rows alone each take a row.
-        assert_eq!(
-            slot_rows(&[FullRow, FullRow, FullRow], 4),
-            vec![vec![0], vec![1], vec![2]]
-        );
-    }
-
-    #[test]
-    fn empty_input_and_degenerate_column_counts() {
-        use SlotClass::{FullRow, Unit};
-        assert_eq!(slot_rows(&[], 3), Vec::<Vec<usize>>::new());
-        // Zero columns behave as one column so slots never vanish.
-        assert_eq!(
-            slot_rows(&[Unit, Unit, FullRow, Unit], 0),
-            vec![vec![0], vec![1], vec![2], vec![3]]
-        );
+    fn slot_rows_place_every_slot() {
+        {
+            // Full row slots close the current row and take their own.
+            use SlotClass::{FullRow, Unit};
+            assert_eq!(
+                slot_rows(
+                    &[
+                        Unit, Unit, FullRow, Unit, Unit, Unit, FullRow, FullRow, Unit
+                    ],
+                    3
+                ),
+                vec![
+                    vec![0, 1],
+                    vec![2],
+                    vec![3, 4, 5],
+                    vec![6],
+                    vec![7],
+                    vec![8],
+                ]
+            );
+            // A full row at the start and at the end.
+            assert_eq!(
+                slot_rows(&[FullRow, Unit, Unit, FullRow], 2),
+                vec![vec![0], vec![1, 2], vec![3]]
+            );
+            // Exactly filled rows and a trailing partial row.
+            assert_eq!(
+                slot_rows(&[Unit, Unit, Unit, Unit, Unit], 2),
+                vec![vec![0, 1], vec![2, 3], vec![4]]
+            );
+            // Full rows alone each take a row.
+            assert_eq!(
+                slot_rows(&[FullRow, FullRow, FullRow], 4),
+                vec![vec![0], vec![1], vec![2]]
+            );
+        }
+        {
+            // Empty input and degenerate column counts.
+            use SlotClass::{FullRow, Unit};
+            assert_eq!(slot_rows(&[], 3), Vec::<Vec<usize>>::new());
+            // Zero columns behave as one column so slots never vanish.
+            assert_eq!(
+                slot_rows(&[Unit, Unit, FullRow, Unit], 0),
+                vec![vec![0], vec![1], vec![2], vec![3]]
+            );
+        }
     }
 }

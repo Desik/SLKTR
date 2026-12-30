@@ -9,16 +9,17 @@ use crate::audio::clock::ClockFrame;
 use crate::audio::input::INPUT_WAVEFORM_BINS;
 use crate::audio::meter::MeterFrame;
 use crate::crate_list::{CrateEntry, MediaKind, scan_folder};
+use crate::diagnostics::LogCategory;
 use crate::library::LibraryState;
 use crate::midi::MidiEvent;
 use crate::midi::mapping::MidiAction;
-use crate::overlays::{HamburgerPane, Popover};
 use crate::params::{ParamId, ParamStore};
-use crate::preset::{self, ConsoleMode, LayoutMode};
+use crate::preset::{self, ConsoleMode, FullRowId, LayoutMode, UnitSlotId};
 use crate::smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
 use crate::track_meta::{
     BeatGrid, FileFingerprint, HotCue, LibrarySidebarSelection, MusicalKey, TrackAnalysis,
 };
+use crate::ui::settings::{DiagnosticsPage, SettingsTab};
 use crate::{BulkAnalysisJob, LibraryMenu, MasterSideMode, RecordingUi, State};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -100,13 +101,6 @@ pub(crate) fn apply_dj_stage_env(state: &mut State) {
             lib.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"
         );
-    }
-    if let Ok(menu) = std::env::var("SLKTR_HAMBURGER_OPEN") {
-        let open = !matches!(
-            menu.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "off" | "no"
-        );
-        state.popover = open.then_some(Popover::Hamburger(HamburgerPane::Main));
     }
     if let Ok(queue) = std::env::var("SLKTR_STAGE_QUEUE") {
         state.queue_panel_open = !matches!(
@@ -367,6 +361,72 @@ pub(crate) fn apply_dj_stage_env(state: &mut State) {
     } else {
         "Library ready.".into()
     };
+}
+
+/// `SLKTR_STAGE_SETTINGS=<tab>` opens Settings on that tab for a headless screenshot.
+/// `SLKTR_STAGE_KEYBIND_CONFLICT=1` also stages an active keybind conflict on the Keybinds tab.
+pub(crate) fn apply_settings_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    let flag = |name: &str| {
+        std::env::var(name).is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
+    };
+    if flag("SLKTR_STAGE_MIRRORED") {
+        state.settings.layout_config.mirrored_decks = true;
+    }
+    if flag("SLKTR_STAGE_LAYOUT_REORDERED") {
+        let layout = &mut state.settings.layout_config;
+        layout.unit_slots = vec![
+            UnitSlotId::DubSiren,
+            UnitSlotId::DubFilter,
+            UnitSlotId::TapeEcho,
+            UnitSlotId::AuxPunch,
+            UnitSlotId::Reverb,
+            UnitSlotId::Mic,
+        ];
+        layout.full_rows = vec![FullRowId::FxRack, FullRowId::Library, FullRowId::Sampler];
+    }
+    // Not saved: the capture must not change the settings it was started with.
+    if let Ok(slug) = std::env::var("SLKTR_STAGE_SKIN") {
+        state.select_skin(&slug);
+    }
+    if let Ok(stage) = std::env::var("SLKTR_STAGE_SETTINGS") {
+        let stage = stage.trim().to_ascii_lowercase();
+        let (slug, page) = stage.split_once(':').unwrap_or((&stage, ""));
+        if let Some(tab) = SettingsTab::from_slug(slug) {
+            state.open_settings(tab);
+            if tab == SettingsTab::Diagnostics {
+                if page == "assisted"
+                    || std::env::var("SLKTR_STAGE_DIAGNOSTICS_PAGE")
+                        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("assisted"))
+                {
+                    state.settings_ui.diagnostics_page = DiagnosticsPage::AssistedTest;
+                }
+                stage_diagnostic_log(state);
+            }
+        }
+    }
+    if std::env::var("SLKTR_STAGE_KEYBIND_CONFLICT")
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
+    {
+        state.stage_keybind_conflict();
+    }
+}
+
+/// A few representative entries, so a Diagnostics capture shows a populated log.
+fn stage_diagnostic_log(state: &State) {
+    let log = &state.diagnostics_log;
+    log.clear();
+    log.info(LogCategory::Config, "Settings exported.");
+    log.warn(
+        LogCategory::Midi,
+        "MIDI input DDJ-400 is not connected. Waiting for it.",
+    );
+    log.error(
+        LogCategory::Skin,
+        "Could not load skin night-shift: invalid skin colour \"#12\" (expected #RRGGBB). Using Matte.",
+    );
 }
 
 /// Snapshot / verification hook for the bottom utility bar: `SLKTR_STAGE_FOOTER=recording`,

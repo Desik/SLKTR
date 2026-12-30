@@ -366,108 +366,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn biquad_lowpass_and_highpass_response() {
-        let sr = 48_000.0;
-        let mut lp = Biquad::lowpass(sr, 200.0, FRAC_1_SQRT_2);
-        let mut dc = 0.0;
-        for _ in 0..10_000 {
-            dc = lp.process(1.0);
-        }
-        assert!((dc - 1.0).abs() < 0.01, "DC should pass, got {dc}");
-
-        let mut lp = Biquad::lowpass(sr, 200.0, FRAC_1_SQRT_2);
-        let mut peak = 0.0f32;
-        for i in 0..10_000 {
-            let x = (TAU * 8_000.0 * i as f32 / sr).sin();
-            peak = peak.max(lp.process(x).abs());
-        }
-        assert!(
-            peak < 0.02,
-            "8 kHz should be strongly attenuated, got {peak}"
-        );
-
-        let mut hp = Biquad::highpass(sr, 2_000.0, FRAC_1_SQRT_2);
-        let mut dc = 0.0;
-        for _ in 0..10_000 {
-            dc = hp.process(1.0);
-        }
-        assert!(dc.abs() < 0.001, "DC should be blocked, got {dc}");
-
-        let mut hp = Biquad::highpass(sr, 2_000.0, FRAC_1_SQRT_2);
-        let mut peak = 0.0f32;
-        for i in 0..10_000 {
-            let x = (TAU * 8_000.0 * i as f32 / sr).sin();
-            peak = peak.max(hp.process(x).abs());
-        }
-        assert!(
-            peak > 0.8,
-            "8 kHz should pass through the 2 kHz high-pass, got peak {peak}"
-        );
-    }
-
-    #[test]
-    fn smoother_settles_exactly_on_zero_and_one() {
-        let mut down = Smoothed::with_coeff(std::f32::consts::FRAC_1_SQRT_2, 0.002);
-        down.set(0.0);
-        for _ in 0..192_000 {
-            down.next();
-        }
-        assert_eq!(down.current(), 0.0, "silence must be exact");
-
-        let mut up = Smoothed::with_coeff(0.0, 0.002);
-        up.set(1.0);
-        for _ in 0..192_000 {
-            up.next();
-        }
-        assert_eq!(up.current(), 1.0, "unity must be exact");
-    }
-
-    #[test]
-    fn smoothed_at_rate_is_exact_at_48k_and_keeps_its_time_at_44k() {
-        let exact = Smoothed::at_rate(0.0, 0.004, 48_000.0);
-        assert_eq!(exact.coeff.to_bits(), 0.004f32.to_bits());
-
-        let mut times = [0.0f64; 2];
-        for (slot, rate) in [44_100.0f32, 48_000.0].into_iter().enumerate() {
-            let mut smoother = Smoothed::at_rate(0.0, 0.002, rate);
-            smoother.set(1.0);
-            let mut frames = 0usize;
-            while smoother.next() < 0.9 {
-                frames += 1;
-                assert!(frames < 100_000, "smoother never reached 90% at {rate}");
+    fn filters_and_crossover_respond_correctly() {
+        {
+            // Biquad lowpass and highpass response.
+            let sr = 48_000.0;
+            let mut lp = Biquad::lowpass(sr, 200.0, FRAC_1_SQRT_2);
+            let mut dc = 0.0;
+            for _ in 0..10_000 {
+                dc = lp.process(1.0);
             }
-            times[slot] = frames as f64 / f64::from(rate);
-        }
-        let difference = (times[1] - times[0]).abs() / times[1];
-        assert!(
-            difference < 0.01,
-            "90% time differed by {:.2}%: {:?}",
-            difference * 100.0,
-            times
-        );
-    }
+            assert!((dc - 1.0).abs() < 0.01, "DC should pass, got {dc}");
 
-    #[test]
-    fn linkwitz_riley_bands_sum_flat_and_cross_at_minus_6_db() {
-        let sr = 48_000.0;
-        for (freq, lowpass_gain) in [(30.0, 1.0), (120.0, 0.5), (1_000.0, 0.0)] {
-            let mut lp = LinkwitzRiley::lowpass(sr, 120.0);
-            let mut hp = LinkwitzRiley::highpass(sr, 120.0);
-            let (mut low_peak, mut sum_peak) = (0.0f32, 0.0f32);
-            for i in 0..48_000 {
-                let x = (TAU * freq * i as f32 / sr).sin();
-                let (low, high) = (lp.process(x), hp.process(x));
-                assert!(low.is_finite() && high.is_finite());
-                if i >= 24_000 {
-                    low_peak = low_peak.max(low.abs());
-                    sum_peak = sum_peak.max((low + high).abs());
-                }
+            let mut lp = Biquad::lowpass(sr, 200.0, FRAC_1_SQRT_2);
+            let mut peak = 0.0f32;
+            for i in 0..10_000 {
+                let x = (TAU * 8_000.0 * i as f32 / sr).sin();
+                peak = peak.max(lp.process(x).abs());
             }
             assert!(
-                (low_peak - lowpass_gain).abs() < 0.02,
-                "{freq} Hz low band: {low_peak}"
+                peak < 0.02,
+                "8 kHz should be strongly attenuated, got {peak}"
             );
-            assert!((sum_peak - 1.0).abs() < 0.02, "{freq} Hz sum: {sum_peak}");
+
+            let mut hp = Biquad::highpass(sr, 2_000.0, FRAC_1_SQRT_2);
+            let mut dc = 0.0;
+            for _ in 0..10_000 {
+                dc = hp.process(1.0);
+            }
+            assert!(dc.abs() < 0.001, "DC should be blocked, got {dc}");
+
+            let mut hp = Biquad::highpass(sr, 2_000.0, FRAC_1_SQRT_2);
+            let mut peak = 0.0f32;
+            for i in 0..10_000 {
+                let x = (TAU * 8_000.0 * i as f32 / sr).sin();
+                peak = peak.max(hp.process(x).abs());
+            }
+            assert!(
+                peak > 0.8,
+                "8 kHz should pass through the 2 kHz high-pass, got peak {peak}"
+            );
+        }
+        {
+            // Linkwitz riley bands sum flat and cross at minus 6 db.
+            let sr = 48_000.0;
+            for (freq, lowpass_gain) in [(30.0, 1.0), (120.0, 0.5), (1_000.0, 0.0)] {
+                let mut lp = LinkwitzRiley::lowpass(sr, 120.0);
+                let mut hp = LinkwitzRiley::highpass(sr, 120.0);
+                let (mut low_peak, mut sum_peak) = (0.0f32, 0.0f32);
+                for i in 0..48_000 {
+                    let x = (TAU * freq * i as f32 / sr).sin();
+                    let (low, high) = (lp.process(x), hp.process(x));
+                    assert!(low.is_finite() && high.is_finite());
+                    if i >= 24_000 {
+                        low_peak = low_peak.max(low.abs());
+                        sum_peak = sum_peak.max((low + high).abs());
+                    }
+                }
+                assert!(
+                    (low_peak - lowpass_gain).abs() < 0.02,
+                    "{freq} Hz low band: {low_peak}"
+                );
+                assert!((sum_peak - 1.0).abs() < 0.02, "{freq} Hz sum: {sum_peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn smoothers_settle_exactly_and_keep_time_across_rates() {
+        {
+            // Smoother settles exactly on zero and one.
+            let mut down = Smoothed::with_coeff(std::f32::consts::FRAC_1_SQRT_2, 0.002);
+            down.set(0.0);
+            for _ in 0..192_000 {
+                down.next();
+            }
+            assert_eq!(down.current(), 0.0, "silence must be exact");
+
+            let mut up = Smoothed::with_coeff(0.0, 0.002);
+            up.set(1.0);
+            for _ in 0..192_000 {
+                up.next();
+            }
+            assert_eq!(up.current(), 1.0, "unity must be exact");
+        }
+        {
+            // Smoothed at rate is exact at 48k and keeps its time at 44k.
+            let exact = Smoothed::at_rate(0.0, 0.004, 48_000.0);
+            assert_eq!(exact.coeff.to_bits(), 0.004f32.to_bits());
+
+            let mut times = [0.0f64; 2];
+            for (slot, rate) in [44_100.0f32, 48_000.0].into_iter().enumerate() {
+                let mut smoother = Smoothed::at_rate(0.0, 0.002, rate);
+                smoother.set(1.0);
+                let mut frames = 0usize;
+                while smoother.next() < 0.9 {
+                    frames += 1;
+                    assert!(frames < 100_000, "smoother never reached 90% at {rate}");
+                }
+                times[slot] = frames as f64 / f64::from(rate);
+            }
+            let difference = (times[1] - times[0]).abs() / times[1];
+            assert!(
+                difference < 0.01,
+                "90% time differed by {:.2}%: {:?}",
+                difference * 100.0,
+                times
+            );
         }
     }
 }

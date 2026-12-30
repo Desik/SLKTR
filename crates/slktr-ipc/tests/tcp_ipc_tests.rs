@@ -137,61 +137,63 @@ impl Raw {
 }
 
 #[test]
-fn a_tokenless_loopback_server_answers_every_way_of_reaching_it() {
-    let (_server, addr, _) = start(None);
-    assert!(
-        addr.ip().is_loopback() && addr.port() != 0,
-        "the real port: {addr}"
-    );
-    let any: SocketAddr = ([0, 0, 0, 0], addr.port()).into();
-    let target = IpcTarget::Tcp(TcpConfig::new(addr, None));
-    let clients = [
-        connect(addr, None),
-        IpcClient::connect_target(&target).unwrap(),
-        // A token the server does not need, and the address a server would be told to use.
-        connect(addr, Some(TOKEN)),
-        connect(any, None),
-    ];
-    for mut client in clients {
-        assert_eq!(ping(&mut client).unwrap().version, "9.9.9");
-        let deck = DeckParams { deck: DeckId::A };
-        assert_eq!(client.call::<DeckStatus>(&deck).unwrap(), status());
-    }
-
-    let (handler, _) = counting();
-    let v6: SocketAddr = "[::1]:0".parse().unwrap();
-    match IpcServer::start_tcp(TcpConfig::new(v6, None), handler) {
-        Ok(server) => {
-            let bound = server.tcp_addr().unwrap();
-            let any: SocketAddr = format!("[::]:{}", bound.port()).parse().unwrap();
-            ping(&mut connect(bound, None)).unwrap();
-            ping(&mut connect(any, None)).unwrap();
+fn tcp_reach_and_bind_rules() {
+    // A tokenless loopback server answers every way of reaching it.
+    {
+        let (_server, addr, _) = start(None);
+        assert!(
+            addr.ip().is_loopback() && addr.port() != 0,
+            "the real port: {addr}"
+        );
+        let any: SocketAddr = ([0, 0, 0, 0], addr.port()).into();
+        let target = IpcTarget::Tcp(TcpConfig::new(addr, None));
+        let clients = [
+            connect(addr, None),
+            IpcClient::connect_target(&target).unwrap(),
+            // A token the server does not need, and the address a server would be told to use.
+            connect(addr, Some(TOKEN)),
+            connect(any, None),
+        ];
+        for mut client in clients {
+            assert_eq!(ping(&mut client).unwrap().version, "9.9.9");
+            let deck = DeckParams { deck: DeckId::A };
+            assert_eq!(client.call::<DeckStatus>(&deck).unwrap(), status());
         }
-        Err(IpcError::Io(error)) => eprintln!("IPv6 loopback unavailable, skipped: {error}"),
-        Err(error) => panic!("{error}"),
-    }
-}
 
-#[test]
-fn the_network_needs_a_token_and_a_taken_port_is_reported() {
-    let (handler, _) = counting();
-    for text in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "[::ffff:127.0.0.1]:0"] {
-        let addr: SocketAddr = text.parse().unwrap();
-        for token in [None, Some(""), Some("  \t")] {
-            match IpcServer::start_tcp(TcpConfig::new(addr, token), handler.clone()) {
-                Err(error @ IpcError::TokenRequired(refused)) => {
-                    assert_eq!(refused, addr);
-                    assert!(error.to_string().contains(TOKEN_ENV), "{error}");
+        let (handler, _) = counting();
+        let v6: SocketAddr = "[::1]:0".parse().unwrap();
+        match IpcServer::start_tcp(TcpConfig::new(v6, None), handler) {
+            Ok(server) => {
+                let bound = server.tcp_addr().unwrap();
+                let any: SocketAddr = format!("[::]:{}", bound.port()).parse().unwrap();
+                ping(&mut connect(bound, None)).unwrap();
+                ping(&mut connect(any, None)).unwrap();
+            }
+            Err(IpcError::Io(error)) => eprintln!("IPv6 loopback unavailable, skipped: {error}"),
+            Err(error) => panic!("{error}"),
+        }
+    }
+    // The network needs a token and a taken port is reported.
+    {
+        let (handler, _) = counting();
+        for text in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "[::ffff:127.0.0.1]:0"] {
+            let addr: SocketAddr = text.parse().unwrap();
+            for token in [None, Some(""), Some("  \t")] {
+                match IpcServer::start_tcp(TcpConfig::new(addr, token), handler.clone()) {
+                    Err(error @ IpcError::TokenRequired(refused)) => {
+                        assert_eq!(refused, addr);
+                        assert!(error.to_string().contains(TOKEN_ENV), "{error}");
+                    }
+                    other => panic!("{text}: {:?}", other.map(|_| "bound")),
                 }
-                other => panic!("{text}: {:?}", other.map(|_| "bound")),
             }
         }
-    }
 
-    let (_server, addr, _) = start(None);
-    let second = IpcServer::start_tcp(TcpConfig::new(addr, None), handler);
-    assert!(matches!(second, Err(IpcError::AddressInUse(taken)) if taken == addr));
-    ping(&mut connect(addr, None)).unwrap();
+        let (_server, addr, _) = start(None);
+        let second = IpcServer::start_tcp(TcpConfig::new(addr, None), handler);
+        assert!(matches!(second, Err(IpcError::AddressInUse(taken)) if taken == addr));
+        ping(&mut connect(addr, None)).unwrap();
+    }
 }
 
 #[test]
@@ -267,60 +269,62 @@ fn a_token_locks_each_connection_until_it_authenticates_and_never_leaks() {
 }
 
 #[test]
-fn http_requests_are_cut_off_before_their_body_can_run() {
-    let (_server, addr, plays) = start(None);
-    let post = format!(
-        "POST / HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://example.invalid\r\n\
+fn refused_tcp_traffic_never_runs_and_still_gets_an_answer() {
+    // Http requests are cut off before their body can run.
+    {
+        let (_server, addr, plays) = start(None);
+        let post = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://example.invalid\r\n\
          Content-Type: text/plain\r\nContent-Length: {}\r\n\r\n{PLAY}\n",
-        PLAY.len() + 1
-    );
-    let pipelined = format!("POST / HTTP/1.1\r\n{PLAY}\n{PLAY}\n");
-    for attack in [post, pipelined] {
-        let mut raw = Raw::connect(addr);
-        raw.send(attack.as_bytes());
-        let reply = raw.receive();
-        assert_eq!(reply["error"]["code"], PARSE_ERROR, "{reply}");
-        raw.expect_end();
+            PLAY.len() + 1
+        );
+        let pipelined = format!("POST / HTTP/1.1\r\n{PLAY}\n{PLAY}\n");
+        for attack in [post, pipelined] {
+            let mut raw = Raw::connect(addr);
+            raw.send(attack.as_bytes());
+            let reply = raw.receive();
+            assert_eq!(reply["error"]["code"], PARSE_ERROR, "{reply}");
+            raw.expect_end();
+        }
+        assert_eq!(plays.load(Ordering::SeqCst), 0);
     }
-    assert_eq!(plays.load(Ordering::SeqCst), 0);
-}
+    // Refusals arrive despite unread input and tcp slots are separate.
+    {
+        let (_server, addr, _) = start(None);
 
-#[test]
-fn refusals_arrive_despite_unread_input_and_tcp_slots_are_separate() {
-    let (_server, addr, _) = start(None);
+        // A frame that never ends, still being sent while the refusal comes back.
+        let mut raw = Raw::connect(addr);
+        let mut sender = raw.0.get_ref().try_clone().unwrap();
+        let writer = thread::spawn(move || sender.write_all(&vec![b'x'; MAX_FRAME_BYTES * 3]));
+        let reply = raw.receive();
+        assert_eq!(reply["error"]["code"], INVALID_REQUEST, "{reply}");
+        raw.expect_end();
+        writer.join().unwrap().unwrap();
 
-    // A frame that never ends, still being sent while the refusal comes back.
-    let mut raw = Raw::connect(addr);
-    let mut sender = raw.0.get_ref().try_clone().unwrap();
-    let writer = thread::spawn(move || sender.write_all(&vec![b'x'; MAX_FRAME_BYTES * 3]));
-    let reply = raw.receive();
-    assert_eq!(reply["error"]["code"], INVALID_REQUEST, "{reply}");
-    raw.expect_end();
-    writer.join().unwrap().unwrap();
+        let endpoint = Endpoint::new(&format!("slktr-tcp-it-{}", std::process::id())).unwrap();
+        let (handler, _) = counting();
+        let _local = IpcServer::start(endpoint.clone(), handler).unwrap();
+        // The connection above has ended; its server thread needs a moment to notice.
+        thread::sleep(Duration::from_millis(200));
+        let mut held: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| {
+                let mut client = connect(addr, None);
+                ping(&mut client).unwrap();
+                client
+            })
+            .collect();
 
-    let endpoint = Endpoint::new(&format!("slktr-tcp-it-{}", std::process::id())).unwrap();
-    let (handler, _) = counting();
-    let _local = IpcServer::start(endpoint.clone(), handler).unwrap();
-    // The connection above has ended; its server thread needs a moment to notice.
-    thread::sleep(Duration::from_millis(200));
-    let mut held: Vec<_> = (0..MAX_CONNECTIONS)
-        .map(|_| {
-            let mut client = connect(addr, None);
-            ping(&mut client).unwrap();
-            client
-        })
-        .collect();
+        let mut refused = Raw::connect(addr);
+        refused.send(request(1, "app.ping", json!({})).repeat(200).as_bytes());
+        let reply = refused.receive();
+        assert_eq!(reply["error"]["code"], SERVER_BUSY, "{reply}");
+        refused.expect_end();
+        assert_eq!(rpc_code(ping(&mut connect(addr, None))), SERVER_BUSY);
 
-    let mut refused = Raw::connect(addr);
-    refused.send(request(1, "app.ping", json!({})).repeat(200).as_bytes());
-    let reply = refused.receive();
-    assert_eq!(reply["error"]["code"], SERVER_BUSY, "{reply}");
-    refused.expect_end();
-    assert_eq!(rpc_code(ping(&mut connect(addr, None))), SERVER_BUSY);
-
-    ping(&mut IpcClient::connect(&endpoint).unwrap()).unwrap();
-    for client in &mut held {
-        ping(client).unwrap();
+        ping(&mut IpcClient::connect(&endpoint).unwrap()).unwrap();
+        for client in &mut held {
+            ping(client).unwrap();
+        }
     }
 }
 

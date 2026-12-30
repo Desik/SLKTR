@@ -10,7 +10,7 @@ use crate::audio::dvs::DvsDeckSettings;
 use crate::audio::routing::{
     AudioRoutingConfig, ChannelPair, DeviceRef, InputAssignment, OutputAssignment,
 };
-use crate::midi::mapping::{MappingProfile, MappingTable};
+use crate::midi::mapping::{MappingProfile, MappingTable, RelativeEncoding};
 use crate::midi::presets::validate_preset_name;
 use crate::params::{IsolatorMode, ParamId, ParamStore};
 pub use crate::tooltips::{Locale, TooltipMode};
@@ -150,6 +150,12 @@ pub fn is_fx_scoped(id: ParamId) -> bool {
             | ParamId::FILTER_MODE
             | ParamId::FILTER_ENABLED
             | ParamId::DUB_FILTER_ROUTING
+            | ParamId::FILTER_DRIVE
+            | ParamId::FILTER_LFO_RATE_HZ
+            | ParamId::FILTER_LFO_DEPTH
+            | ParamId::FILTER_MIX
+            | ParamId::FILTER_LFO_SYNC
+            | ParamId::FILTER_LFO_WAVE
             // Dub Siren
             | ParamId::SIREN_WAVEFORM
             | ParamId::SIREN_PITCH_HZ
@@ -490,6 +496,12 @@ pub struct MidiSettings {
     /// The starter or user MIDI preset loaded last.
     #[serde(default)]
     pub active_preset: Option<String>,
+    /// MIDI Learn: a fine message that follows the learned CC raises the mapping to 14-bit.
+    #[serde(default = "default_true")]
+    pub learn_fourteen_bit: bool,
+    /// MIDI Learn: the step format of an endless encoder. `None` learns an absolute control.
+    #[serde(default)]
+    pub learn_relative: Option<RelativeEncoding>,
 }
 
 impl Default for MidiSettings {
@@ -500,6 +512,8 @@ impl Default for MidiSettings {
             feedback_enabled: true,
             soft_takeover: false,
             active_preset: None,
+            learn_fourteen_bit: true,
+            learn_relative: None,
         }
     }
 }
@@ -513,6 +527,307 @@ pub enum DeckKnobMode {
     Gain,
     /// The channel fader, the same control as A VOL or B VOL.
     Vol,
+}
+
+/// Pitch fader range a deck starts with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultPitchRange {
+    #[default]
+    Pct8,
+    Pct12,
+}
+
+/// User isolator split frequencies, replacing the ones of the isolator mode.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomCrossoversHz {
+    pub sub_hz: f32,
+    pub bass_hz: f32,
+    pub mid_hz: f32,
+}
+
+// Saved values come from JSON, which has no NaN.
+impl Eq for CustomCrossoversHz {}
+
+impl CustomCrossoversHz {
+    /// Keeps the three splits inside their ranges and at least a factor of 1.2 apart. A
+    /// non-finite value takes the Sound System split.
+    pub fn clamped(self) -> Self {
+        let [sub, bass, mid] = IsolatorMode::SoundSystem.crossovers_hz();
+        let finite = |value: f32, default: f32| if value.is_finite() { value } else { default };
+        let sub_hz = finite(self.sub_hz, sub).clamp(40.0, 1_000.0);
+        let bass_hz =
+            finite(self.bass_hz, bass).clamp(sub_hz.mul_add(1.2, 0.0).max(100.0), 5_000.0);
+        let mid_hz = finite(self.mid_hz, mid).clamp(bass_hz.mul_add(1.2, 0.0).max(500.0), 12_000.0);
+        Self {
+            sub_hz,
+            bass_hz,
+            mid_hz,
+        }
+    }
+}
+
+/// Saved crossfader curve. The order matches the `CROSSFADER_CURVE` parameter choices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossfaderCurveSetting {
+    #[default]
+    Blend,
+    Cut,
+    Linear,
+}
+
+impl CrossfaderCurveSetting {
+    /// An unknown choice is the default curve.
+    pub fn from_choice(choice: usize) -> Self {
+        match choice {
+            1 => Self::Cut,
+            2 => Self::Linear,
+            _ => Self::Blend,
+        }
+    }
+
+    pub fn to_choice(self) -> usize {
+        self as usize
+    }
+}
+
+/// Deck and mixer feel. Persisted in `settings.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeckMixerSettings {
+    /// `None` uses the splits of the isolator mode.
+    #[serde(deserialize_with = "known_or_default")]
+    pub custom_crossovers: Option<CustomCrossoversHz>,
+    #[serde(deserialize_with = "known_or_default")]
+    pub default_pitch_range: DefaultPitchRange,
+    #[serde(deserialize_with = "known_or_default")]
+    pub crossfader_curve: CrossfaderCurveSetting,
+    /// Crossfader travel before the far deck is heard, `0.0..=25.0` percent.
+    pub crossfader_cut_in_pct: f32,
+    /// `0..=2000` ms.
+    pub vinyl_start_ms: u16,
+    /// `20..=2000` ms.
+    pub vinyl_brake_ms: u16,
+    pub split_mono_cue: bool,
+}
+
+impl Eq for DeckMixerSettings {}
+
+impl Default for DeckMixerSettings {
+    fn default() -> Self {
+        Self {
+            custom_crossovers: None,
+            default_pitch_range: DefaultPitchRange::default(),
+            crossfader_curve: CrossfaderCurveSetting::default(),
+            crossfader_cut_in_pct: 1.0,
+            vinyl_start_ms: 10,
+            vinyl_brake_ms: 80,
+            split_mono_cue: false,
+        }
+    }
+}
+
+impl DeckMixerSettings {
+    /// A copy with every number inside its range.
+    pub fn sanitized(&self) -> Self {
+        let cut_in = if self.crossfader_cut_in_pct.is_finite() {
+            self.crossfader_cut_in_pct.clamp(0.0, 25.0)
+        } else {
+            Self::default().crossfader_cut_in_pct
+        };
+        Self {
+            custom_crossovers: self.custom_crossovers.map(CustomCrossoversHz::clamped),
+            crossfader_cut_in_pct: cut_in,
+            vinyl_start_ms: self.vinyl_start_ms.min(2_000),
+            vinyl_brake_ms: self.vinyl_brake_ms.clamp(20, 2_000),
+            ..*self
+        }
+    }
+}
+
+/// A module that takes one unit slot under the decks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitSlotId {
+    TapeEcho,
+    Reverb,
+    DubFilter,
+    AuxPunch,
+    DubSiren,
+    Mic,
+}
+
+impl UnitSlotId {
+    /// Default order.
+    pub const ALL: [Self; 6] = [
+        Self::TapeEcho,
+        Self::Reverb,
+        Self::DubFilter,
+        Self::AuxPunch,
+        Self::DubSiren,
+        Self::Mic,
+    ];
+}
+
+/// A module that takes a full-width row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullRowId {
+    FxRack,
+    Sampler,
+    Library,
+}
+
+impl FullRowId {
+    /// Default order.
+    pub const ALL: [Self; 3] = [Self::Library, Self::FxRack, Self::Sampler];
+}
+
+/// Order and visibility of the modules below the decks and master, which stay fixed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutConfig {
+    pub mirrored_decks: bool,
+    #[serde(deserialize_with = "known_items")]
+    pub unit_slots: Vec<UnitSlotId>,
+    #[serde(deserialize_with = "known_items")]
+    pub full_rows: Vec<FullRowId>,
+    pub show_fx_rack: bool,
+    pub show_sampler: bool,
+    pub show_library: bool,
+    pub show_mic: bool,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            mirrored_decks: false,
+            unit_slots: UnitSlotId::ALL.to_vec(),
+            full_rows: FullRowId::ALL.to_vec(),
+            show_fx_rack: true,
+            show_sampler: true,
+            show_library: true,
+            show_mic: false,
+        }
+    }
+}
+
+impl LayoutConfig {
+    /// A copy that lists every module exactly once: repeats go, missing ones are appended in the
+    /// default order.
+    pub fn sanitized(&self) -> Self {
+        fn complete<T: Copy + PartialEq>(saved: &[T], all: &[T]) -> Vec<T> {
+            let mut out = Vec::with_capacity(all.len());
+            for &item in saved.iter().chain(all) {
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+            out
+        }
+        Self {
+            unit_slots: complete(&self.unit_slots, &UnitSlotId::ALL),
+            full_rows: complete(&self.full_rows, &FullRowId::ALL),
+            mirrored_decks: self.mirrored_decks,
+            show_fx_rack: self.show_fx_rack,
+            show_sampler: self.show_sampler,
+            show_library: self.show_library,
+            show_mic: self.show_mic,
+        }
+    }
+}
+
+/// Reads a saved list, skipping entries this version does not know.
+fn known_items<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(items) = saved else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect())
+}
+
+/// Canonical form of a skin slug: trimmed, lower case, with the 0.2.0 names mapped to the new ones.
+/// An empty slug, or one that is not safe as a file name, is `matte`.
+pub fn normalize_skin_id(raw: &str) -> String {
+    let slug = raw.trim().to_ascii_lowercase();
+    match slug.as_str() {
+        "rasta" => "reggae".to_owned(),
+        "vintage_rasta" => "roots".to_owned(),
+        _ if !slug.is_empty()
+            && slug
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') =>
+        {
+            slug
+        }
+        _ => Theme::Matte.key().to_owned(),
+    }
+}
+
+/// How often the waveforms may redraw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaveformFpsCap {
+    Fps30,
+    #[default]
+    Fps60,
+    /// Follows the display's refresh rate.
+    DisplayRate,
+}
+
+impl WaveformFpsCap {
+    pub const ALL: [Self; 3] = [Self::Fps30, Self::Fps60, Self::DisplayRate];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fps30 => "30 fps",
+            Self::Fps60 => "60 fps",
+            Self::DisplayRate => "Display rate",
+        }
+    }
+
+    /// Frames per second to hold to. `None` follows the display.
+    pub fn target_fps(self) -> Option<u32> {
+        match self {
+            Self::Fps30 => Some(30),
+            Self::Fps60 => Some(60),
+            Self::DisplayRate => None,
+        }
+    }
+
+    /// Time one frame may take in ms. `0.0` when the cap follows the display, which has no fixed
+    /// budget.
+    pub fn frame_budget_ms(self) -> f32 {
+        self.target_fps().map_or(0.0, |fps| 1_000.0 / fps as f32)
+    }
+}
+
+/// Rendering preferences. Persisted in `settings.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceSettings {
+    #[serde(deserialize_with = "known_or_default")]
+    pub waveform_fps_cap: WaveformFpsCap,
+    pub reduce_when_minimized: bool,
+    pub pause_hidden_previews: bool,
+}
+
+impl Default for PerformanceSettings {
+    fn default() -> Self {
+        Self {
+            waveform_fps_cap: WaveformFpsCap::default(),
+            reduce_when_minimized: true,
+            pause_hidden_previews: true,
+        }
+    }
 }
 
 /// Persisted UI preferences, stored beside the preset and mapping profiles.
@@ -553,6 +868,9 @@ pub struct AppSettings {
     /// Look for a newer release at launch.
     #[serde(default = "default_true")]
     pub check_for_updates: bool,
+    /// Starting directory for the Save recording dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_folder: Option<PathBuf>,
     /// MIDI ports, LED feedback and soft-takeover. Older files load with the defaults.
     #[serde(default)]
     pub midi: MidiSettings,
@@ -593,6 +911,22 @@ pub struct AppSettings {
     /// GAIN or VOL on the top-right knob of decks A and B.
     #[serde(default, deserialize_with = "known_or_default")]
     pub deck_knob_mode: [DeckKnobMode; 2],
+    /// Selected skin slug, which may name a user skin. `None` follows `theme`; read it through
+    /// [`Self::effective_skin_id`].
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub skin_id: Option<String>,
+    /// Deck and mixer feel. A damaged section falls back to its defaults.
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub deck_mixer: DeckMixerSettings,
+    /// Module order and visibility.
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub layout_config: LayoutConfig,
+    /// User keyboard shortcut overrides.
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub keybinds: crate::actions::KeybindMap,
+    /// Rendering preferences. A damaged section falls back to its defaults.
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub performance: PerformanceSettings,
 }
 
 impl Default for AppSettings {
@@ -612,6 +946,7 @@ impl Default for AppSettings {
             dvs: [DvsDeckSettings::default(); 2],
             dvs_enabled: false,
             check_for_updates: true,
+            recording_folder: None,
             midi: MidiSettings::default(),
             key_notation: KeyNotation::Standard,
             library_sidebar_width: SIDEBAR_WIDTH_DEFAULT,
@@ -626,11 +961,21 @@ impl Default for AppSettings {
             waveform_ghost_opacity_pct: default_waveform_ghost_opacity_pct(),
             isolator_mode: IsolatorMode::default(),
             deck_knob_mode: [DeckKnobMode::default(); 2],
+            skin_id: None,
+            deck_mixer: DeckMixerSettings::default(),
+            layout_config: LayoutConfig::default(),
+            keybinds: crate::actions::KeybindMap::default(),
+            performance: PerformanceSettings::default(),
         }
     }
 }
 
 impl AppSettings {
+    /// The skin to show: `skin_id` when set, else the `theme` slug.
+    pub fn effective_skin_id(&self) -> String {
+        normalize_skin_id(self.skin_id.as_deref().unwrap_or(self.theme.key()))
+    }
+
     /// Ordered indices of valid starred presets for `module`, capped to [`ModuleKind::max_favorites`].
     pub fn fx_favorite_indices(&self, module: ModuleKind) -> Vec<usize> {
         let Some(names) = self.fx_preset_favorites.get(module.key()) else {
@@ -781,9 +1126,11 @@ pub enum ModuleKind {
     Echo = 1,
     Reverb = 2,
     Filter = 3,
+    Mic = 4,
 }
 
 impl ModuleKind {
+    pub const COUNT: usize = 5;
     pub fn index(self) -> usize {
         self as usize
     }
@@ -794,6 +1141,7 @@ impl ModuleKind {
             Self::Echo => "echo",
             Self::Reverb => "reverb",
             Self::Filter => "filter",
+            Self::Mic => "mic",
         }
     }
 
@@ -803,6 +1151,7 @@ impl ModuleKind {
             Self::Echo => "Tape echo",
             Self::Reverb => "Reverb",
             Self::Filter => "Dub filter",
+            Self::Mic => "Microphone",
         }
     }
 
@@ -812,6 +1161,7 @@ impl ModuleKind {
             Self::Echo => &ECHO_PRESETS,
             Self::Reverb => &REVERB_PRESETS,
             Self::Filter => &FILTER_PRESETS,
+            Self::Mic => &MIC_PRESETS,
         }
     }
 
@@ -820,6 +1170,7 @@ impl ModuleKind {
     pub fn max_favorites(self) -> usize {
         match self {
             Self::Echo => 3,
+            Self::Mic => 2,
             Self::Siren | Self::Reverb | Self::Filter => 4,
         }
     }
@@ -831,6 +1182,31 @@ pub struct ModulePreset {
     pub name: &'static str,
     pub values: &'static [(ParamId, f32)],
 }
+
+// Keep input gain, device, power, mute, PTT and talkover independent of tone changes.
+macro_rules! mic_preset {
+    ($name:literal, $hpf:expr, $low:expr, $high:expr, $echo:expr, $verb:expr) => {
+        ModulePreset {
+            name: $name,
+            values: &[
+                (ParamId::MIC_HPF_HZ, $hpf),
+                (ParamId::MIC_EQ_LOW_DB, $low),
+                (ParamId::MIC_EQ_HIGH_DB, $high),
+                (ParamId::MIC_ECHO_SEND, $echo),
+                (ParamId::MIC_REVERB_SEND, $verb),
+            ],
+        }
+    };
+}
+
+const MIC_PRESETS: [ModulePreset; 6] = [
+    mic_preset!("Default", 90.0, 0.0, 0.0, 0.0, 0.0),
+    mic_preset!("Voice", 120.0, -2.0, 2.0, 0.0, 0.0),
+    mic_preset!("Warm", 80.0, 2.0, -1.0, 0.0, 0.0),
+    mic_preset!("Bright", 110.0, -1.0, 3.0, 0.0, 0.0),
+    mic_preset!("Dub Echo", 140.0, -2.0, 1.0, 0.32, 0.08),
+    mic_preset!("Space", 130.0, -1.0, 1.0, 0.1, 0.28),
+];
 
 impl ModulePreset {
     /// Applies this registry entry as one batch, leaving every unrelated parameter untouched.
@@ -1293,6 +1669,12 @@ const FILTER_PRESETS: [ModulePreset; 7] = [
             (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
             (ParamId::FILTER_RESONANCE, 0.7),
             (ParamId::DUB_FILTER_ROUTING, 0.0),
+            (ParamId::FILTER_DRIVE, 0.0),
+            (ParamId::FILTER_LFO_RATE_HZ, 0.5),
+            (ParamId::FILTER_LFO_DEPTH, 0.0),
+            (ParamId::FILTER_MIX, 1.0),
+            (ParamId::FILTER_LFO_SYNC, 0.0),
+            (ParamId::FILTER_LFO_WAVE, 0.0),
         ],
     },
     ModulePreset {
@@ -1303,6 +1685,12 @@ const FILTER_PRESETS: [ModulePreset; 7] = [
             (ParamId::FILTER_CUTOFF_HZ, 320.0),
             (ParamId::FILTER_RESONANCE, 3.2),
             (ParamId::DUB_FILTER_ROUTING, 0.0),
+            (ParamId::FILTER_DRIVE, 0.0),
+            (ParamId::FILTER_LFO_RATE_HZ, 0.5),
+            (ParamId::FILTER_LFO_DEPTH, 0.0),
+            (ParamId::FILTER_MIX, 1.0),
+            (ParamId::FILTER_LFO_SYNC, 0.0),
+            (ParamId::FILTER_LFO_WAVE, 0.0),
         ],
     },
     ModulePreset {
@@ -1313,6 +1701,12 @@ const FILTER_PRESETS: [ModulePreset; 7] = [
             (ParamId::FILTER_CUTOFF_HZ, 1_250.0),
             (ParamId::FILTER_RESONANCE, 6.5),
             (ParamId::DUB_FILTER_ROUTING, 0.0),
+            (ParamId::FILTER_DRIVE, 0.0),
+            (ParamId::FILTER_LFO_RATE_HZ, 0.5),
+            (ParamId::FILTER_LFO_DEPTH, 0.0),
+            (ParamId::FILTER_MIX, 1.0),
+            (ParamId::FILTER_LFO_SYNC, 0.0),
+            (ParamId::FILTER_LFO_WAVE, 0.0),
         ],
     },
     ModulePreset {
@@ -1323,6 +1717,12 @@ const FILTER_PRESETS: [ModulePreset; 7] = [
             (ParamId::FILTER_CUTOFF_HZ, 650.0),
             (ParamId::FILTER_RESONANCE, 2.2),
             (ParamId::DUB_FILTER_ROUTING, 0.0),
+            (ParamId::FILTER_DRIVE, 0.0),
+            (ParamId::FILTER_LFO_RATE_HZ, 0.5),
+            (ParamId::FILTER_LFO_DEPTH, 0.0),
+            (ParamId::FILTER_MIX, 1.0),
+            (ParamId::FILTER_LFO_SYNC, 0.0),
+            (ParamId::FILTER_LFO_WAVE, 0.0),
         ],
     },
     ModulePreset {
@@ -1333,6 +1733,12 @@ const FILTER_PRESETS: [ModulePreset; 7] = [
             (ParamId::FILTER_CUTOFF_HZ, 600.0),
             (ParamId::FILTER_RESONANCE, 2.4),
             (ParamId::DUB_FILTER_ROUTING, 1.0),
+            (ParamId::FILTER_DRIVE, 0.0),
+            (ParamId::FILTER_LFO_RATE_HZ, 0.5),
+            (ParamId::FILTER_LFO_DEPTH, 0.0),
+            (ParamId::FILTER_MIX, 1.0),
+            (ParamId::FILTER_LFO_SYNC, 0.0),
+            (ParamId::FILTER_LFO_WAVE, 0.0),
         ],
     },
     ModulePreset {
@@ -1343,6 +1749,12 @@ const FILTER_PRESETS: [ModulePreset; 7] = [
             (ParamId::FILTER_CUTOFF_HZ, 480.0),
             (ParamId::FILTER_RESONANCE, 1.8),
             (ParamId::DUB_FILTER_ROUTING, 1.0),
+            (ParamId::FILTER_DRIVE, 0.0),
+            (ParamId::FILTER_LFO_RATE_HZ, 0.5),
+            (ParamId::FILTER_LFO_DEPTH, 0.0),
+            (ParamId::FILTER_MIX, 1.0),
+            (ParamId::FILTER_LFO_SYNC, 0.0),
+            (ParamId::FILTER_LFO_WAVE, 0.0),
         ],
     },
     ModulePreset {
@@ -1353,6 +1765,12 @@ const FILTER_PRESETS: [ModulePreset; 7] = [
             (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
             (ParamId::FILTER_RESONANCE, 0.7),
             (ParamId::DUB_FILTER_ROUTING, 0.0),
+            (ParamId::FILTER_DRIVE, 0.0),
+            (ParamId::FILTER_LFO_RATE_HZ, 0.5),
+            (ParamId::FILTER_LFO_DEPTH, 0.0),
+            (ParamId::FILTER_MIX, 1.0),
+            (ParamId::FILTER_LFO_SYNC, 0.0),
+            (ParamId::FILTER_LFO_WAVE, 0.0),
         ],
     },
 ];
@@ -1539,6 +1957,8 @@ fn load_settings_file(path: &Path) -> Result<Option<AppSettings>, String> {
     }
     let mut settings: AppSettings = load_json(path)?;
     let migrated = settings.migrate()?;
+    settings.deck_mixer = settings.deck_mixer.sanitized();
+    settings.layout_config = settings.layout_config.sanitized();
     settings.sync_legacy_routing_fields();
     settings.validate()?;
     if migrated {
@@ -1706,6 +2126,163 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn settings_round_trip_every_choice() {
+        {
+            // Midi learn options round trip and default in older files.
+            let old: MidiSettings =
+                serde_json::from_value(json!({ "soft_takeover": true })).unwrap();
+            assert!(old.learn_fourteen_bit);
+            assert_eq!(old.learn_relative, None);
+
+            let changed = MidiSettings {
+                learn_fourteen_bit: false,
+                learn_relative: Some(RelativeEncoding::BinaryOffset),
+                ..MidiSettings::default()
+            };
+            let text = serde_json::to_string(&changed).unwrap();
+            assert_eq!(
+                serde_json::from_str::<MidiSettings>(&text).unwrap(),
+                changed
+            );
+        }
+        {
+            // Performance settings round trip inside app settings.
+            for cap in WaveformFpsCap::ALL {
+                let chosen = AppSettings {
+                    performance: PerformanceSettings {
+                        waveform_fps_cap: cap,
+                        reduce_when_minimized: false,
+                        pause_hidden_previews: false,
+                    },
+                    ..AppSettings::default()
+                };
+                let text = serde_json::to_string(&chosen).unwrap();
+                let loaded: AppSettings = serde_json::from_str(&text).unwrap();
+                assert_eq!(loaded.performance, chosen.performance);
+            }
+        }
+        {
+            // Settings json round trips every choice under stable names.
+            let round_trip = |settings: AppSettings| {
+                let json = serde_json::to_string_pretty(&settings).unwrap();
+                let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+                assert_eq!(parsed, settings);
+                parsed.validate().unwrap();
+            };
+            let defaults = AppSettings::default;
+
+            for (theme, name) in Theme::ALL
+                .into_iter()
+                .zip(["matte", "reggae", "preamp", "roots"])
+            {
+                assert_eq!(serde_json::to_value(theme).unwrap(), json!(name));
+                assert_eq!(theme.key(), name);
+                round_trip(AppSettings {
+                    theme,
+                    ..defaults()
+                });
+            }
+            for (layout, name) in LayoutMode::ALL
+                .into_iter()
+                .zip(["single_deck", "dual_deck"])
+            {
+                assert_eq!(serde_json::to_value(layout).unwrap(), json!(name));
+                assert_eq!(layout.key(), name);
+                round_trip(AppSettings {
+                    layout,
+                    ..defaults()
+                });
+            }
+            for (key_notation, name) in [
+                (KeyNotation::Standard, "standard"),
+                (KeyNotation::Camelot, "camelot"),
+                (KeyNotation::OpenKey, "open_key"),
+            ] {
+                assert_eq!(serde_json::to_value(key_notation).unwrap(), json!(name));
+                round_trip(AppSettings {
+                    key_notation,
+                    ..defaults()
+                });
+            }
+            // Older builds wrote the headphone output in PascalCase.
+            for (phones_output, value, old_value) in [
+                (PhonesOutput::Off, json!("off"), json!("Off")),
+                (
+                    PhonesOutput::MainCh34,
+                    json!("main_ch34"),
+                    json!("MainCh34"),
+                ),
+                (
+                    PhonesOutput::Device("USB Headset".into()),
+                    json!({ "device": "USB Headset" }),
+                    json!({ "Device": "USB Headset" }),
+                ),
+            ] {
+                assert_eq!(serde_json::to_value(&phones_output).unwrap(), value);
+                assert_eq!(
+                    serde_json::from_value::<PhonesOutput>(old_value).unwrap(),
+                    phones_output
+                );
+                round_trip(AppSettings {
+                    phones_output,
+                    ..defaults()
+                });
+            }
+            round_trip(AppSettings {
+                output_device: Some("Speakers (Realtek)".into()),
+                deck_a_input_device: Some("Line In 1/2".into()),
+                deck_b_input_device: Some("Line In 3/4".into()),
+                ..defaults()
+            });
+
+            // Explicit nulls and a missing headphone selector load as the defaults.
+            let parsed: AppSettings = serde_json::from_value(json!({
+                "schema_version": SETTINGS_SCHEMA_VERSION,
+                "theme": "matte",
+                "layout": "dual_deck",
+                "output_device": null,
+                "deck_a_input_device": null,
+                "deck_b_input_device": null
+            }))
+            .unwrap();
+            assert_eq!(parsed, defaults());
+        }
+        {
+            // Skin ids normalize and persist beside the theme.
+            for (raw, expected) in [
+                ("rasta", "reggae"),
+                ("vintage_rasta", "roots"),
+                ("  Preamp ", "preamp"),
+                ("my_custom-skin", "my_custom-skin"),
+                ("../evil", "matte"),
+                ("a\\b", "matte"),
+                ("", "matte"),
+            ] {
+                assert_eq!(normalize_skin_id(raw), expected, "{raw:?}");
+            }
+
+            let legacy: AppSettings = serde_json::from_value(json!({
+                "schema_version": SETTINGS_SCHEMA_VERSION,
+                "theme": "vintage_rasta",
+                "layout": "dual_deck"
+            }))
+            .unwrap();
+            assert_eq!(legacy.skin_id, None);
+            assert_eq!(legacy.effective_skin_id(), "roots");
+
+            let chosen = AppSettings {
+                theme: Theme::Preamp,
+                skin_id: Some("my_custom-skin".into()),
+                ..AppSettings::default()
+            };
+            let loaded: AppSettings =
+                serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+            assert_eq!(loaded, chosen);
+            assert_eq!(loaded.effective_skin_id(), "my_custom-skin");
+        }
+    }
+
     fn apply_module_preset_to_store(
         store: &ParamStore,
         module: ModuleKind,
@@ -1744,341 +2321,886 @@ mod tests {
                 ParamId::REVERB_DAMPING,
                 ParamId::REVERB_RETURN,
             ],
+            ModuleKind::Mic => vec![
+                ParamId::MIC_HPF_HZ,
+                ParamId::MIC_EQ_LOW_DB,
+                ParamId::MIC_EQ_HIGH_DB,
+                ParamId::MIC_ECHO_SEND,
+                ParamId::MIC_REVERB_SEND,
+            ],
             ModuleKind::Filter => vec![
                 ParamId::FILTER_ENABLED,
                 ParamId::FILTER_MODE,
                 ParamId::FILTER_CUTOFF_HZ,
                 ParamId::FILTER_RESONANCE,
                 ParamId::DUB_FILTER_ROUTING,
+                ParamId::FILTER_DRIVE,
+                ParamId::FILTER_LFO_RATE_HZ,
+                ParamId::FILTER_LFO_DEPTH,
+                ParamId::FILTER_MIX,
+                ParamId::FILTER_LFO_SYNC,
+                ParamId::FILTER_LFO_WAVE,
             ],
         }
     }
 
     #[test]
-    fn module_presets_cover_modules_stay_in_spec_and_isolate_writes() {
-        const MODULES: [ModuleKind; 4] = [
-            ModuleKind::Siren,
-            ModuleKind::Echo,
-            ModuleKind::Reverb,
-            ModuleKind::Filter,
-        ];
-        const EXPECTED_COUNTS: [usize; 4] = [21, 7, 7, 7];
-        for (module, expected_count) in MODULES.into_iter().zip(EXPECTED_COUNTS) {
-            assert_eq!(
-                module.presets().len(),
-                expected_count,
-                "{} has the wrong number of presets",
-                module.key()
-            );
-            assert_eq!(
-                module.presets()[0].name,
-                "Default",
-                "{} should start with a Default patch for resetting the module",
-                module.key()
-            );
-            let mut expected = expected_module_params(module);
+    fn sound_presets_stay_inside_fx_scope() {
+        {
+            // Fx scope is exactly the fx module allowlist.
+            let mut expected = expected_fx_ids();
             expected.sort_by_key(|id| id.index());
-            let allowed = expected
+            expected.dedup();
+            let mut actual = ParamId::all()
+                .filter(|&id| is_fx_scoped(id))
+                .collect::<Vec<_>>();
+            actual.sort_by_key(|id| id.index());
+            assert_eq!(actual, expected);
+            assert_eq!(actual.len(), 113);
+            assert_eq!(non_fx_ids().len(), ParamId::COUNT - 113);
+
+            // Deck/transport/isolator/master-state parameters must never be FX-scoped.
+            for id in [
+                ParamId::BAND_GAIN[0],
+                ParamId::BAND_GAIN_B[0],
+                ParamId::BAND_KILL[0],
+                ParamId::BAND_KILL_B[0],
+                ParamId::BAND_KILL_MOMENTARY[0],
+                ParamId::BAND_KILL_MOMENTARY_B[0],
+                ParamId::BAND_ECHO_SEND[0],
+                ParamId::BAND_REVERB_SEND[0],
+                ParamId::CROSSOVER_SUB_HZ,
+                ParamId::CROSSOVER_BASS_HZ,
+                ParamId::CROSSOVER_MID_HZ,
+                ParamId::DECK_A_SOURCE,
+                ParamId::DECK_B_SOURCE,
+                ParamId::DECK_A_LOOP_AB,
+                ParamId::INPUT_ENABLED,
+                ParamId::INPUT_GAIN,
+                ParamId::MIC_ENABLED,
+                ParamId::DECK_A_GAIN,
+                ParamId::DECK_B_GAIN,
+                ParamId::DECK_A_FADER,
+                ParamId::DECK_B_FADER,
+                ParamId::ISOLATOR_MODE,
+                ParamId::DECK_A_PITCH,
+                ParamId::DECK_B_PITCH,
+                ParamId::DECK_A_NUDGE,
+                ParamId::DECK_B_NUDGE,
+                ParamId::DECK_A_SYNC,
+                ParamId::DECK_B_SYNC,
+                ParamId::DECK_A_MASTER,
+                ParamId::DECK_B_MASTER,
+                ParamId::DECK_A_KEY_LOCK,
+                ParamId::DECK_B_KEY_LOCK,
+                ParamId::CROSSFADER,
+                ParamId::CROSSFADER_CURVE,
+                ParamId::MASTER_GAIN,
+                ParamId::LIMITER_CEILING,
+                ParamId::PHONES_LEVEL,
+                ParamId::DECK_A_CUE,
+                ParamId::DECK_B_CUE,
+                ParamId::CUE_MIX,
+                ParamId::CUE_SPLIT_MONO,
+                ParamId::TEMPO_BPM,
+                ParamId::SINGLE_DECK_MODE,
+                ParamId::INPUT_ROUTING,
+                ParamId::SAMPLER_THROUGH_KILLS,
+                ParamId::SAMPLE_GAIN[0],
+                ParamId::SAMPLE_PLAY_MODE[0],
+                ParamId::SAMPLE_START[0],
+            ] {
+                assert!(!is_fx_scoped(id), "{} must not be FX-scoped", id.name());
+            }
+        }
+        {
+            // Sound presets only write fx scoped parameters.
+            let presets = factory_presets();
+            let entries: &[(&str, f64)] = &[
+                ("echo_feedback", 0.77),
+                ("echo_time", 420.0),
+                ("reverb_decay", 0.41),
+                ("filter_cutoff", 2_200.0),
+                ("filter_enabled", 1.0),
+                ("siren_rate", 7.5),
+                ("color_filter_enabled", 1.0),
+                ("color_filter_sweep", 0.6),
+                ("bus_glue_enabled", 1.0),
+                ("bus_glue_mix", 0.66),
+                ("deck_a_echo_send", 0.83),
+                ("deck_b_reverb_send", 0.44),
+                ("pad_16_echo_send", 0.91),
+                ("pad_9_reverb_send", 0.52),
+                ("echo_enabled", 1.0),
+                ("siren_enabled", 0.0),
+                ("deck_a_fx_enabled", 0.0),
+                ("deck_b_fx_enabled", 1.0),
+                ("aux_punch_enabled", 0.0),
+            ];
+            let parameters = entries
                 .iter()
-                .copied()
-                .collect::<std::collections::HashSet<_>>();
+                .map(|&(key, value)| (key.to_owned(), json!(value)))
+                .collect::<serde_json::Map<_, _>>();
+            let custom = SoundPreset::from_json(
+                &json!({
+                    "schema_version": 1,
+                    "name": "Custom FX",
+                    "parameters": parameters
+                })
+                .to_string(),
+            )
+            .unwrap();
 
-            let mut names = std::collections::HashSet::new();
-            for preset in module.presets() {
-                assert!(
-                    names.insert(preset.name),
-                    "{} has a duplicate preset name {:?}",
-                    module.key(),
-                    preset.name
-                );
-                let mut ids = preset.values.iter().map(|&(id, _)| id).collect::<Vec<_>>();
-                ids.sort_by_key(|id| id.index());
-                ids.dedup();
+            // Mixed keys: FX keys apply (clamped), non-FX keys are present but must be ignored.
+            let mixed_entries: &[(&str, f64)] = &[
+                // FX keys: applied (clamped).
+                ("echo_feedback", 9.0),
+                ("echo_tone", 0.22),
+                ("reverb_decay", 0.41),
+                ("reverb_type", 1.0),
+                ("filter_cutoff", 2_200.0),
+                ("filter_enabled", 1.0),
+                ("siren_rate", 7.5),
+                ("siren_lfo_shape", 4.0),
+                ("color_filter_enabled", 1.0),
+                ("color_filter_sweep", 0.6),
+                ("bus_glue_enabled", 1.0),
+                ("bus_glue_mix", 0.66),
+                ("deck_a_echo_send", 0.83),
+                ("deck_b_reverb_send", 0.44),
+                ("pad_16_echo_send", 0.91),
+                ("pad_9_reverb_send", 0.52),
+                ("echo_enabled", 1.0),
+                ("siren_enabled", 0.0),
+                ("deck_a_fx_enabled", 0.0),
+                ("deck_b_fx_enabled", 1.0),
+                ("aux_punch_enabled", 0.0),
+                // Non-FX keys: present in the JSON but must be ignored.
+                ("sub_gain", 8.0),
+                ("deck_b_sub_gain", -9.0),
+                ("sub_echo_send", 0.99),
+                ("sub_reverb_send", 0.98),
+                ("deck_a_source", 1.0),
+                ("deck_b_source", 1.0),
+                ("master_gain", -20.0),
+                ("limiter_ceiling", -9.0),
+                ("phones_level", 0.11),
+                ("tempo", 200.0),
+                ("deck_gain", 9.0),
+                ("deck_a_fader", -6.0),
+                ("deck_b_fader", -12.0),
+                ("isolator_mode", 2.0),
+                ("deck_pitch", 5.0),
+                ("deck_loop", 0.0),
+                ("a_b_loop", 1.0),
+                ("input_enabled", 1.0),
+                ("crossfader", -0.7),
+                ("crossfader_curve", 1.0),
+                ("deck_a_cue", 1.0),
+                ("cue_mix", 0.9),
+                ("cue_split_mono", 1.0),
+                ("deck_a_sync", 1.0),
+                ("single_deck_mode", 1.0),
+                ("input_routing", 2.0),
+                ("sampler_through_kills", 1.0),
+                ("pad_1_gain", 1.4),
+                ("pad_1_start", 0.5),
+                ("pad_1_play_mode", 1.0),
+            ];
+            let mixed_parameters = mixed_entries
+                .iter()
+                .map(|&(key, value)| (key.to_owned(), json!(value)))
+                .collect::<serde_json::Map<_, _>>();
+            let mixed = SoundPreset::from_json(
+                &json!({
+                    "schema_version": 1,
+                    "name": "Mixed keys",
+                    "parameters": mixed_parameters
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let mut all = presets.iter().collect::<Vec<_>>();
+            all.push(&custom);
+            all.push(&mixed);
+
+            for preset in all {
+                let store = ParamStore::new();
+                let non_fx_before = dirty_all_non_fx(&store);
+                preset.apply(&store).unwrap();
+                assert_non_fx_bits_unchanged(&store, &non_fx_before, &preset.name);
+                for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
+                    let expected = preset
+                        .parameters
+                        .get(&id.key())
+                        .map_or(id.spec().default, |&value| id.spec().clamp(value));
+                    assert_eq!(
+                        store.get(id),
+                        expected,
+                        "{} did not apply FX {}",
+                        preset.name,
+                        id.name()
+                    );
+                }
+            }
+
+            let store = ParamStore::new();
+            let non_fx_before = dirty_all_non_fx(&store);
+            mixed.apply(&store).unwrap();
+            assert_non_fx_bits_unchanged(&store, &non_fx_before, "Mixed keys");
+            assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 1.05);
+            assert_eq!(store.get(ParamId::ECHO_TONE), 0.22);
+            assert_eq!(store.get(ParamId::REVERB_DECAY), 0.41);
+            assert_eq!(store.get_choice(ParamId::REVERB_TYPE), 1);
+            assert_eq!(store.get(ParamId::FILTER_CUTOFF_HZ), 2_200.0);
+            assert!(store.get_bool(ParamId::FILTER_ENABLED));
+            assert_eq!(store.get(ParamId::SIREN_RATE_HZ), 7.5);
+            assert_eq!(store.get_choice(ParamId::SIREN_LFO_SHAPE), 4);
+            assert!(store.get_bool(ParamId::COLOR_FILTER_ENABLED));
+            assert_eq!(store.get(ParamId::COLOR_FILTER_SWEEP), 0.6);
+            assert!(store.get_bool(ParamId::BUS_GLUE_ENABLED));
+            assert_eq!(store.get(ParamId::BUS_GLUE_MIX), 0.66);
+            assert_eq!(store.get(ParamId::DECK_A_ECHO_SEND), 0.83);
+            assert_eq!(store.get(ParamId::DECK_B_REVERB_SEND), 0.44);
+            assert_eq!(store.get(ParamId::SAMPLE_ECHO_SEND[15]), 0.91);
+            assert_eq!(store.get(ParamId::SAMPLE_REVERB_SEND[8]), 0.52);
+            assert!(store.get_bool(ParamId::ECHO_ENABLED));
+            assert!(!store.get_bool(ParamId::SIREN_ENABLED));
+            assert!(!store.get_bool(ParamId::DECK_A_FX_ENABLED));
+            assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
+            assert!(!store.get_bool(ParamId::AUX_PUNCH_ENABLED));
+            // Missing FX keys take defaults.
+            assert_eq!(
+                store.get(ParamId::ECHO_MODULATION),
+                ParamId::ECHO_MODULATION.spec().default
+            );
+            assert_eq!(
+                store.get(ParamId::SAMPLE_ECHO_SEND[0]),
+                ParamId::SAMPLE_ECHO_SEND[0].spec().default
+            );
+        }
+        {
+            // Module presets cover modules stay in spec and isolate writes.
+            const MODULES: [ModuleKind; ModuleKind::COUNT] = [
+                ModuleKind::Siren,
+                ModuleKind::Echo,
+                ModuleKind::Reverb,
+                ModuleKind::Filter,
+                ModuleKind::Mic,
+            ];
+            const EXPECTED_COUNTS: [usize; ModuleKind::COUNT] = [21, 7, 7, 7, 6];
+            for (module, expected_count) in MODULES.into_iter().zip(EXPECTED_COUNTS) {
                 assert_eq!(
-                    ids,
-                    expected,
-                    "{} preset {:?} does not cover the module",
-                    module.key(),
-                    preset.name
+                    module.presets().len(),
+                    expected_count,
+                    "{} has the wrong number of presets",
+                    module.key()
                 );
+                assert_eq!(
+                    module.presets()[0].name,
+                    "Default",
+                    "{} should start with a Default patch for resetting the module",
+                    module.key()
+                );
+                let mut expected = expected_module_params(module);
+                expected.sort_by_key(|id| id.index());
+                let allowed = expected
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>();
 
-                for &(id, value) in preset.values {
-                    let spec = id.spec();
+                let mut names = std::collections::HashSet::new();
+                for preset in module.presets() {
                     assert!(
-                        value.is_finite(),
-                        "{} is not finite in {:?}",
-                        id.name(),
+                        names.insert(preset.name),
+                        "{} has a duplicate preset name {:?}",
+                        module.key(),
                         preset.name
                     );
+                    let mut ids = preset.values.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+                    ids.sort_by_key(|id| id.index());
+                    ids.dedup();
+                    assert_eq!(
+                        ids,
+                        expected,
+                        "{} preset {:?} does not cover the module",
+                        module.key(),
+                        preset.name
+                    );
+
+                    for &(id, value) in preset.values {
+                        let spec = id.spec();
+                        assert!(
+                            value.is_finite(),
+                            "{} is not finite in {:?}",
+                            id.name(),
+                            preset.name
+                        );
+                        assert!(
+                            value >= spec.min && value <= spec.max,
+                            "{} = {value} is outside {}..={}",
+                            id.name(),
+                            spec.min,
+                            spec.max
+                        );
+                        assert_eq!(spec.clamp(value), value, "{} was clamped", id.name());
+                    }
+
+                    let store = ParamStore::new();
+                    for id in ParamId::all() {
+                        let spec = id.spec();
+                        let value = spec.min + (spec.max - spec.min) * 0.37;
+                        store.set(id, value);
+                    }
+                    let before = store.snapshot();
+                    preset.apply(&store);
+
+                    for (id, before_value) in before {
+                        if allowed.contains(&id) {
+                            continue;
+                        }
+                        assert!(
+                            (store.get(id) - before_value).abs() < 1.0e-6,
+                            "{} preset {:?} wrote {}",
+                            module.key(),
+                            preset.name,
+                            id.name()
+                        );
+                    }
+                    for &(id, value) in preset.values {
+                        assert_eq!(
+                            store.get(id),
+                            id.spec().clamp(value),
+                            "{} preset {:?} did not apply {}",
+                            module.key(),
+                            preset.name,
+                            id.name()
+                        );
+                    }
+                }
+            }
+
+            // Out-of-range values clamp to bounds; NaN falls back to the parameter default.
+            const EXTREME_VALUES: &[(ParamId, f32)] = &[(ParamId::SIREN_RATE_HZ, 999.0)];
+            const NAN_VALUES: &[(ParamId, f32)] = &[(ParamId::SIREN_RATE_HZ, f32::NAN)];
+            let store = ParamStore::new();
+            let extreme = ModulePreset {
+                name: "Extreme",
+                values: EXTREME_VALUES,
+            };
+            extreme.apply(&store);
+            assert_eq!(
+                store.get(ParamId::SIREN_RATE_HZ),
+                ParamId::SIREN_RATE_HZ.spec().max
+            );
+
+            let nan_preset = ModulePreset {
+                name: "Not finite",
+                values: NAN_VALUES,
+            };
+            nan_preset.apply(&store);
+            assert_eq!(
+                store.get(ParamId::SIREN_RATE_HZ),
+                ParamId::SIREN_RATE_HZ.spec().default
+            );
+
+            // The main-shell dropdown wrapper resolves the named preset and leaves other modules alone.
+            let store = ParamStore::new();
+            for id in ParamId::all() {
+                let spec = id.spec();
+                store.set(id, spec.min + (spec.max - spec.min) * 0.37);
+            }
+            let filter_before = store.get(ParamId::FILTER_CUTOFF_HZ);
+            let echo_before = store.get(ParamId::ECHO_TIME_MS);
+            let name = apply_module_preset_to_store(&store, ModuleKind::Echo, 0).unwrap();
+            assert_eq!(name, ModuleKind::Echo.presets()[0].name);
+            assert_eq!(
+                store.get(ParamId::FILTER_CUTOFF_HZ),
+                filter_before,
+                "Echo preset wrote the Filter module"
+            );
+            assert_ne!(store.get(ParamId::ECHO_TIME_MS), echo_before);
+            for &(id, value) in ModuleKind::Echo.presets()[0].values {
+                assert_eq!(store.get(id), id.spec().clamp(value));
+            }
+        }
+        {
+            // Legacy eight pad preset only applies pad fx sends.
+            // A pre-16-pad sound: only the first row's gain/send keys exist.
+            let mut parameters = serde_json::Map::new();
+            let mut legacy = Vec::new();
+            for slot in 0..8 {
+                let gain = 0.25 + slot as f32 * 0.08;
+                let echo = 0.9 - slot as f32 * 0.07;
+                let reverb = slot as f32 * 0.1;
+                legacy.push((slot, gain, echo, reverb));
+                parameters.insert(format!("pad_{}_gain", slot + 1), json!(gain));
+                parameters.insert(format!("pad_{}_echo_send", slot + 1), json!(echo));
+                parameters.insert(format!("pad_{}_reverb_send", slot + 1), json!(reverb));
+            }
+            let json = json!({
+                "schema_version": 1,
+                "name": "Eight pads",
+                "parameters": serde_json::Value::Object(parameters),
+            })
+            .to_string();
+            let preset = SoundPreset::from_json(&json).unwrap();
+            let store = ParamStore::new();
+            // Dirty every pad so the assertions prove gains/start/mode stay untouched while the
+            // missing second-row FX sends fall back to defaults.
+            for slot in 0..crate::audio::sampler::PAD_COUNT {
+                store.set(ParamId::SAMPLE_GAIN[slot], 0.0);
+                store.set(ParamId::SAMPLE_ECHO_SEND[slot], 1.0);
+                store.set(ParamId::SAMPLE_REVERB_SEND[slot], 1.0);
+                store.set(ParamId::SAMPLE_START[slot], 1.0);
+                store.set(ParamId::SAMPLE_PLAY_MODE[slot], 1.0);
+            }
+
+            preset.apply(&store).unwrap();
+            for (slot, _gain, echo, reverb) in legacy {
+                assert_eq!(
+                    store.get(ParamId::SAMPLE_ECHO_SEND[slot]),
+                    echo,
+                    "pad {slot}"
+                );
+                assert_eq!(
+                    store.get(ParamId::SAMPLE_REVERB_SEND[slot]),
+                    reverb,
+                    "pad {slot}"
+                );
+            }
+            for slot in 0..crate::audio::sampler::PAD_COUNT {
+                assert_eq!(store.get(ParamId::SAMPLE_GAIN[slot]), 0.0);
+                assert_eq!(store.get(ParamId::SAMPLE_START[slot]), 1.0);
+                assert_eq!(store.get_choice(ParamId::SAMPLE_PLAY_MODE[slot]), 1);
+            }
+            for slot in 8..crate::audio::sampler::PAD_COUNT {
+                assert_eq!(store.get(ParamId::SAMPLE_ECHO_SEND[slot]), 0.25);
+                assert_eq!(store.get(ParamId::SAMPLE_REVERB_SEND[slot]), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn preset_json_and_factory_presets_load_safely() {
+        {
+            // Sound preset json round trips fx apply and apply full restores snapshot.
+            let store = ParamStore::new();
+            store.set(ParamId::BAND_GAIN[1], -3.0);
+            store.set(ParamId::ECHO_FEEDBACK, 0.71);
+            let preset = SoundPreset::from_store(&store, "Test");
+            assert_eq!(preset.parameters.len(), ParamId::COUNT);
+            let json = preset.to_json_pretty().unwrap();
+            let parsed = SoundPreset::from_json(&json).unwrap();
+            let target = ParamStore::new();
+            target.set(ParamId::BAND_GAIN[1], 2.5);
+            parsed.apply(&target).unwrap();
+            // FX params apply; the BAND_GAIN key in the JSON is ignored.
+            assert_eq!(target.get(ParamId::ECHO_FEEDBACK), 0.71);
+            assert_eq!(target.get(ParamId::BAND_GAIN[1]), 2.5);
+            // apply_full is the full-console debug path and restores snapshot keys including non-FX.
+            parsed.apply_full(&target).unwrap();
+            assert_eq!(target.get(ParamId::BAND_GAIN[1]), -3.0);
+            assert_eq!(target.get(ParamId::ECHO_FEEDBACK), 0.71);
+
+            // Phase 2 parameters serialize under their stable keys and round-trip through both paths.
+            let store = ParamStore::new();
+            store.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+            store.set(ParamId::COLOR_FILTER_SWEEP, -0.65);
+            store.set(ParamId::COLOR_FILTER_RESONANCE, 5.5);
+            store.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+            store.set(ParamId::BUS_GLUE_THRESHOLD_DB, -24.0);
+            store.set(ParamId::BUS_GLUE_MIX, 0.75);
+            store.set_bool(ParamId::DECK_A_FX_ENABLED, false);
+            store.set_bool(ParamId::DECK_B_FX_ENABLED, false);
+            store.set(ParamId::PHONES_LEVEL, 0.35);
+
+            let preset = SoundPreset::from_store(&store, "Phase 2");
+            assert_eq!(preset.parameters.len(), ParamId::COUNT);
+            let json = preset.to_json_pretty().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let parameters = value["parameters"].as_object().unwrap();
+            for key in [
+                "color_filter_enabled",
+                "color_filter_sweep",
+                "color_filter_resonance",
+                "bus_glue_enabled",
+                "bus_glue_threshold",
+                "bus_glue_mix",
+                "deck_a_fx_enabled",
+                "deck_b_fx_enabled",
+                "phones_level",
+                // Legacy insert slots still serialize for older builds and mapping profiles.
+                "dub_drive_enabled",
+                "tremolo_enabled",
+            ] {
+                assert!(parameters.contains_key(key), "preset JSON is missing {key}");
+            }
+
+            let parsed = SoundPreset::from_json(&json).unwrap();
+            let target = ParamStore::new();
+            parsed.apply(&target).unwrap();
+            assert!(target.get_bool(ParamId::COLOR_FILTER_ENABLED));
+            assert_eq!(target.get(ParamId::COLOR_FILTER_SWEEP), -0.65);
+            assert_eq!(target.get(ParamId::COLOR_FILTER_RESONANCE), 5.5);
+            assert!(target.get_bool(ParamId::BUS_GLUE_ENABLED));
+            assert_eq!(target.get(ParamId::BUS_GLUE_THRESHOLD_DB), -24.0);
+            assert_eq!(target.get(ParamId::BUS_GLUE_MIX), 0.75);
+            assert!(!target.get_bool(ParamId::DECK_A_FX_ENABLED));
+            assert!(!target.get_bool(ParamId::DECK_B_FX_ENABLED));
+            // Phones level is not FX-scoped, so apply leaves it at its prior value.
+            assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.8);
+            // apply_full is the debug dev_state path and restores the full snapshot.
+            parsed.apply_full(&target).unwrap();
+            assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.35);
+
+            // Full snapshot round-trip restores every parameter bit-for-bit.
+            let source = ParamStore::new();
+            for id in ParamId::all() {
+                source.set(id, dirty_value(id));
+            }
+            let expected = source.snapshot();
+            assert_eq!(expected.len(), ParamId::COUNT);
+
+            let preset = SoundPreset::from_store(&source, "Full Snapshot");
+            assert_eq!(preset.parameters.len(), ParamId::COUNT);
+            let json = preset.to_json_pretty().unwrap();
+            let parsed = SoundPreset::from_json(&json).unwrap();
+
+            let target = ParamStore::new();
+            for id in ParamId::all() {
+                target.set(id, id.spec().default);
+            }
+            parsed.apply_full(&target).unwrap();
+            for (id, value) in &expected {
+                assert_eq!(
+                    target.get(*id).to_bits(),
+                    value.to_bits(),
+                    "apply_full did not restore {}",
+                    id.name()
+                );
+            }
+
+            // apply_full ignores unknown keys just like the legacy apply did.
+            let parsed_with_unknown = SoundPreset::from_json(
+                &json!({
+                    "schema_version": 1,
+                    "name": "Full plus unknown",
+                    "parameters": {
+                        "future_parameter": 7.0,
+                        "echo_feedback": 0.33,
+                        "master_gain": -4.5
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let full_store = ParamStore::new();
+            full_store.set(ParamId::ECHO_TONE, 0.12);
+            full_store.set(ParamId::BAND_GAIN[0], 3.0);
+            parsed_with_unknown.apply_full(&full_store).unwrap();
+            assert_eq!(full_store.get(ParamId::ECHO_FEEDBACK), 0.33);
+            assert_eq!(full_store.get(ParamId::MASTER_GAIN), -4.5);
+            // Missing keys take defaults on the full apply path.
+            assert_eq!(
+                full_store.get(ParamId::ECHO_TONE),
+                ParamId::ECHO_TONE.spec().default
+            );
+            assert_eq!(full_store.get(ParamId::BAND_GAIN[0]), 0.0);
+        }
+        {
+            // Legacy and unknown preset keys take fx defaults and ignore non fx.
+            // A pre-Phase 2 file: stable 0.1.0 keys only, no colour/glue/deck-FX/phones entries.
+            let json = json!({
+                "schema_version": 1,
+                "name": "Legacy 0.1.0",
+                "parameters": {
+                    "echo_feedback": 0.82,
+                    "master_gain": -6.0,
+                    "deck_a_echo_send": 0.7,
+                    "dub_drive_enabled": 1.0,
+                    "tremolo_enabled": 1.0,
+                    "tremolo_rate": 6.0
+                }
+            })
+            .to_string();
+            let preset = SoundPreset::from_json(&json).unwrap();
+            let store = ParamStore::new();
+            // Dirty every Phase 2 slot so the assertions prove missing FX keys reset while non-FX
+            // slots are left untouched.
+            for id in PHASE_TWO_PARAMS {
+                let spec = id.spec();
+                store.set(
+                    id,
+                    if spec.default == spec.max {
+                        spec.min
+                    } else {
+                        spec.max
+                    },
+                );
+            }
+            let phones_before = store.get(ParamId::PHONES_LEVEL);
+
+            preset.apply(&store).unwrap();
+            assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.82);
+            assert_eq!(store.get(ParamId::DECK_A_ECHO_SEND), 0.7);
+            // master_gain is not FX-scoped, so the legacy key is ignored.
+            assert_eq!(store.get(ParamId::MASTER_GAIN), 0.0);
+            // Legacy insert keys remain addressable so old files still reproduce their state.
+            assert!(store.get_bool(ParamId::DUB_DRIVE_ENABLED));
+            assert!(store.get_bool(ParamId::TREMOLO_ENABLED));
+            assert_eq!(store.get(ParamId::TREMOLO_RATE_HZ), 6.0);
+
+            assert!(!store.get_bool(ParamId::COLOR_FILTER_ENABLED));
+            assert_eq!(store.get(ParamId::COLOR_FILTER_SWEEP), 0.0);
+            assert_eq!(store.get(ParamId::COLOR_FILTER_RESONANCE), 2.0);
+            assert!(!store.get_bool(ParamId::BUS_GLUE_ENABLED));
+            assert_eq!(store.get(ParamId::BUS_GLUE_THRESHOLD_DB), -18.0);
+            assert_eq!(store.get(ParamId::BUS_GLUE_MIX), 0.5);
+            assert!(store.get_bool(ParamId::DECK_A_FX_ENABLED));
+            assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
+            // Phones level is headphone monitoring, not FX: its dirtied value stays.
+            assert_eq!(store.get(ParamId::PHONES_LEVEL), phones_before);
+
+            // Unknown keys are ignored; present FX keys apply and missing FX keys take defaults.
+            let json = json!({
+                "schema_version": 1,
+                "name": "Future",
+                "parameters": {
+                    "future_parameter": 42.0,
+                    "echo_feedback": 0.9
+                }
+            })
+            .to_string();
+            let preset = SoundPreset::from_json(&json).unwrap();
+            let store = ParamStore::new();
+            store.set(ParamId::ECHO_FEEDBACK, 0.1);
+            store.set(ParamId::ECHO_TONE, 0.17);
+            store.set(ParamId::BAND_GAIN[2], 4.0);
+            preset.apply(&store).unwrap();
+            // Present FX key is applied; missing FX key returns to its default.
+            assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.9);
+            assert_eq!(
+                store.get(ParamId::ECHO_TONE),
+                ParamId::ECHO_TONE.spec().default
+            );
+            // Non-FX key stays at its prior value.
+            assert_eq!(store.get(ParamId::BAND_GAIN[2]), 4.0);
+        }
+        {
+            // Factory presets stay in spec reset fx and keep invariants.
+            let presets = factory_presets();
+            assert_eq!(presets.len(), 5);
+            for preset in &presets {
+                assert_eq!(preset.parameters.len(), ParamId::COUNT);
+            }
+            assert_eq!(
+                presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                [
+                    "Default",
+                    "Heavy Dub",
+                    "Siren / FX Ready",
+                    "Sound System",
+                    "Steppers / Club"
+                ]
+            );
+            let store = ParamStore::new();
+            presets[1].apply(&store).unwrap();
+            assert!(store.get_bool(ParamId::FILTER_ENABLED));
+            presets[0].apply(&store).unwrap();
+            assert!(!store.get_bool(ParamId::FILTER_ENABLED));
+
+            for preset in &presets {
+                let store = ParamStore::new();
+                for id in PHASE_TWO_PARAMS {
+                    let spec = id.spec();
+                    store.set(
+                        id,
+                        if spec.default == spec.max {
+                            spec.min
+                        } else {
+                            spec.max
+                        },
+                    );
+                }
+                preset.apply(&store).unwrap();
+                for id in PHASE_TWO_PARAMS {
+                    let spec = id.spec();
+                    let value = store.get(id);
                     assert!(
-                        value >= spec.min && value <= spec.max,
-                        "{} = {value} is outside {}..={}",
+                        value.is_finite() && value >= spec.min && value <= spec.max,
+                        "factory preset {:?} left {} = {value} outside {}..={}",
+                        preset.name,
                         id.name(),
                         spec.min,
                         spec.max
                     );
                     assert_eq!(spec.clamp(value), value, "{} was clamped", id.name());
                 }
+            }
 
-                let store = ParamStore::new();
-                for id in ParamId::all() {
-                    let spec = id.spec();
-                    let value = spec.min + (spec.max - spec.min) * 0.37;
-                    store.set(id, value);
-                }
-                let before = store.snapshot();
-                preset.apply(&store);
-
-                for (id, before_value) in before {
-                    if allowed.contains(&id) {
-                        continue;
-                    }
-                    assert!(
-                        (store.get(id) - before_value).abs() < 1.0e-6,
-                        "{} preset {:?} wrote {}",
-                        module.key(),
-                        preset.name,
-                        id.name()
-                    );
-                }
-                for &(id, value) in preset.values {
+            // The Default preset resets FX slots to their documented defaults and leaves the
+            // non-FX phones level untouched.
+            let store = ParamStore::new();
+            for id in PHASE_TWO_PARAMS {
+                let spec = id.spec();
+                store.set(
+                    id,
+                    if spec.default == spec.max {
+                        spec.min
+                    } else {
+                        spec.max
+                    },
+                );
+            }
+            let phones_before = store.get(ParamId::PHONES_LEVEL);
+            presets[0].apply(&store).unwrap();
+            for id in PHASE_TWO_PARAMS {
+                if id == ParamId::PHONES_LEVEL {
+                    assert_eq!(store.get(id), phones_before);
+                } else {
                     assert_eq!(
                         store.get(id),
-                        id.spec().clamp(value),
-                        "{} preset {:?} did not apply {}",
-                        module.key(),
-                        preset.name,
+                        id.spec().default,
+                        "{} preset changed FX {} away from its default",
+                        presets[0].name,
                         id.name()
                     );
                 }
             }
+
+            // Default resets every FX-scoped parameter without touching any non-FX parameter.
+            let preset = &factory_presets()[0];
+            assert_eq!(preset.name, "Default");
+            let store = ParamStore::new();
+            for id in ParamId::all() {
+                store.set(id, dirty_value(id));
+            }
+            let non_fx_before = non_fx_ids()
+                .into_iter()
+                .map(|id| (id, store.get(id).to_bits()))
+                .collect::<Vec<_>>();
+            preset.apply(&store).unwrap();
+            assert_non_fx_bits_unchanged(&store, &non_fx_before, "Default");
+            for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
+                assert_eq!(
+                    store.get(id),
+                    id.spec().default,
+                    "Default preset did not reset FX {}",
+                    id.name()
+                );
+            }
+
+            for preset in &presets {
+                let store = ParamStore::new();
+                // Dirty the slots first so the preset has to write them back deliberately.
+                store.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
+                store.set(ParamId::COLOR_FILTER_SWEEP, 0.85);
+                store.set_bool(ParamId::DECK_A_FX_ENABLED, false);
+                store.set_bool(ParamId::DECK_B_FX_ENABLED, false);
+                preset.apply(&store).unwrap();
+                assert_eq!(
+                    store.get(ParamId::COLOR_FILTER_SWEEP),
+                    0.0,
+                    "{} left the colour sweep off-centre",
+                    preset.name
+                );
+                assert!(
+                    !store.get_bool(ParamId::COLOR_FILTER_ENABLED),
+                    "{} enabled the colour filter",
+                    preset.name
+                );
+                assert!(
+                    store.get_bool(ParamId::DECK_A_FX_ENABLED),
+                    "{} disabled deck A FX",
+                    preset.name
+                );
+                assert!(
+                    store.get_bool(ParamId::DECK_B_FX_ENABLED),
+                    "{} disabled deck B FX",
+                    preset.name
+                );
+            }
+
+            let by_name = |name: &str| {
+                presets
+                    .iter()
+                    .find(|p| p.name == name)
+                    .unwrap_or_else(|| panic!("missing factory preset {name}"))
+            };
+
+            let sound_system = ParamStore::new();
+            by_name("Sound System").apply(&sound_system).unwrap();
+            assert!(sound_system.get_bool(ParamId::BUS_GLUE_ENABLED));
+            assert_eq!(sound_system.get(ParamId::BUS_GLUE_THRESHOLD_DB), -16.0);
+            assert_eq!(sound_system.get(ParamId::BUS_GLUE_MIX), 0.35);
+
+            let steppers = ParamStore::new();
+            by_name("Steppers / Club").apply(&steppers).unwrap();
+            assert!(steppers.get_bool(ParamId::BUS_GLUE_ENABLED));
+            assert_eq!(steppers.get(ParamId::BUS_GLUE_THRESHOLD_DB), -14.0);
+            assert_eq!(steppers.get(ParamId::BUS_GLUE_MIX), 0.30);
+
+            // The neutral reference must not turn bus glue on.
+            let default = ParamStore::new();
+            by_name("Default").apply(&default).unwrap();
+            assert!(!default.get_bool(ParamId::BUS_GLUE_ENABLED));
         }
+        {
+            // Presets never switch the mic on and reset missing fx rack keys.
+            let store = ParamStore::new();
+            assert!(!store.get_bool(ParamId::MIC_ENABLED));
 
-        // Out-of-range values clamp to bounds; NaN falls back to the parameter default.
-        const EXTREME_VALUES: &[(ParamId, f32)] = &[(ParamId::SIREN_RATE_HZ, 999.0)];
-        const NAN_VALUES: &[(ParamId, f32)] = &[(ParamId::SIREN_RATE_HZ, f32::NAN)];
-        let store = ParamStore::new();
-        let extreme = ModulePreset {
-            name: "Extreme",
-            values: EXTREME_VALUES,
-        };
-        extreme.apply(&store);
-        assert_eq!(
-            store.get(ParamId::SIREN_RATE_HZ),
-            ParamId::SIREN_RATE_HZ.spec().max
-        );
-
-        let nan_preset = ModulePreset {
-            name: "Not finite",
-            values: NAN_VALUES,
-        };
-        nan_preset.apply(&store);
-        assert_eq!(
-            store.get(ParamId::SIREN_RATE_HZ),
-            ParamId::SIREN_RATE_HZ.spec().default
-        );
-
-        // The main-shell dropdown wrapper resolves the named preset and leaves other modules alone.
-        let store = ParamStore::new();
-        for id in ParamId::all() {
-            let spec = id.spec();
-            store.set(id, spec.min + (spec.max - spec.min) * 0.37);
-        }
-        let filter_before = store.get(ParamId::FILTER_CUTOFF_HZ);
-        let echo_before = store.get(ParamId::ECHO_TIME_MS);
-        let name = apply_module_preset_to_store(&store, ModuleKind::Echo, 0).unwrap();
-        assert_eq!(name, ModuleKind::Echo.presets()[0].name);
-        assert_eq!(
-            store.get(ParamId::FILTER_CUTOFF_HZ),
-            filter_before,
-            "Echo preset wrote the Filter module"
-        );
-        assert_ne!(store.get(ParamId::ECHO_TIME_MS), echo_before);
-        for &(id, value) in ModuleKind::Echo.presets()[0].values {
-            assert_eq!(store.get(id), id.spec().clamp(value));
-        }
-    }
-
-    #[test]
-    fn legacy_eight_pad_preset_only_applies_pad_fx_sends() {
-        // A pre-16-pad sound: only the first row's gain/send keys exist.
-        let mut parameters = serde_json::Map::new();
-        let mut legacy = Vec::new();
-        for slot in 0..8 {
-            let gain = 0.25 + slot as f32 * 0.08;
-            let echo = 0.9 - slot as f32 * 0.07;
-            let reverb = slot as f32 * 0.1;
-            legacy.push((slot, gain, echo, reverb));
-            parameters.insert(format!("pad_{}_gain", slot + 1), json!(gain));
-            parameters.insert(format!("pad_{}_echo_send", slot + 1), json!(echo));
-            parameters.insert(format!("pad_{}_reverb_send", slot + 1), json!(reverb));
-        }
-        let json = json!({
-            "schema_version": 1,
-            "name": "Eight pads",
-            "parameters": serde_json::Value::Object(parameters),
-        })
-        .to_string();
-        let preset = SoundPreset::from_json(&json).unwrap();
-        let store = ParamStore::new();
-        // Dirty every pad so the assertions prove gains/start/mode stay untouched while the
-        // missing second-row FX sends fall back to defaults.
-        for slot in 0..crate::audio::sampler::PAD_COUNT {
-            store.set(ParamId::SAMPLE_GAIN[slot], 0.0);
-            store.set(ParamId::SAMPLE_ECHO_SEND[slot], 1.0);
-            store.set(ParamId::SAMPLE_REVERB_SEND[slot], 1.0);
-            store.set(ParamId::SAMPLE_START[slot], 1.0);
-            store.set(ParamId::SAMPLE_PLAY_MODE[slot], 1.0);
-        }
-
-        preset.apply(&store).unwrap();
-        for (slot, _gain, echo, reverb) in legacy {
-            assert_eq!(
-                store.get(ParamId::SAMPLE_ECHO_SEND[slot]),
-                echo,
-                "pad {slot}"
-            );
-            assert_eq!(
-                store.get(ParamId::SAMPLE_REVERB_SEND[slot]),
-                reverb,
-                "pad {slot}"
-            );
-        }
-        for slot in 0..crate::audio::sampler::PAD_COUNT {
-            assert_eq!(store.get(ParamId::SAMPLE_GAIN[slot]), 0.0);
-            assert_eq!(store.get(ParamId::SAMPLE_START[slot]), 1.0);
-            assert_eq!(store.get_choice(ParamId::SAMPLE_PLAY_MODE[slot]), 1);
-        }
-        for slot in 8..crate::audio::sampler::PAD_COUNT {
-            assert_eq!(store.get(ParamId::SAMPLE_ECHO_SEND[slot]), 0.25);
-            assert_eq!(store.get(ParamId::SAMPLE_REVERB_SEND[slot]), 0.0);
-        }
-    }
-
-    #[test]
-    fn sound_preset_json_round_trips_fx_apply_and_apply_full_restores_snapshot() {
-        let store = ParamStore::new();
-        store.set(ParamId::BAND_GAIN[1], -3.0);
-        store.set(ParamId::ECHO_FEEDBACK, 0.71);
-        let preset = SoundPreset::from_store(&store, "Test");
-        assert_eq!(preset.parameters.len(), ParamId::COUNT);
-        let json = preset.to_json_pretty().unwrap();
-        let parsed = SoundPreset::from_json(&json).unwrap();
-        let target = ParamStore::new();
-        target.set(ParamId::BAND_GAIN[1], 2.5);
-        parsed.apply(&target).unwrap();
-        // FX params apply; the BAND_GAIN key in the JSON is ignored.
-        assert_eq!(target.get(ParamId::ECHO_FEEDBACK), 0.71);
-        assert_eq!(target.get(ParamId::BAND_GAIN[1]), 2.5);
-        // apply_full is the full-console debug path and restores snapshot keys including non-FX.
-        parsed.apply_full(&target).unwrap();
-        assert_eq!(target.get(ParamId::BAND_GAIN[1]), -3.0);
-        assert_eq!(target.get(ParamId::ECHO_FEEDBACK), 0.71);
-
-        // Phase 2 parameters serialize under their stable keys and round-trip through both paths.
-        let store = ParamStore::new();
-        store.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
-        store.set(ParamId::COLOR_FILTER_SWEEP, -0.65);
-        store.set(ParamId::COLOR_FILTER_RESONANCE, 5.5);
-        store.set_bool(ParamId::BUS_GLUE_ENABLED, true);
-        store.set(ParamId::BUS_GLUE_THRESHOLD_DB, -24.0);
-        store.set(ParamId::BUS_GLUE_MIX, 0.75);
-        store.set_bool(ParamId::DECK_A_FX_ENABLED, false);
-        store.set_bool(ParamId::DECK_B_FX_ENABLED, false);
-        store.set(ParamId::PHONES_LEVEL, 0.35);
-
-        let preset = SoundPreset::from_store(&store, "Phase 2");
-        assert_eq!(preset.parameters.len(), ParamId::COUNT);
-        let json = preset.to_json_pretty().unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let parameters = value["parameters"].as_object().unwrap();
-        for key in [
-            "color_filter_enabled",
-            "color_filter_sweep",
-            "color_filter_resonance",
-            "bus_glue_enabled",
-            "bus_glue_threshold",
-            "bus_glue_mix",
-            "deck_a_fx_enabled",
-            "deck_b_fx_enabled",
-            "phones_level",
-            // Legacy insert slots still serialize for older builds and mapping profiles.
-            "dub_drive_enabled",
-            "tremolo_enabled",
-        ] {
-            assert!(parameters.contains_key(key), "preset JSON is missing {key}");
-        }
-
-        let parsed = SoundPreset::from_json(&json).unwrap();
-        let target = ParamStore::new();
-        parsed.apply(&target).unwrap();
-        assert!(target.get_bool(ParamId::COLOR_FILTER_ENABLED));
-        assert_eq!(target.get(ParamId::COLOR_FILTER_SWEEP), -0.65);
-        assert_eq!(target.get(ParamId::COLOR_FILTER_RESONANCE), 5.5);
-        assert!(target.get_bool(ParamId::BUS_GLUE_ENABLED));
-        assert_eq!(target.get(ParamId::BUS_GLUE_THRESHOLD_DB), -24.0);
-        assert_eq!(target.get(ParamId::BUS_GLUE_MIX), 0.75);
-        assert!(!target.get_bool(ParamId::DECK_A_FX_ENABLED));
-        assert!(!target.get_bool(ParamId::DECK_B_FX_ENABLED));
-        // Phones level is not FX-scoped, so apply leaves it at its prior value.
-        assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.8);
-        // apply_full is the debug dev_state path and restores the full snapshot.
-        parsed.apply_full(&target).unwrap();
-        assert_eq!(target.get(ParamId::PHONES_LEVEL), 0.35);
-
-        // Full snapshot round-trip restores every parameter bit-for-bit.
-        let source = ParamStore::new();
-        for id in ParamId::all() {
-            source.set(id, dirty_value(id));
-        }
-        let expected = source.snapshot();
-        assert_eq!(expected.len(), ParamId::COUNT);
-
-        let preset = SoundPreset::from_store(&source, "Full Snapshot");
-        assert_eq!(preset.parameters.len(), ParamId::COUNT);
-        let json = preset.to_json_pretty().unwrap();
-        let parsed = SoundPreset::from_json(&json).unwrap();
-
-        let target = ParamStore::new();
-        for id in ParamId::all() {
-            target.set(id, id.spec().default);
-        }
-        parsed.apply_full(&target).unwrap();
-        for (id, value) in &expected {
-            assert_eq!(
-                target.get(*id).to_bits(),
-                value.to_bits(),
-                "apply_full did not restore {}",
-                id.name()
-            );
-        }
-
-        // apply_full ignores unknown keys just like the legacy apply did.
-        let parsed_with_unknown = SoundPreset::from_json(
-            &json!({
+            // A preset saved with Mic DSP & FX Rack tweaks recalls those params without
+            // turning an OFF mic ON.
+            let preset_with_mic = SoundPreset::from_json(
+                r#"{
                 "schema_version": 1,
-                "name": "Full plus unknown",
+                "name": "Dub MC",
                 "parameters": {
-                    "future_parameter": 7.0,
-                    "echo_feedback": 0.33,
-                    "master_gain": -4.5
+                    "mic_enabled": 1.0,
+                    "mic_hpf": 120.0,
+                    "mic_echo_send": 0.45,
+                    "echo_ping_pong": 1.0,
+                    "echo_saturation": 0.65,
+                    "echo_to_reverb_send": 0.35,
+                    "reverb_pre_delay": 30.0,
+                    "fx_return_hpf": 110.0,
+                    "fx_return_level": 0.85,
+                    "fx_return_kill": 0.0
                 }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let full_store = ParamStore::new();
-        full_store.set(ParamId::ECHO_TONE, 0.12);
-        full_store.set(ParamId::BAND_GAIN[0], 3.0);
-        parsed_with_unknown.apply_full(&full_store).unwrap();
-        assert_eq!(full_store.get(ParamId::ECHO_FEEDBACK), 0.33);
-        assert_eq!(full_store.get(ParamId::MASTER_GAIN), -4.5);
-        // Missing keys take defaults on the full apply path.
-        assert_eq!(
-            full_store.get(ParamId::ECHO_TONE),
-            ParamId::ECHO_TONE.spec().default
-        );
-        assert_eq!(full_store.get(ParamId::BAND_GAIN[0]), 0.0);
+            }"#,
+            )
+            .unwrap();
+            preset_with_mic.apply(&store).unwrap();
+            assert!(
+                !store.get_bool(ParamId::MIC_ENABLED),
+                "preset recall must not enable an OFF mic"
+            );
+            assert_eq!(store.get(ParamId::MIC_HPF_HZ), 120.0);
+            assert_eq!(store.get(ParamId::MIC_ECHO_SEND), 0.45);
+            assert!(store.get_bool(ParamId::ECHO_PING_PONG));
+            assert_eq!(store.get(ParamId::ECHO_SATURATION), 0.65);
+            assert_eq!(store.get(ParamId::ECHO_TO_REVERB_SEND), 0.35);
+            assert_eq!(store.get(ParamId::REVERB_PRE_DELAY_MS), 30.0);
+            assert_eq!(store.get(ParamId::FX_RETURN_HPF_HZ), 110.0);
+            assert_eq!(store.get(ParamId::FX_RETURN_LEVEL), 0.85);
+            assert!(!store.get_bool(ParamId::FX_RETURN_KILL));
+
+            // Legacy preset without Mic or FX Rack keys resets FX Rack to safe defaults and
+            // keeps MIC_ENABLED = false.
+            let legacy = SoundPreset::from_json(
+                r#"{"schema_version": 1, "name": "Legacy", "parameters": {"echo_feedback": 0.5}}"#,
+            )
+            .unwrap();
+            legacy.apply(&store).unwrap();
+            assert!(!store.get_bool(ParamId::MIC_ENABLED));
+            assert_eq!(store.get(ParamId::FX_RETURN_LEVEL), 1.0);
+            assert!(!store.get_bool(ParamId::FX_RETURN_KILL));
+            assert_eq!(store.get(ParamId::FX_RETURN_HPF_HZ), 80.0);
+            assert_eq!(store.get(ParamId::MIC_ECHO_SEND), 0.0);
+        }
     }
 
     const PHASE_TWO_PARAMS: [ParamId; 9] = [
@@ -2092,86 +3214,6 @@ mod tests {
         ParamId::DECK_B_FX_ENABLED,
         ParamId::PHONES_LEVEL,
     ];
-
-    #[test]
-    fn legacy_and_unknown_preset_keys_take_fx_defaults_and_ignore_non_fx() {
-        // A pre-Phase 2 file: stable 0.1.0 keys only, no colour/glue/deck-FX/phones entries.
-        let json = json!({
-            "schema_version": 1,
-            "name": "Legacy 0.1.0",
-            "parameters": {
-                "echo_feedback": 0.82,
-                "master_gain": -6.0,
-                "deck_a_echo_send": 0.7,
-                "dub_drive_enabled": 1.0,
-                "tremolo_enabled": 1.0,
-                "tremolo_rate": 6.0
-            }
-        })
-        .to_string();
-        let preset = SoundPreset::from_json(&json).unwrap();
-        let store = ParamStore::new();
-        // Dirty every Phase 2 slot so the assertions prove missing FX keys reset while non-FX
-        // slots are left untouched.
-        for id in PHASE_TWO_PARAMS {
-            let spec = id.spec();
-            store.set(
-                id,
-                if spec.default == spec.max {
-                    spec.min
-                } else {
-                    spec.max
-                },
-            );
-        }
-        let phones_before = store.get(ParamId::PHONES_LEVEL);
-
-        preset.apply(&store).unwrap();
-        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.82);
-        assert_eq!(store.get(ParamId::DECK_A_ECHO_SEND), 0.7);
-        // master_gain is not FX-scoped, so the legacy key is ignored.
-        assert_eq!(store.get(ParamId::MASTER_GAIN), 0.0);
-        // Legacy insert keys remain addressable so old files still reproduce their state.
-        assert!(store.get_bool(ParamId::DUB_DRIVE_ENABLED));
-        assert!(store.get_bool(ParamId::TREMOLO_ENABLED));
-        assert_eq!(store.get(ParamId::TREMOLO_RATE_HZ), 6.0);
-
-        assert!(!store.get_bool(ParamId::COLOR_FILTER_ENABLED));
-        assert_eq!(store.get(ParamId::COLOR_FILTER_SWEEP), 0.0);
-        assert_eq!(store.get(ParamId::COLOR_FILTER_RESONANCE), 2.0);
-        assert!(!store.get_bool(ParamId::BUS_GLUE_ENABLED));
-        assert_eq!(store.get(ParamId::BUS_GLUE_THRESHOLD_DB), -18.0);
-        assert_eq!(store.get(ParamId::BUS_GLUE_MIX), 0.5);
-        assert!(store.get_bool(ParamId::DECK_A_FX_ENABLED));
-        assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
-        // Phones level is headphone monitoring, not FX: its dirtied value stays.
-        assert_eq!(store.get(ParamId::PHONES_LEVEL), phones_before);
-
-        // Unknown keys are ignored; present FX keys apply and missing FX keys take defaults.
-        let json = json!({
-            "schema_version": 1,
-            "name": "Future",
-            "parameters": {
-                "future_parameter": 42.0,
-                "echo_feedback": 0.9
-            }
-        })
-        .to_string();
-        let preset = SoundPreset::from_json(&json).unwrap();
-        let store = ParamStore::new();
-        store.set(ParamId::ECHO_FEEDBACK, 0.1);
-        store.set(ParamId::ECHO_TONE, 0.17);
-        store.set(ParamId::BAND_GAIN[2], 4.0);
-        preset.apply(&store).unwrap();
-        // Present FX key is applied; missing FX key returns to its default.
-        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 0.9);
-        assert_eq!(
-            store.get(ParamId::ECHO_TONE),
-            ParamId::ECHO_TONE.spec().default
-        );
-        // Non-FX key stays at its prior value.
-        assert_eq!(store.get(ParamId::BAND_GAIN[2]), 4.0);
-    }
 
     fn dirty_value(id: ParamId) -> f32 {
         let spec = id.spec();
@@ -2259,6 +3301,12 @@ mod tests {
             ParamId::FILTER_MODE,
             ParamId::FILTER_ENABLED,
             ParamId::DUB_FILTER_ROUTING,
+            ParamId::FILTER_DRIVE,
+            ParamId::FILTER_LFO_RATE_HZ,
+            ParamId::FILTER_LFO_DEPTH,
+            ParamId::FILTER_MIX,
+            ParamId::FILTER_LFO_SYNC,
+            ParamId::FILTER_LFO_WAVE,
             // Dub Siren
             ParamId::SIREN_WAVEFORM,
             ParamId::SIREN_PITCH_HZ,
@@ -2314,531 +3362,92 @@ mod tests {
     }
 
     #[test]
-    fn fx_scope_is_exactly_the_fx_module_allowlist() {
-        let mut expected = expected_fx_ids();
-        expected.sort_by_key(|id| id.index());
-        expected.dedup();
-        let mut actual = ParamId::all()
-            .filter(|&id| is_fx_scoped(id))
-            .collect::<Vec<_>>();
-        actual.sort_by_key(|id| id.index());
-        assert_eq!(actual, expected);
-        assert_eq!(actual.len(), 107);
-        assert_eq!(non_fx_ids().len(), ParamId::COUNT - 107);
-
-        // Deck/transport/isolator/master-state parameters must never be FX-scoped.
-        for id in [
-            ParamId::BAND_GAIN[0],
-            ParamId::BAND_GAIN_B[0],
-            ParamId::BAND_KILL[0],
-            ParamId::BAND_KILL_B[0],
-            ParamId::BAND_KILL_MOMENTARY[0],
-            ParamId::BAND_KILL_MOMENTARY_B[0],
-            ParamId::BAND_ECHO_SEND[0],
-            ParamId::BAND_REVERB_SEND[0],
-            ParamId::CROSSOVER_SUB_HZ,
-            ParamId::CROSSOVER_BASS_HZ,
-            ParamId::CROSSOVER_MID_HZ,
-            ParamId::DECK_A_SOURCE,
-            ParamId::DECK_B_SOURCE,
-            ParamId::DECK_A_LOOP_AB,
-            ParamId::INPUT_ENABLED,
-            ParamId::INPUT_GAIN,
-            ParamId::MIC_ENABLED,
-            ParamId::DECK_A_GAIN,
-            ParamId::DECK_B_GAIN,
-            ParamId::DECK_A_FADER,
-            ParamId::DECK_B_FADER,
-            ParamId::ISOLATOR_MODE,
-            ParamId::DECK_A_PITCH,
-            ParamId::DECK_B_PITCH,
-            ParamId::DECK_A_NUDGE,
-            ParamId::DECK_B_NUDGE,
-            ParamId::DECK_A_SYNC,
-            ParamId::DECK_B_SYNC,
-            ParamId::DECK_A_MASTER,
-            ParamId::DECK_B_MASTER,
-            ParamId::DECK_A_KEY_LOCK,
-            ParamId::DECK_B_KEY_LOCK,
-            ParamId::CROSSFADER,
-            ParamId::CROSSFADER_CURVE,
-            ParamId::MASTER_GAIN,
-            ParamId::LIMITER_CEILING,
-            ParamId::PHONES_LEVEL,
-            ParamId::DECK_A_CUE,
-            ParamId::DECK_B_CUE,
-            ParamId::CUE_MIX,
-            ParamId::CUE_SPLIT_MONO,
-            ParamId::TEMPO_BPM,
-            ParamId::SINGLE_DECK_MODE,
-            ParamId::INPUT_ROUTING,
-            ParamId::SAMPLER_THROUGH_KILLS,
-            ParamId::SAMPLE_GAIN[0],
-            ParamId::SAMPLE_PLAY_MODE[0],
-            ParamId::SAMPLE_START[0],
-        ] {
-            assert!(!is_fx_scoped(id), "{} must not be FX-scoped", id.name());
-        }
-    }
-
-    #[test]
-    fn sound_presets_only_write_fx_scoped_parameters() {
-        let presets = factory_presets();
-        let entries: &[(&str, f64)] = &[
-            ("echo_feedback", 0.77),
-            ("echo_time", 420.0),
-            ("reverb_decay", 0.41),
-            ("filter_cutoff", 2_200.0),
-            ("filter_enabled", 1.0),
-            ("siren_rate", 7.5),
-            ("color_filter_enabled", 1.0),
-            ("color_filter_sweep", 0.6),
-            ("bus_glue_enabled", 1.0),
-            ("bus_glue_mix", 0.66),
-            ("deck_a_echo_send", 0.83),
-            ("deck_b_reverb_send", 0.44),
-            ("pad_16_echo_send", 0.91),
-            ("pad_9_reverb_send", 0.52),
-            ("echo_enabled", 1.0),
-            ("siren_enabled", 0.0),
-            ("deck_a_fx_enabled", 0.0),
-            ("deck_b_fx_enabled", 1.0),
-            ("aux_punch_enabled", 0.0),
-        ];
-        let parameters = entries
-            .iter()
-            .map(|&(key, value)| (key.to_owned(), json!(value)))
-            .collect::<serde_json::Map<_, _>>();
-        let custom = SoundPreset::from_json(
-            &json!({
-                "schema_version": 1,
-                "name": "Custom FX",
-                "parameters": parameters
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        // Mixed keys: FX keys apply (clamped), non-FX keys are present but must be ignored.
-        let mixed_entries: &[(&str, f64)] = &[
-            // FX keys: applied (clamped).
-            ("echo_feedback", 9.0),
-            ("echo_tone", 0.22),
-            ("reverb_decay", 0.41),
-            ("reverb_type", 1.0),
-            ("filter_cutoff", 2_200.0),
-            ("filter_enabled", 1.0),
-            ("siren_rate", 7.5),
-            ("siren_lfo_shape", 4.0),
-            ("color_filter_enabled", 1.0),
-            ("color_filter_sweep", 0.6),
-            ("bus_glue_enabled", 1.0),
-            ("bus_glue_mix", 0.66),
-            ("deck_a_echo_send", 0.83),
-            ("deck_b_reverb_send", 0.44),
-            ("pad_16_echo_send", 0.91),
-            ("pad_9_reverb_send", 0.52),
-            ("echo_enabled", 1.0),
-            ("siren_enabled", 0.0),
-            ("deck_a_fx_enabled", 0.0),
-            ("deck_b_fx_enabled", 1.0),
-            ("aux_punch_enabled", 0.0),
-            // Non-FX keys: present in the JSON but must be ignored.
-            ("sub_gain", 8.0),
-            ("deck_b_sub_gain", -9.0),
-            ("sub_echo_send", 0.99),
-            ("sub_reverb_send", 0.98),
-            ("deck_a_source", 1.0),
-            ("deck_b_source", 1.0),
-            ("master_gain", -20.0),
-            ("limiter_ceiling", -9.0),
-            ("phones_level", 0.11),
-            ("tempo", 200.0),
-            ("deck_gain", 9.0),
-            ("deck_a_fader", -6.0),
-            ("deck_b_fader", -12.0),
-            ("isolator_mode", 2.0),
-            ("deck_pitch", 5.0),
-            ("deck_loop", 0.0),
-            ("a_b_loop", 1.0),
-            ("input_enabled", 1.0),
-            ("crossfader", -0.7),
-            ("crossfader_curve", 1.0),
-            ("deck_a_cue", 1.0),
-            ("cue_mix", 0.9),
-            ("cue_split_mono", 1.0),
-            ("deck_a_sync", 1.0),
-            ("single_deck_mode", 1.0),
-            ("input_routing", 2.0),
-            ("sampler_through_kills", 1.0),
-            ("pad_1_gain", 1.4),
-            ("pad_1_start", 0.5),
-            ("pad_1_play_mode", 1.0),
-        ];
-        let mixed_parameters = mixed_entries
-            .iter()
-            .map(|&(key, value)| (key.to_owned(), json!(value)))
-            .collect::<serde_json::Map<_, _>>();
-        let mixed = SoundPreset::from_json(
-            &json!({
-                "schema_version": 1,
-                "name": "Mixed keys",
-                "parameters": mixed_parameters
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let mut all = presets.iter().collect::<Vec<_>>();
-        all.push(&custom);
-        all.push(&mixed);
-
-        for preset in all {
+    fn preset_files_reject_other_versions_and_protect_existing() {
+        {
+            // Preset and mapping files round trip and reject other schema versions.
+            let dir = std::env::temp_dir().join(format!(
+                "slktr-preset-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos())
+            ));
+            let preset_file = dir.join("preset.json");
+            let mapping_file = dir.join("mapping.json");
             let store = ParamStore::new();
-            let non_fx_before = dirty_all_non_fx(&store);
-            preset.apply(&store).unwrap();
-            assert_non_fx_bits_unchanged(&store, &non_fx_before, &preset.name);
-            for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
-                let expected = preset
-                    .parameters
-                    .get(&id.key())
-                    .map_or(id.spec().default, |&value| id.spec().clamp(value));
-                assert_eq!(
-                    store.get(id),
-                    expected,
-                    "{} did not apply FX {}",
-                    preset.name,
-                    id.name()
-                );
+            store.set(ParamId::REVERB_DECAY, 0.88);
+            let preset = SoundPreset::from_store(&store, "File Test");
+            export_preset(&preset_file, &preset).unwrap();
+            let loaded = import_preset(&preset_file).unwrap();
+            let target = ParamStore::new();
+            loaded.apply(&target).unwrap();
+            assert_eq!(target.get(ParamId::REVERB_DECAY), 0.88);
+            for schema_version in [0, 2] {
+                let other = SoundPreset {
+                    schema_version,
+                    ..loaded.clone()
+                };
+                assert!(other.validate().is_err(), "version {schema_version}");
             }
-        }
 
-        let store = ParamStore::new();
-        let non_fx_before = dirty_all_non_fx(&store);
-        mixed.apply(&store).unwrap();
-        assert_non_fx_bits_unchanged(&store, &non_fx_before, "Mixed keys");
-        assert_eq!(store.get(ParamId::ECHO_FEEDBACK), 1.05);
-        assert_eq!(store.get(ParamId::ECHO_TONE), 0.22);
-        assert_eq!(store.get(ParamId::REVERB_DECAY), 0.41);
-        assert_eq!(store.get_choice(ParamId::REVERB_TYPE), 1);
-        assert_eq!(store.get(ParamId::FILTER_CUTOFF_HZ), 2_200.0);
-        assert!(store.get_bool(ParamId::FILTER_ENABLED));
-        assert_eq!(store.get(ParamId::SIREN_RATE_HZ), 7.5);
-        assert_eq!(store.get_choice(ParamId::SIREN_LFO_SHAPE), 4);
-        assert!(store.get_bool(ParamId::COLOR_FILTER_ENABLED));
-        assert_eq!(store.get(ParamId::COLOR_FILTER_SWEEP), 0.6);
-        assert!(store.get_bool(ParamId::BUS_GLUE_ENABLED));
-        assert_eq!(store.get(ParamId::BUS_GLUE_MIX), 0.66);
-        assert_eq!(store.get(ParamId::DECK_A_ECHO_SEND), 0.83);
-        assert_eq!(store.get(ParamId::DECK_B_REVERB_SEND), 0.44);
-        assert_eq!(store.get(ParamId::SAMPLE_ECHO_SEND[15]), 0.91);
-        assert_eq!(store.get(ParamId::SAMPLE_REVERB_SEND[8]), 0.52);
-        assert!(store.get_bool(ParamId::ECHO_ENABLED));
-        assert!(!store.get_bool(ParamId::SIREN_ENABLED));
-        assert!(!store.get_bool(ParamId::DECK_A_FX_ENABLED));
-        assert!(store.get_bool(ParamId::DECK_B_FX_ENABLED));
-        assert!(!store.get_bool(ParamId::AUX_PUNCH_ENABLED));
-        // Missing FX keys take defaults.
-        assert_eq!(
-            store.get(ParamId::ECHO_MODULATION),
-            ParamId::ECHO_MODULATION.spec().default
-        );
-        assert_eq!(
-            store.get(ParamId::SAMPLE_ECHO_SEND[0]),
-            ParamId::SAMPLE_ECHO_SEND[0].spec().default
-        );
-    }
-
-    #[test]
-    fn factory_presets_stay_in_spec_reset_fx_and_keep_invariants() {
-        let presets = factory_presets();
-        assert_eq!(presets.len(), 5);
-        for preset in &presets {
-            assert_eq!(preset.parameters.len(), ParamId::COUNT);
-        }
-        assert_eq!(
-            presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            [
-                "Default",
-                "Heavy Dub",
-                "Siren / FX Ready",
-                "Sound System",
-                "Steppers / Club"
-            ]
-        );
-        let store = ParamStore::new();
-        presets[1].apply(&store).unwrap();
-        assert!(store.get_bool(ParamId::FILTER_ENABLED));
-        presets[0].apply(&store).unwrap();
-        assert!(!store.get_bool(ParamId::FILTER_ENABLED));
-
-        for preset in &presets {
-            let store = ParamStore::new();
-            for id in PHASE_TWO_PARAMS {
-                let spec = id.spec();
-                store.set(
-                    id,
-                    if spec.default == spec.max {
-                        spec.min
-                    } else {
-                        spec.max
+            let table = MappingTable::builtin();
+            export_mapping(&mapping_file, &table).unwrap();
+            let loaded_table = import_mapping(&mapping_file).unwrap();
+            let params = ParamStore::new();
+            assert_eq!(
+                loaded_table.dispatch(
+                    crate::midi::MidiEvent::Note {
+                        channel: 1,
+                        note: 3,
+                        velocity: 127
                     },
-                );
-            }
-            preset.apply(&store).unwrap();
-            for id in PHASE_TWO_PARAMS {
-                let spec = id.spec();
-                let value = store.get(id);
-                assert!(
-                    value.is_finite() && value >= spec.min && value <= spec.max,
-                    "factory preset {:?} left {} = {value} outside {}..={}",
-                    preset.name,
-                    id.name(),
-                    spec.min,
-                    spec.max
-                );
-                assert_eq!(spec.clamp(value), value, "{} was clamped", id.name());
-            }
-        }
-
-        // The Default preset resets FX slots to their documented defaults and leaves the
-        // non-FX phones level untouched.
-        let store = ParamStore::new();
-        for id in PHASE_TWO_PARAMS {
-            let spec = id.spec();
-            store.set(
-                id,
-                if spec.default == spec.max {
-                    spec.min
-                } else {
-                    spec.max
-                },
+                    &params
+                ),
+                crate::midi::mapping::Dispatch::Action(
+                    crate::midi::mapping::MidiAction::TriggerPad(0)
+                )
             );
+            let _ = std::fs::remove_dir_all(dir);
         }
-        let phones_before = store.get(ParamId::PHONES_LEVEL);
-        presets[0].apply(&store).unwrap();
-        for id in PHASE_TWO_PARAMS {
-            if id == ParamId::PHONES_LEVEL {
-                assert_eq!(store.get(id), phones_before);
-            } else {
-                assert_eq!(
-                    store.get(id),
-                    id.spec().default,
-                    "{} preset changed FX {} away from its default",
-                    presets[0].name,
-                    id.name()
-                );
-            }
-        }
-
-        // Default resets every FX-scoped parameter without touching any non-FX parameter.
-        let preset = &factory_presets()[0];
-        assert_eq!(preset.name, "Default");
-        let store = ParamStore::new();
-        for id in ParamId::all() {
-            store.set(id, dirty_value(id));
-        }
-        let non_fx_before = non_fx_ids()
-            .into_iter()
-            .map(|id| (id, store.get(id).to_bits()))
-            .collect::<Vec<_>>();
-        preset.apply(&store).unwrap();
-        assert_non_fx_bits_unchanged(&store, &non_fx_before, "Default");
-        for id in ParamId::all().filter(|&id| is_fx_scoped(id)) {
-            assert_eq!(
-                store.get(id),
-                id.spec().default,
-                "Default preset did not reset FX {}",
-                id.name()
-            );
-        }
-
-        for preset in &presets {
-            let store = ParamStore::new();
-            // Dirty the slots first so the preset has to write them back deliberately.
-            store.set_bool(ParamId::COLOR_FILTER_ENABLED, true);
-            store.set(ParamId::COLOR_FILTER_SWEEP, 0.85);
-            store.set_bool(ParamId::DECK_A_FX_ENABLED, false);
-            store.set_bool(ParamId::DECK_B_FX_ENABLED, false);
-            preset.apply(&store).unwrap();
-            assert_eq!(
-                store.get(ParamId::COLOR_FILTER_SWEEP),
-                0.0,
-                "{} left the colour sweep off-centre",
-                preset.name
-            );
-            assert!(
-                !store.get_bool(ParamId::COLOR_FILTER_ENABLED),
-                "{} enabled the colour filter",
-                preset.name
-            );
-            assert!(
-                store.get_bool(ParamId::DECK_A_FX_ENABLED),
-                "{} disabled deck A FX",
-                preset.name
-            );
-            assert!(
-                store.get_bool(ParamId::DECK_B_FX_ENABLED),
-                "{} disabled deck B FX",
-                preset.name
-            );
-        }
-
-        let by_name = |name: &str| {
-            presets
-                .iter()
-                .find(|p| p.name == name)
-                .unwrap_or_else(|| panic!("missing factory preset {name}"))
-        };
-
-        let sound_system = ParamStore::new();
-        by_name("Sound System").apply(&sound_system).unwrap();
-        assert!(sound_system.get_bool(ParamId::BUS_GLUE_ENABLED));
-        assert_eq!(sound_system.get(ParamId::BUS_GLUE_THRESHOLD_DB), -16.0);
-        assert_eq!(sound_system.get(ParamId::BUS_GLUE_MIX), 0.35);
-
-        let steppers = ParamStore::new();
-        by_name("Steppers / Club").apply(&steppers).unwrap();
-        assert!(steppers.get_bool(ParamId::BUS_GLUE_ENABLED));
-        assert_eq!(steppers.get(ParamId::BUS_GLUE_THRESHOLD_DB), -14.0);
-        assert_eq!(steppers.get(ParamId::BUS_GLUE_MIX), 0.30);
-
-        // The neutral reference must not turn bus glue on.
-        let default = ParamStore::new();
-        by_name("Default").apply(&default).unwrap();
-        assert!(!default.get_bool(ParamId::BUS_GLUE_ENABLED));
-    }
-
-    #[test]
-    fn preset_and_mapping_files_round_trip_and_reject_other_schema_versions() {
-        let dir = std::env::temp_dir().join(format!(
-            "slktr-preset-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos())
-        ));
-        let preset_file = dir.join("preset.json");
-        let mapping_file = dir.join("mapping.json");
-        let store = ParamStore::new();
-        store.set(ParamId::REVERB_DECAY, 0.88);
-        let preset = SoundPreset::from_store(&store, "File Test");
-        export_preset(&preset_file, &preset).unwrap();
-        let loaded = import_preset(&preset_file).unwrap();
-        let target = ParamStore::new();
-        loaded.apply(&target).unwrap();
-        assert_eq!(target.get(ParamId::REVERB_DECAY), 0.88);
-        for schema_version in [0, 2] {
-            let other = SoundPreset {
-                schema_version,
-                ..loaded.clone()
-            };
-            assert!(other.validate().is_err(), "version {schema_version}");
-        }
-
-        let table = MappingTable::builtin();
-        export_mapping(&mapping_file, &table).unwrap();
-        let loaded_table = import_mapping(&mapping_file).unwrap();
-        let params = ParamStore::new();
-        assert_eq!(
-            loaded_table.dispatch(
-                crate::midi::MidiEvent::Note {
-                    channel: 1,
-                    note: 3,
-                    velocity: 127
-                },
-                &params
-            ),
-            crate::midi::mapping::Dispatch::Action(crate::midi::mapping::MidiAction::TriggerPad(0))
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn settings_json_round_trips_every_choice_under_stable_names() {
-        let round_trip = |settings: AppSettings| {
-            let json = serde_json::to_string_pretty(&settings).unwrap();
-            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
-            assert_eq!(parsed, settings);
-            parsed.validate().unwrap();
-        };
-        let defaults = AppSettings::default;
-
-        for (theme, name) in Theme::ALL
-            .into_iter()
-            .zip(["matte", "reggae", "preamp", "roots"])
         {
-            assert_eq!(serde_json::to_value(theme).unwrap(), json!(name));
-            assert_eq!(theme.key(), name);
-            round_trip(AppSettings {
-                theme,
-                ..defaults()
-            });
-        }
-        for (layout, name) in LayoutMode::ALL
-            .into_iter()
-            .zip(["single_deck", "dual_deck"])
-        {
-            assert_eq!(serde_json::to_value(layout).unwrap(), json!(name));
-            assert_eq!(layout.key(), name);
-            round_trip(AppSettings {
-                layout,
-                ..defaults()
-            });
-        }
-        for (key_notation, name) in [
-            (KeyNotation::Standard, "standard"),
-            (KeyNotation::Camelot, "camelot"),
-            (KeyNotation::OpenKey, "open_key"),
-        ] {
-            assert_eq!(serde_json::to_value(key_notation).unwrap(), json!(name));
-            round_trip(AppSettings {
-                key_notation,
-                ..defaults()
-            });
-        }
-        // Older builds wrote the headphone output in PascalCase.
-        for (phones_output, value, old_value) in [
-            (PhonesOutput::Off, json!("off"), json!("Off")),
-            (
-                PhonesOutput::MainCh34,
-                json!("main_ch34"),
-                json!("MainCh34"),
-            ),
-            (
-                PhonesOutput::Device("USB Headset".into()),
-                json!({ "device": "USB Headset" }),
-                json!({ "Device": "USB Headset" }),
-            ),
-        ] {
-            assert_eq!(serde_json::to_value(&phones_output).unwrap(), value);
-            assert_eq!(
-                serde_json::from_value::<PhonesOutput>(old_value).unwrap(),
-                phones_output
-            );
-            round_trip(AppSettings {
-                phones_output,
-                ..defaults()
-            });
-        }
-        round_trip(AppSettings {
-            output_device: Some("Speakers (Realtek)".into()),
-            deck_a_input_device: Some("Line In 1/2".into()),
-            deck_b_input_device: Some("Line In 3/4".into()),
-            ..defaults()
-        });
+            // User midi presets round trip and protect existing files.
+            let dir = temp_settings_dir().join("midi");
+            assert_eq!(list_midi_presets_in(&dir), Ok(Vec::new()));
 
-        // Explicit nulls and a missing headphone selector load as the defaults.
-        let parsed: AppSettings = serde_json::from_value(json!({
-            "schema_version": SETTINGS_SCHEMA_VERSION,
-            "theme": "matte",
-            "layout": "dual_deck",
-            "output_device": null,
-            "deck_a_input_device": null,
-            "deck_b_input_device": null
-        }))
-        .unwrap();
-        assert_eq!(parsed, defaults());
+            let profile = MappingTable::builtin().to_profile("anything");
+            save_midi_preset_in(&dir, "Zed", &profile, false).unwrap();
+            save_midi_preset_in(&dir, "My Rig", &profile, false).unwrap();
+            std::fs::write(dir.join("notes.txt"), "").unwrap();
+            assert_eq!(
+                list_midi_presets_in(&dir),
+                Ok(vec!["My Rig".to_owned(), "Zed".to_owned()])
+            );
+            let loaded = load_midi_preset_from(&dir, "My Rig").unwrap();
+            assert_eq!(loaded.name, "My Rig");
+            assert_eq!(loaded.bindings.len(), profile.bindings.len());
+            assert_eq!(loaded.leds, profile.leds);
+
+            let empty = MappingProfile::default();
+            assert!(save_midi_preset_in(&dir, "Zed", &empty, false).is_err());
+            assert!(
+                !load_midi_preset_from(&dir, "Zed")
+                    .unwrap()
+                    .bindings
+                    .is_empty()
+            );
+            save_midi_preset_in(&dir, "Zed", &empty, true).unwrap();
+            assert!(
+                load_midi_preset_from(&dir, "Zed")
+                    .unwrap()
+                    .bindings
+                    .is_empty()
+            );
+
+            assert!(save_midi_preset_in(&dir, "../escape", &profile, true).is_err());
+            assert!(load_midi_preset_from(&dir, "../midi/Zed").is_err());
+            assert!(load_midi_preset_from(&dir, "Missing").is_err());
+            let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        }
     }
 
     fn temp_settings_dir() -> std::path::PathBuf {
@@ -2907,521 +3516,507 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_default_new_fields() {
-        for version in [1, SETTINGS_SCHEMA_VERSION] {
-            let legacy = json!({
-                "schema_version": version,
-                "theme": "reggae",
-                "layout": "single_deck",
-                "output_device": null,
-                "deck_a_input_device": null,
-                "deck_b_input_device": null
-            });
-            let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
-            assert_eq!(parsed.console_mode, ConsoleMode::Selector);
-            assert_eq!(parsed.key_notation, KeyNotation::Standard);
-            assert_eq!(parsed.schema_version, version);
-            assert_eq!(parsed.dvs, [DvsDeckSettings::default(); 2]);
-            assert_eq!(parsed.dvs[0].lead_in_offset_secs, 0.0);
-            assert_eq!(parsed.dvs[1].lead_in_offset_secs, 0.0);
-            assert!(!parsed.dvs_enabled && parsed.check_for_updates);
-            assert_eq!(parsed.midi, MidiSettings::default());
-            assert_eq!(parsed.tooltip_mode, TooltipMode::Detailed);
-            assert_eq!(parsed.locale, Locale::En);
-        }
+    fn older_and_unknown_settings_load_safely() {
+        {
+            // Legacy settings default new fields.
+            for version in [1, SETTINGS_SCHEMA_VERSION] {
+                let legacy = json!({
+                    "schema_version": version,
+                    "theme": "reggae",
+                    "layout": "single_deck",
+                    "output_device": null,
+                    "deck_a_input_device": null,
+                    "deck_b_input_device": null
+                });
+                let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+                assert_eq!(parsed.console_mode, ConsoleMode::Selector);
+                assert_eq!(parsed.key_notation, KeyNotation::Standard);
+                assert_eq!(parsed.schema_version, version);
+                assert_eq!(parsed.dvs, [DvsDeckSettings::default(); 2]);
+                assert_eq!(parsed.dvs[0].lead_in_offset_secs, 0.0);
+                assert_eq!(parsed.dvs[1].lead_in_offset_secs, 0.0);
+                assert!(!parsed.dvs_enabled && parsed.check_for_updates);
+                assert_eq!(parsed.midi, MidiSettings::default());
+                assert_eq!(parsed.tooltip_mode, TooltipMode::Detailed);
+                assert_eq!(parsed.locale, Locale::En);
+            }
 
-        // DVS decks round-trip separately, and a partial entry fills in the rest.
-        use crate::audio::dvs::DvsMode;
-        let mut settings = AppSettings {
-            dvs_enabled: true,
-            check_for_updates: false,
-            ..AppSettings::default()
-        };
-        settings.dvs[1].mode = DvsMode::Rel;
-        settings.dvs[1].threshold_tenths_db = -355;
-        settings.dvs[1].lead_in_offset_secs = 23.25;
-        let mut raw = serde_json::to_value(&settings).unwrap();
-        assert_eq!(raw["dvs"][1]["lead_in_offset_secs"], json!(23.25));
-        let parsed: AppSettings = serde_json::from_value(raw.clone()).unwrap();
-        assert_eq!(parsed, settings);
-        assert_eq!(parsed.dvs[1].lead_in_offset_secs, 23.25);
-        raw["dvs"] = json!([{ "mode": "abs" }, {}]);
-        let parsed: AppSettings = serde_json::from_value(raw).unwrap();
-        assert_eq!(parsed.dvs[0].mode, DvsMode::Abs);
-        assert_eq!(parsed.dvs[0].hold_ms, 300);
-        assert_eq!(parsed.dvs[0].lead_in_offset_secs, 0.0);
-        assert_eq!(parsed.dvs[1], DvsDeckSettings::default());
-
-        for mode in ConsoleMode::ALL {
-            let settings = AppSettings {
-                console_mode: mode,
+            // DVS decks round-trip separately, and a partial entry fills in the rest.
+            use crate::audio::dvs::DvsMode;
+            let mut settings = AppSettings {
+                dvs_enabled: true,
+                check_for_updates: false,
                 ..AppSettings::default()
             };
-            let raw = serde_json::to_string(&settings).unwrap();
-            let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
-            assert_eq!(parsed.console_mode, mode);
-        }
+            settings.dvs[1].mode = DvsMode::Rel;
+            settings.dvs[1].threshold_tenths_db = -355;
+            settings.dvs[1].lead_in_offset_secs = 23.25;
+            let mut raw = serde_json::to_value(&settings).unwrap();
+            assert_eq!(raw["dvs"][1]["lead_in_offset_secs"], json!(23.25));
+            let parsed: AppSettings = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(parsed, settings);
+            assert_eq!(parsed.dvs[1].lead_in_offset_secs, 23.25);
+            raw["dvs"] = json!([{ "mode": "abs" }, {}]);
+            let parsed: AppSettings = serde_json::from_value(raw).unwrap();
+            assert_eq!(parsed.dvs[0].mode, DvsMode::Abs);
+            assert_eq!(parsed.dvs[0].hold_ms, 300);
+            assert_eq!(parsed.dvs[0].lead_in_offset_secs, 0.0);
+            assert_eq!(parsed.dvs[1], DvsDeckSettings::default());
 
-        // Phase 1 files without device fields load as None for every theme/layout pair.
-        for theme in Theme::ALL {
-            for layout in LayoutMode::ALL {
-                let json = json!({
-                    "schema_version": SETTINGS_SCHEMA_VERSION,
-                    "theme": theme.key(),
-                    "layout": layout.key()
-                });
-                let parsed: AppSettings = serde_json::from_value(json).unwrap();
-                parsed.validate().unwrap();
-                assert_eq!(parsed.theme, theme);
-                assert_eq!(parsed.layout, layout);
-                assert_eq!(parsed.output_device, None);
-                assert_eq!(parsed.deck_a_input_device, None);
-                assert_eq!(parsed.deck_b_input_device, None);
+            for mode in ConsoleMode::ALL {
+                let settings = AppSettings {
+                    console_mode: mode,
+                    ..AppSettings::default()
+                };
+                let raw = serde_json::to_string(&settings).unwrap();
+                let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+                assert_eq!(parsed.console_mode, mode);
+            }
+
+            // Phase 1 files without device fields load as None for every theme/layout pair.
+            for theme in Theme::ALL {
+                for layout in LayoutMode::ALL {
+                    let json = json!({
+                        "schema_version": SETTINGS_SCHEMA_VERSION,
+                        "theme": theme.key(),
+                        "layout": layout.key()
+                    });
+                    let parsed: AppSettings = serde_json::from_value(json).unwrap();
+                    parsed.validate().unwrap();
+                    assert_eq!(parsed.theme, theme);
+                    assert_eq!(parsed.layout, layout);
+                    assert_eq!(parsed.output_device, None);
+                    assert_eq!(parsed.deck_a_input_device, None);
+                    assert_eq!(parsed.deck_b_input_device, None);
+                }
+            }
+        }
+        {
+            // Refusing a skin name used to reset every setting.
+            let mut saved = serde_json::to_value(AppSettings {
+                layout: LayoutMode::SingleDeck,
+                dvs_enabled: true,
+                locale: Locale::Es,
+                ..AppSettings::default()
+            })
+            .unwrap();
+            for (theme, expected, written) in [
+                (json!("rasta"), Theme::Reggae, "reggae"),
+                (json!("vintage_rasta"), Theme::Roots, "roots"),
+                (json!("neon"), Theme::Matte, "matte"),
+                (json!(7), Theme::Matte, "matte"),
+            ] {
+                saved["theme"] = theme;
+                let loaded: AppSettings = serde_json::from_value(saved.clone()).unwrap();
+                assert_eq!(loaded.theme, expected);
+                assert_eq!(loaded.layout, LayoutMode::SingleDeck);
+                assert!(loaded.dvs_enabled);
+                assert_eq!(loaded.locale, Locale::Es);
+                assert_eq!(serde_json::to_value(&loaded).unwrap()["theme"], written);
+            }
+        }
+        {
+            // Old and unknown isolator and deck knob modes load safely.
+            // A 0.2.1 file has neither field: both load as their defaults and then round-trip.
+            let legacy = json!({
+                "schema_version": SETTINGS_SCHEMA_VERSION,
+                "theme": "reggae",
+                "layout": "single_deck",
+                "dvs_enabled": true
+            });
+            let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+            assert_eq!(parsed.isolator_mode, IsolatorMode::SoundSystem);
+            assert_eq!(parsed.deck_knob_mode, [DeckKnobMode::Gain; 2]);
+            assert_eq!(parsed.theme, Theme::Reggae);
+            assert_eq!(parsed.layout, LayoutMode::SingleDeck);
+            assert!(parsed.dvs_enabled);
+            let round_tripped: AppSettings =
+                serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+            assert_eq!(round_tripped, parsed);
+
+            // Saved choices round-trip under stable snake_case names.
+            let chosen = AppSettings {
+                isolator_mode: IsolatorMode::Club,
+                deck_knob_mode: [DeckKnobMode::Vol, DeckKnobMode::Gain],
+                ..AppSettings::default()
+            };
+            let saved = serde_json::to_value(&chosen).unwrap();
+            assert_eq!(saved["isolator_mode"], json!("club"));
+            assert_eq!(saved["deck_knob_mode"], json!(["vol", "gain"]));
+            assert_eq!(
+                serde_json::from_value::<AppSettings>(saved).unwrap(),
+                chosen
+            );
+
+            // Unknown values fall back to the defaults without losing the other settings.
+            let mut unknown = serde_json::to_value(AppSettings {
+                theme: Theme::Roots,
+                layout: LayoutMode::SingleDeck,
+                dvs_enabled: true,
+                locale: Locale::Es,
+                ..AppSettings::default()
+            })
+            .unwrap();
+            unknown["isolator_mode"] = json!("surround");
+            unknown["deck_knob_mode"] = json!(["vol", "mystery"]);
+            let loaded: AppSettings = serde_json::from_value(unknown).unwrap();
+            assert_eq!(loaded.isolator_mode, IsolatorMode::SoundSystem);
+            assert_eq!(loaded.deck_knob_mode, [DeckKnobMode::Gain; 2]);
+            assert_eq!(loaded.theme, Theme::Roots);
+            assert_eq!(loaded.layout, LayoutMode::SingleDeck);
+            assert!(loaded.dvs_enabled);
+            assert_eq!(loaded.locale, Locale::Es);
+        }
+        {
+            // Waveform view and shape are kept and fall back to the defaults.
+            let mut saved = serde_json::to_value(AppSettings {
+                waveform_view: WaveformView::ThreeBand,
+                waveform_shape: WaveformShape::Continuous,
+                dvs_enabled: true,
+                ..AppSettings::default()
+            })
+            .unwrap();
+            let load = |saved: &serde_json::Value| -> AppSettings {
+                serde_json::from_value(saved.clone()).unwrap()
+            };
+            let kept = load(&saved);
+            assert_eq!(kept.waveform_view, WaveformView::ThreeBand);
+            assert_eq!(kept.waveform_shape, WaveformShape::Continuous);
+
+            saved["waveform_view"] = json!("stem_split");
+            saved["waveform_shape"] = json!(7);
+            let unknown = load(&saved);
+            let fields = saved.as_object_mut().unwrap();
+            fields.remove("waveform_view");
+            fields.remove("waveform_shape");
+            for settings in [unknown, load(&saved)] {
+                assert_eq!(settings.waveform_view, WaveformView::Mono);
+                assert_eq!(settings.waveform_shape, WaveformShape::Bars);
+                assert!(settings.dvs_enabled);
             }
         }
     }
 
     #[test]
-    fn legacy_settings_reset_the_output_device_once_and_persist() {
-        let dir = temp_settings_dir();
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        let legacy = json!({
-            "schema_version": 1,
-            "theme": "reggae",
-            "layout": "single_deck",
-            "output_device": "Speakers (Realtek)",
-            "deck_a_input_device": "Line In 1/2",
-            "deck_b_input_device": null
-        });
-        std::fs::write(&path, legacy.to_string()).unwrap();
+    fn audio_routing_migrates_persists_and_rejects_shared_pairs() {
+        {
+            // Legacy device fields load into audio routing.
+            let dir = temp_settings_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("settings.json");
+            let load = |phones: serde_json::Value| {
+                let legacy = json!({
+                    "schema_version": SETTINGS_SCHEMA_VERSION,
+                    "theme": "reggae",
+                    "layout": "dual_deck",
+                    "output_device": "Interface",
+                    "deck_a_input_device": "Line A",
+                    "deck_b_input_device": "Line B",
+                    "mic_input_device": "USB Mic",
+                    "phones_output": phones
+                });
+                std::fs::write(&path, legacy.to_string()).unwrap();
+                load_settings_file(&path).unwrap().unwrap()
+            };
 
-        let migrated = load_settings_file(&path).unwrap().unwrap();
-        assert_eq!(migrated.schema_version, SETTINGS_SCHEMA_VERSION);
-        assert_eq!(migrated.output_device, None);
-        assert_eq!(migrated.theme, Theme::Reggae);
-        assert_eq!(migrated.layout, LayoutMode::SingleDeck);
-        assert_eq!(migrated.deck_a_input_device.as_deref(), Some("Line In 1/2"));
+            let routing = load(json!("main_ch34")).audio_routing;
+            assert_eq!(
+                routing.master.device,
+                Some(DeviceRef::from_name("Interface"))
+            );
+            assert_eq!(
+                routing.cue,
+                Some(OutputAssignment {
+                    device: None,
+                    pair: ChannelPair::CH_3_4,
+                })
+            );
+            for (input, name) in [
+                (&routing.decks[0], "Line A"),
+                (&routing.decks[1], "Line B"),
+                (&routing.mic, "USB Mic"),
+            ] {
+                assert_eq!(input.device, Some(DeviceRef::from_name(name)));
+                assert_eq!(input.pair, ChannelPair::CH_1_2, "{name}");
+            }
 
-        // The reset is written straight back, so later launches keep their new output choice.
-        let on_disk: AppSettings =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(on_disk, migrated);
-        assert_eq!(on_disk.output_device, None);
+            assert_eq!(
+                load(json!({ "device": "USB Headset" })).audio_routing.cue,
+                Some(OutputAssignment {
+                    device: Some(DeviceRef::from_name("USB Headset")),
+                    pair: ChannelPair::CH_1_2,
+                })
+            );
+            assert_eq!(load(json!("off")).audio_routing.cue, None);
 
-        let mut next = on_disk;
-        next.output_device = Some("Speakers (Realtek)".into());
-        save_settings_file(&path, &next).unwrap();
-        next.sync_legacy_routing_fields();
-        assert_eq!(load_settings_file(&path).unwrap().unwrap(), next);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Refusing a skin name used to reset every setting.
-    #[test]
-    fn old_and_unknown_skins_load_and_keep_every_other_setting() {
-        let mut saved = serde_json::to_value(AppSettings {
-            layout: LayoutMode::SingleDeck,
-            dvs_enabled: true,
-            locale: Locale::Es,
-            ..AppSettings::default()
-        })
-        .unwrap();
-        for (theme, expected, written) in [
-            (json!("rasta"), Theme::Reggae, "reggae"),
-            (json!("vintage_rasta"), Theme::Roots, "roots"),
-            (json!("neon"), Theme::Matte, "matte"),
-            (json!(7), Theme::Matte, "matte"),
-        ] {
-            saved["theme"] = theme;
-            let loaded: AppSettings = serde_json::from_value(saved.clone()).unwrap();
-            assert_eq!(loaded.theme, expected);
-            assert_eq!(loaded.layout, LayoutMode::SingleDeck);
-            assert!(loaded.dvs_enabled);
-            assert_eq!(loaded.locale, Locale::Es);
-            assert_eq!(serde_json::to_value(&loaded).unwrap()["theme"], written);
+            // Main and phones on one stereo device: drop the cue, keep the other settings.
+            let clash = load(json!({ "device": "Interface" }));
+            assert_eq!(clash.audio_routing.cue, None);
+            assert_eq!(clash.theme, Theme::Reggae);
+            let _ = std::fs::remove_dir_all(dir);
         }
-    }
-
-    #[test]
-    fn old_and_unknown_isolator_and_deck_knob_modes_load_safely() {
-        // A 0.2.1 file has neither field: both load as their defaults and then round-trip.
-        let legacy = json!({
-            "schema_version": SETTINGS_SCHEMA_VERSION,
-            "theme": "reggae",
-            "layout": "single_deck",
-            "dvs_enabled": true
-        });
-        let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
-        assert_eq!(parsed.isolator_mode, IsolatorMode::SoundSystem);
-        assert_eq!(parsed.deck_knob_mode, [DeckKnobMode::Gain; 2]);
-        assert_eq!(parsed.theme, Theme::Reggae);
-        assert_eq!(parsed.layout, LayoutMode::SingleDeck);
-        assert!(parsed.dvs_enabled);
-        let round_tripped: AppSettings =
-            serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
-        assert_eq!(round_tripped, parsed);
-
-        // Saved choices round-trip under stable snake_case names.
-        let chosen = AppSettings {
-            isolator_mode: IsolatorMode::Club,
-            deck_knob_mode: [DeckKnobMode::Vol, DeckKnobMode::Gain],
-            ..AppSettings::default()
-        };
-        let saved = serde_json::to_value(&chosen).unwrap();
-        assert_eq!(saved["isolator_mode"], json!("club"));
-        assert_eq!(saved["deck_knob_mode"], json!(["vol", "gain"]));
-        assert_eq!(
-            serde_json::from_value::<AppSettings>(saved).unwrap(),
-            chosen
-        );
-
-        // Unknown values fall back to the defaults without losing the other settings.
-        let mut unknown = serde_json::to_value(AppSettings {
-            theme: Theme::Roots,
-            layout: LayoutMode::SingleDeck,
-            dvs_enabled: true,
-            locale: Locale::Es,
-            ..AppSettings::default()
-        })
-        .unwrap();
-        unknown["isolator_mode"] = json!("surround");
-        unknown["deck_knob_mode"] = json!(["vol", "mystery"]);
-        let loaded: AppSettings = serde_json::from_value(unknown).unwrap();
-        assert_eq!(loaded.isolator_mode, IsolatorMode::SoundSystem);
-        assert_eq!(loaded.deck_knob_mode, [DeckKnobMode::Gain; 2]);
-        assert_eq!(loaded.theme, Theme::Roots);
-        assert_eq!(loaded.layout, LayoutMode::SingleDeck);
-        assert!(loaded.dvs_enabled);
-        assert_eq!(loaded.locale, Locale::Es);
-    }
-
-    #[test]
-    fn waveform_view_and_shape_are_kept_and_fall_back_to_the_defaults() {
-        let mut saved = serde_json::to_value(AppSettings {
-            waveform_view: WaveformView::ThreeBand,
-            waveform_shape: WaveformShape::Continuous,
-            dvs_enabled: true,
-            ..AppSettings::default()
-        })
-        .unwrap();
-        let load = |saved: &serde_json::Value| -> AppSettings {
-            serde_json::from_value(saved.clone()).unwrap()
-        };
-        let kept = load(&saved);
-        assert_eq!(kept.waveform_view, WaveformView::ThreeBand);
-        assert_eq!(kept.waveform_shape, WaveformShape::Continuous);
-
-        saved["waveform_view"] = json!("stem_split");
-        saved["waveform_shape"] = json!(7);
-        let unknown = load(&saved);
-        let fields = saved.as_object_mut().unwrap();
-        fields.remove("waveform_view");
-        fields.remove("waveform_shape");
-        for settings in [unknown, load(&saved)] {
-            assert_eq!(settings.waveform_view, WaveformView::Mono);
-            assert_eq!(settings.waveform_shape, WaveformShape::Bars);
-            assert!(settings.dvs_enabled);
-        }
-    }
-
-    #[test]
-    fn legacy_device_fields_load_into_audio_routing() {
-        let dir = temp_settings_dir();
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        let load = |phones: serde_json::Value| {
+        {
+            // Legacy settings reset the output device once and persist.
+            let dir = temp_settings_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("settings.json");
             let legacy = json!({
-                "schema_version": SETTINGS_SCHEMA_VERSION,
+                "schema_version": 1,
                 "theme": "reggae",
-                "layout": "dual_deck",
-                "output_device": "Interface",
-                "deck_a_input_device": "Line A",
-                "deck_b_input_device": "Line B",
-                "mic_input_device": "USB Mic",
-                "phones_output": phones
+                "layout": "single_deck",
+                "output_device": "Speakers (Realtek)",
+                "deck_a_input_device": "Line In 1/2",
+                "deck_b_input_device": null
             });
             std::fs::write(&path, legacy.to_string()).unwrap();
-            load_settings_file(&path).unwrap().unwrap()
-        };
 
-        let routing = load(json!("main_ch34")).audio_routing;
-        assert_eq!(
-            routing.master.device,
-            Some(DeviceRef::from_name("Interface"))
-        );
-        assert_eq!(
-            routing.cue,
-            Some(OutputAssignment {
-                device: None,
-                pair: ChannelPair::CH_3_4,
-            })
-        );
-        for (input, name) in [
-            (&routing.decks[0], "Line A"),
-            (&routing.decks[1], "Line B"),
-            (&routing.mic, "USB Mic"),
-        ] {
-            assert_eq!(input.device, Some(DeviceRef::from_name(name)));
-            assert_eq!(input.pair, ChannelPair::CH_1_2, "{name}");
+            let migrated = load_settings_file(&path).unwrap().unwrap();
+            assert_eq!(migrated.schema_version, SETTINGS_SCHEMA_VERSION);
+            assert_eq!(migrated.output_device, None);
+            assert_eq!(migrated.theme, Theme::Reggae);
+            assert_eq!(migrated.layout, LayoutMode::SingleDeck);
+            assert_eq!(migrated.deck_a_input_device.as_deref(), Some("Line In 1/2"));
+
+            // The reset is written straight back, so later launches keep their new output choice.
+            let on_disk: AppSettings =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(on_disk, migrated);
+            assert_eq!(on_disk.output_device, None);
+
+            let mut next = on_disk;
+            next.output_device = Some("Speakers (Realtek)".into());
+            save_settings_file(&path, &next).unwrap();
+            next.sync_legacy_routing_fields();
+            assert_eq!(load_settings_file(&path).unwrap().unwrap(), next);
+            let _ = std::fs::remove_dir_all(dir);
         }
+        {
+            // Audio routing persists stays cleared and rejects shared output pairs.
+            use crate::audio::routing::InputMode;
 
-        assert_eq!(
-            load(json!({ "device": "USB Headset" })).audio_routing.cue,
-            Some(OutputAssignment {
-                device: Some(DeviceRef::from_name("USB Headset")),
-                pair: ChannelPair::CH_1_2,
-            })
-        );
-        assert_eq!(load(json!("off")).audio_routing.cue, None);
-
-        // Main and phones on one stereo device: drop the cue, keep the other settings.
-        let clash = load(json!({ "device": "Interface" }));
-        assert_eq!(clash.audio_routing.cue, None);
-        assert_eq!(clash.theme, Theme::Reggae);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn audio_routing_persists_stays_cleared_and_rejects_shared_output_pairs() {
-        use crate::audio::routing::InputMode;
-
-        let dir = temp_settings_dir();
-        let path = dir.join("settings.json");
-        let interface = DeviceRef::with_id("wasapi:1", "Interface");
-        let input = |first, mode| InputAssignment {
-            device: Some(interface.clone()),
-            pair: ChannelPair::new(first),
-            mode,
-        };
-        // Stale legacy names must not replace explicit routing.
-        let mut settings = AppSettings {
-            output_device: Some("Old Speakers".into()),
-            phones_output: PhonesOutput::MainCh34,
-            audio_routing: AudioRoutingConfig {
-                master: OutputAssignment {
-                    device: Some(interface.clone()),
-                    pair: ChannelPair::CH_3_4,
+            let dir = temp_settings_dir();
+            let path = dir.join("settings.json");
+            let interface = DeviceRef::with_id("wasapi:1", "Interface");
+            let input = |first, mode| InputAssignment {
+                device: Some(interface.clone()),
+                pair: ChannelPair::new(first),
+                mode,
+            };
+            // Stale legacy names must not replace explicit routing.
+            let mut settings = AppSettings {
+                output_device: Some("Old Speakers".into()),
+                phones_output: PhonesOutput::MainCh34,
+                audio_routing: AudioRoutingConfig {
+                    master: OutputAssignment {
+                        device: Some(interface.clone()),
+                        pair: ChannelPair::CH_3_4,
+                    },
+                    cue: Some(OutputAssignment {
+                        device: Some(DeviceRef::with_id("wasapi:2", "USB Headset")),
+                        pair: ChannelPair::CH_1_2,
+                    }),
+                    booth: Some(OutputAssignment {
+                        device: None,
+                        pair: ChannelPair::CH_5_6,
+                    }),
+                    booth_gain_tenth_db: -35,
+                    sample_rate: Some(44_100),
+                    buffer_frames: Some(256),
+                    decks: [input(0, InputMode::Thru), input(2, InputMode::Dvs)],
+                    mic: input(4, InputMode::Live),
                 },
-                cue: Some(OutputAssignment {
-                    device: Some(DeviceRef::with_id("wasapi:2", "USB Headset")),
-                    pair: ChannelPair::CH_1_2,
-                }),
-                booth: Some(OutputAssignment {
-                    device: None,
-                    pair: ChannelPair::CH_5_6,
-                }),
-                booth_gain_tenth_db: -35,
-                sample_rate: Some(44_100),
-                buffer_frames: Some(256),
-                decks: [input(0, InputMode::Thru), input(2, InputMode::Dvs)],
-                mic: input(4, InputMode::Live),
-            },
-            ..AppSettings::default()
-        };
-        save_settings_file(&path, &settings).unwrap();
-        assert_eq!(load_settings_file(&path).unwrap().as_ref(), Some(&settings));
-        assert_eq!(
-            load_settings_file(&path)
-                .unwrap()
-                .unwrap()
-                .audio_routing
-                .sample_rate,
-            Some(44_100)
-        );
-        // Old files without the field keep the 48 kHz default (None).
-        let old: AudioRoutingConfig =
-            serde_json::from_value(json!({ "master": { "pair": "1/2" } })).unwrap();
-        assert_eq!(old.sample_rate, None);
+                ..AppSettings::default()
+            };
+            save_settings_file(&path, &settings).unwrap();
+            assert_eq!(load_settings_file(&path).unwrap().as_ref(), Some(&settings));
+            assert_eq!(
+                load_settings_file(&path)
+                    .unwrap()
+                    .unwrap()
+                    .audio_routing
+                    .sample_rate,
+                Some(44_100)
+            );
+            // Old files without the field keep the 48 kHz default (None).
+            let old: AudioRoutingConfig =
+                serde_json::from_value(json!({ "master": { "pair": "1/2" } })).unwrap();
+            assert_eq!(old.sample_rate, None);
 
-        settings.mirror_routing_to_legacy_fields();
-        assert_eq!(settings.output_device.as_deref(), Some("Interface"));
-        assert_eq!(
-            settings.phones_output,
-            PhonesOutput::Device("USB Headset".into())
-        );
+            settings.mirror_routing_to_legacy_fields();
+            assert_eq!(settings.output_device.as_deref(), Some("Interface"));
+            assert_eq!(
+                settings.phones_output,
+                PhonesOutput::Device("USB Headset".into())
+            );
 
-        settings.audio_routing = AudioRoutingConfig::default();
-        settings.mirror_routing_to_legacy_fields();
-        save_settings_file(&path, &settings).unwrap();
-        assert_eq!(
-            load_settings_file(&path).unwrap().unwrap().audio_routing,
-            AudioRoutingConfig::default()
-        );
-        let _ = std::fs::remove_dir_all(dir);
+            settings.audio_routing = AudioRoutingConfig::default();
+            settings.mirror_routing_to_legacy_fields();
+            save_settings_file(&path, &settings).unwrap();
+            assert_eq!(
+                load_settings_file(&path).unwrap().unwrap().audio_routing,
+                AudioRoutingConfig::default()
+            );
+            let _ = std::fs::remove_dir_all(dir);
 
-        // Two outputs may share channels 1/2 only when they are on different devices.
-        settings.audio_routing.booth = Some(OutputAssignment::default());
-        assert!(settings.validate().is_err());
-        settings.audio_routing.booth = Some(OutputAssignment {
-            device: Some(DeviceRef::from_name("Booth Amp")),
-            pair: ChannelPair::CH_1_2,
-        });
-        settings.validate().unwrap();
-    }
-
-    #[test]
-    fn panel_widths_leave_room_for_the_track_table() {
-        assert_eq!(clamp_sidebar_width(120.0, 1600.0, false), 180.0);
-        assert_eq!(clamp_sidebar_width(500.0, 1600.0, false), 420.0);
-        assert_eq!(clamp_sidebar_width(310.0, 1360.0, true), 310.0);
-        // Narrow window with QUEUE open protects the center track table minimum width.
-        assert_eq!(clamp_sidebar_width(420.0, 1020.0, true), 198.0);
-        assert_eq!(clamp_queue_width(500., 1360., 420.), 368.);
-        assert_eq!(clamp_queue_width(500., 1600., 420.), 420.);
-        assert_eq!(clamp_queue_width(100., 1600., 420.), 200.);
-    }
-
-    #[test]
-    fn presets_never_switch_the_mic_on_and_reset_missing_fx_rack_keys() {
-        let store = ParamStore::new();
-        assert!(!store.get_bool(ParamId::MIC_ENABLED));
-
-        // A preset saved with Mic DSP & FX Rack tweaks recalls those params without
-        // turning an OFF mic ON.
-        let preset_with_mic = SoundPreset::from_json(
-            r#"{
-                "schema_version": 1,
-                "name": "Dub MC",
-                "parameters": {
-                    "mic_enabled": 1.0,
-                    "mic_hpf": 120.0,
-                    "mic_echo_send": 0.45,
-                    "echo_ping_pong": 1.0,
-                    "echo_saturation": 0.65,
-                    "echo_to_reverb_send": 0.35,
-                    "reverb_pre_delay": 30.0,
-                    "fx_return_hpf": 110.0,
-                    "fx_return_level": 0.85,
-                    "fx_return_kill": 0.0
-                }
-            }"#,
-        )
-        .unwrap();
-        preset_with_mic.apply(&store).unwrap();
-        assert!(
-            !store.get_bool(ParamId::MIC_ENABLED),
-            "preset recall must not enable an OFF mic"
-        );
-        assert_eq!(store.get(ParamId::MIC_HPF_HZ), 120.0);
-        assert_eq!(store.get(ParamId::MIC_ECHO_SEND), 0.45);
-        assert!(store.get_bool(ParamId::ECHO_PING_PONG));
-        assert_eq!(store.get(ParamId::ECHO_SATURATION), 0.65);
-        assert_eq!(store.get(ParamId::ECHO_TO_REVERB_SEND), 0.35);
-        assert_eq!(store.get(ParamId::REVERB_PRE_DELAY_MS), 30.0);
-        assert_eq!(store.get(ParamId::FX_RETURN_HPF_HZ), 110.0);
-        assert_eq!(store.get(ParamId::FX_RETURN_LEVEL), 0.85);
-        assert!(!store.get_bool(ParamId::FX_RETURN_KILL));
-
-        // Legacy preset without Mic or FX Rack keys resets FX Rack to safe defaults and
-        // keeps MIC_ENABLED = false.
-        let legacy = SoundPreset::from_json(
-            r#"{"schema_version": 1, "name": "Legacy", "parameters": {"echo_feedback": 0.5}}"#,
-        )
-        .unwrap();
-        legacy.apply(&store).unwrap();
-        assert!(!store.get_bool(ParamId::MIC_ENABLED));
-        assert_eq!(store.get(ParamId::FX_RETURN_LEVEL), 1.0);
-        assert!(!store.get_bool(ParamId::FX_RETURN_KILL));
-        assert_eq!(store.get(ParamId::FX_RETURN_HPF_HZ), 80.0);
-        assert_eq!(store.get(ParamId::MIC_ECHO_SEND), 0.0);
-    }
-
-    #[test]
-    fn user_midi_presets_round_trip_and_protect_existing_files() {
-        let dir = temp_settings_dir().join("midi");
-        assert_eq!(list_midi_presets_in(&dir), Ok(Vec::new()));
-
-        let profile = MappingTable::builtin().to_profile("anything");
-        save_midi_preset_in(&dir, "Zed", &profile, false).unwrap();
-        save_midi_preset_in(&dir, "My Rig", &profile, false).unwrap();
-        std::fs::write(dir.join("notes.txt"), "").unwrap();
-        assert_eq!(
-            list_midi_presets_in(&dir),
-            Ok(vec!["My Rig".to_owned(), "Zed".to_owned()])
-        );
-        let loaded = load_midi_preset_from(&dir, "My Rig").unwrap();
-        assert_eq!(loaded.name, "My Rig");
-        assert_eq!(loaded.bindings.len(), profile.bindings.len());
-        assert_eq!(loaded.leds, profile.leds);
-
-        let empty = MappingProfile::default();
-        assert!(save_midi_preset_in(&dir, "Zed", &empty, false).is_err());
-        assert!(
-            !load_midi_preset_from(&dir, "Zed")
-                .unwrap()
-                .bindings
-                .is_empty()
-        );
-        save_midi_preset_in(&dir, "Zed", &empty, true).unwrap();
-        assert!(
-            load_midi_preset_from(&dir, "Zed")
-                .unwrap()
-                .bindings
-                .is_empty()
-        );
-
-        assert!(save_midi_preset_in(&dir, "../escape", &profile, true).is_err());
-        assert!(load_midi_preset_from(&dir, "../midi/Zed").is_err());
-        assert!(load_midi_preset_from(&dir, "Missing").is_err());
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
-    }
-
-    #[test]
-    fn fx_preset_favorites_ordering_compaction_and_slot_caps() {
-        let mut settings = AppSettings::default();
-        assert!(settings.fx_preset_favorites.is_empty());
-        assert!(settings.fx_favorite_indices(ModuleKind::Echo).is_empty());
-
-        // Tape Echo caps at 3 slots (slot 4 is reserved for CLK).
-        assert_eq!(ModuleKind::Echo.max_favorites(), 3);
-        assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 2));
-        assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 0));
-        assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 1));
-        assert!(!settings.toggle_fx_favorite(ModuleKind::Echo, 3)); // 4th rejected
-        assert_eq!(
-            settings.fx_favorite_indices(ModuleKind::Echo),
-            vec![2, 0, 1]
-        );
-
-        // Unstarring compacts remaining slots in order and frees capacity.
-        assert!(!settings.toggle_fx_favorite(ModuleKind::Echo, 0));
-        assert_eq!(settings.fx_favorite_indices(ModuleKind::Echo), vec![2, 1]);
-        assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 3));
-        assert_eq!(
-            settings.fx_favorite_indices(ModuleKind::Echo),
-            vec![2, 1, 3]
-        );
-
-        // Other modules (e.g., Reverb) cap at 4 slots.
-        assert_eq!(ModuleKind::Reverb.max_favorites(), 4);
-        assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 0));
-        assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 1));
-        assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 2));
-        assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 3));
-        if ModuleKind::Reverb.presets().len() > 4 {
-            assert!(!settings.toggle_fx_favorite(ModuleKind::Reverb, 4));
+            // Two outputs may share channels 1/2 only when they are on different devices.
+            settings.audio_routing.booth = Some(OutputAssignment::default());
+            assert!(settings.validate().is_err());
+            settings.audio_routing.booth = Some(OutputAssignment {
+                device: Some(DeviceRef::from_name("Booth Amp")),
+                pair: ChannelPair::CH_1_2,
+            });
+            settings.validate().unwrap();
         }
-        assert_eq!(
-            settings.fx_favorite_indices(ModuleKind::Reverb),
-            vec![0, 1, 2, 3]
-        );
+    }
 
-        // Backward-compatible serde round-trip and missing-field default.
-        let json = serde_json::to_string(&settings).unwrap();
-        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.fx_favorite_indices(ModuleKind::Echo), vec![2, 1, 3]);
-        assert_eq!(
-            parsed.fx_favorite_indices(ModuleKind::Reverb),
-            vec![0, 1, 2, 3]
-        );
+    #[test]
+    fn damaged_layout_and_mixer_values_are_clamped() {
+        {
+            // Custom crossovers clamp to rising splits.
+            let clamp = |sub_hz, bass_hz, mid_hz| {
+                let out = CustomCrossoversHz {
+                    sub_hz,
+                    bass_hz,
+                    mid_hz,
+                }
+                .clamped();
+                [out.sub_hz, out.bass_hz, out.mid_hz]
+            };
+            assert_eq!(clamp(90.0, 300.0, 3_000.0), [90.0, 300.0, 3_000.0]);
+            assert_eq!(clamp(0.0, 0.0, 0.0), [40.0, 100.0, 500.0]);
+            assert_eq!(clamp(9e9, 9e9, 9e9), [1_000.0, 5_000.0, 12_000.0]);
+            assert_eq!(
+                clamp(f32::NAN, f32::INFINITY, f32::NAN),
+                [90.0, 300.0, 3_000.0]
+            );
+            let [sub, bass, mid] = clamp(1_000.0, 100.0, 500.0);
+            assert!(sub < bass && bass < mid, "{sub} {bass} {mid}");
+        }
+        {
+            // Deck mixer settings clamp and load from old or damaged files.
+            let wild = DeckMixerSettings {
+                crossfader_cut_in_pct: 90.0,
+                vinyl_start_ms: u16::MAX,
+                vinyl_brake_ms: 0,
+                ..DeckMixerSettings::default()
+            }
+            .sanitized();
+            assert_eq!(wild.crossfader_cut_in_pct, 25.0);
+            assert_eq!((wild.vinyl_start_ms, wild.vinyl_brake_ms), (2_000, 20));
+            for curve in 0..3 {
+                assert_eq!(
+                    CrossfaderCurveSetting::from_choice(curve).to_choice(),
+                    curve
+                );
+            }
 
-        let legacy = serde_json::json!({
-            "schema_version": SETTINGS_SCHEMA_VERSION,
-            "theme": "matte",
-            "layout": "dual_deck"
-        });
-        let legacy_parsed: AppSettings = serde_json::from_value(legacy).unwrap();
-        assert!(legacy_parsed.fx_preset_favorites.is_empty());
+            let partial: DeckMixerSettings =
+                serde_json::from_value(json!({ "crossfader_curve": "cut" })).unwrap();
+            assert_eq!(
+                partial,
+                DeckMixerSettings {
+                    crossfader_curve: CrossfaderCurveSetting::Cut,
+                    ..DeckMixerSettings::default()
+                }
+            );
+
+            // A damaged section resets alone, not the whole file.
+            let mut saved = serde_json::to_value(AppSettings {
+                dvs_enabled: true,
+                ..AppSettings::default()
+            })
+            .unwrap();
+            saved["deck_mixer"] = json!({ "vinyl_start_ms": -5 });
+            saved["layout_config"] = json!(7);
+            let loaded: AppSettings = serde_json::from_value(saved).unwrap();
+            assert_eq!(loaded.deck_mixer, DeckMixerSettings::default());
+            assert_eq!(loaded.layout_config, LayoutConfig::default());
+            assert!(loaded.dvs_enabled);
+        }
+        {
+            // Layout config restores every module once.
+            let default = LayoutConfig::default();
+            assert_eq!(default.sanitized(), default);
+            let damaged: LayoutConfig = serde_json::from_value(json!({
+                "unit_slots": ["mic", "future_unit", "mic", "reverb"],
+                "full_rows": ["sampler", "sampler"],
+                "show_mic": true
+            }))
+            .unwrap();
+            let fixed = damaged.sanitized();
+            assert_eq!(
+                fixed.unit_slots,
+                [
+                    UnitSlotId::Mic,
+                    UnitSlotId::Reverb,
+                    UnitSlotId::TapeEcho,
+                    UnitSlotId::DubFilter,
+                    UnitSlotId::AuxPunch,
+                    UnitSlotId::DubSiren,
+                ]
+            );
+            assert_eq!(
+                fixed.full_rows,
+                [FullRowId::Sampler, FullRowId::Library, FullRowId::FxRack]
+            );
+            assert!(fixed.show_mic && fixed.show_library);
+        }
+        {
+            // Fx preset favorites ordering compaction and slot caps.
+            let mut settings = AppSettings::default();
+            assert!(settings.fx_preset_favorites.is_empty());
+            assert!(settings.fx_favorite_indices(ModuleKind::Echo).is_empty());
+
+            // Tape Echo caps at 3 slots (slot 4 is reserved for CLK).
+            assert_eq!(ModuleKind::Echo.max_favorites(), 3);
+            assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 2));
+            assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 0));
+            assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 1));
+            assert!(!settings.toggle_fx_favorite(ModuleKind::Echo, 3)); // 4th rejected
+            assert_eq!(
+                settings.fx_favorite_indices(ModuleKind::Echo),
+                vec![2, 0, 1]
+            );
+
+            // Unstarring compacts remaining slots in order and frees capacity.
+            assert!(!settings.toggle_fx_favorite(ModuleKind::Echo, 0));
+            assert_eq!(settings.fx_favorite_indices(ModuleKind::Echo), vec![2, 1]);
+            assert!(settings.toggle_fx_favorite(ModuleKind::Echo, 3));
+            assert_eq!(
+                settings.fx_favorite_indices(ModuleKind::Echo),
+                vec![2, 1, 3]
+            );
+
+            // Other modules (e.g., Reverb) cap at 4 slots.
+            assert_eq!(ModuleKind::Reverb.max_favorites(), 4);
+            assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 0));
+            assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 1));
+            assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 2));
+            assert!(settings.toggle_fx_favorite(ModuleKind::Reverb, 3));
+            if ModuleKind::Reverb.presets().len() > 4 {
+                assert!(!settings.toggle_fx_favorite(ModuleKind::Reverb, 4));
+            }
+            assert_eq!(
+                settings.fx_favorite_indices(ModuleKind::Reverb),
+                vec![0, 1, 2, 3]
+            );
+
+            // Backward-compatible serde round-trip and missing-field default.
+            let json = serde_json::to_string(&settings).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.fx_favorite_indices(ModuleKind::Echo), vec![2, 1, 3]);
+            assert_eq!(
+                parsed.fx_favorite_indices(ModuleKind::Reverb),
+                vec![0, 1, 2, 3]
+            );
+
+            let legacy = serde_json::json!({
+                "schema_version": SETTINGS_SCHEMA_VERSION,
+                "theme": "matte",
+                "layout": "dual_deck"
+            });
+            let legacy_parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+            assert!(legacy_parsed.fx_preset_favorites.is_empty());
+        }
     }
 }

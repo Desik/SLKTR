@@ -3,22 +3,23 @@
 
 #![forbid(unsafe_code)]
 
+use super::learn::KeyModeControl;
 use super::theme::{
-    HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, divider, label, mono, palette,
-    panel_col,
+    HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, divider, label, mono, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::State;
 use crate::autodj::QueuePreloadBadge;
 use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
 use rune::{Color, Cursor, El, Live, ScrollSpec, col, el, row};
+use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 
 pub(super) fn splitter(state: &State) -> El {
     use rune::{Drag, Phase};
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     queue_drop_target(el())
         .key("queue-splitter")
         .role("separator")
@@ -327,7 +328,7 @@ fn queue_row(
         Color::TRANSPARENT
     };
 
-    let title = label(
+    let title = super::theme::reading_label(
         &item.title,
         TYPE_BUTTON_SMALL,
         if is_top { 750.0 } else { 600.0 },
@@ -439,7 +440,7 @@ fn queue_row(
 }
 
 pub(crate) fn queue_panel(state: &State) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let count = state.library_prepare_count();
     let drop_insert = state.queue_drop_insert_index();
     let single_target = state.visible_single_deck.min(1);
@@ -465,7 +466,8 @@ pub(crate) fn queue_panel(state: &State) -> El {
                 true,
                 State::trigger_autodj_next,
             )
-            .tooltip(TooltipId::QueueAutoDjNext),
+            .tooltip(TooltipId::QueueAutoDjNext)
+            .key_mode_press(state, ActionId::AutoDjNext),
         )
         .child(
             header_button(
@@ -496,7 +498,7 @@ pub(crate) fn queue_panel(state: &State) -> El {
                 .px(6.0)
                 .gap(4.0)
                 .child(label("QUEUE EMPTY", TYPE_META, 750.0, p.muted))
-                .child(label(
+                .child(super::theme::reading_label(
                     "Click + on tracks to add to QUEUE.",
                     TYPE_META,
                     500.0,
@@ -521,7 +523,7 @@ pub(crate) fn queue_panel(state: &State) -> El {
                         queue_row_slot(
                             s.settings.layout == crate::LayoutMode::SingleDeck,
                             single_target,
-                            palette(s.settings.theme),
+                            &s.active_palette,
                             &s.live_autodj_pulse,
                             i,
                             count,

@@ -1,9 +1,7 @@
 //! Shared Stop, Exit and preset-replace confirmation dialog: dimmed full-window backdrop with a
 //! centered dark flat hardware card matching SLKTR's panel, border and typography language.
 
-use super::theme::{
-    HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE, label, palette,
-};
+use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE, label};
 use super::tooltip::TooltipExt;
 use crate::{EXIT_CONFIRM_ACTIVE, EXIT_CONFIRM_TITLE, PendingModal, State};
 use rune::{Color, El, col, el, row};
@@ -62,7 +60,7 @@ fn modal_button(p: &Palette, key: &'static str, caption: &'static str, danger: b
 
 pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
     let kind = ConfirmKind::from_state(state)?;
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let mut reasons: Vec<&'static str> = Vec::new();
     let (title, detail) = match kind {
         ConfirmKind::Stop => {

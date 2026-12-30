@@ -1,25 +1,23 @@
-//! Split slim header wings above Deck A and Deck B (34 px tall) plus the top-left hamburger
-//! audio/routing & fullscreen popover menu. Leaving a 292 px gap in the center allows the
-//! Master module to extend flush to the top edge of the window.
+//! Split slim header wings above Deck A and Deck B (34 px tall). Leaving a 292 px gap in the
+//! center allows the Master module to extend flush to the top edge of the window.
 
 #![forbid(unsafe_code)]
 
-use super::controls::{dropdown_trigger, tiny_button};
+use super::controls::dropdown_trigger;
 use super::icons;
-use super::icons::{CLOSE, MENU, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE};
-use super::learn::LearnControl;
+use super::icons::{CLOSE, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE};
+use super::learn::{KeyModeControl, LearnControl};
 use super::theme::{
-    HARDWARE_RADIUS, HEADER_H, ICON_MD, Palette, TYPE_BRAND, TYPE_BUTTON, TYPE_BUTTON_SMALL,
-    TYPE_META, label, mono, palette, panel_col,
+    HARDWARE_RADIUS, HEADER_H, ICON_MD, Palette, TYPE_BRAND, label, mono, panel_col,
 };
 use super::tooltip::TooltipExt;
-use crate::overlays::HamburgerPane;
-use crate::params::{IsolatorMode, ParamId};
+use crate::midi::mapping::MidiAction;
+use crate::params::ParamId;
 use crate::preset::{ConsoleMode, LayoutMode};
-use crate::track_meta::KeyNotation;
 use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
-use rune::{Color, Cursor, El, Family, Icon, TextStyle, col, el, icon, row, text};
-use slktr_core::tooltips::{Locale, TooltipId};
+use rune::{Color, Cursor, El, Family, Icon, TextStyle, el, icon, row, text};
+use slktr_core::actions::ActionId;
+use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 pub(super) use slktr_ui::button::keycap;
 use slktr_ui::button::{accent_keycap, popover_trigger_face, workspace_toggle};
@@ -67,17 +65,19 @@ fn version_badge(p: &Palette) -> El {
     )
 }
 
-/// Flat dark hamburger menu button `[ ☰ ]` placed before the layout/mode toggles.
-fn hamburger_button(p: &Palette, state: &State) -> El {
-    let open = state.hamburger_pane().is_some();
-    el().key("header-hamburger")
+/// Opens and closes Settings.
+fn settings_button(p: &Palette, state: &State) -> El {
+    let open = state.settings_open();
+    row()
+        .key("header-settings-btn")
         .role("button")
-        .label("Audio routing and general menu")
+        .label("Settings")
         .tooltip(TooltipId::HamburgerMenu)
         .checked(open)
         .focusable(true)
-        .size(26.0, HEADER_CONTROL_H)
+        .h(HEADER_CONTROL_H)
         .min_h(HEADER_CONTROL_H)
+        .w(26.0)
         .shrink_by(0.0)
         .center()
         .radius(HARDWARE_RADIUS)
@@ -90,11 +90,9 @@ fn hamburger_button(p: &Palette, state: &State) -> El {
             p.control_hover_line
         })
         .cursor(Cursor::Pointer)
-        .on_layout(|state: &mut State, rect: [f32; 4]| state.set_hamburger_anchor(rect))
-        .on_press(|state: &mut State| {
-            state.toggle_hamburger();
-        })
-        .child(icon(&MENU, ICON_MD).color(p.ink))
+        .on_press(State::toggle_settings)
+        .key_mode_press(state, ActionId::ToggleSettings)
+        .child(icon(&icons::MENU, ICON_MD).color(p.ink))
 }
 
 fn auto_split_control(state: &State, p: &Palette) -> El {
@@ -109,7 +107,8 @@ fn auto_split_control(state: &State, p: &Palette) -> El {
         40.,
     )
     .tooltip(TooltipId::AutoDjToggle)
-    .on_press(State::toggle_auto_dj);
+    .on_press(State::toggle_auto_dj)
+    .key_mode_press(state, ActionId::ToggleAutoDj);
     let trigger =
         popover_trigger_face(p, "auto-settings-trigger", "AutoDJ settings", open, p.green)
             .tooltip(TooltipId::AutoDjSettings)
@@ -153,7 +152,8 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
         .on_press(State::mix_button_press)
         .on_secondary_press(
             |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| state.cycle_mix_style(),
-        );
+        )
+        .key_mode_press(state, ActionId::TriggerMix);
     let trigger = popover_trigger_face(p, "autodj-trigger", "Mix settings", open, p.amber)
         .tooltip(TooltipId::MixSettings)
         .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Mix));
@@ -167,6 +167,34 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
         .on_layout(|state: &mut State, rect: [f32; 4]| state.mix_popover_anchor = rect)
         .child(mix)
         .child(trigger)
+}
+
+pub(super) fn curve_button(p: &Palette, caption: &str, choice: usize, active: bool) -> El {
+    let accent = match choice {
+        1 => p.red,
+        2 => p.blue,
+        _ => p.green,
+    };
+    let (fill, border, ink) = if active {
+        (accent, accent, p.bg)
+    } else {
+        (p.well, p.line, p.muted)
+    };
+    row()
+        .center()
+        .px(4.0)
+        .radius(HARDWARE_RADIUS)
+        .cursor(Cursor::Pointer)
+        .fill(fill)
+        .border(1.0, border)
+        .hover_fill(if active { accent } else { p.control_hover })
+        .hover_border(accent)
+        .child(label(
+            caption,
+            10.0,
+            if active { 700.0 } else { 500.0 },
+            ink,
+        ))
 }
 
 fn left_group(p: &Palette, state: &State, c: bool) -> El {
@@ -202,10 +230,10 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
         .child(
             row()
                 .items_center()
-                .gap(2.0)
+                .gap(8.0)
                 .shrink_by(0.0)
                 .child(brand(p, state))
-                .child(hamburger_button(p, state)),
+                .child(settings_button(p, state)),
         )
         .child(
             row()
@@ -216,11 +244,11 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                     accent_keycap(
                         p,
                         "layout-single",
-                        if c { "1D" } else { "1 DECK" },
+                        if c { "1" } else { "1 DECK" },
                         None,
                         single,
                         p.deck_b,
-                        if c { 29. } else { 48. },
+                        if c { 24. } else { 48. },
                     )
                     .label("Single-deck layout")
                     .tooltip(TooltipId::LayoutSingleDeck)
@@ -230,16 +258,17 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                     accent_keycap(
                         p,
                         "layout-dual",
-                        if c { "2D" } else { "2 DECK" },
+                        if c { "2" } else { "2 DECK" },
                         None,
                         !single,
                         p.deck_b,
-                        if c { 29. } else { 48. },
+                        if c { 24. } else { 48. },
                     )
                     .label("Dual-deck layout")
                     .tooltip(TooltipId::LayoutDualDeck)
                     .on_press(|s: &mut State| s.set_layout(LayoutMode::DualDeck)),
-                ),
+                )
+                .key_mode_press(state, ActionId::ToggleLayoutMode),
         )
         .child(
             row()
@@ -254,7 +283,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         None,
                         sel,
                         p.amber,
-                        if c { 34. } else { 60. },
+                        if c { 32. } else { 60. },
                     )
                     .label("Selector mode")
                     .tooltip(TooltipId::ConsoleSelector)
@@ -268,7 +297,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         None,
                         !sel,
                         p.amber,
-                        if c { 29. } else { 54. },
+                        if c { 28. } else { 54. },
                     )
                     .label("DJ mode")
                     .tooltip(TooltipId::ConsoleMaster)
@@ -278,12 +307,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
         .children((!single).then(|| {
             let caption = state.crossfader_curve_label(c);
             let width = if c { 42. } else { 46. };
-            let (fill, border, hover_fill, hover_border, text_color) = match curve {
-                1 => (p.red, p.red, p.red, p.red, p.bg),
-                2 => (p.blue, p.blue, p.blue, p.blue, p.bg),
-                _ => (p.panel, p.line, p.panel_hi, p.control_hover_line, p.ink),
-            };
-            row()
+            curve_button(p, caption, curve, true)
                 .key("header-crossfader-curve")
                 .role("button")
                 .label(format!("Crossfader curve: {caption}"))
@@ -293,17 +317,8 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                 .size(width, HEADER_CONTROL_H)
                 .min_h(HEADER_CONTROL_H)
                 .shrink_by(0.0)
-                .center()
-                .px(4.0)
-                .radius(HARDWARE_RADIUS)
-                .cursor(Cursor::Pointer)
-                .fill(fill)
-                .border(1.0, border)
-                .hover_fill(hover_fill)
-                .hover_border(hover_border)
                 .on_press(State::toggle_crossfader_curve)
                 .learn_press(state, ParamId::CROSSFADER_CURVE)
-                .child(label(caption, 9.0, 750.0, text_color))
         }))
         .child(auto_mix)
 }
@@ -322,7 +337,7 @@ fn brand(p: &Palette, state: &State) -> El {
                 .font(TextStyle::new(TYPE_BRAND - 2.0, 900.0).family(Family::Named("OpenMono")))
                 .color(p.ink),
         )
-        .child(badge)
+        .child(badge.ml(6.0))
 }
 
 /// Subtle hardware pill toggle switch `FX (●   ) ISO` abutting the Master module edge:
@@ -506,7 +521,9 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 "Show library (Tab)",
                 Some("Open or close the track library.".to_owned()),
             )
-            .on_press(State::toggle_dj_library),
+            .on_press(State::toggle_dj_library)
+            .learn_press(state, MidiAction::CrateToggle)
+            .key_mode_press(state, ActionId::ToggleLibrary),
         )
         .child(
             workspace_key(
@@ -521,7 +538,21 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 "Show console (F1)",
                 Some("Open or close the console and effects rack.".to_owned()),
             )
-            .on_press(State::toggle_fx_console),
+            .on_press(State::toggle_fx_console)
+            .key_mode_press(state, ActionId::ToggleFxConsole),
+        )
+        .child(
+            workspace_key(
+                "sampler-toggle",
+                "SAMPLER",
+                &icons::SAMPLER,
+                sampler,
+                p.amber,
+                74.,
+            )
+            .tooltip(TooltipId::SamplerToggle)
+            .on_press(State::toggle_sampler_panel)
+            .key_mode_press(state, ActionId::ToggleSampler),
         )
         .child(
             workspace_key(
@@ -536,33 +567,42 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 "Show microphone",
                 Some("Open or close the microphone controls.".to_owned()),
             )
-            .on_press(State::toggle_mic_panel),
-        )
-        .child(
-            workspace_key(
-                "sampler-toggle",
-                "SAMPLER",
-                &icons::SAMPLER,
-                sampler,
-                p.amber,
-                74.,
-            )
-            .tooltip(TooltipId::SamplerToggle)
-            .on_press(State::toggle_sampler_panel),
+            .on_press(State::toggle_mic_panel)
+            .key_mode_press(state, ActionId::ToggleMicPanel),
         );
-    let preset = super::presets::preset_strip(state, c);
+    let preset =
+        super::presets::preset_strip(state, c).key_mode_press(state, ActionId::TogglePresetMenu);
     let skin = header_selector(state, p, DropdownId::Skin, p.violet, 56.);
-    let midi = keycap(
+    let key_mode = accent_keycap(
+        p,
+        "key-mode",
+        "KEY",
+        Some(&icons::KEY_LEARN),
+        state.key_mode,
+        p.amber,
+        26.,
+    )
+    .tooltip(TooltipId::KeybindModeToggle)
+    .on_press(State::toggle_key_mode);
+    let midi = accent_keycap(
         p,
         "midi-learn",
         "MIDI",
-        c.then_some(&icons::MIDI),
+        Some(&icons::MIDI),
         state.learn.active(),
         p.learn,
-        if c { 26. } else { 36. },
+        26.,
     )
     .tooltip(TooltipId::MidiLearn)
-    .on_press(State::toggle_midi_learn);
+    .on_press(State::toggle_midi_learn)
+    .key_mode_press(state, ActionId::ToggleMidiLearn);
+    let learn_pair = row()
+        .key("header-learn-pair")
+        .items_center()
+        .shrink_by(0.0)
+        .gap(2.0)
+        .child(key_mode)
+        .child(midi);
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let mut end = row().items_center().shrink_by(0.).gap(8.).child(skin);
     if single {
@@ -586,7 +626,7 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 .shrink_by(0.)
                 .gap(if single { 6. } else { 2. })
                 .child(preset)
-                .child(end.child(midi)),
+                .child(end.child(learn_pair)),
         )
 }
 fn wing(p: &Palette, key: &'static str, content: El) -> El {
@@ -606,7 +646,7 @@ fn line(gap: f32) -> El {
     row().w_full().h_full().items_center().gap(gap)
 }
 pub(crate) fn left_header_wing(state: &State, c: bool) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     wing(
         p,
         "header-left-wing",
@@ -617,7 +657,7 @@ pub(crate) fn left_header_wing(state: &State, c: bool) -> El {
     )
 }
 pub(crate) fn right_header_wing(state: &State, c: bool, controls: El) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     wing(
         p,
         "header-right-wing",
@@ -628,7 +668,7 @@ pub(crate) fn right_header_wing(state: &State, c: bool, controls: El) -> El {
     )
 }
 pub(crate) fn single_deck_header_wing(state: &State, c: bool, controls: El) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     wing(
         p,
         "header-single-wing",
@@ -639,556 +679,5 @@ pub(crate) fn single_deck_header_wing(state: &State, c: bool, controls: El) -> E
             // Never `.grow(0.)`: growing sets a zero width to start from, which hides the group.
             .child(right_group(state, p, c))
             .child(controls.ml(-6.)),
-    )
-}
-/// Popover card width matching the `AUTO` / `MIX` popovers (`336 px`) so device names have
-/// breathing room and every hamburger section shares the same flush-left / flush-right grid.
-const MENU_W: f32 = 336.0;
-/// Fixed routing label column and dropdown width: `124 + 12 gap + 176 = 312` content width.
-const MENU_ROUTING_LABEL_W: f32 = 124.0;
-const MENU_ROUTING_DROPDOWN_W: f32 = 176.0;
-
-fn menu_routing_row(
-    state: &State,
-    p: &Palette,
-    caption: &'static str,
-    id: DropdownId,
-    accent: Color,
-) -> El {
-    row()
-        .w_full()
-        .px(0.0)
-        .items_center()
-        .justify_between()
-        .child(
-            label(caption, TYPE_META, 800.0, p.muted)
-                .w(MENU_ROUTING_LABEL_W)
-                .shrink_by(0.0),
-        )
-        .child(super::controls::popover_dropdown_trigger(
-            state,
-            p,
-            id,
-            accent,
-            MENU_ROUTING_DROPDOWN_W,
-        ))
-}
-
-fn menu_action_row<F>(
-    p: &Palette,
-    key: &'static str,
-    caption: &'static str,
-    badge: Option<(&str, Color)>,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State, &mut rune::Tx) + 'static,
-{
-    let mut r = row()
-        .key(key)
-        .role("button")
-        .label(caption)
-        .focusable(true)
-        .w_full()
-        .h(26.0)
-        .min_h(26.0)
-        .px(0.0)
-        .gap(6.0)
-        .items_center()
-        .radius(HARDWARE_RADIUS)
-        .fill(Color::TRANSPARENT)
-        .hover_fill(p.control_hover)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press)
-        .child(
-            label(caption, TYPE_BUTTON, 700.0, p.ink)
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    if let Some((tag, color)) = badge {
-        r = r.child(slktr_ui::badge::badge(
-            p,
-            Badge {
-                font: 8.0,
-                ..Badge::tinted(tag, color, 0.16, 0.6)
-            },
-        ));
-    }
-    r
-}
-
-fn reset_library_confirm_row(p: &Palette) -> El {
-    row()
-        .key("hamburger-reset-library-confirm-row")
-        .w_full()
-        .h(26.0)
-        .min_h(26.0)
-        .px(0.0)
-        .gap(6.0)
-        .items_center()
-        .child(
-            label("RESET ALL LIBRARY DATA?", TYPE_META, 800.0, p.red)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            tiny_button(
-                p,
-                "hamburger-reset-library-confirm",
-                "CONFIRM",
-                true,
-                p.red,
-                |state| {
-                    state.reset_library();
-                    state.close_hamburger();
-                },
-            )
-            .px(6.0)
-            .tooltip(TooltipId::ResetLibrary),
-        )
-        .child(
-            tiny_button(
-                p,
-                "hamburger-reset-library-cancel",
-                "CANCEL",
-                false,
-                p.muted,
-                |state| {
-                    state.arm_library_reset(false);
-                },
-            )
-            .px(5.0)
-            .dynamic_tooltip("Keep the library", None),
-        )
-}
-
-/// `LANGUAGE  EN | ES`, for the General section of the main menu.
-fn language_row(state: &State, p: &Palette) -> El {
-    let current = state.settings.locale;
-    let pills = [Locale::En, Locale::Es].map(|locale| {
-        let active = locale == current;
-        let (key, name, caption) = match locale {
-            Locale::En => ("hamburger-language-en", "English", "EN"),
-            Locale::Es => ("hamburger-language-es", "Spanish", "ES"),
-        };
-        row()
-            .key(key)
-            .role("button")
-            .label(name)
-            .checked(active)
-            .focusable(true)
-            .h(20.0)
-            .px(7.0)
-            .items_center()
-            .justify_center()
-            .radius(HARDWARE_RADIUS)
-            .fill(if active { p.green.alpha(0.16) } else { p.well })
-            .border(1.0, if active { p.green } else { p.line })
-            .cursor(Cursor::Pointer)
-            .on_press(move |state: &mut State| state.set_locale(locale))
-            .child(label(
-                caption,
-                TYPE_META,
-                800.0,
-                if active { p.ink } else { p.muted },
-            ))
-            .tooltip(TooltipId::LanguageSelector)
-    });
-    row()
-        .key("hamburger-language-row")
-        .w_full()
-        .h(26.0)
-        .min_h(26.0)
-        .gap(4.0)
-        .items_center()
-        .child(
-            label("LANGUAGE", TYPE_BUTTON_SMALL, 700.0, p.ink)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .children(pills)
-}
-
-/// `ISOLATOR  SYSTEM | CLUB | STANDARD`, for the General section of the main menu.
-fn isolator_row(state: &State, p: &Palette) -> El {
-    let pills = [
-        (
-            IsolatorMode::SoundSystem,
-            "SYSTEM",
-            "hamburger-isolator-system",
-        ),
-        (IsolatorMode::Club, "CLUB", "hamburger-isolator-club"),
-        (
-            IsolatorMode::Standard,
-            "STANDARD",
-            "hamburger-isolator-standard",
-        ),
-    ]
-    .map(|(mode, caption, key)| {
-        super::controls::popover_segmented_button(
-            p,
-            key,
-            caption,
-            state.settings.isolator_mode == mode,
-            p.green,
-            move |state: &mut State| state.set_isolator_mode(mode),
-        )
-        .label(mode.label())
-        .tooltip(TooltipId::IsolatorMode)
-    });
-    row()
-        .key("hamburger-isolator-row")
-        .w_full()
-        .items_center()
-        .gap(4.0)
-        .child(
-            label("ISOLATOR", TYPE_BUTTON_SMALL, 700.0, p.ink)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .children(pills)
-}
-
-/// `KEYS  STANDARD | CAMELOT | OPEN KEY`, for the General section of the main menu.
-fn keys_row(state: &State, p: &Palette) -> El {
-    let pills = [
-        (KeyNotation::Standard, "hamburger-keys-standard"),
-        (KeyNotation::Camelot, "hamburger-keys-camelot"),
-        (KeyNotation::OpenKey, "hamburger-keys-open"),
-    ]
-    .map(|(notation, key)| {
-        super::controls::popover_segmented_button(
-            p,
-            key,
-            notation.label(),
-            state.settings.key_notation == notation,
-            p.violet,
-            move |state: &mut State| state.set_key_notation(notation),
-        )
-        .label(format!("Key notation: {}", notation.label()))
-        .tooltip(TooltipId::KeyNotation)
-    });
-    row()
-        .key("hamburger-keys-row")
-        .w_full()
-        .items_center()
-        .gap(4.0)
-        .child(
-            label("KEYS", TYPE_BUTTON_SMALL, 700.0, p.ink)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .children(pills)
-}
-
-/// Compact one-row waveform color mode (`MONO` / `3-BAND`) and drawing style (`CONT` / `BARS`)
-/// selector inside the hamburger menu's GENERAL section.
-fn waveform_row(state: &State, p: &Palette) -> El {
-    use slktr_ui::waveform::{WaveformMode, WaveformStyle};
-    let mode_pills = [
-        (WaveformMode::Mono, "MONO", "hamburger-wave-mode-mono"),
-        (
-            WaveformMode::Freq3Band,
-            "3-BAND",
-            "hamburger-wave-mode-3band",
-        ),
-    ]
-    .into_iter()
-    .map(|(mode, caption, key)| {
-        super::controls::popover_segmented_button(
-            p,
-            key,
-            caption,
-            state.waveform_mode == mode,
-            p.green,
-            move |state: &mut State| state.set_waveform_mode(mode),
-        )
-        .tooltip(TooltipId::WaveformMode)
-    });
-    let style_pills = [
-        (
-            WaveformStyle::Continuous,
-            "CONT",
-            "hamburger-wave-style-cont",
-        ),
-        (WaveformStyle::Bars, "BARS", "hamburger-wave-style-bars"),
-    ]
-    .into_iter()
-    .map(|(style, caption, key)| {
-        super::controls::popover_segmented_button(
-            p,
-            key,
-            caption,
-            state.waveform_style == style,
-            p.amber,
-            move |state: &mut State| state.set_waveform_style(style),
-        )
-        .tooltip(TooltipId::WaveformStyle)
-    });
-    row()
-        .key("hamburger-waveform-row")
-        .w_full()
-        .items_center()
-        .gap(4.0)
-        .child(
-            label("WAVEFORM", TYPE_BUTTON_SMALL, 700.0, p.ink)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .children(mode_pills)
-        .child(el().w(1.0).h(14.0).shrink_by(0.0).fill(p.line))
-        .children(style_pills)
-}
-
-/// Compact one-row waveform color preset selector (`RGB` / `RBX` / `DUB` / `COOL` / `IR`)
-/// inside the hamburger menu's GENERAL section.
-fn waveform_colors_row(state: &State, p: &Palette) -> El {
-    use crate::preset::WaveformColorPresetId as Preset;
-    let pills = [
-        (Preset::RgbClassic, "RGB", "hamburger-wave-color-rgb"),
-        (Preset::Rekordbox3Band, "RBX", "hamburger-wave-color-rbx"),
-        (Preset::DubSoundSystem, "DUB", "hamburger-wave-color-dub"),
-        (Preset::CoolSpectrum, "COOL", "hamburger-wave-color-cool"),
-        (Preset::InfraredPop, "IR", "hamburger-wave-color-ir"),
-    ]
-    .into_iter()
-    .map(|(preset, caption, key)| {
-        super::controls::popover_segmented_button(
-            p,
-            key,
-            caption,
-            state.settings.waveform_color_preset == preset,
-            p.violet,
-            move |state: &mut State| state.set_waveform_color_preset(preset),
-        )
-        .tooltip(TooltipId::WaveformColorPreset)
-    });
-    row()
-        .key("hamburger-wave-colors-row")
-        .w_full()
-        .items_center()
-        .gap(4.0)
-        .child(
-            label("WAVE COLORS", TYPE_BUTTON_SMALL, 700.0, p.ink)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .children(pills)
-}
-
-/// Hamburger audio/routing & general settings popover anchored beneath `[ ☰ ]`.
-pub(crate) fn hamburger_menu_overlay(state: &State, is_full_screen: bool) -> Option<El> {
-    let pane = state.hamburger_pane()?;
-    let p = palette(state.settings.theme);
-    let anchor = state.hamburger_anchor();
-    let [window_w, window_h] = state.window_size();
-    let menu_x = if anchor[2] > 0.0 {
-        anchor[0].clamp(6.0, (window_w - MENU_W - 6.0).max(6.0))
-    } else {
-        118.0
-    };
-    let menu_y = if anchor[3] > 0.0 {
-        anchor[1] + anchor[3] + 4.0
-    } else {
-        HEADER_WING_H + 4.0
-    };
-
-    let fs_badge = if is_full_screen {
-        ("ON", p.amber)
-    } else {
-        ("OFF", p.dim)
-    };
-    let engine_summary = if state.output_status.is_empty() {
-        "RUNNING"
-    } else {
-        "LIVE"
-    };
-
-    let dvs = state.settings.dvs_enabled;
-
-    let audio_section = col()
-        .w_full()
-        .gap(6.0)
-        .child(super::controls::popover_section_header(p, "AUDIO OUTPUTS"))
-        .child(menu_routing_row(
-            state,
-            p,
-            "MAIN / MASTER OUT",
-            DropdownId::Output,
-            p.green,
-        ))
-        .child(menu_routing_row(
-            state,
-            p,
-            "PHONES OUT",
-            DropdownId::PhonesOutput,
-            p.amber,
-        ))
-        .child(menu_routing_row(
-            state,
-            p,
-            "MIC INPUT",
-            DropdownId::MicInput,
-            p.violet,
-        ));
-
-    // Tighter rows on a short window, so the whole menu shows without scrolling.
-    let row_gap = if window_h < 760.0 { 4.0 } else { 6.0 };
-    let general_section = col()
-        .w_full()
-        .gap(row_gap)
-        .child(super::controls::popover_section_header(p, "GENERAL"))
-        .child(super::autodj_popover::curve_controls(state))
-        .child(isolator_row(state, p))
-        .child(keys_row(state, p))
-        .child(super::tooltip::tooltip_mode_row(state, p))
-        .child(language_row(state, p))
-        .child(waveform_row(state, p))
-        .child(waveform_colors_row(state, p))
-        .child(
-            menu_action_row(
-                p,
-                "hamburger-toggle-fullscreen",
-                "TOGGLE FULLSCREEN (F11)",
-                Some(fs_badge),
-                |state, tx| {
-                    tx.toggle_full_screen();
-                    state.close_hamburger();
-                },
-            )
-            .tooltip(TooltipId::FullscreenToggle),
-        )
-        .child(
-            menu_action_row(
-                p,
-                "hamburger-audio-settings",
-                "AUDIO I/O & CHANNEL MATRIX",
-                Some((engine_summary, p.green)),
-                |state, tx| {
-                    // Otherwise the closing menu fades out on top of the window it opened.
-                    tx.instant();
-                    state.open_audio_settings_modal();
-                },
-            )
-            .tooltip(TooltipId::AudioMatrix),
-        )
-        .child(
-            menu_action_row(
-                p,
-                "hamburger-dvs-enabled",
-                "ENABLE DVS",
-                Some(if dvs { ("ON", p.amber) } else { ("OFF", p.dim) }),
-                |state, _| state.set_dvs_enabled(!state.settings.dvs_enabled),
-            )
-            .checked(dvs)
-            .tooltip(TooltipId::DvsEnableToggle),
-        )
-        .child(if dvs {
-            menu_action_row(
-                p,
-                "hamburger-dvs-calibration",
-                "DVS SCOPE & CALIBRATION",
-                Some(("DVS", p.amber)),
-                |state, tx| {
-                    tx.instant();
-                    state.open_dvs_calibration_modal(0);
-                },
-            )
-            .tooltip(TooltipId::DvsScopeOpen)
-        } else {
-            menu_action_row(
-                p,
-                "hamburger-dvs-calibration",
-                "DVS SCOPE & CALIBRATION",
-                Some(("DVS", p.dim)),
-                |_, _| {},
-            )
-            .disabled(true)
-            .opacity(0.42)
-            .tooltip_with_note(TooltipId::DvsScopeOpen, "Turn on ENABLE DVS first.")
-        })
-        .child(
-            menu_action_row(
-                p,
-                "hamburger-rescan-devices",
-                "RESCAN DEVICES",
-                Some(("SCAN", p.muted)),
-                |state, _| {
-                    state.refresh_output_devices();
-                    state.rescan_midi();
-                },
-            )
-            .tooltip(TooltipId::AudioSettingsRefresh),
-        )
-        .child(super::update_badge::general_menu_update_section(
-            p,
-            state.settings.check_for_updates,
-            state.update.checking,
-            state.update.latest_version.as_deref(),
-            state.update.update_available,
-        ))
-        .child(
-            menu_action_row(
-                p,
-                "hamburger-help-manual",
-                "HELP / MANUAL",
-                None,
-                |state, _| {
-                    state.open_manual();
-                    state.close_hamburger();
-                },
-            )
-            .tooltip(TooltipId::HelpManual)
-            .child(badge(
-                p,
-                Badge {
-                    font: 8.0,
-                    ..Badge::outline("OPEN", p.muted)
-                },
-            )),
-        );
-
-    let library_section = col()
-        .w_full()
-        .gap(6.0)
-        .child(super::controls::popover_section_header(p, "LIBRARY"))
-        .child(if pane == HamburgerPane::ResetArmed {
-            reset_library_confirm_row(p)
-        } else {
-            menu_action_row(
-                p,
-                "hamburger-reset-library",
-                "RESET LIBRARY",
-                Some(("CLEAR ALL", p.red)),
-                |state, _| {
-                    state.arm_library_reset(true);
-                },
-            )
-            .tooltip(TooltipId::ResetLibrary)
-        });
-
-    // If the window is still too short, the card scrolls instead of running past the bottom.
-    let max_h = (window_h - menu_y - 6.0).max(0.0);
-    let card = super::controls::popover_shell("hamburger-menu-popover", p, MENU_W)
-        .max_h(max_h)
-        .shrink_by(0.0)
-        .scroll(rune::ScrollSpec::default())
-        .child(audio_section)
-        .child(super::controls::popover_divider(p))
-        .child(general_section)
-        .child(super::controls::popover_divider(p))
-        .child(library_section);
-
-    let scrim = el()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::TRANSPARENT)
-        .on_background_press(|state: &mut State| state.close_hamburger());
-
-    Some(
-        el().key("hamburger-menu-overlay")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .child(scrim)
-            .child(card.absolute(menu_x, menu_y)),
     )
 }

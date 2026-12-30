@@ -6,7 +6,9 @@ order: 10
 
 # Keyboard and Mouse
 
-Shortcuts do not work while you type in a box. Press `Esc` or click somewhere else first. On a Mac, use `Cmd` instead of `Ctrl`.
+Shortcuts do not work while you type in a box, while Settings is open, or while a list or small settings panel (**AUTO**, **MIX**) is open. Press `Esc` first. On a Mac, use `Cmd` instead of `Ctrl`.
+
+These are the normal keys. You can [change them](#change-a-shortcut). Tooltips show the keys you chose.
 
 ## Decks
 
@@ -36,7 +38,7 @@ The keys go from the deepest bass to the highest sounds.
 | Cut a band, or bring it back | `1` `2` `3` `4` | `5` `6` `7` `8` |
 | Cut a band while you hold the key | `Z` `X` `C` `V` | `Shift` + `Z` `X` `C` `V` |
 
-With one deck on screen, `Space`, `N`, `1` to `4`, `Z` `X` `C` `V` and `F3` control that deck. In **STANDARD**, `1` and `2` both cut **LOW** on Deck A, and `5` and `6` both cut **LOW** on Deck B.
+With one deck on screen, `Space`, `N`, `1` to `4`, `Z` `X` `C` `V` and `F3` control that deck. In **Standard**, `1` and `2` both cut **LOW** on Deck A, and `5` and `6` both cut **LOW** on Deck B.
 
 ## Effects and samples
 
@@ -73,13 +75,47 @@ The library must be open for `Ctrl` + `F`, `Enter`, the arrows, `F8` to `F10` an
 | Stop all sound (SLKTR asks first) | `Shift` + `Backspace` |
 | One deck or two | `\` |
 | Next skin | `/` |
+| Open or close Settings | `Ctrl` + `,` |
 | Show or hide the effects | `F1` |
 | Show or hide the sample player | `F2` |
 | Open or close the MIDI Learn bar | `F6` |
 | Open the sound presets | `F7` |
-| Full screen | `F11` |
-| Close a window or menu | `Esc` |
+| Full screen, on or off | `F11` |
+| Close a window or list | `Esc` |
 | Close SLKTR on Windows | `Alt` + `F4` |
+
+## Change a shortcut
+
+Open Settings and choose **Keybinds**.
+
+![The Keybinds page with five numbered controls](images/settings-keybinds.webp)
+
+1. **Search actions or keys.** Type a name, such as `loop`, or a key.
+2. **Groups.** **All**, **Transport**, **Cues**, **FX**, **Mixer**, **Library** or **View**.
+3. **Show.** **All keys**, **Assigned**, **Unassigned** or **Changed**.
+4. **Key.** Click it, then press the new key, alone or with `Ctrl`, `Alt` or `Shift`. Press `Esc` to cancel, or `Backspace` or `Delete` to remove the key.
+5. **Reset All.** Puts back every normal key, after you confirm.
+
+If another action uses the key, SLKTR names it. Click **Swap** to exchange the two keys, or **Cancel** to keep them as they were. A changed row has its own **Reset** button. Some actions, such as the hot cues and DVS modes, have no key until you give them one. SLKTR saves your changes at once.
+
+**LIVE KEY MODE**, above the list, closes Settings and lets you set keys on the console.
+
+## Set keys on the console
+
+Click **KEY** (the letter K) at the top right. You can also click **LIVE KEY MODE** on the **Keybinds** page. Each control that can have a key gets a flat, see-through amber tint. No key names are drawn on the controls. Hold the pointer over a control to see its key in the tooltip.
+
+![KEY mode with three numbered parts](images/key-mode.webp)
+
+1. **KEY.** Turns **KEY** mode on or off.
+2. **Status bar.** Shows the control you chose, its key now and what to do.
+3. **EXIT.** Leaves **KEY** mode.
+
+1. Click a highlighted control. Four corner brackets mark it, and the status bar shows its current key.
+2. Press the new key, alone or with `Ctrl`, `Alt` or `Shift`. Press `Backspace` to remove the key, or `Esc` to cancel.
+3. If the key is in use, choose **Swap** or **Cancel** in the status bar.
+4. Press `Esc` or click **EXIT** when you finish.
+
+A click in **KEY** mode does not work the control, and keys do not play the decks. The keys that still work are those that show or hide panels, change the layout, open Settings, switch full screen, open MIDI Learn and stop all sound. For actions that have no control on screen, use the **Keybinds** page. Turning on **MIDI** or opening Settings ends **KEY** mode.
 
 ## Mouse
 

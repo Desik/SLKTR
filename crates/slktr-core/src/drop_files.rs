@@ -268,170 +268,171 @@ mod tests {
     }
 
     #[test]
-    fn drop_classification_and_acceptance_split_audio_folders_and_unsupported() {
-        let dir = temp_dir("classify");
-        let folder = dir.join("set");
-        std::fs::create_dir_all(&folder).unwrap();
-        let wav = dir.join("one.WAV");
-        let mp3 = dir.join("two.mp3");
-        let txt = dir.join("notes.txt");
-        touch(&wav);
-        touch(&mp3);
-        touch(&txt);
+    fn drops_classify_route_and_track_hover() {
+        {
+            // Drop classification and acceptance split audio folders and unsupported.
+            let dir = temp_dir("classify");
+            let folder = dir.join("set");
+            std::fs::create_dir_all(&folder).unwrap();
+            let wav = dir.join("one.WAV");
+            let mp3 = dir.join("two.mp3");
+            let txt = dir.join("notes.txt");
+            touch(&wav);
+            touch(&mp3);
+            touch(&txt);
 
-        let batch = classify_drop(&[wav.clone(), folder.clone(), mp3.clone(), txt.clone()]);
-        assert_eq!(
-            batch.audio,
-            vec![wav, mp3],
-            "audio files should be classified"
-        );
-        assert_eq!(
-            batch.folders,
-            vec![folder.clone()],
-            "folders should be classified"
-        );
-        assert_eq!(
-            batch.unsupported,
-            vec![txt.clone()],
-            "unsupported files should be classified"
-        );
-        assert_eq!(
-            batch.audio.len() + batch.folders.len() + batch.unsupported.len(),
-            4,
-            "all dropped paths should be classified"
-        );
+            let batch = classify_drop(&[wav.clone(), folder.clone(), mp3.clone(), txt.clone()]);
+            assert_eq!(
+                batch.audio,
+                vec![wav, mp3],
+                "audio files should be classified"
+            );
+            assert_eq!(
+                batch.folders,
+                vec![folder.clone()],
+                "folders should be classified"
+            );
+            assert_eq!(
+                batch.unsupported,
+                vec![txt.clone()],
+                "unsupported files should be classified"
+            );
+            assert_eq!(
+                batch.audio.len() + batch.folders.len() + batch.unsupported.len(),
+                4,
+                "all dropped paths should be classified"
+            );
 
-        let flac = dir.join("tune.flac");
-        touch(&flac);
-        assert!(
-            accepts_folder_or_audio(&folder),
-            "decks should accept folders"
-        );
-        assert!(
-            accepts_folder_or_audio(&flac),
-            "decks should accept audio files"
-        );
-        assert!(
-            !accepts_folder_or_audio(&txt),
-            "decks should reject non-audio files"
-        );
-        assert!(!accepts_audio_file(&folder), "pads should reject folders");
-        assert!(accepts_audio_file(&flac), "pads should accept audio files");
-        assert!(
-            !accepts_audio_file(&txt),
-            "pads should reject non-audio files"
-        );
+            let flac = dir.join("tune.flac");
+            touch(&flac);
+            assert!(
+                accepts_folder_or_audio(&folder),
+                "decks should accept folders"
+            );
+            assert!(
+                accepts_folder_or_audio(&flac),
+                "decks should accept audio files"
+            );
+            assert!(
+                !accepts_folder_or_audio(&txt),
+                "decks should reject non-audio files"
+            );
+            assert!(!accepts_audio_file(&folder), "pads should reject folders");
+            assert!(accepts_audio_file(&flac), "pads should accept audio files");
+            assert!(
+                !accepts_audio_file(&txt),
+                "pads should reject non-audio files"
+            );
 
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn every_target_routes_the_whole_mixed_batch() {
-        let dir = temp_dir("mixed");
-        let folder = dir.join("set");
-        std::fs::create_dir_all(&folder).unwrap();
-        let (wav, mp3, txt) = (
-            dir.join("one.wav"),
-            dir.join("two.mp3"),
-            dir.join("notes.txt"),
-        );
-        for path in [&wav, &mp3, &txt] {
-            touch(path);
+            let _ = std::fs::remove_dir_all(dir);
         }
-        let paths = [txt.clone(), wav.clone(), folder.clone(), mp3.clone()];
-        let batch = DropBatch {
-            audio: vec![wav, mp3],
-            folders: vec![folder],
-            unsupported: vec![txt],
-        };
-        let on_deck = |deck| DropAction::Deck {
-            deck,
-            batch: batch.clone(),
-        };
-        for (target, label, expected) in [
-            (DropTarget::Deck(0), "Deck A", on_deck(0)),
-            (DropTarget::Deck(1), "Deck B", on_deck(1)),
-            // An out-of-range deck falls back to Deck B.
-            (DropTarget::Deck(9), "Deck B", on_deck(1)),
-            (
-                DropTarget::Crate(1),
-                "the library",
-                DropAction::Crate {
-                    deck: 1,
-                    batch: batch.clone(),
-                },
-            ),
-            (
-                DropTarget::SamplePad(4),
-                "sample pad 05",
-                DropAction::Pad {
-                    pad: 4,
-                    batch: batch.clone(),
-                },
-            ),
-            (
+        {
+            // Every target routes the whole mixed batch.
+            let dir = temp_dir("mixed");
+            let folder = dir.join("set");
+            std::fs::create_dir_all(&folder).unwrap();
+            let (wav, mp3, txt) = (
+                dir.join("one.wav"),
+                dir.join("two.mp3"),
+                dir.join("notes.txt"),
+            );
+            for path in [&wav, &mp3, &txt] {
+                touch(path);
+            }
+            let paths = [txt.clone(), wav.clone(), folder.clone(), mp3.clone()];
+            let batch = DropBatch {
+                audio: vec![wav, mp3],
+                folders: vec![folder],
+                unsupported: vec![txt],
+            };
+            let on_deck = |deck| DropAction::Deck {
+                deck,
+                batch: batch.clone(),
+            };
+            for (target, label, expected) in [
+                (DropTarget::Deck(0), "Deck A", on_deck(0)),
+                (DropTarget::Deck(1), "Deck B", on_deck(1)),
+                // An out-of-range deck falls back to Deck B.
+                (DropTarget::Deck(9), "Deck B", on_deck(1)),
+                (
+                    DropTarget::Crate(1),
+                    "the library",
+                    DropAction::Crate {
+                        deck: 1,
+                        batch: batch.clone(),
+                    },
+                ),
+                (
+                    DropTarget::SamplePad(4),
+                    "sample pad 05",
+                    DropAction::Pad {
+                        pad: 4,
+                        batch: batch.clone(),
+                    },
+                ),
+                (
+                    DropTarget::LibraryTable,
+                    "the library",
+                    DropAction::LibraryTable {
+                        batch: batch.clone(),
+                    },
+                ),
+                (
+                    DropTarget::UserCrate("Dub Set".into()),
+                    "crate 'Dub Set'",
+                    DropAction::UserCrate {
+                        name: "Dub Set".into(),
+                        batch: batch.clone(),
+                    },
+                ),
+                (
+                    DropTarget::Queue,
+                    "the queue",
+                    DropAction::Queue {
+                        batch: batch.clone(),
+                    },
+                ),
+            ] {
+                assert_eq!(plan_drop(target.clone(), &paths), expected);
+                assert_eq!(target_label(target), label);
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        {
+            // Hover tracks one target at a time and ignores a late crate leave.
+            let crate_target = |name: &str| DropTarget::UserCrate(name.into());
+            for target in [
+                DropTarget::Deck(0),
+                DropTarget::Deck(1),
+                DropTarget::Crate(0),
+                DropTarget::SamplePad(7),
                 DropTarget::LibraryTable,
-                "the library",
-                DropAction::LibraryTable {
-                    batch: batch.clone(),
-                },
-            ),
-            (
-                DropTarget::UserCrate("Dub Set".into()),
-                "crate 'Dub Set'",
-                DropAction::UserCrate {
-                    name: "Dub Set".into(),
-                    batch: batch.clone(),
-                },
-            ),
-            (
+                crate_target("Roots"),
                 DropTarget::Queue,
-                "the queue",
-                DropAction::Queue {
-                    batch: batch.clone(),
-                },
-            ),
-        ] {
-            assert_eq!(plan_drop(target.clone(), &paths), expected);
-            assert_eq!(target_label(target), label);
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
+            ] {
+                let mut hover = DropHover::default();
+                hover.set(target.clone(), true);
+                assert_eq!(hover.deck(0), target == DropTarget::Deck(0));
+                assert_eq!(hover.deck(1), target == DropTarget::Deck(1));
+                assert_eq!(hover.pad(7), target == DropTarget::SamplePad(7));
+                // The sidebar, table and user crates each have their own highlight.
+                assert_eq!(hover.library(), target == DropTarget::Crate(0));
+                assert_eq!(hover.library_table(), target == DropTarget::LibraryTable);
+                assert_eq!(hover.user_crate("Roots"), target == crate_target("Roots"));
+                assert_eq!(hover.queue(), target == DropTarget::Queue);
+                assert!(hover.any());
+                let mut cleared = hover.clone();
+                cleared.clear();
+                assert_eq!(cleared, DropHover::default());
+                hover.set(target, false);
+                assert!(!hover.any());
+            }
 
-    #[test]
-    fn hover_tracks_one_target_at_a_time_and_ignores_a_late_crate_leave() {
-        let crate_target = |name: &str| DropTarget::UserCrate(name.into());
-        for target in [
-            DropTarget::Deck(0),
-            DropTarget::Deck(1),
-            DropTarget::Crate(0),
-            DropTarget::SamplePad(7),
-            DropTarget::LibraryTable,
-            crate_target("Roots"),
-            DropTarget::Queue,
-        ] {
             let mut hover = DropHover::default();
-            hover.set(target.clone(), true);
-            assert_eq!(hover.deck(0), target == DropTarget::Deck(0));
-            assert_eq!(hover.deck(1), target == DropTarget::Deck(1));
-            assert_eq!(hover.pad(7), target == DropTarget::SamplePad(7));
-            // The sidebar, table and user crates each have their own highlight.
-            assert_eq!(hover.library(), target == DropTarget::Crate(0));
-            assert_eq!(hover.library_table(), target == DropTarget::LibraryTable);
-            assert_eq!(hover.user_crate("Roots"), target == crate_target("Roots"));
-            assert_eq!(hover.queue(), target == DropTarget::Queue);
-            assert!(hover.any());
-            let mut cleared = hover.clone();
-            cleared.clear();
-            assert_eq!(cleared, DropHover::default());
-            hover.set(target, false);
-            assert!(!hover.any());
+            hover.set(crate_target("Roots"), true);
+            hover.set(crate_target("Dub"), true);
+            hover.set(crate_target("Roots"), false);
+            assert!(hover.user_crate("Dub") && !hover.user_crate("Roots"));
         }
-
-        let mut hover = DropHover::default();
-        hover.set(crate_target("Roots"), true);
-        hover.set(crate_target("Dub"), true);
-        hover.set(crate_target("Roots"), false);
-        assert!(hover.user_crate("Dub") && !hover.user_crate("Roots"));
     }
 }

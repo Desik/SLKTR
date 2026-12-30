@@ -4388,7 +4388,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slktr"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "arc-swap",
  "cpal",
@@ -4398,6 +4398,7 @@ dependencies = [
  "serde",
  "serde_json",
  "slktr-core",
+ "slktr-hwtest",
  "slktr-ipc",
  "slktr-ui",
  "winres",
@@ -4405,7 +4406,7 @@ dependencies = [
 
 [[package]]
 name = "slktr-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "serde",
@@ -4417,7 +4418,7 @@ dependencies = [
 
 [[package]]
 name = "slktr-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "hound",
  "lofty",
@@ -4435,7 +4436,7 @@ dependencies = [
 
 [[package]]
 name = "slktr-hwtest"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "hound",
  "rusqlite",
@@ -4447,7 +4448,7 @@ dependencies = [
 
 [[package]]
 name = "slktr-ipc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "interprocess",
  "serde",
@@ -4456,7 +4457,7 @@ dependencies = [
 
 [[package]]
 name = "slktr-mcp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "serde",
@@ -4468,9 +4469,11 @@ dependencies = [
 
 [[package]]
 name = "slktr-ui"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "rune",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

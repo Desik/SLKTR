@@ -1146,67 +1146,67 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 #[test]
-fn synthetic_clean_playback_passes_the_fixture_check() {
-    let folder = TempFixtureDir::new("clean");
-    let sample_rate = 44_100;
-    let frames = synthetic_clean_playback(sample_rate);
-    write_wav(
-        &folder.path().join("clean_playback.wav"),
-        sample_rate,
-        PcmFormat::Int16,
-        &frames,
-    );
-    let fixture = load_fixture(folder.path(), "clean_playback.wav")
-        .expect("synthetic clean_playback.wav should load");
-    check_clean_playback(&fixture, synthetic_settings(DvsMode::Abs));
-}
-
-#[test]
-fn synthetic_scratch_passes_the_fixture_check() {
-    let folder = TempFixtureDir::new("scratch");
-    let sample_rate = 48_000;
-    let frames = synthetic_scratch(sample_rate);
-    write_wav(
-        &folder.path().join("scratch.wav"),
-        sample_rate,
-        PcmFormat::Int24,
-        &frames,
-    );
-    let fixture =
-        load_fixture(folder.path(), "scratch.wav").expect("synthetic scratch.wav should load");
-    check_scratch_recovery(&fixture, synthetic_settings(DvsMode::Rel));
-}
-
-#[test]
-fn synthetic_needle_drop_passes_the_fixture_check() {
-    let folder = TempFixtureDir::new("drop");
-    let sample_rate = 44_100;
-    let frames = synthetic_needle_drop(sample_rate);
-    write_wav(
-        &folder.path().join("needle_drop.wav"),
-        sample_rate,
-        PcmFormat::Float32,
-        &frames,
-    );
-    let fixture = load_fixture(folder.path(), "needle_drop.wav")
-        .expect("synthetic needle_drop.wav should load");
-    check_needle_drop(&fixture, synthetic_settings(DvsMode::Abs));
-}
-
-#[test]
-fn synthetic_worn_noisy_passes_the_fixture_check() {
-    let folder = TempFixtureDir::new("worn");
-    let sample_rate = 48_000;
-    let frames = synthetic_worn_noisy(sample_rate);
-    write_wav(
-        &folder.path().join("worn_noisy.wav"),
-        sample_rate,
-        PcmFormat::Int16,
-        &frames,
-    );
-    let fixture = load_fixture(folder.path(), "worn_noisy.wav")
-        .expect("synthetic worn_noisy.wav should load");
-    check_worn_noisy(&fixture, synthetic_settings(DvsMode::Rel));
+fn synthetic_recordings_pass_the_fixture_checks() {
+    {
+        // Synthetic clean playback passes the fixture check.
+        let folder = TempFixtureDir::new("clean");
+        let sample_rate = 44_100;
+        let frames = synthetic_clean_playback(sample_rate);
+        write_wav(
+            &folder.path().join("clean_playback.wav"),
+            sample_rate,
+            PcmFormat::Int16,
+            &frames,
+        );
+        let fixture = load_fixture(folder.path(), "clean_playback.wav")
+            .expect("synthetic clean_playback.wav should load");
+        check_clean_playback(&fixture, synthetic_settings(DvsMode::Abs));
+    }
+    {
+        // Synthetic scratch passes the fixture check.
+        let folder = TempFixtureDir::new("scratch");
+        let sample_rate = 48_000;
+        let frames = synthetic_scratch(sample_rate);
+        write_wav(
+            &folder.path().join("scratch.wav"),
+            sample_rate,
+            PcmFormat::Int24,
+            &frames,
+        );
+        let fixture =
+            load_fixture(folder.path(), "scratch.wav").expect("synthetic scratch.wav should load");
+        check_scratch_recovery(&fixture, synthetic_settings(DvsMode::Rel));
+    }
+    {
+        // Synthetic needle drop passes the fixture check.
+        let folder = TempFixtureDir::new("drop");
+        let sample_rate = 44_100;
+        let frames = synthetic_needle_drop(sample_rate);
+        write_wav(
+            &folder.path().join("needle_drop.wav"),
+            sample_rate,
+            PcmFormat::Float32,
+            &frames,
+        );
+        let fixture = load_fixture(folder.path(), "needle_drop.wav")
+            .expect("synthetic needle_drop.wav should load");
+        check_needle_drop(&fixture, synthetic_settings(DvsMode::Abs));
+    }
+    {
+        // Synthetic worn noisy passes the fixture check.
+        let folder = TempFixtureDir::new("worn");
+        let sample_rate = 48_000;
+        let frames = synthetic_worn_noisy(sample_rate);
+        write_wav(
+            &folder.path().join("worn_noisy.wav"),
+            sample_rate,
+            PcmFormat::Int16,
+            &frames,
+        );
+        let fixture = load_fixture(folder.path(), "worn_noisy.wav")
+            .expect("synthetic worn_noisy.wav should load");
+        check_worn_noisy(&fixture, synthetic_settings(DvsMode::Rel));
+    }
 }
 
 #[test]

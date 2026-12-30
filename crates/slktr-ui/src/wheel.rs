@@ -87,34 +87,36 @@ mod tests {
     }
 
     #[test]
-    fn wheel_notches_scale_with_shift_and_ignore_sideways_or_bad_deltas() {
-        assert_eq!(wheel_notches(&notch(1.0, false)), 1.0);
-        assert_eq!(wheel_notches(&notch(-2.0, false)), -2.0);
-        assert_eq!(wheel_notches(&notch(1.0, true)), WHEEL_FINE);
-        assert_eq!(wheel_notches(&notch(-1.0, true)), -WHEEL_FINE);
-        // A touchpad reports points only, and a sideways tilt is not a vertical turn.
-        let touchpad = WheelEvent::new(0.0, 50.0).precise(true);
-        assert_eq!(wheel_notches(&touchpad), 0.5);
-        assert_eq!(wheel_notches(&WheelEvent::new(100.0, 0.0)), 0.0);
-        assert_eq!(wheel_notches(&WheelEvent::new(0.0, f32::NAN)), 0.0);
-        assert_eq!(wheel_notches(&WheelEvent::new(0.0, 0.0)), 0.0);
-    }
-
-    #[test]
-    fn wheel_moved_steps_clamps_and_lands_exactly_on_the_grid() {
-        assert_eq!(wheel_moved(0.5, 0.0, 0.0, 1.0), 0.5);
-        assert_eq!(wheel_moved(0.5, -WHEEL_STEP, 0.0, 1.0), 0.48);
-        assert_eq!(wheel_moved(0.99, 0.02, 0.0, 1.0), 1.0);
-        assert_eq!(wheel_moved(0.01, -0.02, 0.0, 1.0), 0.0);
-        // Away from a round mark and back lands on it exactly, not near it.
-        let mut position = 0.5;
-        for _ in 0..7 {
-            position = wheel_moved(position, WHEEL_STEP, 0.0, 1.0);
+    fn wheel_input_scales_clamps_and_lands_on_the_grid() {
+        {
+            // Wheel notches scale with shift and ignore sideways or bad deltas.
+            assert_eq!(wheel_notches(&notch(1.0, false)), 1.0);
+            assert_eq!(wheel_notches(&notch(-2.0, false)), -2.0);
+            assert_eq!(wheel_notches(&notch(1.0, true)), WHEEL_FINE);
+            assert_eq!(wheel_notches(&notch(-1.0, true)), -WHEEL_FINE);
+            // A touchpad reports points only, and a sideways tilt is not a vertical turn.
+            let touchpad = WheelEvent::new(0.0, 50.0).precise(true);
+            assert_eq!(wheel_notches(&touchpad), 0.5);
+            assert_eq!(wheel_notches(&WheelEvent::new(100.0, 0.0)), 0.0);
+            assert_eq!(wheel_notches(&WheelEvent::new(0.0, f32::NAN)), 0.0);
+            assert_eq!(wheel_notches(&WheelEvent::new(0.0, 0.0)), 0.0);
         }
-        for _ in 0..7 {
-            position = wheel_moved(position, -WHEEL_STEP, 0.0, 1.0);
+        {
+            // Wheel moved steps clamps and lands exactly on the grid.
+            assert_eq!(wheel_moved(0.5, 0.0, 0.0, 1.0), 0.5);
+            assert_eq!(wheel_moved(0.5, -WHEEL_STEP, 0.0, 1.0), 0.48);
+            assert_eq!(wheel_moved(0.99, 0.02, 0.0, 1.0), 1.0);
+            assert_eq!(wheel_moved(0.01, -0.02, 0.0, 1.0), 0.0);
+            // Away from a round mark and back lands on it exactly, not near it.
+            let mut position = 0.5;
+            for _ in 0..7 {
+                position = wheel_moved(position, WHEEL_STEP, 0.0, 1.0);
+            }
+            for _ in 0..7 {
+                position = wheel_moved(position, -WHEEL_STEP, 0.0, 1.0);
+            }
+            assert_eq!(position, 0.5);
+            assert!(wheel_moved(0.1, -0.1, -8.0, 8.0).is_sign_positive());
         }
-        assert_eq!(position, 0.5);
-        assert!(wheel_moved(0.1, -0.1, -8.0, 8.0).is_sign_positive());
     }
 }

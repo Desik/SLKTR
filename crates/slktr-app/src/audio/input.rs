@@ -1176,10 +1176,12 @@ struct ResolvedRoute {
     fallback: bool,
 }
 
-/// What a turntable slot remembers while it has no stream, so it can come back on its own.
+/// What a deck slot remembers while it has no stream, so it can come back on its own.
 struct Waiting {
-    /// Device ID of the route that was lost, or `None` when nothing connected yet.
-    lost_id: Option<String>,
+    /// The route that was lost or refused to open, or `None` when nothing connected yet.
+    lost: Option<CaptureRoute>,
+    /// The slot was streaming before this wait, so a LIVE deck stays LIVE through it.
+    was_streaming: bool,
     /// Device IDs that were in the list when the stream was lost.
     ids_at_loss: Vec<String>,
     /// Earliest time the next open may be tried.
@@ -1232,7 +1234,7 @@ pub struct LiveInputController {
     connected: [Option<CaptureRoute>; CAPTURE_SLOTS],
     /// The resolved route each healthy slot is using, kept across list and engine rate changes.
     targets: [Option<ResolvedRoute>; CAPTURE_SLOTS],
-    /// Turntable slots waiting for their device or a retry.
+    /// Deck slots waiting for their device or a retry.
     waiting: [Option<Waiting>; CAPTURE_SLOTS],
     /// Current retry delay per slot, doubling after each failure.
     retry_delay: [Duration; CAPTURE_SLOTS],
@@ -1375,12 +1377,10 @@ impl LiveInputController {
         self.live[slot] || (slot != CAPTURE_MIC && self.desired[slot].mode != InputMode::Live)
     }
 
-    /// Only a deck waiting for a turntable is brought back on its own. LIVE decks and the Mic
-    /// keep today's behaviour and stay off after a loss.
+    /// A deck that wants a stream, LIVE or for a turntable, is brought back on its own. The Mic
+    /// stays off after a loss.
     fn can_await_return(&self, slot: usize) -> bool {
-        (slot == CAPTURE_DECK_A || slot == CAPTURE_DECK_B)
-            && self.wants_stream(slot)
-            && self.desired[slot].mode != InputMode::Live
+        (slot == CAPTURE_DECK_A || slot == CAPTURE_DECK_B) && self.wants_stream(slot)
     }
 
     fn clear_waiting(&mut self, slot: usize) {
@@ -1390,12 +1390,22 @@ impl LiveInputController {
         }
     }
 
-    /// A turntable slot with no stream that is waiting for its device to come back.
+    /// A LIVE deck whose running stream was lost and that resumes by itself. It is silent
+    /// meanwhile and must not be returned to FILE.
+    pub(crate) fn is_reconnecting(&self, slot: usize) -> bool {
+        self.is_live(slot)
+            && self.can_await_return(slot)
+            && self.waiting[slot]
+                .as_ref()
+                .is_some_and(|waiting| waiting.was_streaming)
+    }
+
+    /// A deck slot with no stream that is waiting for its input device to come back.
     pub fn waiting_for_turntable(&self, slot: usize) -> bool {
         slot < CAPTURE_SLOTS && self.waiting[slot].is_some() && self.can_await_return(slot)
     }
 
-    /// True while at least one turntable input is missing and a scan could find it.
+    /// True while at least one deck input is missing and a scan could find it.
     pub fn needs_device_scan(&self) -> bool {
         (0..CAPTURE_SLOTS).any(|slot| self.waiting_for_turntable(slot))
     }
@@ -1429,19 +1439,21 @@ impl LiveInputController {
         }
     }
 
-    /// Picks the device for a waiting turntable slot. The lost ID comes first; a different ID
+    /// Picks the device for a waiting deck slot. The lost ID comes first; a different ID
     /// counts only if it was not in the list at the loss and matches the user's choice. Nothing
     /// ever connected yet uses the normal resolve rules.
     fn waiting_choice(&self, slot: usize, waiting: &Waiting) -> Option<ResolvedRoute> {
-        let InputAssignment { device, pair, mode } = &self.desired[slot];
-        let Some(lost) = waiting.lost_id.as_deref() else {
+        let InputAssignment { device, pair, .. } = &self.desired[slot];
+        let Some(lost) = &waiting.lost else {
             return self.resolve(slot);
         };
-        if let Some(found) = self.devices.iter().find(|found| route_id(found) == lost) {
-            return Some(self.resolved_for(slot, found, *pair, false));
-        }
-        if *mode == InputMode::Live {
-            return None;
+        if let Some(found) = self.devices.iter().find(|found| route_id(found) == lost.id) {
+            // The same pair as before: a LIVE stand-in may have been moved to 1/2.
+            let fallback = device.as_ref().is_some_and(|wanted| {
+                !wanted.matches(found.id.as_deref(), &found.name)
+                    && found.id.as_deref() != Some(&*wanted.name)
+            });
+            return Some(self.resolved_for(slot, found, lost.pair, fallback));
         }
         let is_new =
             |found: &InputDeviceInfo| !waiting.ids_at_loss.iter().any(|id| id == &route_id(found));
@@ -1464,16 +1476,23 @@ impl LiveInputController {
             .map(|found| self.resolved_for(slot, found, *pair, false))
     }
 
-    fn start_waiting(&mut self, slot: usize, lost_id: Option<String>, now: Instant) {
+    fn start_waiting(
+        &mut self,
+        slot: usize,
+        lost: Option<CaptureRoute>,
+        was_streaming: bool,
+        now: Instant,
+    ) {
         let ids_at_loss = self.devices.iter().map(route_id).collect();
-        let was_present = match &lost_id {
-            Some(id) => self.devices.iter().any(|found| route_id(found) == *id),
+        let was_present = match &lost {
+            Some(lost) => self.devices.iter().any(|found| route_id(found) == lost.id),
             None => self.resolve(slot).is_some(),
         };
         let delay = self.retry_delay[slot];
         self.retry_delay[slot] = grow_retry_delay(delay);
         self.waiting[slot] = Some(Waiting {
-            lost_id,
+            lost,
+            was_streaming,
             ids_at_loss,
             next_open: now + delay,
             was_present,
@@ -1511,6 +1530,8 @@ impl LiveInputController {
         let mut wanted: [Option<ResolvedRoute>; CAPTURE_SLOTS] = std::array::from_fn(|_| None);
         let mut fresh_wait: [bool; CAPTURE_SLOTS] = [false; CAPTURE_SLOTS];
         let mut preserve_state: [bool; CAPTURE_SLOTS] = [false; CAPTURE_SLOTS];
+        // Slots reopening a stream they already had, rather than following a user change.
+        let mut reopening = [false; CAPTURE_SLOTS];
 
         for slot in 0..CAPTURE_SLOTS {
             let dirty = std::mem::replace(&mut self.dirty[slot], false);
@@ -1518,6 +1539,7 @@ impl LiveInputController {
                 self.waiting[slot] = None;
                 self.retry_delay[slot] = INPUT_RETRY_INITIAL;
             }
+            reopening[slot] = !dirty && self.targets[slot].is_some();
             if !self.wants_stream(slot) {
                 self.waiting[slot] = None;
                 continue;
@@ -1553,7 +1575,7 @@ impl LiveInputController {
             wanted[slot] = self.resolve(slot);
             if wanted[slot].is_none() && self.can_await_return(slot) {
                 // Waiting for a device that has never connected.
-                self.start_waiting(slot, None, now);
+                self.start_waiting(slot, None, false, now);
                 fresh_wait[slot] = true;
             }
         }
@@ -1596,7 +1618,7 @@ impl LiveInputController {
                             if self.waiting[slot].is_some() {
                                 self.schedule_retry(slot, now);
                             } else {
-                                self.start_waiting(slot, Some(target.route.id), now);
+                                self.start_waiting(slot, Some(target.route), reopening[slot], now);
                             }
                         } else {
                             self.connected[slot] = Some(target.route);
@@ -1925,9 +1947,9 @@ impl LiveInputController {
         Some(self.resolved_for(slot, default, pair, fallback))
     }
 
-    /// Reports streams that ended by themselves. LIVE slots leave LIVE, a lost microphone stays
-    /// off, and a deck reading a turntable starts waiting for its device. Separate streams for
-    /// other slots are untouched.
+    /// Reports streams that ended by themselves. A deck, LIVE or reading a turntable, keeps its
+    /// switch and starts waiting for its device; a lost microphone leaves LIVE and stays off.
+    /// Separate streams for other slots are untouched.
     pub fn poll(&mut self) -> [Option<CaptureState>; CAPTURE_SLOTS] {
         self.poll_at(Instant::now())
     }
@@ -1977,13 +1999,15 @@ impl LiveInputController {
             self.close(dead);
             for slot in (0..CAPTURE_SLOTS).filter(|&slot| heard[slot]) {
                 report(slot, kind, 1);
-                self.live[slot] = false;
+                if slot == CAPTURE_MIC {
+                    self.live[slot] = false;
+                }
                 let route = self.connected[slot].clone();
                 self.disconnect(slot);
                 if self.wants_stream(slot) {
                     if self.can_await_return(slot) {
-                        // A turntable waits for its device instead of staying dead.
-                        self.start_waiting(slot, route.map(|route| route.id), now);
+                        // A deck waits for its device instead of staying dead.
+                        self.start_waiting(slot, route, true, now);
                     } else {
                         // Counts as a failed attempt, so a broken device is not reopened every poll.
                         self.connected[slot] = route;
@@ -2204,813 +2228,929 @@ mod tests {
     }
 
     #[test]
-    fn changing_one_deck_never_interrupts_the_others_stream() {
-        let (mut input, rings, opened) = test_controller();
-        input.set_live(1, true);
-        input.sync();
-        assert_eq!(input.state(1), &open_state("one", false, false));
-        let session = input.stats[1].session_generation();
-        run_callback(&opened, 0);
-        let mut heard = rings[1].slots();
-        assert!(heard > 0);
+    fn each_slot_owns_its_stream_and_failures() {
+        // Changing one deck never interrupts the others stream.
+        {
+            let (mut input, rings, opened) = test_controller();
+            input.set_live(1, true);
+            input.sync();
+            assert_eq!(input.state(1), &open_state("one", false, false));
+            let session = input.stats[1].session_generation();
+            run_callback(&opened, 0);
+            let mut heard = rings[1].slots();
+            assert!(heard > 0);
 
-        // Deck A joins Deck B's device, moves away, and leaves LIVE. Deck B hears every block.
-        type Change = fn(&mut LiveInputController);
-        let changes: [(Change, [bool; 2]); 3] = [
-            (|input| input.set_live(0, true), [true, true]),
-            (
-                |input| input.set_device(0, Some("two".into())),
-                [true, false],
-            ),
-            (|input| input.set_live(0, false), [false, false]),
-        ];
-        for (change, [live, shared]) in changes {
-            change(&mut input);
+            // Deck A joins Deck B's device, moves away, and leaves LIVE. Deck B hears every block.
+            type Change = fn(&mut LiveInputController);
+            let changes: [(Change, [bool; 2]); 3] = [
+                (|input| input.set_live(0, true), [true, true]),
+                (
+                    |input| input.set_device(0, Some("two".into())),
+                    [true, false],
+                ),
+                (|input| input.set_live(0, false), [false, false]),
+            ];
+            for (change, [live, shared]) in changes {
+                change(&mut input);
+                input.refresh_devices();
+                input.sync();
+                // A shared stream returns Deck A's ring on its next callback.
+                run_callback(&opened, 0);
+                input.sync();
+                assert_eq!(input.state(0).device().is_some(), live);
+                assert_eq!(input.state(1), &open_state("one", shared, false));
+                assert_eq!(input.stats[1].session_generation(), session);
+                let before = rings[0].slots();
+                run_callback(&opened, 0);
+                assert!(rings[1].slots() > heard);
+                heard = rings[1].slots();
+                assert_eq!(
+                    rings[0].slots() > before,
+                    shared,
+                    "Deck A hears its own device only"
+                );
+            }
+            assert_eq!(opened.lock().unwrap().len(), 2, "each device opened once");
+            assert_eq!(input.streams.len(), 1, "the device nobody uses is closed");
+        }
+
+        // Capture failures are typed and stay on their own deck.
+        {
+            let (mut input, _rings, opened) = test_controller();
+            input.set_live(1, true);
+            input.set_device(0, Some("broken".into()));
+            input.set_live(0, true);
+            input.sync();
+            let denied = CaptureState::Failed("access denied".into());
+            assert_eq!(input.state(0), &denied);
+            assert!(denied.is_failure() && denied.device().is_none());
+            assert_eq!(denied.to_string(), "Input error: access denied");
+            input.sync();
+            assert_eq!(input.state(0), &denied, "stands until something changes");
+
+            input.set_device(0, Some("unplugged".into()));
+            input.sync();
+            assert_eq!(input.state(0), &open_state("one", true, true));
+            input.set_device(0, Some("two".into()));
+            input.sync();
+            run_callback(&opened, 0);
+            input.sync();
+            assert_eq!(input.state(0), &open_state("two", false, false));
+
+            // Recoverable errors are passed on; losing Deck A's device leaves Deck B capturing.
+            let health = input.streams[1].open.control.health.clone();
+            health.record(StreamErrorKind::Xrun);
+            health.record(StreamErrorKind::Xrun);
+            health.record(StreamErrorKind::RealtimeDenied);
+            let mut errors = Vec::new();
+            let ended = input.poll_with(|slot, kind, count| errors.push((slot, kind, count)));
+            assert_eq!(ended, [None, None, None]);
+            assert_eq!(
+                errors,
+                [
+                    (0, StreamErrorKind::Xrun, 2),
+                    (0, StreamErrorKind::RealtimeDenied, 1)
+                ]
+            );
+            health.record(StreamErrorKind::DeviceNotAvailable);
+            let lost = CaptureState::Lost("the device was disconnected".into());
+            assert_eq!(input.poll(), [Some(lost), None, None]);
+            input.sync();
+            assert!(matches!(input.state(0), CaptureState::Lost(_)));
+            assert!(input.is_live(0) && input.is_reconnecting(0));
+            assert_eq!(input.state(1), &open_state("one", false, false));
+
+            // The lost stream handed Deck A's ring back, so it comes back after its retry delay.
+            input.sync_at(Instant::now() + INPUT_RETRY_INITIAL);
+            assert_eq!(input.state(0), &open_state("two", false, false));
+            assert!(!input.is_reconnecting(0));
+
+            // A scan that misses a healthy stream's device does not close it; a user change still
+            // resolves against the new list.
+            input.devices.clear();
+            input.sync();
+            assert_eq!(input.state(1), &open_state("one", false, false));
+            input.set_device(1, Some("one".into()));
+            input.sync();
+            assert_eq!(input.state(1), &CaptureState::NoDevice);
+            assert!(input.state(1).is_failure());
+        }
+
+        // Mic slot is isolated from deck live streams and shares device without reopen.
+        {
+            let (mut input, rings, opened) = test_controller();
+            let opens = || opened.lock().unwrap().len();
+
+            // Deck A on "one", Deck B on "two".
+            input.set_device(CAPTURE_DECK_A, Some("one".into()));
+            input.set_device(CAPTURE_DECK_B, Some("two".into()));
+            input.set_live(CAPTURE_DECK_A, true);
+            input.set_live(CAPTURE_DECK_B, true);
+            input.sync();
+            let session_a = input.stats[CAPTURE_DECK_A].session_generation();
+            let session_b = input.stats[CAPTURE_DECK_B].session_generation();
+            assert_eq!(opens(), 2);
+
+            // Enable Mic on dedicated "mic" device, refresh devices, toggle off/on: decks stay untouched.
+            input.set_device(CAPTURE_MIC, Some("mic".into()));
+            input.set_live(CAPTURE_MIC, true);
             input.refresh_devices();
             input.sync();
-            // A shared stream returns Deck A's ring on its next callback.
+            assert_eq!(input.state(CAPTURE_MIC), &open_state("mic", false, false));
+            assert_eq!(input.stats[CAPTURE_DECK_A].session_generation(), session_a);
+            assert_eq!(input.stats[CAPTURE_DECK_B].session_generation(), session_b);
+            assert_eq!(opens(), 3);
+
+            // Losing the Mic device only transitions CAPTURE_MIC to Lost; both decks keep streaming.
+            let health = &input.streams[2].open.control.health;
+            health.record(StreamErrorKind::DeviceNotAvailable);
+            let lost = CaptureState::Lost("the device was disconnected".into());
+            assert_eq!(input.poll(), [None, None, Some(lost)]);
+            assert_eq!(input.stats[CAPTURE_DECK_A].session_generation(), session_a);
+            assert_eq!(input.stats[CAPTURE_DECK_B].session_generation(), session_b);
+            let before_a = rings[CAPTURE_DECK_A].slots();
+            let before_b = rings[CAPTURE_DECK_B].slots();
+            run_callback(&opened, 0);
+            run_callback(&opened, 1);
+            assert!(rings[CAPTURE_DECK_A].slots() > before_a);
+            assert!(rings[CAPTURE_DECK_B].slots() > before_b);
+
+            // Switching Mic onto Deck A's device ("one") fans out without opening a second stream.
+            input.set_device(CAPTURE_MIC, Some("one".into()));
+            input.set_live(CAPTURE_MIC, true);
+            input.sync();
+            assert_eq!(
+                opens(),
+                3,
+                "reusing Deck A's device must not reopen hardware"
+            );
+            assert_eq!(input.state(CAPTURE_DECK_A), &open_state("one", true, false));
+            assert_eq!(input.state(CAPTURE_MIC), &open_state("one", true, false));
+            assert_eq!(
+                input.state(CAPTURE_DECK_B),
+                &open_state("two", false, false)
+            );
+            let before_mic = rings[CAPTURE_MIC].slots();
+            run_callback(&opened, 0);
+            assert!(rings[CAPTURE_MIC].slots() > before_mic);
+
+            // disable_decks closes Deck A & B without interrupting Mic.
+            let session_mic = input.stats[CAPTURE_MIC].session_generation();
+            input.disable_decks();
+            assert_eq!(input.state(CAPTURE_DECK_A), &CaptureState::Off);
+            assert_eq!(input.state(CAPTURE_DECK_B), &CaptureState::Off);
+            assert_eq!(input.state(CAPTURE_MIC), &open_state("one", false, false));
+            assert_eq!(input.stats[CAPTURE_MIC].session_generation(), session_mic);
+        }
+
+        // Slots share one interface on their own pairs and dvs stays raw.
+        {
+            let (mut input, mut rings, opened) = test_controller();
+            input.set_assignment(CAPTURE_DECK_A, assignment("wide", 0, InputMode::Thru));
+            input.set_assignment(CAPTURE_DECK_B, assignment("wide", 2, InputMode::Dvs));
+            input.set_assignment(CAPTURE_MIC, assignment("wide", 4, InputMode::Live));
+            for slot in 0..CAPTURE_SLOTS {
+                input.set_live(slot, true);
+            }
+            input.sync();
+            assert_eq!(opened.lock().unwrap().len(), 1);
+            assert_eq!(opened.lock().unwrap()[0].0.min_channels, 6);
+            assert_eq!(input.stream_format(CAPTURE_MIC), Some((96_000, 6)));
+
+            let mut thru = input.take_dvs_capture(CAPTURE_DECK_A).unwrap();
+            let mut dvs = input.take_dvs_capture(CAPTURE_DECK_B).unwrap();
+            run_callback(&opened, 0);
+            assert!(
+                (28..=32).contains(&rings[CAPTURE_MIC].slots()),
+                "96 kHz halves to the engine rate"
+            );
+            let mic = &mut rings[CAPTURE_MIC];
+            assert_eq!([mic.pop().unwrap(), mic.pop().unwrap()], [0.5, 0.6]);
+            for (slot, capture, expected) in [
+                (CAPTURE_DECK_A, &mut thru, [0.1, 0.2]),
+                (CAPTURE_DECK_B, &mut dvs, [0.3, 0.4]),
+            ] {
+                let mut raw = [0.0; 128];
+                assert_eq!(capture.sample_rate(), 96_000);
+                assert_eq!(capture.read(&mut raw), 32, "native rate, no conversion");
+                assert!(
+                    raw[..64]
+                        .as_chunks()
+                        .0
+                        .iter()
+                        .all(|frame| *frame == expected)
+                );
+                assert_eq!(rings[slot].slots(), 0, "InputBus hears nothing");
+            }
+
+            // THRU and timecode read the same ring, so the switch does not interrupt it.
+            input.set_mode(CAPTURE_DECK_A, InputMode::Dvs);
+            input.sync();
+            assert!(input.take_dvs_capture(CAPTURE_DECK_A).is_none() && !thru.is_abandoned());
+
+            // Moving Deck B to LIVE on another pair keeps the other slots' stream and sessions.
+            let session = input.stats[CAPTURE_DECK_A].session_generation();
+            input.set_assignment(CAPTURE_DECK_B, assignment("wide", 4, InputMode::Live));
+            input.sync();
             run_callback(&opened, 0);
             input.sync();
-            assert_eq!(input.state(0).device().is_some(), live);
-            assert_eq!(input.state(1), &open_state("one", shared, false));
-            assert_eq!(input.stats[1].session_generation(), session);
-            let before = rings[0].slots();
+            assert!(dvs.is_abandoned());
             run_callback(&opened, 0);
-            assert!(rings[1].slots() > heard);
-            heard = rings[1].slots();
-            assert_eq!(
-                rings[0].slots() > before,
-                shared,
-                "Deck A hears its own device only"
-            );
+            assert_eq!(rings[CAPTURE_DECK_B].pop(), Ok(0.5));
+            assert_eq!(input.stats[CAPTURE_DECK_A].session_generation(), session);
+            assert_eq!(opened.lock().unwrap().len(), 1);
+
+            // Missing channels fail on their own deck, and a turntable never falls back to a mic.
+            input.set_assignment(CAPTURE_DECK_A, assignment("two", 2, InputMode::Live));
+            input.set_assignment(CAPTURE_DECK_B, assignment("unplugged", 0, InputMode::Dvs));
+            input.sync();
+            assert!(matches!(
+                input.state(CAPTURE_DECK_A),
+                CaptureState::Failed(_)
+            ));
+            assert_eq!(input.state(CAPTURE_DECK_B), &CaptureState::NoDevice);
+            assert!(input.state(CAPTURE_MIC).device().is_some());
         }
-        assert_eq!(opened.lock().unwrap().len(), 2, "each device opened once");
-        assert_eq!(input.streams.len(), 1, "the device nobody uses is closed");
     }
 
     #[test]
-    fn capture_failures_are_typed_and_stay_on_their_own_deck() {
-        let (mut input, _rings, opened) = test_controller();
-        input.set_live(1, true);
-        input.set_device(0, Some("broken".into()));
-        input.set_live(0, true);
-        input.sync();
-        let denied = CaptureState::Failed("access denied".into());
-        assert_eq!(input.state(0), &denied);
-        assert!(denied.is_failure() && denied.device().is_none());
-        assert_eq!(denied.to_string(), "Input error: access denied");
-        input.sync();
-        assert_eq!(input.state(0), &denied, "stands until something changes");
-
-        input.set_device(0, Some("unplugged".into()));
-        input.sync();
-        assert_eq!(input.state(0), &open_state("one", true, true));
-        input.set_device(0, Some("two".into()));
-        input.sync();
-        run_callback(&opened, 0);
-        input.sync();
-        assert_eq!(input.state(0), &open_state("two", false, false));
-
-        // Recoverable errors are passed on; losing Deck A's device leaves Deck B capturing.
-        let health = input.streams[1].open.control.health.clone();
-        health.record(StreamErrorKind::Xrun);
-        health.record(StreamErrorKind::Xrun);
-        health.record(StreamErrorKind::RealtimeDenied);
-        let mut errors = Vec::new();
-        let ended = input.poll_with(|slot, kind, count| errors.push((slot, kind, count)));
-        assert_eq!(ended, [None, None, None]);
-        assert_eq!(
-            errors,
-            [
-                (0, StreamErrorKind::Xrun, 2),
-                (0, StreamErrorKind::RealtimeDenied, 1)
-            ]
-        );
-        health.record(StreamErrorKind::DeviceNotAvailable);
-        let lost = CaptureState::Lost("the device was disconnected".into());
-        assert_eq!(input.poll(), [Some(lost), None, None]);
-        input.sync();
-        assert_eq!(input.state(0), &CaptureState::Off);
-        assert_eq!(input.state(1), &open_state("one", false, false));
-
-        // The lost stream handed Deck A's ring back, so it can go LIVE again.
-        input.set_live(0, true);
-        input.sync();
-        assert_eq!(input.state(0), &open_state("two", false, false));
-
-        // A scan that misses a healthy stream's device does not close it; a user change still
-        // resolves against the new list.
-        input.devices.clear();
-        input.sync();
-        assert_eq!(input.state(1), &open_state("one", false, false));
-        input.set_device(1, Some("one".into()));
-        input.sync();
-        assert_eq!(input.state(1), &CaptureState::NoDevice);
-        assert!(input.state(1).is_failure());
-    }
-
-    #[test]
-    fn mic_slot_is_isolated_from_deck_live_streams_and_shares_device_without_reopen() {
-        let (mut input, rings, opened) = test_controller();
-        let opens = || opened.lock().unwrap().len();
-
-        // Deck A on "one", Deck B on "two".
-        input.set_device(CAPTURE_DECK_A, Some("one".into()));
-        input.set_device(CAPTURE_DECK_B, Some("two".into()));
-        input.set_live(CAPTURE_DECK_A, true);
-        input.set_live(CAPTURE_DECK_B, true);
-        input.sync();
-        let session_a = input.stats[CAPTURE_DECK_A].session_generation();
-        let session_b = input.stats[CAPTURE_DECK_B].session_generation();
-        assert_eq!(opens(), 2);
-
-        // Enable Mic on dedicated "mic" device, refresh devices, toggle off/on: decks stay untouched.
-        input.set_device(CAPTURE_MIC, Some("mic".into()));
-        input.set_live(CAPTURE_MIC, true);
-        input.refresh_devices();
-        input.sync();
-        assert_eq!(input.state(CAPTURE_MIC), &open_state("mic", false, false));
-        assert_eq!(input.stats[CAPTURE_DECK_A].session_generation(), session_a);
-        assert_eq!(input.stats[CAPTURE_DECK_B].session_generation(), session_b);
-        assert_eq!(opens(), 3);
-
-        // Losing the Mic device only transitions CAPTURE_MIC to Lost; both decks keep streaming.
-        let health = &input.streams[2].open.control.health;
-        health.record(StreamErrorKind::DeviceNotAvailable);
-        let lost = CaptureState::Lost("the device was disconnected".into());
-        assert_eq!(input.poll(), [None, None, Some(lost)]);
-        assert_eq!(input.stats[CAPTURE_DECK_A].session_generation(), session_a);
-        assert_eq!(input.stats[CAPTURE_DECK_B].session_generation(), session_b);
-        let before_a = rings[CAPTURE_DECK_A].slots();
-        let before_b = rings[CAPTURE_DECK_B].slots();
-        run_callback(&opened, 0);
-        run_callback(&opened, 1);
-        assert!(rings[CAPTURE_DECK_A].slots() > before_a);
-        assert!(rings[CAPTURE_DECK_B].slots() > before_b);
-
-        // Switching Mic onto Deck A's device ("one") fans out without opening a second stream.
-        input.set_device(CAPTURE_MIC, Some("one".into()));
-        input.set_live(CAPTURE_MIC, true);
-        input.sync();
-        assert_eq!(
-            opens(),
-            3,
-            "reusing Deck A's device must not reopen hardware"
-        );
-        assert_eq!(input.state(CAPTURE_DECK_A), &open_state("one", true, false));
-        assert_eq!(input.state(CAPTURE_MIC), &open_state("one", true, false));
-        assert_eq!(
-            input.state(CAPTURE_DECK_B),
-            &open_state("two", false, false)
-        );
-        let before_mic = rings[CAPTURE_MIC].slots();
-        run_callback(&opened, 0);
-        assert!(rings[CAPTURE_MIC].slots() > before_mic);
-
-        // disable_decks closes Deck A & B without interrupting Mic.
-        let session_mic = input.stats[CAPTURE_MIC].session_generation();
-        input.disable_decks();
-        assert_eq!(input.state(CAPTURE_DECK_A), &CaptureState::Off);
-        assert_eq!(input.state(CAPTURE_DECK_B), &CaptureState::Off);
-        assert_eq!(input.state(CAPTURE_MIC), &open_state("one", false, false));
-        assert_eq!(input.stats[CAPTURE_MIC].session_generation(), session_mic);
-    }
-
-    #[test]
-    fn slots_share_one_interface_on_their_own_pairs_and_dvs_stays_raw() {
-        let (mut input, mut rings, opened) = test_controller();
-        input.set_assignment(CAPTURE_DECK_A, assignment("wide", 0, InputMode::Thru));
-        input.set_assignment(CAPTURE_DECK_B, assignment("wide", 2, InputMode::Dvs));
-        input.set_assignment(CAPTURE_MIC, assignment("wide", 4, InputMode::Live));
-        for slot in 0..CAPTURE_SLOTS {
-            input.set_live(slot, true);
-        }
-        input.sync();
-        assert_eq!(opened.lock().unwrap().len(), 1);
-        assert_eq!(opened.lock().unwrap()[0].0.min_channels, 6);
-        assert_eq!(input.stream_format(CAPTURE_MIC), Some((96_000, 6)));
-
-        let mut thru = input.take_dvs_capture(CAPTURE_DECK_A).unwrap();
-        let mut dvs = input.take_dvs_capture(CAPTURE_DECK_B).unwrap();
-        run_callback(&opened, 0);
-        assert!(
-            (28..=32).contains(&rings[CAPTURE_MIC].slots()),
-            "96 kHz halves to the engine rate"
-        );
-        let mic = &mut rings[CAPTURE_MIC];
-        assert_eq!([mic.pop().unwrap(), mic.pop().unwrap()], [0.5, 0.6]);
-        for (slot, capture, expected) in [
-            (CAPTURE_DECK_A, &mut thru, [0.1, 0.2]),
-            (CAPTURE_DECK_B, &mut dvs, [0.3, 0.4]),
-        ] {
-            let mut raw = [0.0; 128];
-            assert_eq!(capture.sample_rate(), 96_000);
-            assert_eq!(capture.read(&mut raw), 32, "native rate, no conversion");
-            assert!(
-                raw[..64]
-                    .as_chunks()
-                    .0
-                    .iter()
-                    .all(|frame| *frame == expected)
-            );
-            assert_eq!(rings[slot].slots(), 0, "InputBus hears nothing");
-        }
-
-        // THRU and timecode read the same ring, so the switch does not interrupt it.
-        input.set_mode(CAPTURE_DECK_A, InputMode::Dvs);
-        input.sync();
-        assert!(input.take_dvs_capture(CAPTURE_DECK_A).is_none() && !thru.is_abandoned());
-
-        // Moving Deck B to LIVE on another pair keeps the other slots' stream and sessions.
-        let session = input.stats[CAPTURE_DECK_A].session_generation();
-        input.set_assignment(CAPTURE_DECK_B, assignment("wide", 4, InputMode::Live));
-        input.sync();
-        run_callback(&opened, 0);
-        input.sync();
-        assert!(dvs.is_abandoned());
-        run_callback(&opened, 0);
-        assert_eq!(rings[CAPTURE_DECK_B].pop(), Ok(0.5));
-        assert_eq!(input.stats[CAPTURE_DECK_A].session_generation(), session);
-        assert_eq!(opened.lock().unwrap().len(), 1);
-
-        // Missing channels fail on their own deck, and a turntable never falls back to a mic.
-        input.set_assignment(CAPTURE_DECK_A, assignment("two", 2, InputMode::Live));
-        input.set_assignment(CAPTURE_DECK_B, assignment("unplugged", 0, InputMode::Dvs));
-        input.sync();
-        assert!(matches!(
-            input.state(CAPTURE_DECK_A),
-            CaptureState::Failed(_)
-        ));
-        assert_eq!(input.state(CAPTURE_DECK_B), &CaptureState::NoDevice);
-        assert!(input.state(CAPTURE_MIC).device().is_some());
-    }
-
-    #[test]
-    fn a_dvs_deck_captures_without_live_and_reopens_after_the_retry_delay() {
-        let (mut input, _rings, opened) = test_controller();
-        let now = Instant::now();
-        input.set_mode(0, InputMode::Dvs);
-        input.sync_at(now);
-        assert!(!input.is_live(0) && input.state(0).device().is_some());
-
-        let health = input.streams[0].open.control.health.clone();
-        health.record(StreamErrorKind::DeviceNotAvailable);
-        assert!(input.poll_at(now)[0].is_some());
-        for _ in 0..3 {
+    fn streams_reopen_only_when_lost_stalled_or_rate_changes() {
+        // A dvs deck captures without live and reopens after the retry delay.
+        {
+            let (mut input, _rings, opened) = test_controller();
+            let now = Instant::now();
+            input.set_mode(0, InputMode::Dvs);
             input.sync_at(now);
-            assert!(input.poll_at(now)[0].is_none());
-        }
-        // A dead turntable stream is not opened on every poll, but comes back after its wait.
-        assert!(matches!(input.state(0), CaptureState::Lost(_)));
-        assert_eq!(opened.lock().unwrap().len(), 1);
-        assert!(input.waiting_for_turntable(0) && input.needs_device_scan());
-        input.sync_at(now + Duration::from_secs(2));
-        assert!(input.state(0).device().is_some());
-        assert_eq!(opened.lock().unwrap().len(), 2);
-        assert!(!input.waiting_for_turntable(0) && !input.needs_device_scan());
+            assert!(!input.is_live(0) && input.state(0).device().is_some());
 
-        // LIVE finds channels on a stereo default input; a turntable stays where it was put.
-        let on_3_4 = |mode| InputAssignment {
-            device: None,
-            pair: ChannelPair::CH_3_4,
-            mode,
-        };
-        input.set_assignment(1, on_3_4(InputMode::Dvs));
-        input.sync();
-        assert!(matches!(input.state(1), CaptureState::Failed(_)));
-        input.set_assignment(1, on_3_4(InputMode::Live));
-        input.set_live(1, true);
-        input.sync();
-        assert_eq!(input.state(1), &open_state("one", true, false));
-        input.set_live(1, false);
+            let health = input.streams[0].open.control.health.clone();
+            health.record(StreamErrorKind::DeviceNotAvailable);
+            assert!(input.poll_at(now)[0].is_some());
+            for _ in 0..3 {
+                input.sync_at(now);
+                assert!(input.poll_at(now)[0].is_none());
+            }
+            // A dead turntable stream is not opened on every poll, but comes back after its wait.
+            assert!(matches!(input.state(0), CaptureState::Lost(_)));
+            assert_eq!(opened.lock().unwrap().len(), 1);
+            assert!(input.waiting_for_turntable(0) && input.needs_device_scan());
+            input.sync_at(now + Duration::from_secs(2));
+            assert!(input.state(0).device().is_some());
+            assert_eq!(opened.lock().unwrap().len(), 2);
+            assert!(!input.waiting_for_turntable(0) && !input.needs_device_scan());
 
-        // Leaving the mode and coming back tries again; closing down stops it for good.
-        input.set_mode(0, InputMode::Live);
-        input.sync();
-        assert_eq!(input.state(0), &CaptureState::Off);
-        input.set_mode(0, InputMode::Thru);
-        input.sync();
-        assert!(input.state(0).device().is_some());
-        input.disable_all();
-        assert_eq!(input.state(0), &CaptureState::Off);
-        assert!(input.streams.is_empty());
-    }
-
-    #[test]
-    fn a_stalled_stream_gives_its_rings_back() {
-        let (mut input, rings, opened) = test_controller();
-        input.set_live(0, true);
-        input.set_live(1, true);
-        input.sync();
-        run_callback(&opened, 0);
-
-        // No callback runs, so Deck A's ring stays behind and Deck A waits.
-        input.set_device(0, Some("two".into()));
-        input.sync();
-        assert_eq!(opened.lock().unwrap().len(), 1);
-
-        // Past the timeout the stream is reopened for Deck B and Deck A moves on.
-        input.detach_timeout = Duration::ZERO;
-        input.sync();
-        assert_eq!(input.state(0), &open_state("two", false, false));
-        assert_eq!(input.state(1), &open_state("one", false, false));
-        let before = [rings[0].slots(), rings[1].slots()];
-        run_callback(&opened, 1);
-        run_callback(&opened, 2);
-        assert!(rings[0].slots() > before[0] && rings[1].slots() > before[1]);
-    }
-
-    #[test]
-    fn a_waiting_turntable_backs_off_and_resets_on_a_steady_run_or_mode_change() {
-        let (mut input, _rings, opened) = test_controller();
-        let t0 = Instant::now();
-        input.set_mode(0, InputMode::Dvs);
-        input.sync_at(t0);
-        assert_eq!(opened.lock().unwrap().len(), 1);
-
-        // First loss: retry after 2 s, then the delay doubles to 4 s.
-        input.streams[0]
-            .open
-            .control
-            .health
-            .record(StreamErrorKind::DeviceNotAvailable);
-        input.poll_at(t0);
-        input.sync_at(t0 + Duration::from_millis(1_999));
-        assert_eq!(opened.lock().unwrap().len(), 1, "reopened before 2 s");
-        input.sync_at(t0 + Duration::from_secs(2));
-        assert_eq!(opened.lock().unwrap().len(), 2);
-        assert_eq!(input.state(0).device(), Some("one"));
-
-        // Second loss right away waits 4 s, not 2 s.
-        input.streams[0]
-            .open
-            .control
-            .health
-            .record(StreamErrorKind::DeviceNotAvailable);
-        input.poll_at(t0 + Duration::from_secs(2));
-        input.sync_at(t0 + Duration::from_secs(5));
-        assert_eq!(opened.lock().unwrap().len(), 2, "reopened before 4 s");
-        input.sync_at(t0 + Duration::from_secs(6));
-        assert_eq!(opened.lock().unwrap().len(), 3);
-
-        // A steady run of 10 s resets the delay to 2 s.
-        input.sync_at(t0 + Duration::from_secs(16));
-        input.streams[0]
-            .open
-            .control
-            .health
-            .record(StreamErrorKind::DeviceNotAvailable);
-        input.poll_at(t0 + Duration::from_secs(16));
-        input.sync_at(t0 + Duration::from_secs(17));
-        assert_eq!(opened.lock().unwrap().len(), 3);
-        input.sync_at(t0 + Duration::from_secs(18));
-        assert_eq!(opened.lock().unwrap().len(), 4);
-
-        // Leaving the mode and returning clears the wait and acts at once.
-        input.streams[0]
-            .open
-            .control
-            .health
-            .record(StreamErrorKind::DeviceNotAvailable);
-        input.poll_at(t0 + Duration::from_secs(18));
-        input.sync_at(t0 + Duration::from_secs(19));
-        assert_eq!(opened.lock().unwrap().len(), 4, "second backoff");
-        input.set_mode(0, InputMode::Live);
-        input.sync_at(t0 + Duration::from_secs(19));
-        assert_eq!(input.state(0), &CaptureState::Off);
-        input.set_mode(0, InputMode::Thru);
-        input.sync_at(t0 + Duration::from_secs(19));
-        assert_eq!(input.state(0).device(), Some("one"));
-        assert_eq!(
-            opened.lock().unwrap().len(),
-            5,
-            "leave-and-return opened at once"
-        );
-    }
-
-    #[test]
-    fn a_waiting_turntable_skips_a_twin_and_takes_a_new_id_with_the_same_name() {
-        let devices = Arc::new(Mutex::new(vec![
-            test_device("Built-in Mic", "builtin", true, 2, ENGINE_RATE),
-            test_device("Turntable", "tt-1", false, 2, ENGINE_RATE),
-            test_device("Turntable", "tt-twin", false, 2, ENGINE_RATE),
-        ]));
-        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
-        let t0 = Instant::now();
-        input.set_assignment(
-            0,
-            InputAssignment {
-                device: Some(DeviceRef::from_name("Turntable")),
-                pair: ChannelPair::CH_1_2,
-                mode: InputMode::Dvs,
-            },
-        );
-        input.sync_at(t0);
-        assert!(matches!(
-            input.state(0),
-            CaptureState::Open {
-                device_id: Some(id),
-                ..
-            } if id == "tt-1"
-        ));
-
-        input.streams[0]
-            .open
-            .control
-            .health
-            .record(StreamErrorKind::DeviceNotAvailable);
-        input.poll_at(t0);
-        // The lost interface is gone. The twin and the default built-in mic were already in the
-        // list at the loss, so neither can stand in for it.
-        devices
-            .lock()
-            .unwrap()
-            .retain(|device| device.id.as_deref() != Some("tt-1"));
-        input.refresh_devices();
-        input.sync_at(t0 + Duration::from_secs(3));
-        assert_eq!(opened.lock().unwrap().len(), 1, "used a twin or the mic");
-        assert!(matches!(input.state(0), CaptureState::Lost(_)));
-        assert!(input.waiting_for_turntable(0));
-
-        // A new ID with the same name, not in the list at the loss, is accepted.
-        devices
-            .lock()
-            .unwrap()
-            .push(test_device("Turntable", "tt-new", false, 2, ENGINE_RATE));
-        input.refresh_devices();
-        input.sync_at(t0 + Duration::from_secs(3));
-        assert_eq!(opened.lock().unwrap().len(), 2);
-        assert!(matches!(
-            input.state(0),
-            CaptureState::Open {
-                device_id: Some(id),
-                ..
-            } if id == "tt-new"
-        ));
-    }
-
-    #[test]
-    fn a_default_turntable_wait_never_uses_the_default_mic() {
-        let devices = Arc::new(Mutex::new(vec![
-            test_device("Turntable", "tt", true, 2, ENGINE_RATE),
-            test_device("Built-in Mic", "mic", false, 2, ENGINE_RATE),
-        ]));
-        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
-        let t0 = Instant::now();
-        input.set_assignment(
-            0,
-            InputAssignment {
+            // LIVE finds channels on a stereo default input; a turntable stays where it was put.
+            let on_3_4 = |mode| InputAssignment {
                 device: None,
-                pair: ChannelPair::CH_1_2,
-                mode: InputMode::Dvs,
-            },
-        );
-        input.sync_at(t0);
-        assert!(matches!(
-            input.state(0),
-            CaptureState::Open {
-                device_id: Some(id),
-                ..
-            } if id == "tt"
-        ));
-        input.streams[0]
-            .open
-            .control
-            .health
-            .record(StreamErrorKind::DeviceNotAvailable);
-        input.poll_at(t0);
-        // The interface is gone and the built-in mic is now the system default. It was in the
-        // list at the loss, so it is not opened for a turntable.
-        {
-            let mut devices = devices.lock().unwrap();
-            devices.retain(|device| device.id.as_deref() != Some("tt"));
-            devices[0].is_default = true;
-        }
-        input.refresh_devices();
-        input.sync_at(t0 + Duration::from_secs(3));
-        assert_eq!(opened.lock().unwrap().len(), 1, "used the default mic");
-        // Pressing APPLY with the same choice must not let it in either.
-        input.set_assignment(0, input.desired[0].clone());
-        input.sync_at(t0 + Duration::from_secs(3));
-        assert_eq!(
-            opened.lock().unwrap().len(),
-            1,
-            "APPLY used the default mic"
-        );
-        assert!(input.waiting_for_turntable(0));
+                pair: ChannelPair::CH_3_4,
+                mode,
+            };
+            input.set_assignment(1, on_3_4(InputMode::Dvs));
+            input.sync();
+            assert!(matches!(input.state(1), CaptureState::Failed(_)));
+            input.set_assignment(1, on_3_4(InputMode::Live));
+            input.set_live(1, true);
+            input.sync();
+            assert_eq!(input.state(1), &open_state("one", true, false));
+            input.set_live(1, false);
 
-        // A new default device that was not in the list at the loss is accepted.
+            // Leaving the mode and coming back tries again; closing down stops it for good.
+            input.set_mode(0, InputMode::Live);
+            input.sync();
+            assert_eq!(input.state(0), &CaptureState::Off);
+            input.set_mode(0, InputMode::Thru);
+            input.sync();
+            assert!(input.state(0).device().is_some());
+            input.disable_all();
+            assert_eq!(input.state(0), &CaptureState::Off);
+            assert!(input.streams.is_empty());
+        }
+
+        // A live deck stays live while its device is gone and resumes by itself.
         {
-            let mut devices = devices.lock().unwrap();
-            devices[0].is_default = false;
-            devices.push(test_device(
-                "USB Interface",
-                "usb-new",
+            let devices = Arc::new(Mutex::new(vec![
+                test_device("Built-in Mic", "mic", true, 2, ENGINE_RATE),
+                test_device("Hub", "hub", false, 4, ENGINE_RATE),
+            ]));
+            let (mut input, rings, opened) = test_controller_with_devices(devices.clone());
+            let t0 = Instant::now();
+            input.set_assignment(1, assignment("hub", 2, InputMode::Live));
+            input.set_live(1, true);
+            input.sync_at(t0);
+            assert!(input.state(1).device().is_some() && !input.is_reconnecting(1));
+
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            assert!(input.poll_at(t0)[1].is_some());
+            let hub = devices.lock().unwrap().pop().unwrap();
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(5));
+            assert!(input.is_live(1) && input.is_reconnecting(1));
+            assert!(input.needs_device_scan());
+            assert!(matches!(input.state(1), CaptureState::Lost(_)));
+            assert_eq!(opened.lock().unwrap().len(), 1, "the mic must not stand in");
+
+            devices.lock().unwrap().push(hub);
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(6));
+            assert!(input.is_live(1) && !input.is_reconnecting(1));
+            assert_eq!(input.state(1).device(), Some("Hub"));
+            let before = rings[1].slots();
+            run_callback(&opened, 1);
+            assert!(rings[1].slots() > before);
+
+            // Only the user's switch to FILE ends the wait.
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            input.poll_at(t0 + Duration::from_secs(6));
+            input.set_live(1, false);
+            input.sync_at(t0 + Duration::from_secs(60));
+            assert_eq!(input.state(1), &CaptureState::Off);
+            assert!(!input.is_reconnecting(1) && !input.needs_device_scan());
+            assert_eq!(opened.lock().unwrap().len(), 2);
+        }
+
+        // A stalled stream gives its rings back.
+        {
+            let (mut input, rings, opened) = test_controller();
+            input.set_live(0, true);
+            input.set_live(1, true);
+            input.sync();
+            run_callback(&opened, 0);
+
+            // No callback runs, so Deck A's ring stays behind and Deck A waits.
+            input.set_device(0, Some("two".into()));
+            input.sync();
+            assert_eq!(opened.lock().unwrap().len(), 1);
+
+            // Past the timeout the stream is reopened for Deck B and Deck A moves on.
+            input.detach_timeout = Duration::ZERO;
+            input.sync();
+            assert_eq!(input.state(0), &open_state("two", false, false));
+            assert_eq!(input.state(1), &open_state("one", false, false));
+            let before = [rings[0].slots(), rings[1].slots()];
+            run_callback(&opened, 1);
+            run_callback(&opened, 2);
+            assert!(rings[0].slots() > before[0] && rings[1].slots() > before[1]);
+        }
+
+        // Healthy streams stay open when the device list or default changes.
+        {
+            let devices = Arc::new(Mutex::new(vec![
+                test_device("one", "one", true, 2, ENGINE_RATE),
+                test_device("two", "two", false, 2, ENGINE_RATE),
+            ]));
+            let (mut input, rings, opened) = test_controller_with_devices(devices.clone());
+            let t0 = Instant::now();
+            input.set_live(0, true);
+            input.sync_at(t0);
+            let session = input.stats[0].session_generation();
+            assert_eq!(input.state(0), &open_state("one", false, false));
+
+            // The default changes and the order flips in an automatic scan.
+            {
+                let mut devices = devices.lock().unwrap();
+                devices[0].is_default = false;
+                devices[1].is_default = true;
+                devices.swap(0, 1);
+            }
+            input.refresh_devices();
+            input.sync_at(t0);
+            assert_eq!(input.state(0), &open_state("one", false, false));
+            assert_eq!(input.stats[0].session_generation(), session);
+            assert_eq!(opened.lock().unwrap().len(), 1);
+
+            // A scan that misses the device for a moment leaves the stream alone.
+            devices
+                .lock()
+                .unwrap()
+                .retain(|device| device.id.as_deref() != Some("one"));
+            input.refresh_devices();
+            input.sync_at(t0);
+            assert_eq!(input.state(0), &open_state("one", false, false));
+            assert_eq!(input.stats[0].session_generation(), session);
+            assert_eq!(opened.lock().unwrap().len(), 1);
+            run_callback(&opened, 0);
+            assert!(rings[0].slots() > 0);
+
+            // A user change still moves the stream.
+            devices
+                .lock()
+                .unwrap()
+                .push(test_device("one", "one", false, 2, ENGINE_RATE));
+            input.refresh_devices();
+            input.set_device(0, Some("two".into()));
+            input.sync_at(t0);
+            assert_eq!(input.state(0), &open_state("two", false, false));
+            assert_ne!(input.stats[0].session_generation(), session);
+            assert_eq!(opened.lock().unwrap().len(), 2);
+        }
+
+        // A restored output can change the engine rate by itself. That must not move an input.
+        {
+            let devices = Arc::new(Mutex::new(vec![
+                test_device("one", "one", true, 2, ENGINE_RATE),
+                test_device("two", "two", false, 2, ENGINE_RATE),
+            ]));
+            let (mut input, _rings, _opened) = test_controller_with_devices(devices.clone());
+            input.set_mode(0, InputMode::Dvs);
+            input.sync();
+            assert_eq!(input.state(0).device(), Some("one"));
+            for (index, device) in devices.lock().unwrap().iter_mut().enumerate() {
+                device.is_default = index == 1;
+            }
+            input.refresh_devices();
+            input.set_engine_rate(44_100);
+            input.sync();
+            assert_eq!(input.state(0).device(), Some("one"));
+        }
+
+        // Changing engine rate reopens live deck and mic and keeps settings.
+        {
+            let (mut input, rings, opened) = test_controller();
+            input.set_assignment(CAPTURE_DECK_A, assignment("one", 0, InputMode::Live));
+            input.set_assignment(CAPTURE_MIC, assignment("mic", 0, InputMode::Live));
+            input.set_live(CAPTURE_DECK_A, true);
+            input.set_live(CAPTURE_MIC, true);
+            input.sync();
+            assert_eq!(
+                input.state(CAPTURE_DECK_A),
+                &open_state("one", false, false)
+            );
+            assert_eq!(input.state(CAPTURE_MIC), &open_state("mic", false, false));
+            let deck_assignment = input.assignment(CAPTURE_DECK_A).cloned();
+            let mic_assignment = input.assignment(CAPTURE_MIC).cloned();
+            let opens_before = opened.lock().unwrap().len();
+            assert_eq!(opens_before, 2);
+
+            input.set_engine_rate(44_100);
+            input.sync();
+            assert_eq!(input.engine_rate(), 44_100);
+            assert_eq!(input.assignment(CAPTURE_DECK_A), deck_assignment.as_ref());
+            assert_eq!(input.assignment(CAPTURE_MIC), mic_assignment.as_ref());
+            assert!(input.is_live(CAPTURE_DECK_A) && input.is_live(CAPTURE_MIC));
+            assert_eq!(
+                input.state(CAPTURE_DECK_A),
+                &open_state("one", false, false)
+            );
+            assert_eq!(input.state(CAPTURE_MIC), &open_state("mic", false, false));
+            {
+                let opened = opened.lock().unwrap();
+                assert_eq!(opened.len(), opens_before + 2, "both streams reopened");
+                assert!(
+                    opened[..opens_before]
+                        .iter()
+                        .all(|(_, processor)| processor.is_none()),
+                    "old streams closed"
+                );
+            }
+
+            // The reopened feeds resample the 48 kHz device into the 44.1 kHz engine.
+            run_callback(&opened, opens_before);
+            run_callback(&opened, opens_before + 1);
+            let deck_samples = rings[CAPTURE_DECK_A].slots();
+            assert!(
+                (56..=60).contains(&deck_samples),
+                "48 kHz -> 44.1 kHz frame count: {deck_samples} samples"
+            );
+            assert_eq!(rings[CAPTURE_MIC].slots(), deck_samples);
+        }
+    }
+
+    #[test]
+    fn waiting_turntable_backs_off_and_never_takes_a_wrong_device() {
+        // A waiting turntable backs off and resets on a steady run or mode change.
+        {
+            let (mut input, _rings, opened) = test_controller();
+            let t0 = Instant::now();
+            input.set_mode(0, InputMode::Dvs);
+            input.sync_at(t0);
+            assert_eq!(opened.lock().unwrap().len(), 1);
+
+            // First loss: retry after 2 s, then the delay doubles to 4 s.
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            input.poll_at(t0);
+            input.sync_at(t0 + Duration::from_millis(1_999));
+            assert_eq!(opened.lock().unwrap().len(), 1, "reopened before 2 s");
+            input.sync_at(t0 + Duration::from_secs(2));
+            assert_eq!(opened.lock().unwrap().len(), 2);
+            assert_eq!(input.state(0).device(), Some("one"));
+
+            // Second loss right away waits 4 s, not 2 s.
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            input.poll_at(t0 + Duration::from_secs(2));
+            input.sync_at(t0 + Duration::from_secs(5));
+            assert_eq!(opened.lock().unwrap().len(), 2, "reopened before 4 s");
+            input.sync_at(t0 + Duration::from_secs(6));
+            assert_eq!(opened.lock().unwrap().len(), 3);
+
+            // A steady run of 10 s resets the delay to 2 s.
+            input.sync_at(t0 + Duration::from_secs(16));
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            input.poll_at(t0 + Duration::from_secs(16));
+            input.sync_at(t0 + Duration::from_secs(17));
+            assert_eq!(opened.lock().unwrap().len(), 3);
+            input.sync_at(t0 + Duration::from_secs(18));
+            assert_eq!(opened.lock().unwrap().len(), 4);
+
+            // Leaving the mode and returning clears the wait and acts at once.
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            input.poll_at(t0 + Duration::from_secs(18));
+            input.sync_at(t0 + Duration::from_secs(19));
+            assert_eq!(opened.lock().unwrap().len(), 4, "second backoff");
+            input.set_mode(0, InputMode::Live);
+            input.sync_at(t0 + Duration::from_secs(19));
+            assert_eq!(input.state(0), &CaptureState::Off);
+            input.set_mode(0, InputMode::Thru);
+            input.sync_at(t0 + Duration::from_secs(19));
+            assert_eq!(input.state(0).device(), Some("one"));
+            assert_eq!(
+                opened.lock().unwrap().len(),
+                5,
+                "leave-and-return opened at once"
+            );
+        }
+
+        // A waiting turntable skips a twin and takes a new id with the same name.
+        {
+            let devices = Arc::new(Mutex::new(vec![
+                test_device("Built-in Mic", "builtin", true, 2, ENGINE_RATE),
+                test_device("Turntable", "tt-1", false, 2, ENGINE_RATE),
+                test_device("Turntable", "tt-twin", false, 2, ENGINE_RATE),
+            ]));
+            let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+            let t0 = Instant::now();
+            input.set_assignment(
+                0,
+                InputAssignment {
+                    device: Some(DeviceRef::from_name("Turntable")),
+                    pair: ChannelPair::CH_1_2,
+                    mode: InputMode::Dvs,
+                },
+            );
+            input.sync_at(t0);
+            assert!(matches!(
+                input.state(0),
+                CaptureState::Open {
+                    device_id: Some(id),
+                    ..
+                } if id == "tt-1"
+            ));
+
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            input.poll_at(t0);
+            // The lost interface is gone. The twin and the default built-in mic were already in the
+            // list at the loss, so neither can stand in for it.
+            devices
+                .lock()
+                .unwrap()
+                .retain(|device| device.id.as_deref() != Some("tt-1"));
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(3));
+            assert_eq!(opened.lock().unwrap().len(), 1, "used a twin or the mic");
+            assert!(matches!(input.state(0), CaptureState::Lost(_)));
+            assert!(input.waiting_for_turntable(0));
+
+            // A new ID with the same name, not in the list at the loss, is accepted.
+            devices
+                .lock()
+                .unwrap()
+                .push(test_device("Turntable", "tt-new", false, 2, ENGINE_RATE));
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(3));
+            assert_eq!(opened.lock().unwrap().len(), 2);
+            assert!(matches!(
+                input.state(0),
+                CaptureState::Open {
+                    device_id: Some(id),
+                    ..
+                } if id == "tt-new"
+            ));
+        }
+
+        // A default turntable wait never uses the default mic.
+        {
+            let devices = Arc::new(Mutex::new(vec![
+                test_device("Turntable", "tt", true, 2, ENGINE_RATE),
+                test_device("Built-in Mic", "mic", false, 2, ENGINE_RATE),
+            ]));
+            let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+            let t0 = Instant::now();
+            input.set_assignment(
+                0,
+                InputAssignment {
+                    device: None,
+                    pair: ChannelPair::CH_1_2,
+                    mode: InputMode::Dvs,
+                },
+            );
+            input.sync_at(t0);
+            assert!(matches!(
+                input.state(0),
+                CaptureState::Open {
+                    device_id: Some(id),
+                    ..
+                } if id == "tt"
+            ));
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            input.poll_at(t0);
+            // The interface is gone and the built-in mic is now the system default. It was in the
+            // list at the loss, so it is not opened for a turntable.
+            {
+                let mut devices = devices.lock().unwrap();
+                devices.retain(|device| device.id.as_deref() != Some("tt"));
+                devices[0].is_default = true;
+            }
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(3));
+            assert_eq!(opened.lock().unwrap().len(), 1, "used the default mic");
+            // Pressing APPLY with the same choice must not let it in either.
+            input.set_assignment(0, input.desired[0].clone());
+            input.sync_at(t0 + Duration::from_secs(3));
+            assert_eq!(
+                opened.lock().unwrap().len(),
+                1,
+                "APPLY used the default mic"
+            );
+            assert!(input.waiting_for_turntable(0));
+
+            // A new default device that was not in the list at the loss is accepted.
+            {
+                let mut devices = devices.lock().unwrap();
+                devices[0].is_default = false;
+                devices.push(test_device(
+                    "USB Interface",
+                    "usb-new",
+                    true,
+                    2,
+                    ENGINE_RATE,
+                ));
+            }
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(3));
+            assert_eq!(opened.lock().unwrap().len(), 2);
+            assert!(matches!(
+                input.state(0),
+                CaptureState::Open {
+                    device_id: Some(id),
+                    ..
+                } if id == "usb-new"
+            ));
+        }
+
+        // Picking another device while waiting does not reopen the old one.
+        {
+            let (mut input, _rings, opened) = test_controller();
+            let t0 = Instant::now();
+            input.set_assignment(0, assignment("two", 0, InputMode::Dvs));
+            input.sync_at(t0);
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            input.poll_at(t0);
+            input.set_device(0, Some("one".into()));
+            input.sync_at(t0);
+            assert!(matches!(
+                input.state(0),
+                CaptureState::Open {
+                    device_id: Some(id),
+                    ..
+                } if id == "one"
+            ));
+            assert_eq!(opened.lock().unwrap().len(), 2);
+            input.sync_at(t0 + Duration::from_secs(30));
+            let opened = opened.lock().unwrap();
+            assert_eq!(opened.len(), 2);
+            assert_eq!(opened[1].0.device_id, "one");
+        }
+
+        // Going to int while waiting stops the recovery.
+        {
+            let (mut input, _rings, opened) = test_controller();
+            let t0 = Instant::now();
+            input.set_assignment(0, assignment("two", 0, InputMode::Dvs));
+            input.sync_at(t0);
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            input.poll_at(t0);
+            input.set_mode(0, InputMode::Live);
+            input.sync_at(t0);
+            assert_eq!(input.state(0), &CaptureState::Off);
+            assert!(!input.waiting_for_turntable(0) && !input.needs_device_scan());
+            input.sync_at(t0 + Duration::from_secs(30));
+            assert_eq!(opened.lock().unwrap().len(), 1);
+            assert_eq!(input.state(0), &CaptureState::Off);
+        }
+    }
+
+    #[test]
+    fn returning_interfaces_resume_the_right_decks() {
+        // Both decks return on one stream at the new rate and channels.
+        {
+            let devices = Arc::new(Mutex::new(vec![test_device(
+                "Hub",
+                "hub",
+                true,
+                6,
+                ENGINE_RATE,
+            )]));
+            let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+            let t0 = Instant::now();
+            input.set_assignment(0, assignment("hub", 0, InputMode::Dvs));
+            input.set_assignment(1, assignment("hub", 2, InputMode::Dvs));
+            input.sync_at(t0);
+            assert_eq!(opened.lock().unwrap().len(), 1);
+            assert_eq!(opened.lock().unwrap()[0].0.min_channels, 4);
+            assert_eq!(input.stream_format(0), Some((ENGINE_RATE, 6)));
+            assert_eq!(input.stream_format(1), Some((ENGINE_RATE, 6)));
+            let old_a = input.take_dvs_capture(0).unwrap();
+            let old_b = input.take_dvs_capture(1).unwrap();
+
+            let health = input.streams[0].open.control.health.clone();
+            health.record(StreamErrorKind::DeviceNotAvailable);
+            let ended = input.poll_at(t0);
+            assert!(ended[0].is_some() && ended[1].is_some());
+            assert!(old_a.is_abandoned() && old_b.is_abandoned());
+
+            // The same interface returns with 44.1 kHz and four input channels.
+            {
+                let mut devices = devices.lock().unwrap();
+                devices[0].sample_rate = 44_100;
+                devices[0].channels = 4;
+            }
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(2));
+            assert_eq!(opened.lock().unwrap().len(), 2);
+            assert_eq!(opened.lock().unwrap()[1].0.min_channels, 4);
+            assert_eq!(input.stream_format(0), Some((44_100, 4)));
+            assert_eq!(input.stream_format(1), Some((44_100, 4)));
+            assert_eq!(input.streams.len(), 1);
+            for slot in 0..2 {
+                assert!(matches!(
+                    input.state(slot),
+                    CaptureState::Open {
+                        sample_rate: 44_100,
+                        shared: true,
+                        ..
+                    }
+                ));
+                let capture = input.take_dvs_capture(slot);
+                assert_eq!(
+                    capture.as_ref().map(|capture| capture.sample_rate()),
+                    Some(44_100)
+                );
+            }
+        }
+
+        // A returning interface without the wanted pair reports failure and keeps waiting.
+        {
+            let devices = Arc::new(Mutex::new(vec![test_device(
+                "Hub",
+                "hub",
+                true,
+                6,
+                ENGINE_RATE,
+            )]));
+            let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+            let t0 = Instant::now();
+            input.set_assignment(0, assignment("hub", 0, InputMode::Dvs));
+            input.set_assignment(1, assignment("hub", 2, InputMode::Dvs));
+            input.sync_at(t0);
+            input.streams[0]
+                .open
+                .control
+                .health
+                .record(StreamErrorKind::DeviceNotAvailable);
+            input.poll_at(t0);
+
+            devices.lock().unwrap()[0].channels = 2;
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(2));
+            assert!(matches!(
+                input.state(0),
+                CaptureState::Open { shared: false, .. }
+            ));
+            assert_eq!(
+                input.state(1),
+                &CaptureState::Failed(
+                    "channels 3/4 are not available on Hub (2 input channels)".into()
+                )
+            );
+            assert!(input.waiting_for_turntable(1));
+            assert!(!input.waiting_for_turntable(0));
+            assert!(input.needs_device_scan());
+
+            // The pair comes back: the slot still waiting joins once its retry is due.
+            devices.lock().unwrap()[0].channels = 4;
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(6));
+            assert!(matches!(
+                input.state(1),
+                CaptureState::Open { shared: true, .. }
+            ));
+            assert!(!input.waiting_for_turntable(1) && !input.needs_device_scan());
+            assert_eq!(opened.lock().unwrap().last().unwrap().0.min_channels, 4);
+        }
+
+        // A live deck on a stand in moves to its device only when the user acts.
+        {
+            let devices = Arc::new(Mutex::new(vec![test_device(
+                "one",
+                "one",
                 true,
                 2,
                 ENGINE_RATE,
-            ));
+            )]));
+            let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+            let t0 = Instant::now();
+            input.set_device(0, Some("chosen".into()));
+            input.set_live(0, true);
+            input.sync_at(t0);
+            assert_eq!(input.state(0), &open_state("one", false, true));
+
+            // The chosen device arrives on its own; the stand-in stream stays open.
+            devices
+                .lock()
+                .unwrap()
+                .push(test_device("chosen", "chosen", false, 2, ENGINE_RATE));
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(5));
+            assert_eq!(input.state(0), &open_state("one", false, true));
+            assert_eq!(opened.lock().unwrap().len(), 1);
+
+            // The user acts: it resolves again and moves to the chosen device.
+            input.set_device(0, Some("chosen".into()));
+            input.sync_at(t0 + Duration::from_secs(5));
+            assert_eq!(input.state(0), &open_state("chosen", false, false));
+            assert_eq!(opened.lock().unwrap().len(), 2);
         }
-        input.refresh_devices();
-        input.sync_at(t0 + Duration::from_secs(3));
-        assert_eq!(opened.lock().unwrap().len(), 2);
-        assert!(matches!(
-            input.state(0),
-            CaptureState::Open {
-                device_id: Some(id),
-                ..
-            } if id == "usb-new"
-        ));
-    }
 
-    #[test]
-    fn picking_another_device_while_waiting_does_not_reopen_the_old_one() {
-        let (mut input, _rings, opened) = test_controller();
-        let t0 = Instant::now();
-        input.set_assignment(0, assignment("two", 0, InputMode::Dvs));
-        input.sync_at(t0);
-        input.streams[0]
-            .open
-            .control
-            .health
-            .record(StreamErrorKind::DeviceNotAvailable);
-        input.poll_at(t0);
-        input.set_device(0, Some("one".into()));
-        input.sync_at(t0);
-        assert!(matches!(
-            input.state(0),
-            CaptureState::Open {
-                device_id: Some(id),
-                ..
-            } if id == "one"
-        ));
-        assert_eq!(opened.lock().unwrap().len(), 2);
-        input.sync_at(t0 + Duration::from_secs(30));
-        let opened = opened.lock().unwrap();
-        assert_eq!(opened.len(), 2);
-        assert_eq!(opened[1].0.device_id, "one");
-    }
-
-    #[test]
-    fn going_to_int_while_waiting_stops_the_recovery() {
-        let (mut input, _rings, opened) = test_controller();
-        let t0 = Instant::now();
-        input.set_assignment(0, assignment("two", 0, InputMode::Dvs));
-        input.sync_at(t0);
-        input.streams[0]
-            .open
-            .control
-            .health
-            .record(StreamErrorKind::DeviceNotAvailable);
-        input.poll_at(t0);
-        input.set_mode(0, InputMode::Live);
-        input.sync_at(t0);
-        assert_eq!(input.state(0), &CaptureState::Off);
-        assert!(!input.waiting_for_turntable(0) && !input.needs_device_scan());
-        input.sync_at(t0 + Duration::from_secs(30));
-        assert_eq!(opened.lock().unwrap().len(), 1);
-        assert_eq!(input.state(0), &CaptureState::Off);
-    }
-
-    #[test]
-    fn both_decks_return_on_one_stream_at_the_new_rate_and_channels() {
-        let devices = Arc::new(Mutex::new(vec![test_device(
-            "Hub",
-            "hub",
-            true,
-            6,
-            ENGINE_RATE,
-        )]));
-        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
-        let t0 = Instant::now();
-        input.set_assignment(0, assignment("hub", 0, InputMode::Dvs));
-        input.set_assignment(1, assignment("hub", 2, InputMode::Dvs));
-        input.sync_at(t0);
-        assert_eq!(opened.lock().unwrap().len(), 1);
-        assert_eq!(opened.lock().unwrap()[0].0.min_channels, 4);
-        assert_eq!(input.stream_format(0), Some((ENGINE_RATE, 6)));
-        assert_eq!(input.stream_format(1), Some((ENGINE_RATE, 6)));
-        let old_a = input.take_dvs_capture(0).unwrap();
-        let old_b = input.take_dvs_capture(1).unwrap();
-
-        let health = input.streams[0].open.control.health.clone();
-        health.record(StreamErrorKind::DeviceNotAvailable);
-        let ended = input.poll_at(t0);
-        assert!(ended[0].is_some() && ended[1].is_some());
-        assert!(old_a.is_abandoned() && old_b.is_abandoned());
-
-        // The same interface returns with 44.1 kHz and four input channels.
+        // A turntable saved without its interface waits and opens when it is plugged in.
         {
-            let mut devices = devices.lock().unwrap();
-            devices[0].sample_rate = 44_100;
-            devices[0].channels = 4;
-        }
-        input.refresh_devices();
-        input.sync_at(t0 + Duration::from_secs(2));
-        assert_eq!(opened.lock().unwrap().len(), 2);
-        assert_eq!(opened.lock().unwrap()[1].0.min_channels, 4);
-        assert_eq!(input.stream_format(0), Some((44_100, 4)));
-        assert_eq!(input.stream_format(1), Some((44_100, 4)));
-        assert_eq!(input.streams.len(), 1);
-        for slot in 0..2 {
-            assert!(matches!(
-                input.state(slot),
-                CaptureState::Open {
-                    sample_rate: 44_100,
-                    shared: true,
-                    ..
-                }
+            let devices = Arc::new(Mutex::new(vec![test_device(
+                "mic",
+                "mic",
+                true,
+                2,
+                ENGINE_RATE,
+            )]));
+            let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
+            let t0 = Instant::now();
+            input.set_assignment(0, assignment("turntable", 0, InputMode::Dvs));
+            input.sync_at(t0);
+            assert_eq!(input.state(0), &CaptureState::NoDevice);
+            assert!(input.waiting_for_turntable(0) && input.needs_device_scan());
+            assert!(opened.lock().unwrap().is_empty());
+
+            // Plugged in before the retry delay has passed: it opens at once.
+            devices.lock().unwrap().push(test_device(
+                "turntable",
+                "turntable",
+                false,
+                2,
+                ENGINE_RATE,
             ));
-            let capture = input.take_dvs_capture(slot);
-            assert_eq!(
-                capture.as_ref().map(|capture| capture.sample_rate()),
-                Some(44_100)
-            );
+            input.refresh_devices();
+            input.sync_at(t0 + Duration::from_secs(1));
+            assert_eq!(input.state(0), &open_state("turntable", false, false));
+            assert_eq!(opened.lock().unwrap().len(), 1);
+            assert!(!input.waiting_for_turntable(0) && !input.needs_device_scan());
         }
-    }
-
-    #[test]
-    fn a_returning_interface_without_the_wanted_pair_reports_failure_and_keeps_waiting() {
-        let devices = Arc::new(Mutex::new(vec![test_device(
-            "Hub",
-            "hub",
-            true,
-            6,
-            ENGINE_RATE,
-        )]));
-        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
-        let t0 = Instant::now();
-        input.set_assignment(0, assignment("hub", 0, InputMode::Dvs));
-        input.set_assignment(1, assignment("hub", 2, InputMode::Dvs));
-        input.sync_at(t0);
-        input.streams[0]
-            .open
-            .control
-            .health
-            .record(StreamErrorKind::DeviceNotAvailable);
-        input.poll_at(t0);
-
-        devices.lock().unwrap()[0].channels = 2;
-        input.refresh_devices();
-        input.sync_at(t0 + Duration::from_secs(2));
-        assert!(matches!(
-            input.state(0),
-            CaptureState::Open { shared: false, .. }
-        ));
-        assert_eq!(
-            input.state(1),
-            &CaptureState::Failed(
-                "channels 3/4 are not available on Hub (2 input channels)".into()
-            )
-        );
-        assert!(input.waiting_for_turntable(1));
-        assert!(!input.waiting_for_turntable(0));
-        assert!(input.needs_device_scan());
-
-        // The pair comes back: the slot still waiting joins once its retry is due.
-        devices.lock().unwrap()[0].channels = 4;
-        input.refresh_devices();
-        input.sync_at(t0 + Duration::from_secs(6));
-        assert!(matches!(
-            input.state(1),
-            CaptureState::Open { shared: true, .. }
-        ));
-        assert!(!input.waiting_for_turntable(1) && !input.needs_device_scan());
-        assert_eq!(opened.lock().unwrap().last().unwrap().0.min_channels, 4);
-    }
-
-    #[test]
-    fn healthy_streams_stay_open_when_the_device_list_or_default_changes() {
-        let devices = Arc::new(Mutex::new(vec![
-            test_device("one", "one", true, 2, ENGINE_RATE),
-            test_device("two", "two", false, 2, ENGINE_RATE),
-        ]));
-        let (mut input, rings, opened) = test_controller_with_devices(devices.clone());
-        let t0 = Instant::now();
-        input.set_live(0, true);
-        input.sync_at(t0);
-        let session = input.stats[0].session_generation();
-        assert_eq!(input.state(0), &open_state("one", false, false));
-
-        // The default changes and the order flips in an automatic scan.
-        {
-            let mut devices = devices.lock().unwrap();
-            devices[0].is_default = false;
-            devices[1].is_default = true;
-            devices.swap(0, 1);
-        }
-        input.refresh_devices();
-        input.sync_at(t0);
-        assert_eq!(input.state(0), &open_state("one", false, false));
-        assert_eq!(input.stats[0].session_generation(), session);
-        assert_eq!(opened.lock().unwrap().len(), 1);
-
-        // A scan that misses the device for a moment leaves the stream alone.
-        devices
-            .lock()
-            .unwrap()
-            .retain(|device| device.id.as_deref() != Some("one"));
-        input.refresh_devices();
-        input.sync_at(t0);
-        assert_eq!(input.state(0), &open_state("one", false, false));
-        assert_eq!(input.stats[0].session_generation(), session);
-        assert_eq!(opened.lock().unwrap().len(), 1);
-        run_callback(&opened, 0);
-        assert!(rings[0].slots() > 0);
-
-        // A user change still moves the stream.
-        devices
-            .lock()
-            .unwrap()
-            .push(test_device("one", "one", false, 2, ENGINE_RATE));
-        input.refresh_devices();
-        input.set_device(0, Some("two".into()));
-        input.sync_at(t0);
-        assert_eq!(input.state(0), &open_state("two", false, false));
-        assert_ne!(input.stats[0].session_generation(), session);
-        assert_eq!(opened.lock().unwrap().len(), 2);
-    }
-
-    /// A restored output can change the engine rate by itself. That must not move an input.
-    #[test]
-    fn an_engine_rate_change_reopens_the_same_device() {
-        let devices = Arc::new(Mutex::new(vec![
-            test_device("one", "one", true, 2, ENGINE_RATE),
-            test_device("two", "two", false, 2, ENGINE_RATE),
-        ]));
-        let (mut input, _rings, _opened) = test_controller_with_devices(devices.clone());
-        input.set_mode(0, InputMode::Dvs);
-        input.sync();
-        assert_eq!(input.state(0).device(), Some("one"));
-        for (index, device) in devices.lock().unwrap().iter_mut().enumerate() {
-            device.is_default = index == 1;
-        }
-        input.refresh_devices();
-        input.set_engine_rate(44_100);
-        input.sync();
-        assert_eq!(input.state(0).device(), Some("one"));
-    }
-
-    #[test]
-    fn a_live_deck_on_a_stand_in_moves_to_its_device_only_when_the_user_acts() {
-        let devices = Arc::new(Mutex::new(vec![test_device(
-            "one",
-            "one",
-            true,
-            2,
-            ENGINE_RATE,
-        )]));
-        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
-        let t0 = Instant::now();
-        input.set_device(0, Some("chosen".into()));
-        input.set_live(0, true);
-        input.sync_at(t0);
-        assert_eq!(input.state(0), &open_state("one", false, true));
-
-        // The chosen device arrives on its own; the stand-in stream stays open.
-        devices
-            .lock()
-            .unwrap()
-            .push(test_device("chosen", "chosen", false, 2, ENGINE_RATE));
-        input.refresh_devices();
-        input.sync_at(t0 + Duration::from_secs(5));
-        assert_eq!(input.state(0), &open_state("one", false, true));
-        assert_eq!(opened.lock().unwrap().len(), 1);
-
-        // The user acts: it resolves again and moves to the chosen device.
-        input.set_device(0, Some("chosen".into()));
-        input.sync_at(t0 + Duration::from_secs(5));
-        assert_eq!(input.state(0), &open_state("chosen", false, false));
-        assert_eq!(opened.lock().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn a_turntable_saved_without_its_interface_waits_and_opens_when_it_is_plugged_in() {
-        let devices = Arc::new(Mutex::new(vec![test_device(
-            "mic",
-            "mic",
-            true,
-            2,
-            ENGINE_RATE,
-        )]));
-        let (mut input, _rings, opened) = test_controller_with_devices(devices.clone());
-        let t0 = Instant::now();
-        input.set_assignment(0, assignment("turntable", 0, InputMode::Dvs));
-        input.sync_at(t0);
-        assert_eq!(input.state(0), &CaptureState::NoDevice);
-        assert!(input.waiting_for_turntable(0) && input.needs_device_scan());
-        assert!(opened.lock().unwrap().is_empty());
-
-        // Plugged in before the retry delay has passed: it opens at once.
-        devices
-            .lock()
-            .unwrap()
-            .push(test_device("turntable", "turntable", false, 2, ENGINE_RATE));
-        input.refresh_devices();
-        input.sync_at(t0 + Duration::from_secs(1));
-        assert_eq!(input.state(0), &open_state("turntable", false, false));
-        assert_eq!(opened.lock().unwrap().len(), 1);
-        assert!(!input.waiting_for_turntable(0) && !input.needs_device_scan());
     }
 
     const RATE: f32 = ENGINE_RATE as f32;
@@ -3085,169 +3225,639 @@ mod tests {
     }
 
     #[test]
-    fn feed_sanitizes_non_finite_samples() {
-        let (mut feed, mut consumer, _) = test_feed(64);
-        feed.push_samples(
-            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, 0.25, 0.5],
-            ENGINE_RATE,
-            2,
-        );
-        let mut out = Vec::new();
-        while let Ok(sample) = consumer.pop() {
-            assert!(sample.is_finite(), "non-finite sample leaked: {sample}");
-            out.push(sample);
-        }
-        assert_eq!(out, vec![0.0, 0.0, 0.0, 0.5]);
-    }
-
-    #[test]
-    fn feed_overrun_keeps_phase_non_negative_and_counts_once() {
-        // Tiny ring (4 samples = 2 stereo frames) forces immediate overrun.
-        let (mut feed, mut consumer, stats) = test_feed(4);
-        let input = vec![0.25f32; 32];
-        feed.push_samples(&input, ENGINE_RATE, 2);
-        assert_eq!(stats.overruns(), 1);
-        assert!(
-            feed.phase >= 0.0,
-            "phase must stay non-negative after overrun, got {}",
-            feed.phase
-        );
-        // Drain and verify next push produces clean bounded frames.
-        while consumer.pop().is_ok() {}
-        feed.push_samples(&[0.5, -0.5, 0.5, -0.5], ENGINE_RATE, 2);
-        while let Ok(sample) = consumer.pop() {
-            assert!(sample.is_finite() && sample.abs() <= 0.5 + 1.0e-6);
-        }
-    }
-
-    #[test]
-    fn feed_extracts_channel_zero_and_one_from_eight_channel_streams() {
-        let (mut feed, mut consumer, stats) = test_feed(4096);
-        let frames = 200usize;
-        let mut samples = Vec::with_capacity(frames * 8);
-        for index in 0..frames {
-            let left = 0.5 + index as f32 * 0.001;
-            let right = -0.25;
-            samples.push(left);
-            samples.push(right);
-            for channel in 2..8 {
-                samples.push(if channel % 2 == 0 { 0.9 } else { -0.9 });
-            }
-        }
-        feed.push_samples(&samples, ENGINE_RATE, 8);
-        let mut count = 0usize;
-        while consumer.slots() >= 2 {
-            let left = consumer.pop().unwrap();
-            let right = consumer.pop().unwrap();
-            let expected_left = 0.5 + count as f32 * 0.001;
-            assert!(
-                (left - expected_left).abs() < 1.0e-4,
-                "left frame {count}: {left} != {expected_left}"
+    fn feed_sanitizes_converts_and_resamples() {
+        // Feed sanitizes non finite samples.
+        {
+            let (mut feed, mut consumer, _) = test_feed(64);
+            feed.push_samples(
+                &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, 0.25, 0.5],
+                ENGINE_RATE,
+                2,
             );
+            let mut out = Vec::new();
+            while let Ok(sample) = consumer.pop() {
+                assert!(sample.is_finite(), "non-finite sample leaked: {sample}");
+                out.push(sample);
+            }
+            assert_eq!(out, vec![0.0, 0.0, 0.0, 0.5]);
+        }
+
+        // Feed overrun keeps phase non negative and counts once.
+        {
+            // Tiny ring (4 samples = 2 stereo frames) forces immediate overrun.
+            let (mut feed, mut consumer, stats) = test_feed(4);
+            let input = vec![0.25f32; 32];
+            feed.push_samples(&input, ENGINE_RATE, 2);
+            assert_eq!(stats.overruns(), 1);
             assert!(
-                (right + 0.25).abs() < 1.0e-4,
-                "right frame {count}: {right}"
+                feed.phase >= 0.0,
+                "phase must stay non-negative after overrun, got {}",
+                feed.phase
             );
-            count += 1;
-        }
-        assert_eq!(count, frames - 1);
-        assert_eq!(stats.overruns(), 0);
-    }
-
-    #[test]
-    fn feed_preserves_44k1_duration_amplitude_and_frequency() {
-        let (producer, consumer) = RingBuffer::new(INPUT_RING_SAMPLES);
-        let stats = Arc::new(InputStats::default());
-        let mut feed = FeedState {
-            producer,
-            stats: stats.clone(),
-            phase: 0.0,
-            last: [0.0, 0.0],
-            primed: false,
-            session_gen: 0,
-            source_rate: 0,
-            channels: 0,
-            engine_rate: ENGINE_RATE,
-        };
-        let mut bus = InputBus::new(consumer, stats.clone());
-        let source_rate = 44_100u32;
-        let delta = TAU * 1000.0 / source_rate as f32;
-        let mut source_phase = 0.0f32;
-        let block = 480usize;
-        let blocks = 103usize; // ~1.03 s of output
-        let mut out = Vec::with_capacity(block * blocks);
-        for _ in 0..blocks {
-            let mut samples = Vec::with_capacity(441 * 2);
-            for _ in 0..441 {
-                let value = source_phase.sin() * 0.5;
-                samples.push(value);
-                samples.push(-value);
-                source_phase += delta;
+            // Drain and verify next push produces clean bounded frames.
+            while consumer.pop().is_ok() {}
+            feed.push_samples(&[0.5, -0.5, 0.5, -0.5], ENGINE_RATE, 2);
+            while let Ok(sample) = consumer.pop() {
+                assert!(sample.is_finite() && sample.abs() <= 0.5 + 1.0e-6);
             }
-            feed.push_samples(&samples, source_rate, 2);
-            out.extend_from_slice(&render_block(&mut bus, block));
         }
-        assert_eq!(out.len(), block * blocks);
-        assert_eq!(stats.underruns(), 0);
-        assert_eq!(stats.overruns(), 0);
 
-        let skip = block * 5;
-        let mut crossings = 0usize;
-        let mut previous = out[skip][0];
-        let mut peak = 0.0f32;
-        for frame in &out[skip..] {
-            assert!(frame[0].is_finite() && frame[1].is_finite());
-            peak = peak.max(frame[0].abs());
-            if (previous < 0.0 && frame[0] >= 0.0) || (previous > 0.0 && frame[0] <= 0.0) {
-                crossings += 1;
+        // Feed extracts channel zero and one from eight channel streams.
+        {
+            let (mut feed, mut consumer, stats) = test_feed(4096);
+            let frames = 200usize;
+            let mut samples = Vec::with_capacity(frames * 8);
+            for index in 0..frames {
+                let left = 0.5 + index as f32 * 0.001;
+                let right = -0.25;
+                samples.push(left);
+                samples.push(right);
+                for channel in 2..8 {
+                    samples.push(if channel % 2 == 0 { 0.9 } else { -0.9 });
+                }
             }
-            previous = frame[0];
+            feed.push_samples(&samples, ENGINE_RATE, 8);
+            let mut count = 0usize;
+            while consumer.slots() >= 2 {
+                let left = consumer.pop().unwrap();
+                let right = consumer.pop().unwrap();
+                let expected_left = 0.5 + count as f32 * 0.001;
+                assert!(
+                    (left - expected_left).abs() < 1.0e-4,
+                    "left frame {count}: {left} != {expected_left}"
+                );
+                assert!(
+                    (right + 0.25).abs() < 1.0e-4,
+                    "right frame {count}: {right}"
+                );
+                count += 1;
+            }
+            assert_eq!(count, frames - 1);
+            assert_eq!(stats.overruns(), 0);
         }
-        let duration = (out.len() - skip) as f32 / RATE;
-        let measured_hz = crossings as f32 / (2.0 * duration);
-        assert!((peak - 0.5).abs() < 0.03, "peak {peak}");
-        assert!(
-            (measured_hz - 1000.0).abs() < 20.0,
-            "measured frequency {measured_hz} Hz"
-        );
-    }
 
-    #[test]
-    fn jitter_buffer_absorbs_varying_10_to_40ms_callbacks() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let mut phase = 0.0f32;
-        push_sine(&mut producer, PREFILL_FRAMES, 440.0, 0.4, &mut phase);
-        let block = 240usize; // 5 ms render blocks
-        let pattern = [1440usize, 480, 1920, 960, 960, 1920, 480, 1440];
-        let mut previous = [0.0f32, 0.0f32];
-        let mut max_delta = 0.0f32;
-        let mut peak = 0.0f32;
-        for _ in 0..4 {
-            for &chunk in &pattern {
-                push_sine(&mut producer, chunk, 440.0, 0.4, &mut phase);
-                let blocks = (chunk / 480) * 2;
-                for _ in 0..blocks {
-                    let out = render_block(&mut bus, block);
-                    let (step, last) = max_step(previous, &out);
-                    max_delta = max_delta.max(step);
-                    previous = last;
-                    for frame in out {
-                        peak = peak.max(frame[0].abs());
-                    }
+        // Feed preserves 44k1 duration amplitude and frequency.
+        {
+            let (producer, consumer) = RingBuffer::new(INPUT_RING_SAMPLES);
+            let stats = Arc::new(InputStats::default());
+            let mut feed = FeedState {
+                producer,
+                stats: stats.clone(),
+                phase: 0.0,
+                last: [0.0, 0.0],
+                primed: false,
+                session_gen: 0,
+                source_rate: 0,
+                channels: 0,
+                engine_rate: ENGINE_RATE,
+            };
+            let mut bus = InputBus::new(consumer, stats.clone());
+            let source_rate = 44_100u32;
+            let delta = TAU * 1000.0 / source_rate as f32;
+            let mut source_phase = 0.0f32;
+            let block = 480usize;
+            let blocks = 103usize; // ~1.03 s of output
+            let mut out = Vec::with_capacity(block * blocks);
+            for _ in 0..blocks {
+                let mut samples = Vec::with_capacity(441 * 2);
+                for _ in 0..441 {
+                    let value = source_phase.sin() * 0.5;
+                    samples.push(value);
+                    samples.push(-value);
+                    source_phase += delta;
+                }
+                feed.push_samples(&samples, source_rate, 2);
+                out.extend_from_slice(&render_block(&mut bus, block));
+            }
+            assert_eq!(out.len(), block * blocks);
+            assert_eq!(stats.underruns(), 0);
+            assert_eq!(stats.overruns(), 0);
+
+            let skip = block * 5;
+            let mut crossings = 0usize;
+            let mut previous = out[skip][0];
+            let mut peak = 0.0f32;
+            for frame in &out[skip..] {
+                assert!(frame[0].is_finite() && frame[1].is_finite());
+                peak = peak.max(frame[0].abs());
+                if (previous < 0.0 && frame[0] >= 0.0) || (previous > 0.0 && frame[0] <= 0.0) {
+                    crossings += 1;
+                }
+                previous = frame[0];
+            }
+            let duration = (out.len() - skip) as f32 / RATE;
+            let measured_hz = crossings as f32 / (2.0 * duration);
+            assert!((peak - 0.5).abs() < 0.03, "peak {peak}");
+            assert!(
+                (measured_hz - 1000.0).abs() < 20.0,
+                "measured frequency {measured_hz} Hz"
+            );
+        }
+
+        // Feed reopen adopts new format and resets resampler state.
+        {
+            let (mut feed, mut consumer, stats) = test_feed(4096);
+            let generation = stats.begin_session();
+            feed.reset_for_session(generation);
+
+            // Session 1: 44.1 kHz stereo - output frame count reflects 48 kHz conversion.
+            let input_44k = vec![0.5f32; 441 * 2];
+            feed.push_samples(&input_44k, 44_100, 2);
+            let mut first_count = 0usize;
+            while consumer.pop().is_ok() {
+                first_count += 1;
+            }
+            assert_eq!(first_count % 2, 0, "ring must hold complete stereo frames");
+            assert!(
+                (470..=481).contains(&(first_count / 2)),
+                "44.1k frames should convert to ~480 output frames, got {}",
+                first_count / 2
+            );
+
+            // Session 2: reopen at 48 kHz with distinct left/right ramps. Stale phase/rate state
+            // must not survive, and output stereo must stay frame-aligned.
+            let generation = stats.begin_session();
+            feed.reset_for_session(generation);
+            let frames = 200usize;
+            let mut samples = Vec::with_capacity(frames * 2);
+            for index in 0..frames {
+                samples.push(0.25 + index as f32 * 0.001);
+                samples.push(-0.5);
+            }
+            feed.push_samples(&samples, ENGINE_RATE, 2);
+            let mut out = Vec::new();
+            while consumer.slots() >= INPUT_CHANNELS {
+                let left = consumer.pop().unwrap();
+                let right = consumer.pop().unwrap();
+                out.push([left, right]);
+            }
+            assert_eq!(out.len(), frames - 1, "48 kHz stereo needs no resampling");
+            for (index, frame) in out.iter().enumerate() {
+                let expected_left = 0.25 + index as f32 * 0.001;
+                assert!(
+                    (frame[0] - expected_left).abs() < 1.0e-4,
+                    "frame {index} left mismatch: {} vs {expected_left}",
+                    frame[0]
+                );
+                assert!(
+                    (frame[1] + 0.5).abs() < 1.0e-4,
+                    "frame {index} right mismatch"
+                );
+            }
+        }
+
+        // One corrupt but finite sample used to overflow the filter state, which then stayed NaN and
+        // silenced the deck for good.
+        {
+            let (mut producer, mut bus, _) = test_bus(16_384);
+            bus.set_hpf_hz(100.0);
+            push_stereo(&mut producer, f32::MAX, f32::MIN, 1_600);
+            for _ in 0..3 {
+                let block = render_block(&mut bus, 480);
+                assert!(block.iter().flatten().all(|sample| sample.abs() < 1_000.0));
+            }
+            let mut phase = 0.0;
+            let mut peak = 0.0f32;
+            for _ in 0..100 {
+                push_sine(&mut producer, 480, 1_000.0, 0.5, &mut phase);
+                peak = render_block(&mut bus, 480)
+                    .iter()
+                    .flatten()
+                    .fold(0.0, |peak, sample| peak.max(sample.abs()));
+            }
+            assert!((0.4..0.6).contains(&peak), "input did not recover: {peak}");
+        }
+
+        // Capture and engine rates keep tone and buffer level without drift.
+        {
+            for (capture_rate, engine_rate) in [
+                (44_100, 44_100),
+                (44_100, 48_000),
+                (48_000, 44_100),
+                (48_000, 48_000),
+            ] {
+                measure_capture_combo(capture_rate, engine_rate);
+            }
+        }
+
+        // Capture equal rates are bit exact pass through.
+        {
+            for rate in [44_100u32, 48_000] {
+                let (producer, mut consumer) = RingBuffer::new(INPUT_RING_SAMPLES);
+                let stats = Arc::new(InputStats::default());
+                let mut feed = FeedState::new(producer, stats);
+                feed.set_engine_rate(rate);
+                let frames = 300usize;
+                let mut input = Vec::with_capacity(frames * 2);
+                for index in 0..frames {
+                    input.push((index as f32 * 0.003).sin());
+                    input.push(0.5 - index as f32 * 0.001);
+                }
+                feed.push_samples(&input, rate, 2);
+                let mut out = Vec::new();
+                while consumer.slots() >= INPUT_CHANNELS {
+                    out.push([consumer.pop().unwrap(), consumer.pop().unwrap()]);
+                }
+                assert_eq!(out.len(), frames - 1, "rate {rate}");
+                for (index, frame) in out.iter().enumerate() {
+                    assert_eq!(frame[0], input[index * 2], "rate {rate} left {index}");
+                    assert_eq!(frame[1], input[index * 2 + 1], "rate {rate} right {index}");
                 }
             }
         }
-        assert_eq!(stats.underruns(), 0);
-        assert!(peak > 0.3, "burst test produced too little signal: {peak}");
-        assert!(
-            max_delta < 0.05,
-            "unexpected step during jitter: {max_delta}"
-        );
-        let fill = stats.buffer_ms();
-        assert!(
-            (10.0..60.0).contains(&fill),
-            "jitter buffer fill out of range: {fill} ms"
-        );
+    }
+
+    #[test]
+    fn jitter_buffer_absorbs_jitter_drift_and_backlog() {
+        // Jitter buffer absorbs varying 10 to 40ms callbacks.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            let mut phase = 0.0f32;
+            push_sine(&mut producer, PREFILL_FRAMES, 440.0, 0.4, &mut phase);
+            let block = 240usize; // 5 ms render blocks
+            let pattern = [1440usize, 480, 1920, 960, 960, 1920, 480, 1440];
+            let mut previous = [0.0f32, 0.0f32];
+            let mut max_delta = 0.0f32;
+            let mut peak = 0.0f32;
+            for _ in 0..4 {
+                for &chunk in &pattern {
+                    push_sine(&mut producer, chunk, 440.0, 0.4, &mut phase);
+                    let blocks = (chunk / 480) * 2;
+                    for _ in 0..blocks {
+                        let out = render_block(&mut bus, block);
+                        let (step, last) = max_step(previous, &out);
+                        max_delta = max_delta.max(step);
+                        previous = last;
+                        for frame in out {
+                            peak = peak.max(frame[0].abs());
+                        }
+                    }
+                }
+            }
+            assert_eq!(stats.underruns(), 0);
+            assert!(peak > 0.3, "burst test produced too little signal: {peak}");
+            assert!(
+                max_delta < 0.05,
+                "unexpected step during jitter: {max_delta}"
+            );
+            let fill = stats.buffer_ms();
+            assert!(
+                (10.0..60.0).contains(&fill),
+                "jitter buffer fill out of range: {fill} ms"
+            );
+        }
+
+        // Clock drift is absorbed by gentle servo.
+        {
+            run_clock_drift(48_100); // ~0.21 % faster than 48 kHz
+            run_clock_drift(47_900); // ~0.21 % slower than 48 kHz
+        }
+
+        // Burst backlog is trimmed near target without clicks.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            let mut phase = 0.0f32;
+            push_sine(&mut producer, PREFILL_FRAMES + 480, 440.0, 0.4, &mut phase);
+            let block = 480usize;
+            let mut previous = [0.0f32, 0.0f32];
+            let mut max_delta = 0.0f32;
+            for _ in 0..4 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+            }
+            assert_eq!(stats.underruns(), 0, "steady blocks must not underrun");
+
+            // A 500 ms burst is far above the trim threshold and must be discarded gracefully.
+            push_sine(&mut producer, 24_000, 440.0, 0.4, &mut phase);
+            let out = render_block(&mut bus, block);
+            let (step, last) = max_step(previous, &out);
+            max_delta = max_delta.max(step);
+            previous = last;
+            let fill = stats.buffer_ms();
+            assert_eq!(
+                stats.underruns(),
+                0,
+                "500 ms burst trim must not starve the renderer"
+            );
+            assert!(
+                (5.0..35.0).contains(&fill),
+                "excess backlog should be trimmed near target, got {fill} ms"
+            );
+            assert!(
+                out.iter().any(|frame| frame[0].abs() > 0.05),
+                "trimmed 500 ms burst output stayed silent"
+            );
+
+            for _ in 0..20 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+                assert!(
+                    stats.buffer_ms() < 60.0,
+                    "fill grew unbounded: {} ms",
+                    stats.buffer_ms()
+                );
+            }
+            assert_eq!(stats.underruns(), 0, "recovery must not underrun");
+            assert!(
+                max_delta < 0.08,
+                "backlog trim introduced a click: delta {max_delta}"
+            );
+
+            // 100 ms burst against the default 25 ms target must trim back near target and never
+            // stall above 70 ms (the earlier regression).
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            let mut phase = 0.0f32;
+            let block = 240usize; // 5 ms blocks; post-block buffer_ms should sit near 20-25 ms.
+            push_sine(&mut producer, PREFILL_FRAMES, 440.0, 0.4, &mut phase);
+            let mut previous = [0.0f32, 0.0f32];
+            let mut max_delta = 0.0f32;
+            for _ in 0..4 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+            }
+            let steady = stats.buffer_ms();
+            assert!(
+                (22.0..28.0).contains(&steady),
+                "steady fill should sit near the 25 ms target, got {steady} ms"
+            );
+
+            // A 100 ms burst far exceeds the tightened ~80 ms soft-trim ceiling.
+            push_sine(&mut producer, 4_800, 440.0, 0.4, &mut phase);
+            let out = render_block(&mut bus, block);
+            let (step, last) = max_step(previous, &out);
+            max_delta = max_delta.max(step);
+            previous = last;
+            let after_burst = stats.buffer_ms();
+            assert_eq!(stats.underruns(), 0, "trim must not starve the renderer");
+            assert!(
+                (10.0..35.0).contains(&after_burst),
+                "100 ms burst should trim back near the 25 ms target, got {after_burst} ms"
+            );
+            assert!(
+                after_burst < 70.0,
+                "buffer stalled above 70 ms after trim: {after_burst} ms"
+            );
+            assert!(
+                out.iter().any(|frame| frame[0].abs() > 0.05),
+                "trimmed output stayed silent"
+            );
+
+            // Continue with steady block-sized capture: it must remain near target, never climb.
+            let mut max_fill = after_burst;
+            for _ in 0..32 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+                let fill = stats.buffer_ms();
+                max_fill = max_fill.max(fill);
+                assert!(
+                    fill < 70.0,
+                    "buffer stalled/grew above 70 ms after burst: {fill} ms"
+                );
+                assert!(
+                    fill >= 10.0,
+                    "buffer fell toward an underrun after trim: {fill} ms"
+                );
+            }
+            assert_eq!(stats.underruns(), 0);
+            assert!(
+                max_fill <= 35.0,
+                "post-trim buffer should stay near the 25 ms target, peaked at {max_fill} ms"
+            );
+            assert!(
+                max_delta < 0.08,
+                "trim and recovery introduced a click: delta {max_delta}"
+            );
+
+            // 45 ms custom target: a 100 ms burst trims at the 100 ms ceiling without clicks.
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            let mut phase = 0.0f32;
+            let block = 240usize; // 5 ms.
+            bus.set_buffer_target_ms(45.0);
+            let target = target_frames_for_ms(45.0);
+            assert_eq!(target, 2160);
+            assert_eq!(trim_high_frames(target), 4800); // 45 + 55 = 100 ms.
+            push_sine(&mut producer, target, 440.0, 0.4, &mut phase);
+            let mut previous = [0.0f32, 0.0f32];
+            let mut max_delta = 0.0f32;
+            for _ in 0..8 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+            }
+            let steady = stats.buffer_ms();
+            assert!(
+                (35.0..47.0).contains(&steady),
+                "steady 45 ms target fill should be ~40 ms post-block, got {steady}"
+            );
+
+            // A 100 ms burst pushes total backlog well above the 100 ms ceiling.
+            push_sine(&mut producer, 4_800, 440.0, 0.4, &mut phase);
+            let out = render_block(&mut bus, block);
+            let (step, last) = max_step(previous, &out);
+            max_delta = max_delta.max(step);
+            previous = last;
+            assert_eq!(stats.underruns(), 0, "trim must not starve the renderer");
+            assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
+            let after_burst = stats.buffer_ms();
+            assert!(
+                (25.0..50.0).contains(&after_burst),
+                "45 ms target should trim burst back near 40 ms post-block, got {after_burst}"
+            );
+            for _ in 0..20 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+                let fill = stats.buffer_ms();
+                assert!(
+                    fill < 60.0 && fill > 20.0,
+                    "post-trim fill should stay near the 45 ms target: {fill}"
+                );
+            }
+            assert_eq!(stats.underruns(), 0);
+            assert!(
+                max_delta < 0.08,
+                "45 ms target trim introduced a click: delta {max_delta}"
+            );
+        }
+
+        // Servo direction and buffer ms units are correct.
+        {
+            let target = PREFILL_FRAMES;
+            // Deadband holds zero drift near the target.
+            assert_eq!(servo_wanted_drift(target, target), 0.0);
+            // Above target: positive drift -> step = 1 + drift > 1.0 consumes faster (drains).
+            let high = servo_wanted_drift(target + target / 2, target);
+            assert!(
+                high > 0.0,
+                "high fill must request positive drift, got {high}"
+            );
+            assert!(high <= MAX_DRIFT, "drift must stay gentle, got {high}");
+            // Below target: negative drift -> step = 1 + drift < 1.0 consumes slower (refills).
+            let low = servo_wanted_drift(target - target / 2, target);
+            assert!(low < 0.0, "low fill must request negative drift, got {low}");
+            assert!(low >= -MAX_DRIFT, "drift must stay gentle, got {low}");
+            // buffer_ms takes frames, not interleaved stereo samples.
+            assert!((frames_to_ms(PREFILL_FRAMES, ENGINE_RATE) - 25.0).abs() < 1.0e-4);
+        }
+
+        // Ring reset drains stale backlog within per block budget.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            let generation = stats.begin_session();
+            let stale_frames = INPUT_DRAIN_FRAMES_PER_BLOCK + 512;
+            push_stereo(&mut producer, 0.9, -0.9, stale_frames);
+
+            let first = render_block(&mut bus, 480);
+            assert!(first.iter().all(|frame| frame == &[0.0, 0.0]));
+            assert_eq!(
+                bus.available_frames(),
+                stale_frames - INPUT_DRAIN_FRAMES_PER_BLOCK
+            );
+            assert!(!stats.render_ready_for(generation));
+
+            let second = render_block(&mut bus, 480);
+            assert!(second.iter().all(|frame| frame == &[0.0, 0.0]));
+            assert_eq!(bus.available_frames(), 0);
+            assert!(stats.render_ready_for(generation));
+
+            push_stereo(&mut producer, 0.3, -0.3, PREFILL_FRAMES);
+            let fresh = render_block(&mut bus, 480);
+            assert!(fresh.iter().any(|frame| frame[0].abs() > 0.05));
+            assert!(
+                fresh
+                    .iter()
+                    .all(|frame| frame[0].abs() < 0.5 && frame[1].abs() < 0.5),
+                "stale pre-reset samples leaked into the fresh block"
+            );
+        }
+
+        // Dynamic buffer target glides and trims without clicks.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            let mut phase = 0.0f32;
+            let block = 240usize; // 5 ms blocks.
+            bus.set_buffer_target_ms(80.0);
+            push_sine(
+                &mut producer,
+                target_frames_for_ms(80.0),
+                440.0,
+                0.4,
+                &mut phase,
+            );
+            let mut previous = [0.0f32, 0.0f32];
+            let mut max_delta = 0.0f32;
+            for index in 0..8 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+                assert!(
+                    out.iter()
+                        .all(|frame| frame[0].is_finite() && frame[1].is_finite())
+                );
+                if index == 7 {
+                    let fill = stats.buffer_ms();
+                    assert!(
+                        (70.0..82.0).contains(&fill),
+                        "steady fill at 80 ms target should be ~75 ms post-block, got {fill}"
+                    );
+                }
+            }
+
+            // Lower 80 -> 20 ms. The new ceiling is 75 ms, so the existing ~75+ ms fill trims
+            // straight back toward 20 ms through the 4 ms crossfade rather than clicking.
+            bus.set_buffer_target_ms(20.0);
+            assert_eq!(trim_high_frames(bus.target_frames), 3600);
+            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+            let out = render_block(&mut bus, block);
+            let (step, last) = max_step(previous, &out);
+            max_delta = max_delta.max(step);
+            previous = last;
+            assert!(
+                out.iter()
+                    .all(|frame| frame[0].is_finite() && frame[1].is_finite())
+            );
+            let fill = stats.buffer_ms();
+            assert!(
+                (5.0..30.0).contains(&fill),
+                "lowering 80->20 ms should trim near the new target, got {fill} ms"
+            );
+            assert_eq!(stats.underruns(), 0);
+
+            for _ in 0..8 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+                assert!(!out.is_empty());
+            }
+            let fill_low = stats.buffer_ms();
+            assert!(
+                (8.0..25.0).contains(&fill_low),
+                "20 ms target steady fill out of range: {fill_low}"
+            );
+
+            // Raise 20 -> 45 ms: the fill servo slows consumption (negative drift) to refill.
+            bus.set_buffer_target_ms(45.0);
+            for _ in 0..60 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+                assert!(
+                    out.iter()
+                        .all(|frame| frame[0].is_finite() && frame[1].is_finite())
+                );
+            }
+            assert!(
+                bus.drift < -0.003,
+                "raising target should request negative drift, got {}",
+                bus.drift
+            );
+            let fill_raised = stats.buffer_ms();
+            assert!(
+                fill_raised > fill_low + 0.5,
+                "fill should grow while refilling: {fill_low} -> {fill_raised}"
+            );
+
+            // Lower 45 -> 20 ms again: servo drift turns positive and output stays click-free.
+            bus.set_buffer_target_ms(20.0);
+            for _ in 0..30 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+            }
+            assert!(
+                bus.drift > 0.0,
+                "lowering target should drain via positive drift"
+            );
+            assert_eq!(stats.underruns(), 0);
+            assert!(
+                max_delta < 0.08,
+                "dynamic target changes introduced a click: delta {max_delta}"
+            );
+        }
     }
 
     fn run_clock_drift(capture_rate: u32) {
@@ -3321,542 +3931,698 @@ mod tests {
     }
 
     #[test]
-    fn clock_drift_is_absorbed_by_gentle_servo() {
-        run_clock_drift(48_100); // ~0.21 % faster than 48 kHz
-        run_clock_drift(47_900); // ~0.21 % slower than 48 kHz
-    }
+    fn underruns_fade_recover_and_count_only_real_drops() {
+        // Underrun counts once fades cleanly and recovers.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            push_stereo(&mut producer, 0.4, -0.3, PREFILL_FRAMES);
+            let block = 480usize;
+            let mut previous = [0.0f32, 0.0f32];
+            let mut max_delta = 0.0f32;
+            for _ in 0..5 {
+                push_stereo(&mut producer, 0.4, -0.3, block);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+            }
+            assert!((previous[0] - 0.4).abs() < 0.02, "steady {previous:?}");
+            assert!((previous[1] + 0.3).abs() < 0.02, "steady {previous:?}");
+            assert_eq!(stats.underruns(), 0);
 
-    #[test]
-    fn underrun_counts_once_fades_cleanly_and_recovers() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        push_stereo(&mut producer, 0.4, -0.3, PREFILL_FRAMES);
-        let block = 480usize;
-        let mut previous = [0.0f32, 0.0f32];
-        let mut max_delta = 0.0f32;
-        for _ in 0..5 {
-            push_stereo(&mut producer, 0.4, -0.3, block);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-        }
-        assert!((previous[0] - 0.4).abs() < 0.02, "steady {previous:?}");
-        assert!((previous[1] + 0.3).abs() < 0.02, "steady {previous:?}");
-        assert_eq!(stats.underruns(), 0);
-
-        let before = stats.underruns();
-        let mut outage = Vec::new();
-        for _ in 0..12 {
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-            outage.extend_from_slice(&out);
-        }
-        assert_eq!(
-            stats.underruns(),
-            before + 1,
-            "one underrun per outage event"
-        );
-        assert!(
-            outage
+            let before = stats.underruns();
+            let mut outage = Vec::new();
+            for _ in 0..12 {
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+                outage.extend_from_slice(&out);
+            }
+            assert_eq!(
+                stats.underruns(),
+                before + 1,
+                "one underrun per outage event"
+            );
+            assert!(
+                outage
+                    .iter()
+                    .rev()
+                    .take(block * 3)
+                    .all(|frame| frame[0] == 0.0 && frame[1] == 0.0),
+                "outage should settle to exact silence"
+            );
+            let fade_out = outage
                 .iter()
-                .rev()
-                .take(block * 3)
-                .all(|frame| frame[0] == 0.0 && frame[1] == 0.0),
-            "outage should settle to exact silence"
-        );
-        let fade_out = outage
-            .iter()
-            .filter(|frame| frame[0] > 0.0 && frame[0] < 0.399)
-            .count();
-        assert!(
-            (FADE_FRAMES - 3..=FADE_FRAMES + 3).contains(&fade_out),
-            "expected fade-out over about {FADE_FRAMES} frames, saw {fade_out}"
-        );
+                .filter(|frame| frame[0] > 0.0 && frame[0] < 0.399)
+                .count();
+            assert!(
+                (FADE_FRAMES - 3..=FADE_FRAMES + 3).contains(&fade_out),
+                "expected fade-out over about {FADE_FRAMES} frames, saw {fade_out}"
+            );
 
-        // Short outage resumes once a small cushion is available, fading back in.
-        push_stereo(&mut producer, 0.4, -0.3, 720);
-        let resumed = render_block(&mut bus, block);
-        assert!(
-            (resumed[0][0]).abs() < 1.0e-4,
-            "fade-in should start from silence: {:?}",
-            resumed[0]
-        );
-        let (step, last) = max_step(previous, &resumed);
-        max_delta = max_delta.max(step);
-        previous = last;
-        assert!((previous[0] - 0.4).abs() < 0.02, "resumed {previous:?}");
-        let fade_in = resumed
-            .iter()
-            .filter(|frame| frame[0] > 0.0 && frame[0] < 0.399)
-            .count();
-        assert!(
-            (FADE_FRAMES - 3..=FADE_FRAMES + 3).contains(&fade_in),
-            "expected fade-in over about {FADE_FRAMES} frames, saw {fade_in}"
-        );
-        assert_eq!(stats.underruns(), before + 1);
-
-        for _ in 0..5 {
-            push_stereo(&mut producer, 0.4, -0.3, block);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
+            // Short outage resumes once a small cushion is available, fading back in.
+            push_stereo(&mut producer, 0.4, -0.3, 720);
+            let resumed = render_block(&mut bus, block);
+            assert!(
+                (resumed[0][0]).abs() < 1.0e-4,
+                "fade-in should start from silence: {:?}",
+                resumed[0]
+            );
+            let (step, last) = max_step(previous, &resumed);
             max_delta = max_delta.max(step);
             previous = last;
-        }
-        assert_eq!(stats.underruns(), before + 1);
-        assert!(
-            max_delta < 0.02,
-            "underrun fade produced a click: delta {max_delta}"
-        );
-    }
+            assert!((previous[0] - 0.4).abs() < 0.02, "resumed {previous:?}");
+            let fade_in = resumed
+                .iter()
+                .filter(|frame| frame[0] > 0.0 && frame[0] < 0.399)
+                .count();
+            assert!(
+                (FADE_FRAMES - 3..=FADE_FRAMES + 3).contains(&fade_in),
+                "expected fade-in over about {FADE_FRAMES} frames, saw {fade_in}"
+            );
+            assert_eq!(stats.underruns(), before + 1);
 
-    #[test]
-    fn long_outage_requires_full_prefill_before_resuming() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        push_stereo(&mut producer, 0.4, -0.3, PREFILL_FRAMES);
-        let block = 480usize;
-        let _ = render_block(&mut bus, block);
-        // Long outage (> 250 ms of silence); the ring first drains and then stays silent.
-        for _ in 0..32 {
+            for _ in 0..5 {
+                push_stereo(&mut producer, 0.4, -0.3, block);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+            }
+            assert_eq!(stats.underruns(), before + 1);
+            assert!(
+                max_delta < 0.02,
+                "underrun fade produced a click: delta {max_delta}"
+            );
+        }
+
+        // Long outage requires full prefill before resuming.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            push_stereo(&mut producer, 0.4, -0.3, PREFILL_FRAMES);
+            let block = 480usize;
             let _ = render_block(&mut bus, block);
-        }
-        for _ in 0..4 {
+            // Long outage (> 250 ms of silence); the ring first drains and then stays silent.
+            for _ in 0..32 {
+                let _ = render_block(&mut bus, block);
+            }
+            for _ in 0..4 {
+                let out = render_block(&mut bus, block);
+                assert!(out.iter().all(|frame| frame[0] == 0.0));
+            }
+            assert_eq!(stats.underruns(), 1);
+
+            // Less than the full prefill target must stay silent after a long outage.
+            push_stereo(&mut producer, 0.4, -0.3, PREFILL_FRAMES - 200);
             let out = render_block(&mut bus, block);
-            assert!(out.iter().all(|frame| frame[0] == 0.0));
+            assert!(
+                out.iter().all(|frame| frame[0] == 0.0),
+                "long outage resumed before full prefill"
+            );
+            assert_eq!(stats.underruns(), 1);
+
+            push_stereo(&mut producer, 0.4, -0.3, 400);
+            let out = render_block(&mut bus, block);
+            assert!(
+                out.iter().any(|frame| frame[0].abs() > 0.1),
+                "stream did not resume once prefill completed"
+            );
+            assert_eq!(stats.underruns(), 1);
         }
-        assert_eq!(stats.underruns(), 1);
 
-        // Less than the full prefill target must stay silent after a long outage.
-        push_stereo(&mut producer, 0.4, -0.3, PREFILL_FRAMES - 200);
-        let out = render_block(&mut bus, block);
-        assert!(
-            out.iter().all(|frame| frame[0] == 0.0),
-            "long outage resumed before full prefill"
-        );
-        assert_eq!(stats.underruns(), 1);
+        // Startup grace waits 150ms without underrun then counts real outage.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            let generation = stats.begin_session();
+            let block = 480usize; // 10 ms at 48 kHz
+            for _ in 0..15 {
+                let out = render_block(&mut bus, block);
+                assert!(out.iter().all(|frame| frame == &[0.0, 0.0]));
+            }
+            assert_eq!(
+                stats.underruns(),
+                0,
+                "150 ms startup silence must not trip DROPS"
+            );
+            assert_eq!(stats.overruns(), 0);
+            assert_eq!(stats.buffer_ms(), 0.0);
+            assert!(!stats.clip_latched());
+            assert!(stats.render_ready_for(generation));
 
-        push_stereo(&mut producer, 0.4, -0.3, 400);
-        let out = render_block(&mut bus, block);
-        assert!(
-            out.iter().any(|frame| frame[0].abs() > 0.1),
-            "stream did not resume once prefill completed"
-        );
-        assert_eq!(stats.underruns(), 1);
+            let mut phase = 0.0f32;
+            push_sine(
+                &mut producer,
+                PREFILL_FRAMES + block,
+                440.0,
+                0.4,
+                &mut phase,
+            );
+            let out = render_block(&mut bus, block);
+            assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
+            for _ in 0..4 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let _ = render_block(&mut bus, block);
+            }
+            assert_eq!(stats.underruns(), 0);
+
+            // After the stream was prefilled and playing unmuted, a real empty-ring outage counts
+            // exactly one UR event.
+            for _ in 0..5 {
+                let _ = render_block(&mut bus, block);
+            }
+            assert_eq!(stats.underruns(), 1);
+        }
+
+        // Muted stall keeps ur silent and unmuted prefilled outage counts.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            let block = 480usize;
+            let mut phase = 0.0f32;
+            push_sine(&mut producer, PREFILL_FRAMES, 440.0, 0.4, &mut phase);
+            for _ in 0..4 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let _ = render_block(&mut bus, block);
+            }
+            assert_eq!(stats.underruns(), 0);
+
+            bus.set_muted(true);
+            let mut muted_out = Vec::new();
+            for _ in 0..40 {
+                let out = render_block(&mut bus, block);
+                muted_out.extend_from_slice(&out);
+            }
+            assert_eq!(stats.underruns(), 0, "muted stall must not count UR");
+            assert_eq!(stats.overruns(), 0, "muted stall must not count OR");
+            assert!(
+                muted_out[muted_out.len() - block..]
+                    .iter()
+                    .all(|frame| frame == &[0.0, 0.0]),
+                "muted stall should remain silent"
+            );
+
+            // Unmute while starved: still no alarm until playback has actually prefilled again.
+            bus.set_muted(false);
+            for _ in 0..4 {
+                let _ = render_block(&mut bus, block);
+            }
+            assert_eq!(stats.underruns(), 0);
+
+            phase = 0.0;
+            push_sine(
+                &mut producer,
+                PREFILL_FRAMES + block,
+                440.0,
+                0.4,
+                &mut phase,
+            );
+            let resumed = render_block(&mut bus, block);
+            assert!(resumed.iter().any(|frame| frame[0].abs() > 0.05));
+            assert_eq!(stats.underruns(), 0);
+
+            // A real unmuted outage after prefilled playback counts one UR.
+            for _ in 0..5 {
+                let _ = render_block(&mut bus, block);
+            }
+            assert_eq!(stats.underruns(), 1);
+        }
+
+        // Muted or prerender overruns do not trip drops.
+        {
+            let (mut feed, _consumer, stats) = test_feed(4); // tiny ring forces overrun
+            let input = vec![0.25f32; 32];
+
+            // Before the render bus has reset for the session, startup overflow is suppressed.
+            let generation = stats.begin_session();
+            feed.reset_for_session(generation);
+            feed.push_samples(&input, ENGINE_RATE, 2);
+            assert_eq!(
+                stats.overruns(),
+                0,
+                "prerender overflow must not trip DROPS"
+            );
+
+            // Once the render bus is ready, muted overflow is still suppressed.
+            stats.mark_render_session(generation);
+            stats.set_muted(true);
+            feed.push_samples(&input, ENGINE_RATE, 2);
+            assert_eq!(stats.overruns(), 0, "muted overflow must not trip DROPS");
+
+            // Unmuted and render-ready overflow is a real OR.
+            stats.set_muted(false);
+            feed.push_samples(&input, ENGINE_RATE, 2);
+            assert_eq!(stats.overruns(), 1);
+        }
     }
 
     #[test]
-    fn burst_backlog_is_trimmed_near_target_without_clicks() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let mut phase = 0.0f32;
-        push_sine(&mut producer, PREFILL_FRAMES + 480, 440.0, 0.4, &mut phase);
-        let block = 480usize;
-        let mut previous = [0.0f32, 0.0f32];
-        let mut max_delta = 0.0f32;
-        for _ in 0..4 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-        }
-        assert_eq!(stats.underruns(), 0, "steady blocks must not underrun");
+    fn mute_disable_and_source_cycles_are_click_free() {
+        // Mute ramps click free drains ring and meters raw input.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            let mut phase = 0.0f32;
+            push_sine(&mut producer, PREFILL_FRAMES, 440.0, 0.4, &mut phase);
+            let block = 480usize;
+            let mut previous = [0.0f32, 0.0f32];
+            let mut max_delta = 0.0f32;
+            for _ in 0..4 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+            }
+            assert_eq!(stats.underruns(), 0);
+            let _ = stats.take_peak_levels();
 
-        // A 500 ms burst is far above the trim threshold and must be discarded gracefully.
-        push_sine(&mut producer, 24_000, 440.0, 0.4, &mut phase);
-        let out = render_block(&mut bus, block);
-        let (step, last) = max_step(previous, &out);
-        max_delta = max_delta.max(step);
-        previous = last;
-        let fill = stats.buffer_ms();
-        assert_eq!(
-            stats.underruns(),
-            0,
-            "500 ms burst trim must not starve the renderer"
-        );
-        assert!(
-            (5.0..35.0).contains(&fill),
-            "excess backlog should be trimmed near target, got {fill} ms"
-        );
-        assert!(
-            out.iter().any(|frame| frame[0].abs() > 0.05),
-            "trimmed 500 ms burst output stayed silent"
-        );
-
-        for _ in 0..20 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
+            bus.set_muted(true);
+            let mut first_muted = Vec::new();
+            for index in 0..6 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+                if index == 0 {
+                    first_muted = out;
+                }
+            }
             assert!(
-                stats.buffer_ms() < 60.0,
-                "fill grew unbounded: {} ms",
-                stats.buffer_ms()
-            );
-        }
-        assert_eq!(stats.underruns(), 0, "recovery must not underrun");
-        assert!(
-            max_delta < 0.08,
-            "backlog trim introduced a click: delta {max_delta}"
-        );
-
-        // 100 ms burst against the default 25 ms target must trim back near target and never
-        // stall above 70 ms (the earlier regression).
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let mut phase = 0.0f32;
-        let block = 240usize; // 5 ms blocks; post-block buffer_ms should sit near 20-25 ms.
-        push_sine(&mut producer, PREFILL_FRAMES, 440.0, 0.4, &mut phase);
-        let mut previous = [0.0f32, 0.0f32];
-        let mut max_delta = 0.0f32;
-        for _ in 0..4 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-        }
-        let steady = stats.buffer_ms();
-        assert!(
-            (22.0..28.0).contains(&steady),
-            "steady fill should sit near the 25 ms target, got {steady} ms"
-        );
-
-        // A 100 ms burst far exceeds the tightened ~80 ms soft-trim ceiling.
-        push_sine(&mut producer, 4_800, 440.0, 0.4, &mut phase);
-        let out = render_block(&mut bus, block);
-        let (step, last) = max_step(previous, &out);
-        max_delta = max_delta.max(step);
-        previous = last;
-        let after_burst = stats.buffer_ms();
-        assert_eq!(stats.underruns(), 0, "trim must not starve the renderer");
-        assert!(
-            (10.0..35.0).contains(&after_burst),
-            "100 ms burst should trim back near the 25 ms target, got {after_burst} ms"
-        );
-        assert!(
-            after_burst < 70.0,
-            "buffer stalled above 70 ms after trim: {after_burst} ms"
-        );
-        assert!(
-            out.iter().any(|frame| frame[0].abs() > 0.05),
-            "trimmed output stayed silent"
-        );
-
-        // Continue with steady block-sized capture: it must remain near target, never climb.
-        let mut max_fill = after_burst;
-        for _ in 0..32 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-            let fill = stats.buffer_ms();
-            max_fill = max_fill.max(fill);
-            assert!(
-                fill < 70.0,
-                "buffer stalled/grew above 70 ms after burst: {fill} ms"
+                first_muted[MUTE_RAMP_FRAMES - 1..]
+                    .iter()
+                    .all(|frame| frame[0] == 0.0 && frame[1] == 0.0),
+                "muted output should reach exact zero after the ramp"
             );
             assert!(
-                fill >= 10.0,
-                "buffer fell toward an underrun after trim: {fill} ms"
+                max_delta < 0.05,
+                "mute ramp stepped too far: delta {max_delta}"
             );
-        }
-        assert_eq!(stats.underruns(), 0);
-        assert!(
-            max_fill <= 35.0,
-            "post-trim buffer should stay near the 25 ms target, peaked at {max_fill} ms"
-        );
-        assert!(
-            max_delta < 0.08,
-            "trim and recovery introduced a click: delta {max_delta}"
-        );
-
-        // 45 ms custom target: a 100 ms burst trims at the 100 ms ceiling without clicks.
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let mut phase = 0.0f32;
-        let block = 240usize; // 5 ms.
-        bus.set_buffer_target_ms(45.0);
-        let target = target_frames_for_ms(45.0);
-        assert_eq!(target, 2160);
-        assert_eq!(trim_high_frames(target), 4800); // 45 + 55 = 100 ms.
-        push_sine(&mut producer, target, 440.0, 0.4, &mut phase);
-        let mut previous = [0.0f32, 0.0f32];
-        let mut max_delta = 0.0f32;
-        for _ in 0..8 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-        }
-        let steady = stats.buffer_ms();
-        assert!(
-            (35.0..47.0).contains(&steady),
-            "steady 45 ms target fill should be ~40 ms post-block, got {steady}"
-        );
-
-        // A 100 ms burst pushes total backlog well above the 100 ms ceiling.
-        push_sine(&mut producer, 4_800, 440.0, 0.4, &mut phase);
-        let out = render_block(&mut bus, block);
-        let (step, last) = max_step(previous, &out);
-        max_delta = max_delta.max(step);
-        previous = last;
-        assert_eq!(stats.underruns(), 0, "trim must not starve the renderer");
-        assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
-        let after_burst = stats.buffer_ms();
-        assert!(
-            (25.0..50.0).contains(&after_burst),
-            "45 ms target should trim burst back near 40 ms post-block, got {after_burst}"
-        );
-        for _ in 0..20 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
+            assert_eq!(stats.underruns(), 0);
             let fill = stats.buffer_ms();
             assert!(
-                fill < 60.0 && fill > 20.0,
-                "post-trim fill should stay near the 45 ms target: {fill}"
+                (5.0..60.0).contains(&fill),
+                "ring was not kept drained while muted: {fill} ms"
+            );
+            let (peak_left, peak_right) = stats.take_peak_levels();
+            assert!(
+                peak_left > 0.2 && peak_right > 0.2,
+                "pre-mute peaks missing while muted: {peak_left}, {peak_right}"
+            );
+
+            bus.set_muted(false);
+            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+            let out = render_block(&mut bus, block);
+            let (step, _) = max_step(previous, &out);
+            max_delta = max_delta.max(step);
+            let unmute_peak = out
+                .iter()
+                .map(|frame| frame[0].abs())
+                .fold(0.0f32, f32::max);
+            assert!(unmute_peak > 0.3, "unmute was not warm: peak {unmute_peak}");
+            assert!(
+                max_delta < 0.05,
+                "unmute ramp stepped too far: delta {max_delta}"
+            );
+            assert_eq!(stats.underruns(), 0);
+
+            // Muted outages are deliberately silent in the health counters: no false DROPS.
+            let before = stats.underruns();
+            bus.set_muted(true);
+            for _ in 0..8 {
+                let _ = render_block(&mut bus, block);
+            }
+            assert_eq!(
+                stats.underruns(),
+                before,
+                "UR must not increment while muted"
             );
         }
-        assert_eq!(stats.underruns(), 0);
-        assert!(
-            max_delta < 0.08,
-            "45 ms target trim introduced a click: delta {max_delta}"
-        );
-    }
 
-    #[test]
-    fn servo_direction_and_buffer_ms_units_are_correct() {
-        let target = PREFILL_FRAMES;
-        // Deadband holds zero drift near the target.
-        assert_eq!(servo_wanted_drift(target, target), 0.0);
-        // Above target: positive drift -> step = 1 + drift > 1.0 consumes faster (drains).
-        let high = servo_wanted_drift(target + target / 2, target);
-        assert!(
-            high > 0.0,
-            "high fill must request positive drift, got {high}"
-        );
-        assert!(high <= MAX_DRIFT, "drift must stay gentle, got {high}");
-        // Below target: negative drift -> step = 1 + drift < 1.0 consumes slower (refills).
-        let low = servo_wanted_drift(target - target / 2, target);
-        assert!(low < 0.0, "low fill must request negative drift, got {low}");
-        assert!(low >= -MAX_DRIFT, "drift must stay gentle, got {low}");
-        // buffer_ms takes frames, not interleaved stereo samples.
-        assert!((frames_to_ms(PREFILL_FRAMES, ENGINE_RATE) - 25.0).abs() < 1.0e-4);
-    }
+        // Disabled tears down and enabled prefills before sound.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            push_stereo(&mut producer, 0.5, -0.5, PREFILL_FRAMES + 300);
+            bus.read_block(480, false);
+            for index in 0..480 {
+                assert_eq!(bus.frame(index), [0.0, 0.0]);
+            }
+            assert_eq!(stats.underruns(), 0);
+            assert_eq!(stats.buffer_ms(), 0.0);
 
-    #[test]
-    fn mute_ramps_click_free_drains_ring_and_meters_raw_input() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let mut phase = 0.0f32;
-        push_sine(&mut producer, PREFILL_FRAMES, 440.0, 0.4, &mut phase);
-        let block = 480usize;
-        let mut previous = [0.0f32, 0.0f32];
-        let mut max_delta = 0.0f32;
-        for _ in 0..4 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
+            // Empty enabled start waits silently in startup grace: no false UR.
+            bus.read_block(480, true);
+            for index in 0..480 {
+                assert_eq!(bus.frame(index), [0.0, 0.0]);
+            }
+            assert_eq!(stats.underruns(), 0);
+            assert_eq!(stats.buffer_ms(), 0.0);
+
+            // Partial prefill below the 25 ms target must not produce sound or count an outage.
+            push_stereo(&mut producer, 0.4, -0.3, PREFILL_FRAMES - 200);
+            bus.read_block(480, true);
+            for index in 0..480 {
+                assert_eq!(bus.frame(index), [0.0, 0.0]);
+            }
+            assert_eq!(stats.underruns(), 0);
+
+            // Completing the prefill starts playback.
+            push_stereo(&mut producer, 0.4, -0.3, 400);
+            let out = render_block(&mut bus, 480);
+            assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
+            assert_eq!(stats.underruns(), 0);
+            assert!(stats.buffer_ms() > 5.0);
+
+            // Disabling while playing drains stale frames and resets the jitter state.
+            push_stereo(&mut producer, 0.5, -0.5, 900);
+            bus.read_block(480, false);
+            for index in 0..480 {
+                assert_eq!(bus.frame(index), [0.0, 0.0]);
+            }
+            assert_eq!(stats.underruns(), 0);
+            assert_eq!(stats.buffer_ms(), 0.0);
+
+            // Re-enabling must prefill again before producing audio.
+            push_stereo(&mut producer, 0.4, -0.3, PREFILL_FRAMES - 400);
+            bus.read_block(480, true);
+            for index in 0..480 {
+                assert_eq!(bus.frame(index), [0.0, 0.0]);
+            }
+            assert_eq!(stats.underruns(), 0);
+            push_stereo(&mut producer, 0.4, -0.3, 600);
+            let out = render_block(&mut bus, 480);
+            assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
+            assert_eq!(stats.underruns(), 0);
         }
-        assert_eq!(stats.underruns(), 0);
-        let _ = stats.take_peak_levels();
 
-        bus.set_muted(true);
-        let mut first_muted = Vec::new();
-        for index in 0..6 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-            if index == 0 {
-                first_muted = out;
+        // Repeated live file live cycles reset cleanly without static.
+        {
+            let (producer, consumer) = RingBuffer::new(INPUT_RING_SAMPLES);
+            let stats = Arc::new(InputStats::default());
+            let mut feed = FeedState {
+                producer,
+                stats: stats.clone(),
+                phase: 0.0,
+                last: [0.0, 0.0],
+                primed: false,
+                session_gen: 0,
+                source_rate: 0,
+                channels: 0,
+                engine_rate: ENGINE_RATE,
+            };
+            let mut bus = InputBus::new(consumer, stats.clone());
+            let block = 480usize;
+
+            for cycle in 0..5 {
+                // Reopen as LIVE: new generation, fresh FeedState format, alternate 48k/44.1k to
+                // prove the reopened stream adopts its format instead of reusing stale values.
+                let source_rate = if cycle % 2 == 0 { ENGINE_RATE } else { 44_100 };
+                let generation = stats.begin_session();
+                feed.reset_for_session(generation);
+
+                // Simulate stale ring residue from a previous callback, including an odd single
+                // sample that must not survive the generation reset or misalign stereo frames.
+                let _ = feed.push_frame(0.95, -0.95);
+                let _ = feed.push_frame(0.90, -0.90);
+                let _ = feed.producer.push(0.77);
+
+                // First enabled render detects the new generation and drains all stale residue
+                // before fresh audio; startup grace means no false UR.
+                let stale = render_block(&mut bus, block);
+                assert!(
+                    stale.iter().all(|frame| frame == &[0.0, 0.0]),
+                    "cycle {cycle}: stale/odd residue leaked into output"
+                );
+                assert_eq!(stats.underruns(), 0, "cycle {cycle}: startup UR");
+                assert_eq!(stats.overruns(), 0, "cycle {cycle}: startup OR");
+                assert_eq!(stats.buffer_ms(), 0.0);
+
+                let mut left_phase = 0.0f32;
+                let mut right_phase = 0.0f32;
+                let prefill = test_source_frame_count(source_rate, 0.036);
+                push_source_sine(
+                    &mut feed,
+                    source_rate,
+                    prefill,
+                    &mut left_phase,
+                    &mut right_phase,
+                );
+                let first = render_block(&mut bus, block);
+                assert!(
+                    first.iter().any(|frame| frame[0].abs() > 0.05),
+                    "cycle {cycle}: LIVE did not resume cleanly after re-enable"
+                );
+
+                let block_source = test_source_frame_count(source_rate, 0.010);
+                let mut steady = Vec::with_capacity(block * 24);
+                for _ in 0..24 {
+                    push_source_sine(
+                        &mut feed,
+                        source_rate,
+                        block_source,
+                        &mut left_phase,
+                        &mut right_phase,
+                    );
+                    let out = render_block(&mut bus, block);
+                    steady.extend_from_slice(&out);
+                }
+                assert_eq!(stats.underruns(), 0, "cycle {cycle}: UR after re-enable");
+                assert_eq!(stats.overruns(), 0, "cycle {cycle}: OR after re-enable");
+                assert!(
+                    steady
+                        .iter()
+                        .all(|frame| frame[0].is_finite() && frame[1].is_finite()),
+                    "cycle {cycle}: non-finite sample after reopen"
+                );
+                let hz_left = zero_crossing_hz(&steady, 0);
+                let hz_right = zero_crossing_hz(&steady, 1);
+                assert!(
+                    (hz_left - 440.0).abs() < 25.0,
+                    "cycle {cycle}: left channel corrupted, {hz_left} Hz"
+                );
+                assert!(
+                    (hz_right - 660.0).abs() < 35.0,
+                    "cycle {cycle}: right channel corrupted/swapped, {hz_right} Hz"
+                );
+                let mut previous = steady[0];
+                let mut max_delta = 0.0f32;
+                for &frame in &steady[1..] {
+                    max_delta = max_delta
+                        .max((frame[0] - previous[0]).abs())
+                        .max((frame[1] - previous[1]).abs());
+                    previous = frame;
+                }
+                assert!(
+                    max_delta < 0.09,
+                    "cycle {cycle}: static/click discontinuity, delta {max_delta}"
+                );
+
+                // LIVE -> FILE teardown: drains ring, resets resampler/filter state and resets buffer.
+                bus.read_block(block, false);
+                assert_eq!(stats.buffer_ms(), 0.0);
+                assert_eq!(stats.underruns(), 0);
             }
         }
-        assert!(
-            first_muted[MUTE_RAMP_FRAMES - 1..]
-                .iter()
-                .all(|frame| frame[0] == 0.0 && frame[1] == 0.0),
-            "muted output should reach exact zero after the ramp"
-        );
-        assert!(
-            max_delta < 0.05,
-            "mute ramp stepped too far: delta {max_delta}"
-        );
-        assert_eq!(stats.underruns(), 0);
-        let fill = stats.buffer_ms();
-        assert!(
-            (5.0..60.0).contains(&fill),
-            "ring was not kept drained while muted: {fill} ms"
-        );
-        let (peak_left, peak_right) = stats.take_peak_levels();
-        assert!(
-            peak_left > 0.2 && peak_right > 0.2,
-            "pre-mute peaks missing while muted: {peak_left}, {peak_right}"
-        );
-
-        bus.set_muted(false);
-        push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-        let out = render_block(&mut bus, block);
-        let (step, _) = max_step(previous, &out);
-        max_delta = max_delta.max(step);
-        let unmute_peak = out
-            .iter()
-            .map(|frame| frame[0].abs())
-            .fold(0.0f32, f32::max);
-        assert!(unmute_peak > 0.3, "unmute was not warm: peak {unmute_peak}");
-        assert!(
-            max_delta < 0.05,
-            "unmute ramp stepped too far: delta {max_delta}"
-        );
-        assert_eq!(stats.underruns(), 0);
-
-        // Muted outages are deliberately silent in the health counters: no false DROPS.
-        let before = stats.underruns();
-        bus.set_muted(true);
-        for _ in 0..8 {
-            let _ = render_block(&mut bus, block);
-        }
-        assert_eq!(
-            stats.underruns(),
-            before,
-            "UR must not increment while muted"
-        );
     }
 
     #[test]
-    fn disabled_tears_down_and_enabled_prefills_before_sound() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        push_stereo(&mut producer, 0.5, -0.5, PREFILL_FRAMES + 300);
-        bus.read_block(480, false);
-        for index in 0..480 {
-            assert_eq!(bus.frame(index), [0.0, 0.0]);
-        }
-        assert_eq!(stats.underruns(), 0);
-        assert_eq!(stats.buffer_ms(), 0.0);
-
-        // Empty enabled start waits silently in startup grace: no false UR.
-        bus.read_block(480, true);
-        for index in 0..480 {
-            assert_eq!(bus.frame(index), [0.0, 0.0]);
-        }
-        assert_eq!(stats.underruns(), 0);
-        assert_eq!(stats.buffer_ms(), 0.0);
-
-        // Partial prefill below the 25 ms target must not produce sound or count an outage.
-        push_stereo(&mut producer, 0.4, -0.3, PREFILL_FRAMES - 200);
-        bus.read_block(480, true);
-        for index in 0..480 {
-            assert_eq!(bus.frame(index), [0.0, 0.0]);
-        }
-        assert_eq!(stats.underruns(), 0);
-
-        // Completing the prefill starts playback.
-        push_stereo(&mut producer, 0.4, -0.3, 400);
-        let out = render_block(&mut bus, 480);
-        assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
-        assert_eq!(stats.underruns(), 0);
-        assert!(stats.buffer_ms() > 5.0);
-
-        // Disabling while playing drains stale frames and resets the jitter state.
-        push_stereo(&mut producer, 0.5, -0.5, 900);
-        bus.read_block(480, false);
-        for index in 0..480 {
-            assert_eq!(bus.frame(index), [0.0, 0.0]);
-        }
-        assert_eq!(stats.underruns(), 0);
-        assert_eq!(stats.buffer_ms(), 0.0);
-
-        // Re-enabling must prefill again before producing audio.
-        push_stereo(&mut producer, 0.4, -0.3, PREFILL_FRAMES - 400);
-        bus.read_block(480, true);
-        for index in 0..480 {
-            assert_eq!(bus.frame(index), [0.0, 0.0]);
-        }
-        assert_eq!(stats.underruns(), 0);
-        push_stereo(&mut producer, 0.4, -0.3, 600);
-        let out = render_block(&mut bus, 480);
-        assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
-        assert_eq!(stats.underruns(), 0);
-    }
-
-    #[test]
-    fn ring_reset_drains_stale_backlog_within_per_block_budget() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let generation = stats.begin_session();
-        let stale_frames = INPUT_DRAIN_FRAMES_PER_BLOCK + 512;
-        push_stereo(&mut producer, 0.9, -0.9, stale_frames);
-
-        let first = render_block(&mut bus, 480);
-        assert!(first.iter().all(|frame| frame == &[0.0, 0.0]));
-        assert_eq!(
-            bus.available_frames(),
-            stale_frames - INPUT_DRAIN_FRAMES_PER_BLOCK
-        );
-        assert!(!stats.render_ready_for(generation));
-
-        let second = render_block(&mut bus, 480);
-        assert!(second.iter().all(|frame| frame == &[0.0, 0.0]));
-        assert_eq!(bus.available_frames(), 0);
-        assert!(stats.render_ready_for(generation));
-
-        push_stereo(&mut producer, 0.3, -0.3, PREFILL_FRAMES);
-        let fresh = render_block(&mut bus, 480);
-        assert!(fresh.iter().any(|frame| frame[0].abs() > 0.05));
-        assert!(
-            fresh
-                .iter()
-                .all(|frame| frame[0].abs() < 0.5 && frame[1].abs() < 0.5),
-            "stale pre-reset samples leaked into the fresh block"
-        );
-    }
-
-    #[test]
-    fn stats_meter_peaks_clip_buffer_and_reset() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        for index in 0..PREFILL_FRAMES {
-            if index < 100 {
-                push_stereo(&mut producer, 1.25, -0.5, 1);
-            } else {
-                push_stereo(&mut producer, 0.25, -0.25, 1);
+    fn meters_and_waveform_history_reset_correctly() {
+        // Stats meter peaks clip buffer and reset.
+        {
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            for index in 0..PREFILL_FRAMES {
+                if index < 100 {
+                    push_stereo(&mut producer, 1.25, -0.5, 1);
+                } else {
+                    push_stereo(&mut producer, 0.25, -0.25, 1);
+                }
             }
+            bus.read_block(480, true);
+            let (left, right) = stats.take_peak_levels();
+            assert!((left - 1.25).abs() < 0.01, "left peak {left}");
+            assert!((right - 0.5).abs() < 0.01, "right peak {right}");
+            assert!(stats.clip_latched());
+            // take_peak_levels is destructive.
+            assert_eq!(stats.take_peak_levels(), (0.0, 0.0));
+            // peak_levels is a non-destructive latest reading.
+            let (latest_left, latest_right) = stats.peak_levels();
+            assert!((latest_left - 1.25).abs() < 0.01);
+            assert!((latest_right - 0.5).abs() < 0.01);
+
+            bus.read_block(480, true);
+            let (left, right) = stats.take_peak_levels();
+            assert!((left - 0.25).abs() < 0.01, "left peak {left}");
+            assert!((right - 0.25).abs() < 0.01, "right peak {right}");
+            assert!(stats.clip_latched(), "clip latch must persist until reset");
+
+            stats.reset();
+            assert_eq!(stats.underruns(), 0);
+            assert_eq!(stats.overruns(), 0);
+            assert!(!stats.clip_latched());
+            assert_eq!(stats.take_peak_levels(), (0.0, 0.0));
+            assert_eq!(stats.peak_levels(), (0.0, 0.0));
+            assert_eq!(stats.buffer_ms(), 0.0);
+
+            push_stereo(&mut producer, 1.5, 0.1, 480);
+            bus.read_block(480, true);
+            assert!(stats.clip_latched());
+            let (latest_left, _) = stats.peak_levels();
+            assert!((latest_left - 1.5).abs() < 0.01, "peak {latest_left}");
         }
-        bus.read_block(480, true);
-        let (left, right) = stats.take_peak_levels();
-        assert!((left - 1.25).abs() < 0.01, "left peak {left}");
-        assert!((right - 0.5).abs() < 0.01, "right peak {right}");
-        assert!(stats.clip_latched());
-        // take_peak_levels is destructive.
-        assert_eq!(stats.take_peak_levels(), (0.0, 0.0));
-        // peak_levels is a non-destructive latest reading.
-        let (latest_left, latest_right) = stats.peak_levels();
-        assert!((latest_left - 1.25).abs() < 0.01);
-        assert!((latest_right - 0.5).abs() < 0.01);
 
-        bus.read_block(480, true);
-        let (left, right) = stats.take_peak_levels();
-        assert!((left - 0.25).abs() < 0.01, "left peak {left}");
-        assert!((right - 0.25).abs() < 0.01, "right peak {right}");
-        assert!(stats.clip_latched(), "clip latch must persist until reset");
+        // Waveform history wraps chronologically and records pre mute peaks.
+        {
+            let block = 240usize;
+            assert_eq!(INPUT_WAVEFORM_BIN_FRAMES, 1200);
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            let total_bins = INPUT_WAVEFORM_BINS + 10;
+            let blocks = total_bins * (INPUT_WAVEFORM_BIN_FRAMES / block);
+            let mut pushed = 0usize;
+            for frame in 0..PREFILL_FRAMES {
+                push_pattern_frame(&mut producer, frame);
+                pushed += 1;
+            }
+            for _ in 0..blocks {
+                for _ in 0..block {
+                    push_pattern_frame(&mut producer, pushed);
+                    pushed += 1;
+                }
+                let _ = render_block(&mut bus, block);
+            }
+            assert!(pushed >= total_bins * INPUT_WAVEFORM_BIN_FRAMES);
 
-        stats.reset();
-        assert_eq!(stats.underruns(), 0);
-        assert_eq!(stats.overruns(), 0);
-        assert!(!stats.clip_latched());
-        assert_eq!(stats.take_peak_levels(), (0.0, 0.0));
-        assert_eq!(stats.peak_levels(), (0.0, 0.0));
-        assert_eq!(stats.buffer_ms(), 0.0);
+            // The ring holds 202 bins; the last 192 are bins 10..=201 (oldest -> newest).
+            let first_visible = total_bins - INPUT_WAVEFORM_BINS;
+            let mut history = vec![0.0f32; INPUT_WAVEFORM_BINS];
+            assert_eq!(stats.waveform_into(&mut history), INPUT_WAVEFORM_BINS);
+            for (slot, &value) in history.iter().enumerate() {
+                assert!(value.is_finite() && (0.0..=1.0).contains(&value));
+                let want = pattern_peak(first_visible + slot);
+                assert!(
+                    (value - want).abs() < 1.0e-4,
+                    "slot {slot}: {value} != {want} (chronological order)"
+                );
+            }
+            let newest = pattern_peak(total_bins - 1);
+            assert!(
+                (history[INPUT_WAVEFORM_BINS - 1] - newest).abs() < 1.0e-4,
+                "newest bin must be last: {} != {newest}",
+                history[INPUT_WAVEFORM_BINS - 1]
+            );
 
-        push_stereo(&mut producer, 1.5, 0.1, 480);
-        bus.read_block(480, true);
-        assert!(stats.clip_latched());
-        let (latest_left, _) = stats.peak_levels();
-        assert!((latest_left - 1.5).abs() < 0.01, "peak {latest_left}");
+            // A shorter slice still ends at the newest bin.
+            let mut short = [0.0f32; 8];
+            assert_eq!(stats.waveform_into(&mut short), 8);
+            for (slot, &value) in short.iter().enumerate() {
+                let want = pattern_peak(total_bins - 8 + slot);
+                assert!(
+                    (value - want).abs() < 1.0e-4,
+                    "short slot {slot}: {value} != {want}"
+                );
+            }
+
+            // Oversized slices get at most 192 bins and the remainder is zero-filled.
+            let mut large = vec![9.9f32; INPUT_WAVEFORM_BINS + 8];
+            assert_eq!(stats.waveform_into(&mut large), INPUT_WAVEFORM_BINS);
+            assert!(large[INPUT_WAVEFORM_BINS..].iter().all(|&v| v == 0.0));
+            assert_eq!(stats.waveform_into(&mut []), 0);
+
+            // Muted output is zero after the ramp, but the waveform still records pre-mute peaks.
+            bus.set_muted(true);
+            let mut last_muted = Vec::new();
+            for _ in 0..6 {
+                push_stereo(&mut producer, 0.5, -0.5, block);
+                let out = render_block(&mut bus, block);
+                last_muted = out;
+            }
+            assert!(
+                last_muted
+                    .iter()
+                    .all(|frame| frame[0] == 0.0 && frame[1] == 0.0),
+                "muted render must be silent after the ramp"
+            );
+            let (left, right) = stats.take_peak_levels();
+            assert!(
+                left > 0.45 && right > 0.45,
+                "pre-mute meter {left}, {right}"
+            );
+            let mut muted_history = vec![0.0f32; INPUT_WAVEFORM_BINS];
+            stats.waveform_into(&mut muted_history);
+            let newest_muted = muted_history[INPUT_WAVEFORM_BINS - 1];
+            assert!(
+                (newest_muted - 0.5).abs() < 1.0e-3,
+                "waveform must record pre-mute peaks while muted: {newest_muted}"
+            );
+
+            // Disabled teardown clears both the ring and the in-progress bin accumulator.
+            bus.read_block(block, false);
+            assert_eq!(stats.waveform_cursor.load(ORDER), 0);
+            assert_eq!(stats.waveform_bin_frames.load(ORDER), 0);
+            let mut cleared = vec![9.0f32; INPUT_WAVEFORM_BINS];
+            assert_eq!(stats.waveform_into(&mut cleared), INPUT_WAVEFORM_BINS);
+            assert!(cleared.iter().all(|&v| v == 0.0));
+        }
+
+        // Waveform clears on teardown and clear but survives stats reset.
+        {
+            let block = 240usize;
+            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+            // Prime with 1200 frames, then render 720 frames (< one 25 ms bin) of 0.4 DC so the
+            // in-progress accumulator holds a non-zero peak while no full bin exists yet.
+            push_stereo(&mut producer, 0.4, -0.4, PREFILL_FRAMES);
+            for _ in 0..3 {
+                push_stereo(&mut producer, 0.4, -0.4, block);
+                let _ = render_block(&mut bus, block);
+            }
+            let mut history = vec![9.0f32; INPUT_WAVEFORM_BINS];
+            stats.waveform_into(&mut history);
+            assert!(history.iter().all(|&v| v == 0.0), "no bin completed yet");
+            assert!(stats.waveform_bin_frames.load(ORDER) > 0);
+
+            bus.read_block(block, false);
+            assert_eq!(stats.waveform_bin_frames.load(ORDER), 0);
+            assert_eq!(stats.waveform_cursor.load(ORDER), 0);
+
+            // Re-enabling with 1200 frames of silence must push a zero bin, proving the stale 0.4
+            // partial accumulator was cleared by teardown.
+            push_stereo(&mut producer, 0.0, 0.0, PREFILL_FRAMES);
+            for _ in 0..5 {
+                push_stereo(&mut producer, 0.0, 0.0, block);
+                let _ = render_block(&mut bus, block);
+            }
+            stats.waveform_into(&mut history);
+            assert!(
+                history.iter().all(|&v| v == 0.0),
+                "stale partial bin leaked through teardown: {:?}",
+                history[INPUT_WAVEFORM_BINS - 1]
+            );
+
+            // Feed a full bin of 0.6 and verify reset() keeps the waveform while clear_waveform()
+            // blanks it.
+            for _ in 0..5 {
+                push_stereo(&mut producer, 0.6, 0.6, block);
+                let _ = render_block(&mut bus, block);
+            }
+            let mut before_reset = vec![0.0f32; INPUT_WAVEFORM_BINS];
+            stats.waveform_into(&mut before_reset);
+            assert!(
+                (before_reset[INPUT_WAVEFORM_BINS - 1] - 0.6).abs() < 0.02,
+                "newest bin {}",
+                before_reset[INPUT_WAVEFORM_BINS - 1]
+            );
+            stats.reset();
+            let mut after_reset = vec![0.0f32; INPUT_WAVEFORM_BINS];
+            stats.waveform_into(&mut after_reset);
+            assert_eq!(
+                before_reset, after_reset,
+                "stats.reset must not blank waveform"
+            );
+            stats.clear_waveform();
+            assert_eq!(stats.waveform_cursor.load(ORDER), 0);
+            assert_eq!(stats.waveform_bin_frames.load(ORDER), 0);
+            let mut after_clear = vec![9.0f32; INPUT_WAVEFORM_BINS];
+            stats.waveform_into(&mut after_clear);
+            assert!(after_clear.iter().all(|&v| v == 0.0));
+        }
     }
 
     fn push_pattern_frame(producer: &mut Producer<f32>, frame_index: usize) {
@@ -3886,359 +4652,297 @@ mod tests {
     }
 
     #[test]
-    fn waveform_history_wraps_chronologically_and_records_pre_mute_peaks() {
-        let block = 240usize;
-        assert_eq!(INPUT_WAVEFORM_BIN_FRAMES, 1200);
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let total_bins = INPUT_WAVEFORM_BINS + 10;
-        let blocks = total_bins * (INPUT_WAVEFORM_BIN_FRAMES / block);
-        let mut pushed = 0usize;
-        for frame in 0..PREFILL_FRAMES {
-            push_pattern_frame(&mut producer, frame);
-            pushed += 1;
-        }
-        for _ in 0..blocks {
-            for _ in 0..block {
-                push_pattern_frame(&mut producer, pushed);
-                pushed += 1;
+    fn live_hpf_and_width_conditioning() {
+        // Hpf off bypass matches unfiltered reference exactly.
+        {
+            let (mut producer_ref, mut bus_ref, _) = test_bus(INPUT_RING_SAMPLES);
+            let (mut producer_test, mut bus_test, _) = test_bus(INPUT_RING_SAMPLES);
+            bus_test.set_hpf_hz(0.0);
+            bus_test.set_width_pct(100.0);
+            let mut phase_ref = 0.0f32;
+            let mut phase_test = 0.0f32;
+            push_sine(
+                &mut producer_ref,
+                PREFILL_FRAMES,
+                440.0,
+                0.4,
+                &mut phase_ref,
+            );
+            push_sine(
+                &mut producer_test,
+                PREFILL_FRAMES,
+                440.0,
+                0.4,
+                &mut phase_test,
+            );
+            for _ in 0..10 {
+                push_sine(&mut producer_ref, 480, 440.0, 0.4, &mut phase_ref);
+                push_sine(&mut producer_test, 480, 440.0, 0.4, &mut phase_test);
+                let reference = render_block(&mut bus_ref, 480);
+                let bypassed = render_block(&mut bus_test, 480);
+                assert_eq!(reference, bypassed, "HPF OFF must be a bit-exact bypass");
             }
-            let _ = render_block(&mut bus, block);
         }
-        assert!(pushed >= total_bins * INPUT_WAVEFORM_BIN_FRAMES);
 
-        // The ring holds 202 bins; the last 192 are bins 10..=201 (oldest -> newest).
-        let first_visible = total_bins - INPUT_WAVEFORM_BINS;
-        let mut history = vec![0.0f32; INPUT_WAVEFORM_BINS];
-        assert_eq!(stats.waveform_into(&mut history), INPUT_WAVEFORM_BINS);
-        for (slot, &value) in history.iter().enumerate() {
-            assert!(value.is_finite() && (0.0..=1.0).contains(&value));
-            let want = pattern_peak(first_visible + slot);
+        // Hpf attenuates lows and keeps highs near unity.
+        {
+            let reference_rms = 0.4 / 2.0f32.sqrt();
+            let low = render_steady_tone(30.0, 0.4, 100.0, 80);
+            let low_db = 20.0 * (rms(&low) / reference_rms).log10();
             assert!(
-                (value - want).abs() < 1.0e-4,
-                "slot {slot}: {value} != {want} (chronological order)"
+                low_db < -10.0,
+                "30 Hz through a 100 Hz HPF should drop >= 10 dB, got {low_db:.2} dB"
             );
-        }
-        let newest = pattern_peak(total_bins - 1);
-        assert!(
-            (history[INPUT_WAVEFORM_BINS - 1] - newest).abs() < 1.0e-4,
-            "newest bin must be last: {} != {newest}",
-            history[INPUT_WAVEFORM_BINS - 1]
-        );
+            assert!(low_db.is_finite());
 
-        // A shorter slice still ends at the newest bin.
-        let mut short = [0.0f32; 8];
-        assert_eq!(stats.waveform_into(&mut short), 8);
-        for (slot, &value) in short.iter().enumerate() {
-            let want = pattern_peak(total_bins - 8 + slot);
+            let high = render_steady_tone(1_000.0, 0.4, 100.0, 80);
+            let high_db = 20.0 * (rms(&high) / reference_rms).log10();
             assert!(
-                (value - want).abs() < 1.0e-4,
-                "short slot {slot}: {value} != {want}"
+                high_db.abs() < 0.5,
+                "1 kHz reference should stay near unity, got {high_db:.2} dB"
             );
         }
 
-        // Oversized slices get at most 192 bins and the remainder is zero-filled.
-        let mut large = vec![9.9f32; INPUT_WAVEFORM_BINS + 8];
-        assert_eq!(stats.waveform_into(&mut large), INPUT_WAVEFORM_BINS);
-        assert!(large[INPUT_WAVEFORM_BINS..].iter().all(|&v| v == 0.0));
-        assert_eq!(stats.waveform_into(&mut []), 0);
+        // Hpf cutoff changes and teardown are click free.
+        {
+            let (mut producer, mut bus, _stats) = test_bus(INPUT_RING_SAMPLES);
+            let block = 240usize;
+            let mut phase = 0.0f32;
+            push_sine(&mut producer, PREFILL_FRAMES, 440.0, 0.4, &mut phase);
+            let mut previous = [0.0f32; 2];
+            let mut max_delta = 0.0f32;
+            for _ in 0..12 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous, &out);
+                max_delta = max_delta.max(step);
+                previous = last;
+            }
 
-        // Muted output is zero after the ramp, but the waveform still records pre-mute peaks.
-        bus.set_muted(true);
-        let mut last_muted = Vec::new();
-        for _ in 0..6 {
-            push_stereo(&mut producer, 0.5, -0.5, block);
-            let out = render_block(&mut bus, block);
-            last_muted = out;
-        }
-        assert!(
-            last_muted
-                .iter()
-                .all(|frame| frame[0] == 0.0 && frame[1] == 0.0),
-            "muted render must be silent after the ramp"
-        );
-        let (left, right) = stats.take_peak_levels();
-        assert!(
-            left > 0.45 && right > 0.45,
-            "pre-mute meter {left}, {right}"
-        );
-        let mut muted_history = vec![0.0f32; INPUT_WAVEFORM_BINS];
-        stats.waveform_into(&mut muted_history);
-        let newest_muted = muted_history[INPUT_WAVEFORM_BINS - 1];
-        assert!(
-            (newest_muted - 0.5).abs() < 1.0e-3,
-            "waveform must record pre-mute peaks while muted: {newest_muted}"
-        );
-
-        // Disabled teardown clears both the ring and the in-progress bin accumulator.
-        bus.read_block(block, false);
-        assert_eq!(stats.waveform_cursor.load(ORDER), 0);
-        assert_eq!(stats.waveform_bin_frames.load(ORDER), 0);
-        let mut cleared = vec![9.0f32; INPUT_WAVEFORM_BINS];
-        assert_eq!(stats.waveform_into(&mut cleared), INPUT_WAVEFORM_BINS);
-        assert!(cleared.iter().all(|&v| v == 0.0));
-    }
-
-    #[test]
-    fn waveform_clears_on_teardown_and_clear_but_survives_stats_reset() {
-        let block = 240usize;
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        // Prime with 1200 frames, then render 720 frames (< one 25 ms bin) of 0.4 DC so the
-        // in-progress accumulator holds a non-zero peak while no full bin exists yet.
-        push_stereo(&mut producer, 0.4, -0.4, PREFILL_FRAMES);
-        for _ in 0..3 {
-            push_stereo(&mut producer, 0.4, -0.4, block);
-            let _ = render_block(&mut bus, block);
-        }
-        let mut history = vec![9.0f32; INPUT_WAVEFORM_BINS];
-        stats.waveform_into(&mut history);
-        assert!(history.iter().all(|&v| v == 0.0), "no bin completed yet");
-        assert!(stats.waveform_bin_frames.load(ORDER) > 0);
-
-        bus.read_block(block, false);
-        assert_eq!(stats.waveform_bin_frames.load(ORDER), 0);
-        assert_eq!(stats.waveform_cursor.load(ORDER), 0);
-
-        // Re-enabling with 1200 frames of silence must push a zero bin, proving the stale 0.4
-        // partial accumulator was cleared by teardown.
-        push_stereo(&mut producer, 0.0, 0.0, PREFILL_FRAMES);
-        for _ in 0..5 {
-            push_stereo(&mut producer, 0.0, 0.0, block);
-            let _ = render_block(&mut bus, block);
-        }
-        stats.waveform_into(&mut history);
-        assert!(
-            history.iter().all(|&v| v == 0.0),
-            "stale partial bin leaked through teardown: {:?}",
-            history[INPUT_WAVEFORM_BINS - 1]
-        );
-
-        // Feed a full bin of 0.6 and verify reset() keeps the waveform while clear_waveform()
-        // blanks it.
-        for _ in 0..5 {
-            push_stereo(&mut producer, 0.6, 0.6, block);
-            let _ = render_block(&mut bus, block);
-        }
-        let mut before_reset = vec![0.0f32; INPUT_WAVEFORM_BINS];
-        stats.waveform_into(&mut before_reset);
-        assert!(
-            (before_reset[INPUT_WAVEFORM_BINS - 1] - 0.6).abs() < 0.02,
-            "newest bin {}",
-            before_reset[INPUT_WAVEFORM_BINS - 1]
-        );
-        stats.reset();
-        let mut after_reset = vec![0.0f32; INPUT_WAVEFORM_BINS];
-        stats.waveform_into(&mut after_reset);
-        assert_eq!(
-            before_reset, after_reset,
-            "stats.reset must not blank waveform"
-        );
-        stats.clear_waveform();
-        assert_eq!(stats.waveform_cursor.load(ORDER), 0);
-        assert_eq!(stats.waveform_bin_frames.load(ORDER), 0);
-        let mut after_clear = vec![9.0f32; INPUT_WAVEFORM_BINS];
-        stats.waveform_into(&mut after_clear);
-        assert!(after_clear.iter().all(|&v| v == 0.0));
-    }
-
-    #[test]
-    fn live_conditioning_clamps_are_correct() {
-        let (_producer, mut bus, _stats) = test_bus(64);
-        assert_eq!(bus.target_frames, PREFILL_FRAMES);
-        assert_eq!(target_frames_for_ms(25.0), 1200);
-        assert_eq!(target_frames_for_ms(45.0), 2160);
-        assert_eq!(target_frames_for_ms(15.0), 720);
-        assert_eq!(target_frames_for_ms(80.0), 3840);
-        // Soft trim ceiling = target + 55 ms of frames (2640 at 48 kHz).
-        assert_eq!(trim_high_frames(target_frames_for_ms(25.0)), 3840); // 80 ms
-        assert_eq!(trim_high_frames(target_frames_for_ms(45.0)), 4800); // 100 ms
-        assert_eq!(trim_high_frames(target_frames_for_ms(15.0)), 3360); // 70 ms
-        assert_eq!(trim_high_frames(target_frames_for_ms(80.0)), 6480); // 135 ms
-        bus.set_buffer_target_ms(45.0);
-        assert_eq!(bus.target_frames, 2160);
-        assert_eq!(trim_high_frames(bus.target_frames), 4800);
-        bus.set_buffer_target_ms(1.0);
-        assert_eq!(bus.target_frames, 720);
-        bus.set_buffer_target_ms(1000.0);
-        assert_eq!(bus.target_frames, 3840);
-        bus.set_buffer_target_ms(f32::NAN);
-        assert_eq!(bus.target_frames, 1200);
-
-        assert_eq!(clamp_live_hpf_hz(f32::NAN), 0.0);
-        assert_eq!(clamp_live_hpf_hz(f32::INFINITY), 0.0);
-        assert_eq!(clamp_live_hpf_hz(-10.0), 0.0);
-        assert_eq!(clamp_live_hpf_hz(0.0), 0.0);
-        assert_eq!(clamp_live_hpf_hz(19.99), 0.0);
-        assert_eq!(clamp_live_hpf_hz(20.0), 20.0);
-        assert_eq!(clamp_live_hpf_hz(95.5), 95.5);
-        assert_eq!(clamp_live_hpf_hz(150.0), 150.0);
-        assert_eq!(clamp_live_hpf_hz(400.0), 150.0);
-        bus.set_hpf_hz(f32::NAN);
-        assert_eq!(bus.hpf_hz, 0.0);
-        assert!(!bus.hpf_active);
-        bus.set_hpf_hz(30.0);
-        assert_eq!(bus.hpf_hz, 30.0);
-        assert!(bus.hpf_active);
-        bus.set_hpf_hz(500.0);
-        assert_eq!(bus.hpf_hz, 150.0);
-        bus.set_hpf_hz(5.0);
-        assert_eq!(bus.hpf_hz, 0.0);
-        assert!(!bus.hpf_active);
-
-        assert_eq!(clamp_live_width_pct(f32::NAN), 100.0);
-        assert_eq!(clamp_live_width_pct(f32::NEG_INFINITY), 100.0);
-        assert_eq!(clamp_live_width_pct(-5.0), 0.0);
-        assert_eq!(clamp_live_width_pct(50.0), 50.0);
-        assert_eq!(clamp_live_width_pct(150.0), 100.0);
-        bus.set_width_pct(0.0);
-        assert_eq!(bus.width, 0.0);
-        bus.set_width_pct(50.0);
-        assert_eq!(bus.width, 0.5);
-        bus.set_width_pct(100.0);
-        assert_eq!(bus.width, 1.0);
-        bus.set_width_pct(f32::NAN);
-        assert_eq!(bus.width, 1.0);
-    }
-
-    #[test]
-    fn dynamic_buffer_target_glides_and_trims_without_clicks() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let mut phase = 0.0f32;
-        let block = 240usize; // 5 ms blocks.
-        bus.set_buffer_target_ms(80.0);
-        push_sine(
-            &mut producer,
-            target_frames_for_ms(80.0),
-            440.0,
-            0.4,
-            &mut phase,
-        );
-        let mut previous = [0.0f32, 0.0f32];
-        let mut max_delta = 0.0f32;
-        for index in 0..8 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
+            // Engage from OFF (fades in ~4 ms), then move the cutoff while keeping state.
+            for cutoff in [100.0f32, 150.0, 60.0, 20.0, 80.0, 120.0] {
+                bus.set_hpf_hz(cutoff);
+                for _ in 0..4 {
+                    push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                    let out = render_block(&mut bus, block);
+                    let (step, last) = max_step(previous, &out);
+                    max_delta = max_delta.max(step);
+                    previous = last;
+                    assert!(
+                        out.iter()
+                            .all(|frame| frame[0].is_finite() && frame[1].is_finite())
+                    );
+                }
+            }
             assert!(
-                out.iter()
-                    .all(|frame| frame[0].is_finite() && frame[1].is_finite())
+                max_delta < 0.06,
+                "HPF engage/cutoff changes clicked: delta {max_delta}"
             );
-            if index == 7 {
-                let fill = stats.buffer_ms();
+
+            // OFF immediately bypasses (no processing) and resets the filter state.
+            bus.set_hpf_hz(0.0);
+            assert!(!bus.hpf_active);
+            assert_eq!(bus.hpf_hz, 0.0);
+            for _ in 0..4 {
+                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
+                let out = render_block(&mut bus, block);
                 assert!(
-                    (70.0..82.0).contains(&fill),
-                    "steady fill at 80 ms target should be ~75 ms post-block, got {fill}"
+                    out.iter()
+                        .all(|frame| frame[0].is_finite() && frame[1].is_finite())
+                );
+            }
+
+            // Teardown resets filter state and fades back in cleanly when live resumes.
+            bus.set_hpf_hz(100.0);
+            for _ in 0..4 {
+                push_stereo(&mut producer, 0.6, -0.6, block);
+                let _ = render_block(&mut bus, block);
+            }
+            bus.read_block(block, false);
+            assert_eq!(bus.hpf_wet, 0.0);
+            push_stereo(&mut producer, 0.4, -0.4, PREFILL_FRAMES);
+            let mut previous_after = [0.0f32; 2];
+            let mut after_delta = 0.0f32;
+            for _ in 0..6 {
+                push_stereo(&mut producer, 0.4, -0.4, block);
+                let out = render_block(&mut bus, block);
+                let (step, last) = max_step(previous_after, &out);
+                after_delta = after_delta.max(step);
+                previous_after = last;
+                assert!(
+                    out.iter()
+                        .all(|frame| frame[0].is_finite() && frame[1].is_finite())
+                );
+            }
+            assert!(
+                after_delta < 0.08,
+                "re-enabling after teardown clicked: delta {after_delta}"
+            );
+        }
+
+        // Width mid side math and mute gating.
+        {
+            let left = 0.6f32;
+            let right = 0.2f32;
+            let mid = (left + right) * 0.5;
+
+            // 0% -> exact mono sum of L and R, both channels identical.
+            let mono = steady_dc_last_block(0.0, left, right);
+            for frame in &mono {
+                assert_eq!(
+                    frame[0], frame[1],
+                    "0% width must produce identical channels"
+                );
+                assert!(
+                    (frame[0] - mid).abs() < 1.0e-5,
+                    "0% width should be the mono sum {mid}, got {frame:?}"
+                );
+            }
+
+            // 50% -> side component halved: mid +/- 0.5 * original side.
+            let half = steady_dc_last_block(50.0, left, right);
+            let expected_side = (left - right) * 0.5 * 0.5;
+            let last_half = half[half.len() - 1];
+            assert!(
+                (last_half[0] - (mid + expected_side)).abs() < 1.0e-5
+                    && (last_half[1] - (mid - expected_side)).abs() < 1.0e-5,
+                "50% width expected ({}, {}), got {:?}",
+                mid + expected_side,
+                mid - expected_side,
+                last_half
+            );
+            let full_side = (left - right) * 0.5;
+            assert!(
+                (last_half[0] - last_half[1]).abs() < (left - right).abs()
+                    && ((last_half[0] - last_half[1]) * 0.5 - full_side * 0.5).abs() < 1.0e-5
+            );
+
+            // 100% (default and explicit) leaves stereo unchanged.
+            let full = steady_dc_last_block(100.0, left, right);
+            let last_full = full[full.len() - 1];
+            assert!(
+                (last_full[0] - left).abs() < 1.0e-6 && (last_full[1] - right).abs() < 1.0e-6,
+                "100% width must leave stereo unchanged, got {last_full:?}"
+            );
+            let default = steady_dc_last_block(100.0, left, right);
+            assert_eq!(full, default);
+
+            // Fades and mute still work after width processing.
+            let (mut producer, mut bus, _) = test_bus(INPUT_RING_SAMPLES);
+            bus.set_width_pct(0.0);
+            let block = 480usize;
+            push_stereo(&mut producer, left, right, PREFILL_FRAMES);
+            for _ in 0..3 {
+                push_stereo(&mut producer, left, right, block);
+                let _ = render_block(&mut bus, block);
+            }
+            bus.set_muted(true);
+            push_stereo(&mut producer, left, right, block);
+            let out = render_block(&mut bus, block);
+            let tail = &out[out.len() - 64..];
+            assert!(
+                tail.iter().all(|frame| frame[0] == 0.0 && frame[1] == 0.0),
+                "mute should reach exact silence with width active"
+            );
+
+            let (mut producer_full, mut bus_full, _) = test_bus(INPUT_RING_SAMPLES);
+            let (mut producer_half, mut bus_half, _) = test_bus(INPUT_RING_SAMPLES);
+            bus_half.set_width_pct(50.0);
+            let block = 480usize;
+            let mut phase_full = 0.0f32;
+            let mut phase_half = 0.0f32;
+            let push_stereo_sine =
+                |producer: &mut Producer<f32>, phase: &mut f32, frames: usize| {
+                    for _ in 0..frames {
+                        let value = phase.sin() * 0.4;
+                        producer.push(value).unwrap();
+                        producer.push(value * 0.25).unwrap();
+                        *phase += TAU * 330.0 / RATE;
+                        if *phase >= TAU {
+                            *phase -= TAU;
+                        }
+                    }
+                };
+            push_stereo_sine(&mut producer_full, &mut phase_full, PREFILL_FRAMES);
+            push_stereo_sine(&mut producer_half, &mut phase_half, PREFILL_FRAMES);
+            for _ in 0..4 {
+                push_stereo_sine(&mut producer_full, &mut phase_full, block);
+                push_stereo_sine(&mut producer_half, &mut phase_half, block);
+            }
+            let full = render_block(&mut bus_full, block);
+            let half = render_block(&mut bus_half, block);
+            for index in 0..block {
+                let full_mid = (full[index][0] + full[index][1]) * 0.5;
+                let full_side = (full[index][0] - full[index][1]) * 0.5;
+                let half_mid = (half[index][0] + half[index][1]) * 0.5;
+                let half_side = (half[index][0] - half[index][1]) * 0.5;
+                assert!(
+                    (half_mid - full_mid).abs() < 1.0e-5,
+                    "mid changed at {index}"
+                );
+                assert!(
+                    (half_side - full_side * 0.5).abs() < 1.0e-5,
+                    "side not halved at {index}"
                 );
             }
         }
 
-        // Lower 80 -> 20 ms. The new ceiling is 75 ms, so the existing ~75+ ms fill trims
-        // straight back toward 20 ms through the 4 ms crossfade rather than clicking.
-        bus.set_buffer_target_ms(20.0);
-        assert_eq!(trim_high_frames(bus.target_frames), 3600);
-        push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-        let out = render_block(&mut bus, block);
-        let (step, last) = max_step(previous, &out);
-        max_delta = max_delta.max(step);
-        previous = last;
-        assert!(
-            out.iter()
-                .all(|frame| frame[0].is_finite() && frame[1].is_finite())
-        );
-        let fill = stats.buffer_ms();
-        assert!(
-            (5.0..30.0).contains(&fill),
-            "lowering 80->20 ms should trim near the new target, got {fill} ms"
-        );
-        assert_eq!(stats.underruns(), 0);
+        // Live timing and filter response are equal in ms at both rates.
+        {
+            let mut low_db = Vec::new();
+            let mut high_db = Vec::new();
+            for rate in [44_100u32, 48_000] {
+                let (_producer, mut bus, _stats) = test_bus(INPUT_RING_SAMPLES);
+                bus.set_sample_rate(rate);
+                let ms = |frames: usize| frames as f32 * 1000.0 / rate as f32;
+                assert!((ms(bus.target_frames) - 25.0).abs() < 0.05, "rate {rate}");
+                bus.set_buffer_target_ms(45.0);
+                assert!((ms(bus.target_frames) - 45.0).abs() < 0.05, "rate {rate}");
+                assert!((ms(bus.fade_frames()) - 4.0).abs() < 0.05, "rate {rate}");
+                assert!(
+                    (ms(bus.mute_ramp_frames()) - 5.0).abs() < 0.05,
+                    "rate {rate}"
+                );
+                assert!(
+                    (ms(bus.long_outage_frames()) - 250.0).abs() < 0.05,
+                    "rate {rate}"
+                );
+                low_db.push(hpf_level_db(rate, 30.0));
+                high_db.push(hpf_level_db(rate, 1_000.0));
 
-        for _ in 0..8 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-            assert!(!out.is_empty());
-        }
-        let fill_low = stats.buffer_ms();
-        assert!(
-            (8.0..25.0).contains(&fill_low),
-            "20 ms target steady fill out of range: {fill_low}"
-        );
-
-        // Raise 20 -> 45 ms: the fill servo slows consumption (negative drift) to refill.
-        bus.set_buffer_target_ms(45.0);
-        for _ in 0..60 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
+                // Long outage (> 250 ms) needs the full target before resuming at either rate.
+                let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
+                bus.set_sample_rate(rate);
+                let block = rate as usize / 100;
+                let target = bus.target_frames;
+                push_stereo(&mut producer, 0.4, -0.3, target);
+                let _ = render_block(&mut bus, block);
+                for _ in 0..35 {
+                    let _ = render_block(&mut bus, block);
+                }
+                assert_eq!(stats.underruns(), 1, "rate {rate}");
+                push_stereo(&mut producer, 0.4, -0.3, target - target / 10);
+                let out = render_block(&mut bus, block);
+                assert!(
+                    out.iter().all(|frame| frame[0] == 0.0),
+                    "rate {rate}: long outage resumed before full prefill"
+                );
+                push_stereo(&mut producer, 0.4, -0.3, target / 10 + 64);
+                let out = render_block(&mut bus, block);
+                assert!(
+                    out.iter().any(|frame| frame[0].abs() > 0.1),
+                    "rate {rate}: stream did not resume after full prefill"
+                );
+            }
+            assert!(low_db[0] < -15.0 && low_db[1] < -15.0, "{low_db:?}");
             assert!(
-                out.iter()
-                    .all(|frame| frame[0].is_finite() && frame[1].is_finite())
+                (low_db[0] - low_db[1]).abs() < 0.2,
+                "30 Hz attenuation differs by rate: {low_db:?}"
             );
-        }
-        assert!(
-            bus.drift < -0.003,
-            "raising target should request negative drift, got {}",
-            bus.drift
-        );
-        let fill_raised = stats.buffer_ms();
-        assert!(
-            fill_raised > fill_low + 0.5,
-            "fill should grow while refilling: {fill_low} -> {fill_raised}"
-        );
-
-        // Lower 45 -> 20 ms again: servo drift turns positive and output stays click-free.
-        bus.set_buffer_target_ms(20.0);
-        for _ in 0..30 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-        }
-        assert!(
-            bus.drift > 0.0,
-            "lowering target should drain via positive drift"
-        );
-        assert_eq!(stats.underruns(), 0);
-        assert!(
-            max_delta < 0.08,
-            "dynamic target changes introduced a click: delta {max_delta}"
-        );
-    }
-
-    #[test]
-    fn hpf_off_bypass_matches_unfiltered_reference_exactly() {
-        let (mut producer_ref, mut bus_ref, _) = test_bus(INPUT_RING_SAMPLES);
-        let (mut producer_test, mut bus_test, _) = test_bus(INPUT_RING_SAMPLES);
-        bus_test.set_hpf_hz(0.0);
-        bus_test.set_width_pct(100.0);
-        let mut phase_ref = 0.0f32;
-        let mut phase_test = 0.0f32;
-        push_sine(
-            &mut producer_ref,
-            PREFILL_FRAMES,
-            440.0,
-            0.4,
-            &mut phase_ref,
-        );
-        push_sine(
-            &mut producer_test,
-            PREFILL_FRAMES,
-            440.0,
-            0.4,
-            &mut phase_test,
-        );
-        for _ in 0..10 {
-            push_sine(&mut producer_ref, 480, 440.0, 0.4, &mut phase_ref);
-            push_sine(&mut producer_test, 480, 440.0, 0.4, &mut phase_test);
-            let reference = render_block(&mut bus_ref, 480);
-            let bypassed = render_block(&mut bus_test, 480);
-            assert_eq!(reference, bypassed, "HPF OFF must be a bit-exact bypass");
+            assert!(
+                high_db.iter().all(|db| db.abs() < 0.5) && (high_db[0] - high_db[1]).abs() < 0.1,
+                "1 kHz response differs by rate: {high_db:?}"
+            );
         }
     }
 
@@ -4274,102 +4978,6 @@ mod tests {
         samples
     }
 
-    #[test]
-    fn hpf_attenuates_lows_and_keeps_highs_near_unity() {
-        let reference_rms = 0.4 / 2.0f32.sqrt();
-        let low = render_steady_tone(30.0, 0.4, 100.0, 80);
-        let low_db = 20.0 * (rms(&low) / reference_rms).log10();
-        assert!(
-            low_db < -10.0,
-            "30 Hz through a 100 Hz HPF should drop >= 10 dB, got {low_db:.2} dB"
-        );
-        assert!(low_db.is_finite());
-
-        let high = render_steady_tone(1_000.0, 0.4, 100.0, 80);
-        let high_db = 20.0 * (rms(&high) / reference_rms).log10();
-        assert!(
-            high_db.abs() < 0.5,
-            "1 kHz reference should stay near unity, got {high_db:.2} dB"
-        );
-    }
-
-    #[test]
-    fn hpf_cutoff_changes_and_teardown_are_click_free() {
-        let (mut producer, mut bus, _stats) = test_bus(INPUT_RING_SAMPLES);
-        let block = 240usize;
-        let mut phase = 0.0f32;
-        push_sine(&mut producer, PREFILL_FRAMES, 440.0, 0.4, &mut phase);
-        let mut previous = [0.0f32; 2];
-        let mut max_delta = 0.0f32;
-        for _ in 0..12 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous, &out);
-            max_delta = max_delta.max(step);
-            previous = last;
-        }
-
-        // Engage from OFF (fades in ~4 ms), then move the cutoff while keeping state.
-        for cutoff in [100.0f32, 150.0, 60.0, 20.0, 80.0, 120.0] {
-            bus.set_hpf_hz(cutoff);
-            for _ in 0..4 {
-                push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-                let out = render_block(&mut bus, block);
-                let (step, last) = max_step(previous, &out);
-                max_delta = max_delta.max(step);
-                previous = last;
-                assert!(
-                    out.iter()
-                        .all(|frame| frame[0].is_finite() && frame[1].is_finite())
-                );
-            }
-        }
-        assert!(
-            max_delta < 0.06,
-            "HPF engage/cutoff changes clicked: delta {max_delta}"
-        );
-
-        // OFF immediately bypasses (no processing) and resets the filter state.
-        bus.set_hpf_hz(0.0);
-        assert!(!bus.hpf_active);
-        assert_eq!(bus.hpf_hz, 0.0);
-        for _ in 0..4 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let out = render_block(&mut bus, block);
-            assert!(
-                out.iter()
-                    .all(|frame| frame[0].is_finite() && frame[1].is_finite())
-            );
-        }
-
-        // Teardown resets filter state and fades back in cleanly when live resumes.
-        bus.set_hpf_hz(100.0);
-        for _ in 0..4 {
-            push_stereo(&mut producer, 0.6, -0.6, block);
-            let _ = render_block(&mut bus, block);
-        }
-        bus.read_block(block, false);
-        assert_eq!(bus.hpf_wet, 0.0);
-        push_stereo(&mut producer, 0.4, -0.4, PREFILL_FRAMES);
-        let mut previous_after = [0.0f32; 2];
-        let mut after_delta = 0.0f32;
-        for _ in 0..6 {
-            push_stereo(&mut producer, 0.4, -0.4, block);
-            let out = render_block(&mut bus, block);
-            let (step, last) = max_step(previous_after, &out);
-            after_delta = after_delta.max(step);
-            previous_after = last;
-            assert!(
-                out.iter()
-                    .all(|frame| frame[0].is_finite() && frame[1].is_finite())
-            );
-        }
-        assert!(
-            after_delta < 0.08,
-            "re-enabling after teardown clicked: delta {after_delta}"
-        );
-    }
-
     fn steady_dc_last_block(width_pct: f32, left: f32, right: f32) -> Vec<[f32; 2]> {
         let (mut producer, mut bus, _) = test_bus(INPUT_RING_SAMPLES);
         bus.set_width_pct(width_pct);
@@ -4385,112 +4993,6 @@ mod tests {
             );
         }
         last
-    }
-
-    #[test]
-    fn width_mid_side_math_and_mute_gating() {
-        let left = 0.6f32;
-        let right = 0.2f32;
-        let mid = (left + right) * 0.5;
-
-        // 0% -> exact mono sum of L and R, both channels identical.
-        let mono = steady_dc_last_block(0.0, left, right);
-        for frame in &mono {
-            assert_eq!(
-                frame[0], frame[1],
-                "0% width must produce identical channels"
-            );
-            assert!(
-                (frame[0] - mid).abs() < 1.0e-5,
-                "0% width should be the mono sum {mid}, got {frame:?}"
-            );
-        }
-
-        // 50% -> side component halved: mid +/- 0.5 * original side.
-        let half = steady_dc_last_block(50.0, left, right);
-        let expected_side = (left - right) * 0.5 * 0.5;
-        let last_half = half[half.len() - 1];
-        assert!(
-            (last_half[0] - (mid + expected_side)).abs() < 1.0e-5
-                && (last_half[1] - (mid - expected_side)).abs() < 1.0e-5,
-            "50% width expected ({}, {}), got {:?}",
-            mid + expected_side,
-            mid - expected_side,
-            last_half
-        );
-        let full_side = (left - right) * 0.5;
-        assert!(
-            (last_half[0] - last_half[1]).abs() < (left - right).abs()
-                && ((last_half[0] - last_half[1]) * 0.5 - full_side * 0.5).abs() < 1.0e-5
-        );
-
-        // 100% (default and explicit) leaves stereo unchanged.
-        let full = steady_dc_last_block(100.0, left, right);
-        let last_full = full[full.len() - 1];
-        assert!(
-            (last_full[0] - left).abs() < 1.0e-6 && (last_full[1] - right).abs() < 1.0e-6,
-            "100% width must leave stereo unchanged, got {last_full:?}"
-        );
-        let default = steady_dc_last_block(100.0, left, right);
-        assert_eq!(full, default);
-
-        // Fades and mute still work after width processing.
-        let (mut producer, mut bus, _) = test_bus(INPUT_RING_SAMPLES);
-        bus.set_width_pct(0.0);
-        let block = 480usize;
-        push_stereo(&mut producer, left, right, PREFILL_FRAMES);
-        for _ in 0..3 {
-            push_stereo(&mut producer, left, right, block);
-            let _ = render_block(&mut bus, block);
-        }
-        bus.set_muted(true);
-        push_stereo(&mut producer, left, right, block);
-        let out = render_block(&mut bus, block);
-        let tail = &out[out.len() - 64..];
-        assert!(
-            tail.iter().all(|frame| frame[0] == 0.0 && frame[1] == 0.0),
-            "mute should reach exact silence with width active"
-        );
-
-        let (mut producer_full, mut bus_full, _) = test_bus(INPUT_RING_SAMPLES);
-        let (mut producer_half, mut bus_half, _) = test_bus(INPUT_RING_SAMPLES);
-        bus_half.set_width_pct(50.0);
-        let block = 480usize;
-        let mut phase_full = 0.0f32;
-        let mut phase_half = 0.0f32;
-        let push_stereo_sine = |producer: &mut Producer<f32>, phase: &mut f32, frames: usize| {
-            for _ in 0..frames {
-                let value = phase.sin() * 0.4;
-                producer.push(value).unwrap();
-                producer.push(value * 0.25).unwrap();
-                *phase += TAU * 330.0 / RATE;
-                if *phase >= TAU {
-                    *phase -= TAU;
-                }
-            }
-        };
-        push_stereo_sine(&mut producer_full, &mut phase_full, PREFILL_FRAMES);
-        push_stereo_sine(&mut producer_half, &mut phase_half, PREFILL_FRAMES);
-        for _ in 0..4 {
-            push_stereo_sine(&mut producer_full, &mut phase_full, block);
-            push_stereo_sine(&mut producer_half, &mut phase_half, block);
-        }
-        let full = render_block(&mut bus_full, block);
-        let half = render_block(&mut bus_half, block);
-        for index in 0..block {
-            let full_mid = (full[index][0] + full[index][1]) * 0.5;
-            let full_side = (full[index][0] - full[index][1]) * 0.5;
-            let half_mid = (half[index][0] + half[index][1]) * 0.5;
-            let half_side = (half[index][0] - half[index][1]) * 0.5;
-            assert!(
-                (half_mid - full_mid).abs() < 1.0e-5,
-                "mid changed at {index}"
-            );
-            assert!(
-                (half_side - full_side * 0.5).abs() < 1.0e-5,
-                "side not halved at {index}"
-            );
-        }
     }
 
     fn test_source_frame_count(source_rate: u32, seconds: f32) -> usize {
@@ -4531,313 +5033,6 @@ mod tests {
         }
         let duration = (frames.len() - 1) as f32 / RATE;
         crossings as f32 / (2.0 * duration)
-    }
-
-    #[test]
-    fn repeated_live_file_live_cycles_reset_cleanly_without_static() {
-        let (producer, consumer) = RingBuffer::new(INPUT_RING_SAMPLES);
-        let stats = Arc::new(InputStats::default());
-        let mut feed = FeedState {
-            producer,
-            stats: stats.clone(),
-            phase: 0.0,
-            last: [0.0, 0.0],
-            primed: false,
-            session_gen: 0,
-            source_rate: 0,
-            channels: 0,
-            engine_rate: ENGINE_RATE,
-        };
-        let mut bus = InputBus::new(consumer, stats.clone());
-        let block = 480usize;
-
-        for cycle in 0..5 {
-            // Reopen as LIVE: new generation, fresh FeedState format, alternate 48k/44.1k to
-            // prove the reopened stream adopts its format instead of reusing stale values.
-            let source_rate = if cycle % 2 == 0 { ENGINE_RATE } else { 44_100 };
-            let generation = stats.begin_session();
-            feed.reset_for_session(generation);
-
-            // Simulate stale ring residue from a previous callback, including an odd single
-            // sample that must not survive the generation reset or misalign stereo frames.
-            let _ = feed.push_frame(0.95, -0.95);
-            let _ = feed.push_frame(0.90, -0.90);
-            let _ = feed.producer.push(0.77);
-
-            // First enabled render detects the new generation and drains all stale residue
-            // before fresh audio; startup grace means no false UR.
-            let stale = render_block(&mut bus, block);
-            assert!(
-                stale.iter().all(|frame| frame == &[0.0, 0.0]),
-                "cycle {cycle}: stale/odd residue leaked into output"
-            );
-            assert_eq!(stats.underruns(), 0, "cycle {cycle}: startup UR");
-            assert_eq!(stats.overruns(), 0, "cycle {cycle}: startup OR");
-            assert_eq!(stats.buffer_ms(), 0.0);
-
-            let mut left_phase = 0.0f32;
-            let mut right_phase = 0.0f32;
-            let prefill = test_source_frame_count(source_rate, 0.036);
-            push_source_sine(
-                &mut feed,
-                source_rate,
-                prefill,
-                &mut left_phase,
-                &mut right_phase,
-            );
-            let first = render_block(&mut bus, block);
-            assert!(
-                first.iter().any(|frame| frame[0].abs() > 0.05),
-                "cycle {cycle}: LIVE did not resume cleanly after re-enable"
-            );
-
-            let block_source = test_source_frame_count(source_rate, 0.010);
-            let mut steady = Vec::with_capacity(block * 24);
-            for _ in 0..24 {
-                push_source_sine(
-                    &mut feed,
-                    source_rate,
-                    block_source,
-                    &mut left_phase,
-                    &mut right_phase,
-                );
-                let out = render_block(&mut bus, block);
-                steady.extend_from_slice(&out);
-            }
-            assert_eq!(stats.underruns(), 0, "cycle {cycle}: UR after re-enable");
-            assert_eq!(stats.overruns(), 0, "cycle {cycle}: OR after re-enable");
-            assert!(
-                steady
-                    .iter()
-                    .all(|frame| frame[0].is_finite() && frame[1].is_finite()),
-                "cycle {cycle}: non-finite sample after reopen"
-            );
-            let hz_left = zero_crossing_hz(&steady, 0);
-            let hz_right = zero_crossing_hz(&steady, 1);
-            assert!(
-                (hz_left - 440.0).abs() < 25.0,
-                "cycle {cycle}: left channel corrupted, {hz_left} Hz"
-            );
-            assert!(
-                (hz_right - 660.0).abs() < 35.0,
-                "cycle {cycle}: right channel corrupted/swapped, {hz_right} Hz"
-            );
-            let mut previous = steady[0];
-            let mut max_delta = 0.0f32;
-            for &frame in &steady[1..] {
-                max_delta = max_delta
-                    .max((frame[0] - previous[0]).abs())
-                    .max((frame[1] - previous[1]).abs());
-                previous = frame;
-            }
-            assert!(
-                max_delta < 0.09,
-                "cycle {cycle}: static/click discontinuity, delta {max_delta}"
-            );
-
-            // LIVE -> FILE teardown: drains ring, resets resampler/filter state and resets buffer.
-            bus.read_block(block, false);
-            assert_eq!(stats.buffer_ms(), 0.0);
-            assert_eq!(stats.underruns(), 0);
-        }
-    }
-
-    #[test]
-    fn startup_grace_waits_150ms_without_underrun_then_counts_real_outage() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let generation = stats.begin_session();
-        let block = 480usize; // 10 ms at 48 kHz
-        for _ in 0..15 {
-            let out = render_block(&mut bus, block);
-            assert!(out.iter().all(|frame| frame == &[0.0, 0.0]));
-        }
-        assert_eq!(
-            stats.underruns(),
-            0,
-            "150 ms startup silence must not trip DROPS"
-        );
-        assert_eq!(stats.overruns(), 0);
-        assert_eq!(stats.buffer_ms(), 0.0);
-        assert!(!stats.clip_latched());
-        assert!(stats.render_ready_for(generation));
-
-        let mut phase = 0.0f32;
-        push_sine(
-            &mut producer,
-            PREFILL_FRAMES + block,
-            440.0,
-            0.4,
-            &mut phase,
-        );
-        let out = render_block(&mut bus, block);
-        assert!(out.iter().any(|frame| frame[0].abs() > 0.05));
-        for _ in 0..4 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let _ = render_block(&mut bus, block);
-        }
-        assert_eq!(stats.underruns(), 0);
-
-        // After the stream was prefilled and playing unmuted, a real empty-ring outage counts
-        // exactly one UR event.
-        for _ in 0..5 {
-            let _ = render_block(&mut bus, block);
-        }
-        assert_eq!(stats.underruns(), 1);
-    }
-
-    #[test]
-    fn muted_stall_keeps_ur_silent_and_unmuted_prefilled_outage_counts() {
-        let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-        let block = 480usize;
-        let mut phase = 0.0f32;
-        push_sine(&mut producer, PREFILL_FRAMES, 440.0, 0.4, &mut phase);
-        for _ in 0..4 {
-            push_sine(&mut producer, block, 440.0, 0.4, &mut phase);
-            let _ = render_block(&mut bus, block);
-        }
-        assert_eq!(stats.underruns(), 0);
-
-        bus.set_muted(true);
-        let mut muted_out = Vec::new();
-        for _ in 0..40 {
-            let out = render_block(&mut bus, block);
-            muted_out.extend_from_slice(&out);
-        }
-        assert_eq!(stats.underruns(), 0, "muted stall must not count UR");
-        assert_eq!(stats.overruns(), 0, "muted stall must not count OR");
-        assert!(
-            muted_out[muted_out.len() - block..]
-                .iter()
-                .all(|frame| frame == &[0.0, 0.0]),
-            "muted stall should remain silent"
-        );
-
-        // Unmute while starved: still no alarm until playback has actually prefilled again.
-        bus.set_muted(false);
-        for _ in 0..4 {
-            let _ = render_block(&mut bus, block);
-        }
-        assert_eq!(stats.underruns(), 0);
-
-        phase = 0.0;
-        push_sine(
-            &mut producer,
-            PREFILL_FRAMES + block,
-            440.0,
-            0.4,
-            &mut phase,
-        );
-        let resumed = render_block(&mut bus, block);
-        assert!(resumed.iter().any(|frame| frame[0].abs() > 0.05));
-        assert_eq!(stats.underruns(), 0);
-
-        // A real unmuted outage after prefilled playback counts one UR.
-        for _ in 0..5 {
-            let _ = render_block(&mut bus, block);
-        }
-        assert_eq!(stats.underruns(), 1);
-    }
-
-    #[test]
-    fn muted_or_prerender_overruns_do_not_trip_drops() {
-        let (mut feed, _consumer, stats) = test_feed(4); // tiny ring forces overrun
-        let input = vec![0.25f32; 32];
-
-        // Before the render bus has reset for the session, startup overflow is suppressed.
-        let generation = stats.begin_session();
-        feed.reset_for_session(generation);
-        feed.push_samples(&input, ENGINE_RATE, 2);
-        assert_eq!(
-            stats.overruns(),
-            0,
-            "prerender overflow must not trip DROPS"
-        );
-
-        // Once the render bus is ready, muted overflow is still suppressed.
-        stats.mark_render_session(generation);
-        stats.set_muted(true);
-        feed.push_samples(&input, ENGINE_RATE, 2);
-        assert_eq!(stats.overruns(), 0, "muted overflow must not trip DROPS");
-
-        // Unmuted and render-ready overflow is a real OR.
-        stats.set_muted(false);
-        feed.push_samples(&input, ENGINE_RATE, 2);
-        assert_eq!(stats.overruns(), 1);
-    }
-
-    #[test]
-    fn feed_reopen_adopts_new_format_and_resets_resampler_state() {
-        let (mut feed, mut consumer, stats) = test_feed(4096);
-        let generation = stats.begin_session();
-        feed.reset_for_session(generation);
-
-        // Session 1: 44.1 kHz stereo - output frame count reflects 48 kHz conversion.
-        let input_44k = vec![0.5f32; 441 * 2];
-        feed.push_samples(&input_44k, 44_100, 2);
-        let mut first_count = 0usize;
-        while consumer.pop().is_ok() {
-            first_count += 1;
-        }
-        assert_eq!(first_count % 2, 0, "ring must hold complete stereo frames");
-        assert!(
-            (470..=481).contains(&(first_count / 2)),
-            "44.1k frames should convert to ~480 output frames, got {}",
-            first_count / 2
-        );
-
-        // Session 2: reopen at 48 kHz with distinct left/right ramps. Stale phase/rate state
-        // must not survive, and output stereo must stay frame-aligned.
-        let generation = stats.begin_session();
-        feed.reset_for_session(generation);
-        let frames = 200usize;
-        let mut samples = Vec::with_capacity(frames * 2);
-        for index in 0..frames {
-            samples.push(0.25 + index as f32 * 0.001);
-            samples.push(-0.5);
-        }
-        feed.push_samples(&samples, ENGINE_RATE, 2);
-        let mut out = Vec::new();
-        while consumer.slots() >= INPUT_CHANNELS {
-            let left = consumer.pop().unwrap();
-            let right = consumer.pop().unwrap();
-            out.push([left, right]);
-        }
-        assert_eq!(out.len(), frames - 1, "48 kHz stereo needs no resampling");
-        for (index, frame) in out.iter().enumerate() {
-            let expected_left = 0.25 + index as f32 * 0.001;
-            assert!(
-                (frame[0] - expected_left).abs() < 1.0e-4,
-                "frame {index} left mismatch: {} vs {expected_left}",
-                frame[0]
-            );
-            assert!(
-                (frame[1] + 0.5).abs() < 1.0e-4,
-                "frame {index} right mismatch"
-            );
-        }
-    }
-
-    /// One corrupt but finite sample used to overflow the filter state, which then stayed NaN and
-    /// silenced the deck for good.
-    #[test]
-    fn huge_finite_samples_do_not_silence_the_input_for_good() {
-        let (mut producer, mut bus, _) = test_bus(16_384);
-        bus.set_hpf_hz(100.0);
-        push_stereo(&mut producer, f32::MAX, f32::MIN, 1_600);
-        for _ in 0..3 {
-            let block = render_block(&mut bus, 480);
-            assert!(block.iter().flatten().all(|sample| sample.abs() < 1_000.0));
-        }
-        let mut phase = 0.0;
-        let mut peak = 0.0f32;
-        for _ in 0..100 {
-            push_sine(&mut producer, 480, 1_000.0, 0.5, &mut phase);
-            peak = render_block(&mut bus, 480)
-                .iter()
-                .flatten()
-                .fold(0.0, |peak, sample| peak.max(sample.abs()));
-        }
-        assert!((0.4..0.6).contains(&peak), "input did not recover: {peak}");
     }
 
     fn measure_capture_combo(capture_rate: u32, engine_rate: u32) {
@@ -4915,44 +5110,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn capture_and_engine_rates_keep_tone_and_buffer_level_without_drift() {
-        for (capture_rate, engine_rate) in [
-            (44_100, 44_100),
-            (44_100, 48_000),
-            (48_000, 44_100),
-            (48_000, 48_000),
-        ] {
-            measure_capture_combo(capture_rate, engine_rate);
-        }
-    }
-
-    #[test]
-    fn capture_equal_rates_are_bit_exact_pass_through() {
-        for rate in [44_100u32, 48_000] {
-            let (producer, mut consumer) = RingBuffer::new(INPUT_RING_SAMPLES);
-            let stats = Arc::new(InputStats::default());
-            let mut feed = FeedState::new(producer, stats);
-            feed.set_engine_rate(rate);
-            let frames = 300usize;
-            let mut input = Vec::with_capacity(frames * 2);
-            for index in 0..frames {
-                input.push((index as f32 * 0.003).sin());
-                input.push(0.5 - index as f32 * 0.001);
-            }
-            feed.push_samples(&input, rate, 2);
-            let mut out = Vec::new();
-            while consumer.slots() >= INPUT_CHANNELS {
-                out.push([consumer.pop().unwrap(), consumer.pop().unwrap()]);
-            }
-            assert_eq!(out.len(), frames - 1, "rate {rate}");
-            for (index, frame) in out.iter().enumerate() {
-                assert_eq!(frame[0], input[index * 2], "rate {rate} left {index}");
-                assert_eq!(frame[1], input[index * 2 + 1], "rate {rate} right {index}");
-            }
-        }
-    }
-
     fn hpf_level_db(rate: u32, frequency: f32) -> f32 {
         let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
         bus.set_sample_rate(rate);
@@ -4984,114 +5141,5 @@ mod tests {
         assert_eq!(stats.underruns(), 0);
         let reference = 0.4 / 2.0f32.sqrt();
         20.0 * (rms(&samples) / reference).log10()
-    }
-
-    #[test]
-    fn live_timing_and_filter_response_are_equal_in_ms_at_both_rates() {
-        let mut low_db = Vec::new();
-        let mut high_db = Vec::new();
-        for rate in [44_100u32, 48_000] {
-            let (_producer, mut bus, _stats) = test_bus(INPUT_RING_SAMPLES);
-            bus.set_sample_rate(rate);
-            let ms = |frames: usize| frames as f32 * 1000.0 / rate as f32;
-            assert!((ms(bus.target_frames) - 25.0).abs() < 0.05, "rate {rate}");
-            bus.set_buffer_target_ms(45.0);
-            assert!((ms(bus.target_frames) - 45.0).abs() < 0.05, "rate {rate}");
-            assert!((ms(bus.fade_frames()) - 4.0).abs() < 0.05, "rate {rate}");
-            assert!(
-                (ms(bus.mute_ramp_frames()) - 5.0).abs() < 0.05,
-                "rate {rate}"
-            );
-            assert!(
-                (ms(bus.long_outage_frames()) - 250.0).abs() < 0.05,
-                "rate {rate}"
-            );
-            low_db.push(hpf_level_db(rate, 30.0));
-            high_db.push(hpf_level_db(rate, 1_000.0));
-
-            // Long outage (> 250 ms) needs the full target before resuming at either rate.
-            let (mut producer, mut bus, stats) = test_bus(INPUT_RING_SAMPLES);
-            bus.set_sample_rate(rate);
-            let block = rate as usize / 100;
-            let target = bus.target_frames;
-            push_stereo(&mut producer, 0.4, -0.3, target);
-            let _ = render_block(&mut bus, block);
-            for _ in 0..35 {
-                let _ = render_block(&mut bus, block);
-            }
-            assert_eq!(stats.underruns(), 1, "rate {rate}");
-            push_stereo(&mut producer, 0.4, -0.3, target - target / 10);
-            let out = render_block(&mut bus, block);
-            assert!(
-                out.iter().all(|frame| frame[0] == 0.0),
-                "rate {rate}: long outage resumed before full prefill"
-            );
-            push_stereo(&mut producer, 0.4, -0.3, target / 10 + 64);
-            let out = render_block(&mut bus, block);
-            assert!(
-                out.iter().any(|frame| frame[0].abs() > 0.1),
-                "rate {rate}: stream did not resume after full prefill"
-            );
-        }
-        assert!(low_db[0] < -15.0 && low_db[1] < -15.0, "{low_db:?}");
-        assert!(
-            (low_db[0] - low_db[1]).abs() < 0.2,
-            "30 Hz attenuation differs by rate: {low_db:?}"
-        );
-        assert!(
-            high_db.iter().all(|db| db.abs() < 0.5) && (high_db[0] - high_db[1]).abs() < 0.1,
-            "1 kHz response differs by rate: {high_db:?}"
-        );
-    }
-
-    #[test]
-    fn changing_engine_rate_reopens_live_deck_and_mic_and_keeps_settings() {
-        let (mut input, rings, opened) = test_controller();
-        input.set_assignment(CAPTURE_DECK_A, assignment("one", 0, InputMode::Live));
-        input.set_assignment(CAPTURE_MIC, assignment("mic", 0, InputMode::Live));
-        input.set_live(CAPTURE_DECK_A, true);
-        input.set_live(CAPTURE_MIC, true);
-        input.sync();
-        assert_eq!(
-            input.state(CAPTURE_DECK_A),
-            &open_state("one", false, false)
-        );
-        assert_eq!(input.state(CAPTURE_MIC), &open_state("mic", false, false));
-        let deck_assignment = input.assignment(CAPTURE_DECK_A).cloned();
-        let mic_assignment = input.assignment(CAPTURE_MIC).cloned();
-        let opens_before = opened.lock().unwrap().len();
-        assert_eq!(opens_before, 2);
-
-        input.set_engine_rate(44_100);
-        input.sync();
-        assert_eq!(input.engine_rate(), 44_100);
-        assert_eq!(input.assignment(CAPTURE_DECK_A), deck_assignment.as_ref());
-        assert_eq!(input.assignment(CAPTURE_MIC), mic_assignment.as_ref());
-        assert!(input.is_live(CAPTURE_DECK_A) && input.is_live(CAPTURE_MIC));
-        assert_eq!(
-            input.state(CAPTURE_DECK_A),
-            &open_state("one", false, false)
-        );
-        assert_eq!(input.state(CAPTURE_MIC), &open_state("mic", false, false));
-        {
-            let opened = opened.lock().unwrap();
-            assert_eq!(opened.len(), opens_before + 2, "both streams reopened");
-            assert!(
-                opened[..opens_before]
-                    .iter()
-                    .all(|(_, processor)| processor.is_none()),
-                "old streams closed"
-            );
-        }
-
-        // The reopened feeds resample the 48 kHz device into the 44.1 kHz engine.
-        run_callback(&opened, opens_before);
-        run_callback(&opened, opens_before + 1);
-        let deck_samples = rings[CAPTURE_DECK_A].slots();
-        assert!(
-            (56..=60).contains(&deck_samples),
-            "48 kHz -> 44.1 kHz frame count: {deck_samples} samples"
-        );
-        assert_eq!(rings[CAPTURE_MIC].slots(), deck_samples);
     }
 }

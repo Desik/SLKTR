@@ -96,6 +96,19 @@ pub fn with_scroll_bar<S: 'static>(
     label: impl Into<String>,
     viewport: El,
 ) -> El {
+    with_scroll_bar_keyed::<S>("library-table", p, scroll, scroll_key, label, viewport)
+}
+
+/// [`with_scroll_bar`] with its own element keys. Give each bar that can be on screen together
+/// with another a unique `key_prefix`.
+pub fn with_scroll_bar_keyed<S: 'static>(
+    key_prefix: &str,
+    p: &Palette,
+    scroll: &ScrollBarState,
+    scroll_key: impl Into<String>,
+    label: impl Into<String>,
+    viewport: El,
+) -> El {
     let scroll_key = scroll_key.into();
     let synced = scroll.clone();
     let viewport = viewport.on_scroll_offset(move |at: ScrollPos| synced.sync(at));
@@ -105,7 +118,7 @@ pub fn with_scroll_bar<S: 'static>(
     let wheel_key = scroll_key.clone();
     let drag_key = scroll_key;
     let bar = el()
-        .key("library-table-scrollbar")
+        .key(format!("{key_prefix}-scrollbar"))
         .role("scrollbar")
         .label(label)
         .pin(None, Some(0.0), Some(0.0), Some(0.0))
@@ -130,7 +143,7 @@ pub fn with_scroll_bar<S: 'static>(
             tx.scroll_to_y(drag_key.clone(), offset);
         })
         .child(
-            el().key("library-table-scroll-thumb")
+            el().key(format!("{key_prefix}-scroll-thumb"))
                 .absolute(0.0, 0.0)
                 .size(SCROLL_THUMB_W, SCROLL_THUMB_MIN_H)
                 .radius(HARDWARE_RADIUS)
@@ -140,7 +153,7 @@ pub fn with_scroll_bar<S: 'static>(
                 .live_rect(&thumb),
         );
     col()
-        .key("library-table-scroll-area")
+        .key(format!("{key_prefix}-scroll-area"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -154,51 +167,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scroll_thumb_hides_when_content_fits_and_clamps_to_the_track() {
-        assert_eq!(scroll_thumb([0.0, 0.0, 100.0, 0.0], 100.0), None);
-        assert_eq!(scroll_thumb([0.0, 50.0, 0.0, 0.0], 100.0), None);
-        assert_eq!(scroll_thumb([0.0, 50.0, 100.0, 0.0], 0.0), None);
+    fn scrollbar_thumb_offset_and_grab_clamp() {
+        {
+            // Scroll thumb hides when content fits and clamps to the track.
+            assert_eq!(scroll_thumb([0.0, 0.0, 100.0, 0.0], 100.0), None);
+            assert_eq!(scroll_thumb([0.0, 50.0, 0.0, 0.0], 100.0), None);
+            assert_eq!(scroll_thumb([0.0, 50.0, 100.0, 0.0], 0.0), None);
 
-        assert_eq!(
-            scroll_thumb([0.0, 100.0, 100.0, 0.0], 200.0),
-            Some([0.0, 100.0])
-        );
-        assert_eq!(
-            scroll_thumb([100.0, 100.0, 100.0, 0.0], 200.0),
-            Some([100.0, 100.0])
-        );
-        // A tiny viewport keeps the minimum grabbable thumb height.
-        assert_eq!(
-            scroll_thumb([0.0, 1_000.0, 10.0, 0.0], 200.0),
-            Some([0.0, SCROLL_THUMB_MIN_H])
-        );
-        // Out-of-range offsets clamp to the ends of the track.
-        assert_eq!(
-            scroll_thumb([-50.0, 100.0, 100.0, 0.0], 200.0),
-            Some([0.0, 100.0])
-        );
-        assert_eq!(
-            scroll_thumb([500.0, 100.0, 100.0, 0.0], 200.0),
-            Some([100.0, 100.0])
-        );
-    }
-
-    #[test]
-    fn scroll_offset_maps_thumb_top_to_scroll_and_clamps() {
-        assert_eq!(scroll_offset_at(0.0, 100.0, 500.0, 100.0), 0.0);
-        assert_eq!(scroll_offset_at(50.0, 50.0, 300.0, 100.0), 300.0);
-        assert_eq!(scroll_offset_at(25.0, 50.0, 300.0, 100.0), 150.0);
-        assert_eq!(scroll_offset_at(-20.0, 50.0, 300.0, 100.0), 0.0);
-        assert_eq!(scroll_offset_at(80.0, 50.0, 300.0, 100.0), 300.0);
-    }
-
-    #[test]
-    fn scroll_grab_holds_the_pressed_point_or_centres_on_the_track() {
-        let thumb = [40.0, 30.0];
-        assert_eq!(scroll_grab(40.0, thumb), 0.0);
-        assert_eq!(scroll_grab(55.0, thumb), 15.0);
-        assert_eq!(scroll_grab(70.0, thumb), 30.0);
-        assert_eq!(scroll_grab(10.0, thumb), 15.0);
-        assert_eq!(scroll_grab(90.0, thumb), 15.0);
+            assert_eq!(
+                scroll_thumb([0.0, 100.0, 100.0, 0.0], 200.0),
+                Some([0.0, 100.0])
+            );
+            assert_eq!(
+                scroll_thumb([100.0, 100.0, 100.0, 0.0], 200.0),
+                Some([100.0, 100.0])
+            );
+            // A tiny viewport keeps the minimum grabbable thumb height.
+            assert_eq!(
+                scroll_thumb([0.0, 1_000.0, 10.0, 0.0], 200.0),
+                Some([0.0, SCROLL_THUMB_MIN_H])
+            );
+            // Out-of-range offsets clamp to the ends of the track.
+            assert_eq!(
+                scroll_thumb([-50.0, 100.0, 100.0, 0.0], 200.0),
+                Some([0.0, 100.0])
+            );
+            assert_eq!(
+                scroll_thumb([500.0, 100.0, 100.0, 0.0], 200.0),
+                Some([100.0, 100.0])
+            );
+        }
+        {
+            // Scroll offset maps thumb top to scroll and clamps.
+            assert_eq!(scroll_offset_at(0.0, 100.0, 500.0, 100.0), 0.0);
+            assert_eq!(scroll_offset_at(50.0, 50.0, 300.0, 100.0), 300.0);
+            assert_eq!(scroll_offset_at(25.0, 50.0, 300.0, 100.0), 150.0);
+            assert_eq!(scroll_offset_at(-20.0, 50.0, 300.0, 100.0), 0.0);
+            assert_eq!(scroll_offset_at(80.0, 50.0, 300.0, 100.0), 300.0);
+        }
+        {
+            // Scroll grab holds the pressed point or centres on the track.
+            let thumb = [40.0, 30.0];
+            assert_eq!(scroll_grab(40.0, thumb), 0.0);
+            assert_eq!(scroll_grab(55.0, thumb), 15.0);
+            assert_eq!(scroll_grab(70.0, thumb), 30.0);
+            assert_eq!(scroll_grab(10.0, thumb), 15.0);
+            assert_eq!(scroll_grab(90.0, thumb), 15.0);
+        }
     }
 }

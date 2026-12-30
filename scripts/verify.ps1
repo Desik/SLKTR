@@ -1,5 +1,11 @@
 param(
     [switch]$Release,
+    # Fast desktop-safe debug build of slktr.exe only (for UI screenshot passes before running tests).
+    [switch]$UiOnly,
+    # Optional crate name (e.g. slktr-core, slktr-ui, slktr) for targeted throttled test runs.
+    [string]$Package,
+    # Optional test filter passed to cargo test (used with -Package or workspace).
+    [string]$Filter,
     # Also compiles the classic ASIO backend. Needs LLVM/Clang and the Steinberg ASIO SDK.
     [switch]$AsioLegacy,
     # Folder with recorded control-vinyl WAV fixtures. When given, only the four ignored fixture
@@ -9,6 +15,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $appRoot = Split-Path -Parent $PSScriptRoot
+$totalWatch = [Diagnostics.Stopwatch]::StartNew()
 
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -and (Test-Path $cargoBin)) {
@@ -26,20 +33,52 @@ if (-not $env:RUST_TEST_THREADS) {
     $env:RUST_TEST_THREADS = [Math]::Min(4, [Environment]::ProcessorCount)
 }
 
+# Cap rustc parallel jobs to half the logical cores (min 2) so builds stay smooth on the desktop.
+$oldBuildJobs = $env:CARGO_BUILD_JOBS
+if (-not $env:CARGO_BUILD_JOBS) {
+    $env:CARGO_BUILD_JOBS = [Math]::Max(2, [Math]::Floor([Environment]::ProcessorCount / 2))
+}
+
 # Some tests load and save settings. Give them an empty folder, so they never touch the user's
 # own SLKTR settings and those never change a result.
 function Invoke-WithTestAppData {
     param([Parameter(Mandatory)][scriptblock]$Action)
     $userAppData = $env:APPDATA
-    $testAppData = Join-Path ([IO.Path]::GetTempPath()) "slktr-verify-$([guid]::NewGuid().ToString('N'))"
-    New-Item -ItemType Directory -Path $testAppData | Out-Null
+    $userLocalAppData = $env:LOCALAPPDATA
+    $testRoot = Join-Path ([IO.Path]::GetTempPath()) "slktr-verify-$([guid]::NewGuid().ToString('N'))"
+    $testRoaming = Join-Path $testRoot 'Roaming'
+    $testLocal = Join-Path $testRoot 'Local'
+    New-Item -ItemType Directory -Path $testRoaming, $testLocal | Out-Null
     try {
-        $env:APPDATA = $testAppData
+        $env:APPDATA = $testRoaming
+        $env:LOCALAPPDATA = $testLocal
         & $Action
     } finally {
         $env:APPDATA = $userAppData
-        Remove-Item -LiteralPath $testAppData -Recurse -Force -ErrorAction SilentlyContinue
+        $env:LOCALAPPDATA = $userLocalAppData
+        Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+$stepTimings = [System.Collections.Generic.List[string]]::new()
+function Invoke-Step {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][scriptblock]$Action
+    )
+    Write-Host "==> $Name"
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $script:verifyExit = 0
+    & $Action
+    $code = if ($script:verifyExit -ne 0) { $script:verifyExit } else { $LASTEXITCODE }
+    $sw.Stop()
+    $elapsed = '{0:N1}s' -f $sw.Elapsed.TotalSeconds
+    if ($code -ne 0) {
+        Write-Host "FAIL [$Name] after $elapsed (exit $code)" -ForegroundColor Red
+        exit $code
+    }
+    $stepTimings.Add("${Name}: $elapsed")
+    Write-Host "OK   [$Name] ($elapsed)"
 }
 
 $fixtureDir = $null
@@ -129,38 +168,91 @@ try {
         exit 1
     }
 
-    $script:verifyExit = 0
-    Invoke-WithTestAppData -Action {
-        & cargo test --workspace --locked @features
-        $script:verifyExit = $LASTEXITCODE
+    # Fast UI-only build path: skips tests/clippy so UI screenshots can be reviewed before full verification.
+    if ($UiOnly) {
+        Invoke-Step -Name 'build-ui-debug' -Action {
+            & cargo build -p slktr --bin slktr --locked @features
+        }
+        $exe = Join-Path $appRoot 'target\debug\slktr.exe'
+        if (Test-Path $exe) {
+            $item = Get-Item $exe
+            Write-Host "Built: $($item.FullName) ($($item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')))"
+        }
+        Write-Host "Done in $('{0:N1}s' -f $totalWatch.Elapsed.TotalSeconds) ($($stepTimings -join ', '))"
+        exit 0
     }
-    $testExit = $script:verifyExit
-    if ($testExit -ne 0) { exit $testExit }
 
-    & cargo check -p slktr-ui --example gallery --locked
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # Targeted throttled test path (-Package and/or -Filter) with isolated APPDATA.
+    if ($Package -or $Filter) {
+        $testArgs = @('test', '--locked')
+        if ($Package) {
+            $testArgs += @('-p', $Package)
+        } else {
+            $testArgs += '--workspace'
+        }
+        $testArgs += $features
+        if ($Filter) {
+            $testArgs += $Filter
+        }
+        Invoke-Step -Name 'targeted-tests' -Action {
+            Invoke-WithTestAppData -Action {
+                & cargo @testArgs
+                $script:verifyExit = $LASTEXITCODE
+            }
+        }
+        Write-Host "Done in $('{0:N1}s' -f $totalWatch.Elapsed.TotalSeconds) ($($stepTimings -join ', '))"
+        exit 0
+    }
 
-    & cargo fmt --all -- --check
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # Fail fast: formatting (0.2s) and clippy (--all-targets already checks examples/gallery) before tests.
+    Invoke-Step -Name 'fmt' -Action {
+        & cargo fmt --all -- --check
+    }
 
-    & cargo clippy --workspace --all-targets --locked @features -- -D warnings
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Invoke-Step -Name 'clippy' -Action {
+        & cargo clippy --workspace --all-targets --locked @features -- -D warnings
+    }
+
+    Invoke-Step -Name 'tests' -Action {
+        Invoke-WithTestAppData -Action {
+            & cargo test --workspace --locked @features
+            $script:verifyExit = $LASTEXITCODE
+        }
+    }
 
     if ($Release) {
-        & (Join-Path $PSScriptRoot 'build-release.ps1') -AsioLegacy:$AsioLegacy
-        $exe = Join-Path $appRoot 'target\release\slktr.exe'
+        Invoke-Step -Name 'build-release' -Action {
+            & (Join-Path $PSScriptRoot 'build-release.ps1') -AsioLegacy:$AsioLegacy
+        }
+        $binaries = @(
+            'target\release\slktr.exe',
+            'target\release\slktr-cli.exe',
+            'target\release\slktr-mcp.exe'
+        )
     } else {
-        & cargo build --locked @features
-        $exe = Join-Path $appRoot 'target\debug\slktr.exe'
+        Invoke-Step -Name 'build-debug' -Action {
+            & cargo build --locked @features
+        }
+        $binaries = @('target\debug\slktr.exe')
     }
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    if (Test-Path $exe) {
-        $item = Get-Item $exe
-        Write-Host "Built: $($item.FullName) ($($item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')))"
+    foreach ($relPath in $binaries) {
+        $fullPath = Join-Path $appRoot $relPath
+        if (Test-Path $fullPath) {
+            $item = Get-Item $fullPath
+            Write-Host "Built: $($item.FullName) ($($item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')))"
+        }
     }
+
+    $totalWatch.Stop()
+    Write-Host "PASS in $('{0:N1}s' -f $totalWatch.Elapsed.TotalSeconds) ($($stepTimings -join ', '))"
 } finally {
     Pop-Location
+    if ($null -eq $oldBuildJobs) {
+        Remove-Item Env:CARGO_BUILD_JOBS -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_BUILD_JOBS = $oldBuildJobs
+    }
     if ($null -ne $oldAffinity) { $self.ProcessorAffinity = $oldAffinity }
     if ($null -ne $oldPriority) { $self.PriorityClass = $oldPriority }
 }

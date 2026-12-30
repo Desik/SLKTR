@@ -402,205 +402,206 @@ mod tests {
     }
 
     #[test]
-    fn bpm_rule_uses_inclusive_bounds_and_half_double_time() {
-        let rule = |min, max, half_double| SmartCrateRule::Bpm {
-            min,
-            max,
-            half_double,
-        };
-        let at = |bpm| analysis_with(Some(bpm), None);
+    fn smart_crate_rules_match() {
+        {
+            // Bpm rule uses inclusive bounds and half double time.
+            let rule = |min, max, half_double| SmartCrateRule::Bpm {
+                min,
+                max,
+                half_double,
+            };
+            let at = |bpm| analysis_with(Some(bpm), None);
 
-        assert!(evaluate_rule(
-            &rule(Some(138.0), Some(142.0), false),
-            Some(&at(138.0))
-        ));
-        assert!(evaluate_rule(
-            &rule(Some(138.0), Some(142.0), false),
-            Some(&at(142.0))
-        ));
-        assert!(!evaluate_rule(
-            &rule(Some(138.0), Some(142.0), false),
-            Some(&at(142.1))
-        ));
+            assert!(evaluate_rule(
+                &rule(Some(138.0), Some(142.0), false),
+                Some(&at(138.0))
+            ));
+            assert!(evaluate_rule(
+                &rule(Some(138.0), Some(142.0), false),
+                Some(&at(142.0))
+            ));
+            assert!(!evaluate_rule(
+                &rule(Some(138.0), Some(142.0), false),
+                Some(&at(142.1))
+            ));
 
-        assert!(!evaluate_rule(
-            &rule(Some(138.0), Some(142.0), false),
-            Some(&at(70.0))
-        ));
-        assert!(evaluate_rule(
-            &rule(Some(138.0), Some(142.0), true),
-            Some(&at(70.0))
-        ));
-        assert!(!evaluate_rule(
-            &rule(Some(68.0), Some(72.0), false),
-            Some(&at(140.0))
-        ));
-        assert!(evaluate_rule(
-            &rule(Some(68.0), Some(72.0), true),
-            Some(&at(140.0))
-        ));
+            assert!(!evaluate_rule(
+                &rule(Some(138.0), Some(142.0), false),
+                Some(&at(70.0))
+            ));
+            assert!(evaluate_rule(
+                &rule(Some(138.0), Some(142.0), true),
+                Some(&at(70.0))
+            ));
+            assert!(!evaluate_rule(
+                &rule(Some(68.0), Some(72.0), false),
+                Some(&at(140.0))
+            ));
+            assert!(evaluate_rule(
+                &rule(Some(68.0), Some(72.0), true),
+                Some(&at(140.0))
+            ));
 
-        assert!(!evaluate_rule(&rule(Some(60.0), Some(180.0), true), None));
-        assert!(!evaluate_rule(
-            &rule(Some(60.0), Some(180.0), true),
-            Some(&TrackAnalysis::default())
-        ));
-        assert!(!evaluate_rule(&rule(None, None, true), Some(&at(140.0))));
-        assert!(!evaluate_rule(
-            &rule(Some(f64::NAN), None, true),
-            Some(&at(140.0))
-        ));
+            assert!(!evaluate_rule(&rule(Some(60.0), Some(180.0), true), None));
+            assert!(!evaluate_rule(
+                &rule(Some(60.0), Some(180.0), true),
+                Some(&TrackAnalysis::default())
+            ));
+            assert!(!evaluate_rule(&rule(None, None, true), Some(&at(140.0))));
+            assert!(!evaluate_rule(
+                &rule(Some(f64::NAN), None, true),
+                Some(&at(140.0))
+            ));
 
-        assert!(evaluate_rule(
-            &rule(Some(140.0), None, false),
-            Some(&at(150.0))
-        ));
-        assert!(evaluate_rule(
-            &rule(Some(142.0), Some(138.0), false),
-            Some(&at(140.0))
-        ));
-    }
-
-    #[test]
-    fn key_rule_normalizes_notation_and_checks_harmonic_compatibility() {
-        let track = |key: &str| analysis_with(None, Some(key));
-        let exact = SmartCrateRule::Key {
-            key: "8A".to_owned(),
-            harmonic: false,
-        };
-        assert!(evaluate_rule(&exact, Some(&track("Am"))));
-        assert!(evaluate_rule(
-            &SmartCrateRule::Key {
-                key: "Am".to_owned(),
-                harmonic: false,
-            },
-            Some(&track("8A"))
-        ));
-        assert!(!evaluate_rule(&exact, Some(&track("C"))));
-
-        let harmonic = SmartCrateRule::Key {
-            key: "8A".to_owned(),
-            harmonic: true,
-        };
-        for compatible in ["8A", "8B", "7A", "9A", "Am", "C"] {
-            assert!(
-                evaluate_rule(&harmonic, Some(&track(compatible))),
-                "8A should harmonically match {compatible}"
-            );
+            assert!(evaluate_rule(
+                &rule(Some(140.0), None, false),
+                Some(&at(150.0))
+            ));
+            assert!(evaluate_rule(
+                &rule(Some(142.0), Some(138.0), false),
+                Some(&at(140.0))
+            ));
         }
-        assert!(!evaluate_rule(&harmonic, Some(&track("5B"))));
+        {
+            // Key rule normalizes notation and checks harmonic compatibility.
+            let track = |key: &str| analysis_with(None, Some(key));
+            let exact = SmartCrateRule::Key {
+                key: "8A".to_owned(),
+                harmonic: false,
+            };
+            assert!(evaluate_rule(&exact, Some(&track("Am"))));
+            assert!(evaluate_rule(
+                &SmartCrateRule::Key {
+                    key: "Am".to_owned(),
+                    harmonic: false,
+                },
+                Some(&track("8A"))
+            ));
+            assert!(!evaluate_rule(&exact, Some(&track("C"))));
 
-        assert!(!evaluate_rule(&exact, None));
-        assert!(!evaluate_rule(&exact, Some(&analysis_with(None, None))));
-        assert!(!evaluate_rule(
-            &SmartCrateRule::Key {
-                key: "not-a-key".to_owned(),
+            let harmonic = SmartCrateRule::Key {
+                key: "8A".to_owned(),
                 harmonic: true,
-            },
-            Some(&track("8A"))
-        ));
-    }
+            };
+            for compatible in ["8A", "8B", "7A", "9A", "Am", "C"] {
+                assert!(
+                    evaluate_rule(&harmonic, Some(&track(compatible))),
+                    "8A should harmonically match {compatible}"
+                );
+            }
+            assert!(!evaluate_rule(&harmonic, Some(&track("5B"))));
 
-    #[test]
-    fn genre_and_riddim_tag_rules_match_case_insensitively_across_operators() {
-        let track = TrackAnalysis {
-            genre: Some("Dub / Roots".to_owned()),
-            riddim: Some("Sleng Teng".to_owned()),
-            tags: vec!["Roots".to_owned(), "Steppers".to_owned()],
-            ..TrackAnalysis::default()
-        };
-        let genre = |op, value: &str| SmartCrateRule::Genre {
-            op,
-            value: value.to_owned(),
-        };
-        let riddim = |op, value: &str| SmartCrateRule::RiddimTag {
-            op,
-            value: value.to_owned(),
-        };
+            assert!(!evaluate_rule(&exact, None));
+            assert!(!evaluate_rule(&exact, Some(&analysis_with(None, None))));
+            assert!(!evaluate_rule(
+                &SmartCrateRule::Key {
+                    key: "not-a-key".to_owned(),
+                    harmonic: true,
+                },
+                Some(&track("8A"))
+            ));
+        }
+        {
+            // Genre and riddim tag rules match case insensitively across operators.
+            let track = TrackAnalysis {
+                genre: Some("Dub / Roots".to_owned()),
+                riddim: Some("Sleng Teng".to_owned()),
+                tags: vec!["Roots".to_owned(), "Steppers".to_owned()],
+                ..TrackAnalysis::default()
+            };
+            let genre = |op, value: &str| SmartCrateRule::Genre {
+                op,
+                value: value.to_owned(),
+            };
+            let riddim = |op, value: &str| SmartCrateRule::RiddimTag {
+                op,
+                value: value.to_owned(),
+            };
 
-        assert!(evaluate_rule(
-            &genre(TextMatchOp::Contains, "roots"),
-            Some(&track)
-        ));
-        assert!(evaluate_rule(
-            &genre(TextMatchOp::Equals, "dub / roots"),
-            Some(&track)
-        ));
-        assert!(!evaluate_rule(
-            &genre(TextMatchOp::Equals, "dub"),
-            Some(&track)
-        ));
-        assert!(evaluate_rule(
-            &genre(TextMatchOp::NotContains, "jungle"),
-            Some(&track)
-        ));
-        assert!(evaluate_rule(
-            &genre(TextMatchOp::NotEquals, "dub"),
-            Some(&track)
-        ));
-        assert!(!evaluate_rule(
-            &genre(TextMatchOp::NotContains, "ROOTS"),
-            Some(&track)
-        ));
-        assert!(!evaluate_rule(
-            &genre(TextMatchOp::NotEquals, "dub / roots"),
-            Some(&track)
-        ));
-        assert!(!evaluate_rule(
-            &genre(TextMatchOp::NotContains, "   "),
-            Some(&track)
-        ));
+            assert!(evaluate_rule(
+                &genre(TextMatchOp::Contains, "roots"),
+                Some(&track)
+            ));
+            assert!(evaluate_rule(
+                &genre(TextMatchOp::Equals, "dub / roots"),
+                Some(&track)
+            ));
+            assert!(!evaluate_rule(
+                &genre(TextMatchOp::Equals, "dub"),
+                Some(&track)
+            ));
+            assert!(evaluate_rule(
+                &genre(TextMatchOp::NotContains, "jungle"),
+                Some(&track)
+            ));
+            assert!(evaluate_rule(
+                &genre(TextMatchOp::NotEquals, "dub"),
+                Some(&track)
+            ));
+            assert!(!evaluate_rule(
+                &genre(TextMatchOp::NotContains, "ROOTS"),
+                Some(&track)
+            ));
+            assert!(!evaluate_rule(
+                &genre(TextMatchOp::NotEquals, "dub / roots"),
+                Some(&track)
+            ));
+            assert!(!evaluate_rule(
+                &genre(TextMatchOp::NotContains, "   "),
+                Some(&track)
+            ));
 
-        assert!(evaluate_rule(
-            &riddim(TextMatchOp::Contains, "sleng"),
-            Some(&track)
-        ));
-        assert!(evaluate_rule(
-            &riddim(TextMatchOp::Equals, "steppers"),
-            Some(&track)
-        ));
-        assert!(evaluate_rule(
-            &riddim(TextMatchOp::NotContains, "digital"),
-            Some(&track)
-        ));
-        assert!(!evaluate_rule(
-            &riddim(TextMatchOp::NotContains, "roots"),
-            Some(&track)
-        ));
-        assert!(evaluate_rule(
-            &riddim(TextMatchOp::NotEquals, "digital"),
-            Some(&track)
-        ));
-        assert!(!evaluate_rule(
-            &riddim(TextMatchOp::Equals, "digital"),
-            Some(&track)
-        ));
-        assert!(!evaluate_rule(
-            &riddim(TextMatchOp::Equals, "   "),
-            Some(&track)
-        ));
+            assert!(evaluate_rule(
+                &riddim(TextMatchOp::Contains, "sleng"),
+                Some(&track)
+            ));
+            assert!(evaluate_rule(
+                &riddim(TextMatchOp::Equals, "steppers"),
+                Some(&track)
+            ));
+            assert!(evaluate_rule(
+                &riddim(TextMatchOp::NotContains, "digital"),
+                Some(&track)
+            ));
+            assert!(!evaluate_rule(
+                &riddim(TextMatchOp::NotContains, "roots"),
+                Some(&track)
+            ));
+            assert!(evaluate_rule(
+                &riddim(TextMatchOp::NotEquals, "digital"),
+                Some(&track)
+            ));
+            assert!(!evaluate_rule(
+                &riddim(TextMatchOp::Equals, "digital"),
+                Some(&track)
+            ));
+            assert!(!evaluate_rule(
+                &riddim(TextMatchOp::Equals, "   "),
+                Some(&track)
+            ));
 
-        let empty = TrackAnalysis::default();
-        assert!(!evaluate_rule(
-            &genre(TextMatchOp::Contains, "dub"),
-            Some(&empty)
-        ));
-        assert!(evaluate_rule(
-            &genre(TextMatchOp::NotContains, "dub"),
-            Some(&empty)
-        ));
-        assert!(evaluate_rule(
-            &genre(TextMatchOp::NotEquals, "dub"),
-            Some(&empty)
-        ));
-        assert!(evaluate_rule(
-            &riddim(TextMatchOp::NotContains, "dub"),
-            Some(&empty)
-        ));
-        assert!(evaluate_rule(
-            &riddim(TextMatchOp::NotEquals, "dub"),
-            Some(&empty)
-        ));
+            let empty = TrackAnalysis::default();
+            assert!(!evaluate_rule(
+                &genre(TextMatchOp::Contains, "dub"),
+                Some(&empty)
+            ));
+            assert!(evaluate_rule(
+                &genre(TextMatchOp::NotContains, "dub"),
+                Some(&empty)
+            ));
+            assert!(evaluate_rule(
+                &genre(TextMatchOp::NotEquals, "dub"),
+                Some(&empty)
+            ));
+            assert!(evaluate_rule(
+                &riddim(TextMatchOp::NotContains, "dub"),
+                Some(&empty)
+            ));
+            assert!(evaluate_rule(
+                &riddim(TextMatchOp::NotEquals, "dub"),
+                Some(&empty)
+            ));
+        }
     }
 
     #[test]

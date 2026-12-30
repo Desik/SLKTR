@@ -453,390 +453,396 @@ mod tests {
     }
 
     #[test]
-    fn three_band_peaks_separate_low_mid_high_and_rms_never_exceeds_peak() {
-        let sample_rate = 48_000;
-        let cases = [
-            (60.0_f32, 1usize), // Low
-            (1_000.0, 2),       // Mid
-            (8_000.0, 3),       // High
-        ];
+    fn peak_columns_follow_bands_rate_and_stay_steady() {
+        {
+            // Three band peaks separate low mid high and rms never exceeds peak.
+            let sample_rate = 48_000;
+            let cases = [
+                (60.0_f32, 1usize), // Low
+                (1_000.0, 2),       // Mid
+                (8_000.0, 3),       // High
+            ];
 
-        for (freq_hz, target_slot) in cases {
-            let pcm = stereo_sine(freq_hz, 0.8, 1.0, sample_rate);
-            let cache = WaveformCache::from_stereo_pcm(&pcm, sample_rate);
+            for (freq_hz, target_slot) in cases {
+                let pcm = stereo_sine(freq_hz, 0.8, 1.0, sample_rate);
+                let cache = WaveformCache::from_stereo_pcm(&pcm, sample_rate);
 
-            assert_eq!(cache.stride_frames(), WAVEFORM_STRIDE_FRAMES);
-            assert_eq!(cache.len(), 48_000usize.div_ceil(WAVEFORM_STRIDE_FRAMES));
-            assert!(!cache.is_empty());
-            assert!((cache.column_seconds() - 128.0 / 48_000.0).abs() < 1e-12);
-            assert!((cache.duration_seconds() - 1.0).abs() < 1e-9);
+                assert_eq!(cache.stride_frames(), WAVEFORM_STRIDE_FRAMES);
+                assert_eq!(cache.len(), 48_000usize.div_ceil(WAVEFORM_STRIDE_FRAMES));
+                assert!(!cache.is_empty());
+                assert!((cache.column_seconds() - 128.0 / 48_000.0).abs() < 1e-12);
+                assert!((cache.duration_seconds() - 1.0).abs() < 1e-9);
 
-            for col in cache.columns() {
-                for slot in 0..BAND_SLOTS {
-                    assert!(
-                        col.rms[slot] <= col.peaks[slot],
-                        "{freq_hz} Hz column has RMS {} > peak {} in slot {slot}",
-                        col.rms[slot],
-                        col.peaks[slot]
-                    );
+                for col in cache.columns() {
+                    for slot in 0..BAND_SLOTS {
+                        assert!(
+                            col.rms[slot] <= col.peaks[slot],
+                            "{freq_hz} Hz column has RMS {} > peak {} in slot {slot}",
+                            col.rms[slot],
+                            col.peaks[slot]
+                        );
+                    }
                 }
-            }
 
-            // Skip the crossover filter's startup transient at the head and edge at the tail.
-            let steady = &cache.columns()[16..350];
-            let mut band_peak = [0u8; BAND_SLOTS];
-            for col in steady {
-                for (peak, &col_peak) in band_peak.iter_mut().zip(&col.peaks) {
-                    *peak = (*peak).max(col_peak);
+                // Skip the crossover filter's startup transient at the head and edge at the tail.
+                let steady = &cache.columns()[16..350];
+                let mut band_peak = [0u8; BAND_SLOTS];
+                for col in steady {
+                    for (peak, &col_peak) in band_peak.iter_mut().zip(&col.peaks) {
+                        *peak = (*peak).max(col_peak);
+                    }
                 }
-            }
 
-            assert!(
-                band_peak[0] > 150,
-                "{freq_hz} Hz full-band peak too low: {}",
-                band_peak[0]
-            );
-            assert!(
-                band_peak[target_slot] > 150,
-                "{freq_hz} Hz target slot {target_slot} peak too low: {}",
-                band_peak[target_slot]
-            );
-            for slot in 1..BAND_SLOTS {
-                if slot != target_slot {
-                    assert!(
-                        band_peak[target_slot] > band_peak[slot].saturating_mul(4),
-                        "{freq_hz} Hz: target slot {target_slot} ({}) should dominate slot {slot} ({})",
-                        band_peak[target_slot],
-                        band_peak[slot]
-                    );
+                assert!(
+                    band_peak[0] > 150,
+                    "{freq_hz} Hz full-band peak too low: {}",
+                    band_peak[0]
+                );
+                assert!(
+                    band_peak[target_slot] > 150,
+                    "{freq_hz} Hz target slot {target_slot} peak too low: {}",
+                    band_peak[target_slot]
+                );
+                for slot in 1..BAND_SLOTS {
+                    if slot != target_slot {
+                        assert!(
+                            band_peak[target_slot] > band_peak[slot].saturating_mul(4),
+                            "{freq_hz} Hz: target slot {target_slot} ({}) should dominate slot {slot} ({})",
+                            band_peak[target_slot],
+                            band_peak[slot]
+                        );
+                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn length_and_playhead_use_the_given_sample_rate() {
-        for sample_rate in [44_100u32, 48_000] {
-            let pcm = stereo_sine(440.0, 0.5, 1.0, sample_rate);
-            let cache = WaveformCache::from_stereo_pcm(&pcm, sample_rate);
-            assert_eq!(cache.sample_rate(), sample_rate);
-            assert!(
-                (cache.duration_seconds() - 1.0).abs() < 1e-9,
-                "{}: {} s",
-                sample_rate,
-                cache.duration_seconds()
-            );
-            assert!(
-                (cache.column_seconds() - WAVEFORM_STRIDE_FRAMES as f64 / f64::from(sample_rate))
+        {
+            // Length and playhead use the given sample rate.
+            for sample_rate in [44_100u32, 48_000] {
+                let pcm = stereo_sine(440.0, 0.5, 1.0, sample_rate);
+                let cache = WaveformCache::from_stereo_pcm(&pcm, sample_rate);
+                assert_eq!(cache.sample_rate(), sample_rate);
+                assert!(
+                    (cache.duration_seconds() - 1.0).abs() < 1e-9,
+                    "{}: {} s",
+                    sample_rate,
+                    cache.duration_seconds()
+                );
+                assert!(
+                    (cache.column_seconds()
+                        - WAVEFORM_STRIDE_FRAMES as f64 / f64::from(sample_rate))
                     .abs()
-                    < 1e-12,
-                "{sample_rate}"
-            );
-            let mut playhead = VisualPlayhead::new(0.0);
-            let samples = (1.5 * f64::from(sample_rate)) as u64;
-            let position =
-                playhead.update(0.0, transport(samples, 1.0, 1, true), sample_rate, 10.0);
-            assert!(
-                (position - 1.5).abs() < 1e-9,
-                "{sample_rate}: playhead {position}"
-            );
-        }
-    }
-
-    #[test]
-    fn fixed_grid_window_columns_do_not_boil_between_subpixel_centers() {
-        let sample_rate = 48_000;
-        let stride = WAVEFORM_STRIDE_FRAMES;
-        // 4 seconds of synthetic mono envelopes with distinct fixed-grid values.
-        let peaks: Vec<f32> = (0..1_500)
-            .map(|index| ((index % 23) as f32 + 1.0) / 24.0)
-            .collect();
-        let cache = WaveformCache::from_mono_peaks(&peaks, stride, sample_rate);
-
-        let span = 0.86;
-        let target = 81usize;
-        let centers = [2.0_f64, 2.001, 2.002, 2.005];
-
-        let mut outputs: Vec<Vec<WaveformPeakCol>> = Vec::new();
-        let mut offsets = Vec::new();
-        let mut visible = 0usize;
-        let mut out: Vec<WaveformPeakCol> = vec![WaveformPeakCol::default()];
-
-        for &center in &centers {
-            let (subpixel, columns) = cache.sample_window(center, span, target, &mut out);
-            assert_eq!(columns, 81);
-            assert_eq!(out.len(), columns + 1);
-            assert!((0.0..1.0).contains(&subpixel));
-            visible = columns;
-            offsets.push(subpixel);
-            outputs.push(out.clone());
-        }
-
-        for pair in offsets.windows(2) {
-            assert!(
-                pair[0] < pair[1],
-                "subpixel offsets must advance monotonically: {offsets:?}"
-            );
-        }
-        assert!(
-            (offsets[0] - 0.1875).abs() < 1e-4,
-            "unexpected first offset: {}",
-            offsets[0]
-        );
-        for output in &outputs[1..] {
-            assert_eq!(
-                output, &outputs[0],
-                "fixed-grid columns changed while moving within one grid step"
-            );
-        }
-
-        // Moving forward by exactly one grid step must shift the same fixed bins by one column.
-        let grid_sec = 4.0 * stride as f64 / f64::from(sample_rate);
-        let mut shifted = Vec::new();
-        let (shifted_subpixel, shifted_visible) =
-            cache.sample_window(2.0 + grid_sec, span, target, &mut shifted);
-        assert_eq!(shifted_visible, visible);
-        assert!((shifted_subpixel - offsets[0]).abs() < 1e-4);
-        assert_eq!(&shifted[..visible], &outputs[0][1..=visible]);
-    }
-
-    #[test]
-    fn visual_playhead_extrapolates_between_identical_snapshots() {
-        let sample_rate = 48_000;
-        let duration = 240.0;
-        let snapshot = transport(96_000, 1.0, 1, true); // 2.0 s
-
-        for fps in [60.0_f64, 120.0] {
-            let dt = 1.0 / fps;
-            let mut playhead = VisualPlayhead::new(0.0);
-            let mut now = 10.0;
-            let first = playhead.update(now, snapshot, sample_rate, duration);
-            assert!((first - 2.0).abs() < 1e-9, "initial update must snap");
-
-            let mut previous = first;
-            for frame in 1..=8 {
-                now += dt;
-                let position = playhead.update(now, snapshot, sample_rate, duration);
-                assert!(position.is_finite());
-                assert!(
-                    position > previous,
-                    "{fps} Hz frame {frame}: {position} did not advance beyond {previous}"
+                        < 1e-12,
+                    "{sample_rate}"
                 );
+                let mut playhead = VisualPlayhead::new(0.0);
+                let samples = (1.5 * f64::from(sample_rate)) as u64;
+                let position =
+                    playhead.update(0.0, transport(samples, 1.0, 1, true), sample_rate, 10.0);
                 assert!(
-                    position < 2.0 + frame as f64 * dt + 1e-9,
-                    "{fps} Hz frame {frame}: playhead outran the audio clock"
+                    (position - 1.5).abs() < 1e-9,
+                    "{sample_rate}: playhead {position}"
                 );
+            }
+        }
+        {
+            // Fixed grid window columns do not boil between subpixel centers.
+            let sample_rate = 48_000;
+            let stride = WAVEFORM_STRIDE_FRAMES;
+            // 4 seconds of synthetic mono envelopes with distinct fixed-grid values.
+            let peaks: Vec<f32> = (0..1_500)
+                .map(|index| ((index % 23) as f32 + 1.0) / 24.0)
+                .collect();
+            let cache = WaveformCache::from_mono_peaks(&peaks, stride, sample_rate);
+
+            let span = 0.86;
+            let target = 81usize;
+            let centers = [2.0_f64, 2.001, 2.002, 2.005];
+
+            let mut outputs: Vec<Vec<WaveformPeakCol>> = Vec::new();
+            let mut offsets = Vec::new();
+            let mut visible = 0usize;
+            let mut out: Vec<WaveformPeakCol> = vec![WaveformPeakCol::default()];
+
+            for &center in &centers {
+                let (subpixel, columns) = cache.sample_window(center, span, target, &mut out);
+                assert_eq!(columns, 81);
+                assert_eq!(out.len(), columns + 1);
+                assert!((0.0..1.0).contains(&subpixel));
+                visible = columns;
+                offsets.push(subpixel);
+                outputs.push(out.clone());
+            }
+
+            for pair in offsets.windows(2) {
                 assert!(
-                    position < 2.0 + MAX_PLAYHEAD_JUMP_SEC,
-                    "{fps} Hz frame {frame}: playhead drifted beyond snap threshold"
+                    pair[0] < pair[1],
+                    "subpixel offsets must advance monotonically: {offsets:?}"
                 );
-                previous = position;
             }
             assert!(
-                previous > 2.03,
-                "{fps} Hz playhead should visibly advance between callbacks: {previous}"
+                (offsets[0] - 0.1875).abs() < 1e-4,
+                "unexpected first offset: {}",
+                offsets[0]
             );
+            for output in &outputs[1..] {
+                assert_eq!(
+                    output, &outputs[0],
+                    "fixed-grid columns changed while moving within one grid step"
+                );
+            }
+
+            // Moving forward by exactly one grid step must shift the same fixed bins by one column.
+            let grid_sec = 4.0 * stride as f64 / f64::from(sample_rate);
+            let mut shifted = Vec::new();
+            let (shifted_subpixel, shifted_visible) =
+                cache.sample_window(2.0 + grid_sec, span, target, &mut shifted);
+            assert_eq!(shifted_visible, visible);
+            assert!((shifted_subpixel - offsets[0]).abs() < 1e-4);
+            assert_eq!(&shifted[..visible], &outputs[0][1..=visible]);
         }
     }
 
     #[test]
-    fn visual_playhead_converges_gently_to_small_drift() {
-        let sample_rate = 48_000;
-        let duration = 240.0;
-        let base_sec = 2.0;
-        let base_samples = (base_sec * f64::from(sample_rate)) as u64;
-        let dt = 1.0 / 60.0;
-        let alpha = dt * PLAYHEAD_DRIFT_RATE;
+    fn visual_playhead_smooths_snaps_and_survives_bad_input() {
+        {
+            // Visual playhead extrapolates between identical snapshots.
+            let sample_rate = 48_000;
+            let duration = 240.0;
+            let snapshot = transport(96_000, 1.0, 1, true); // 2.0 s
 
-        for lead_samples in [480_i64, -480] {
-            // +/- 10 ms at 48 kHz.
-            let lead_sec = lead_samples as f64 / f64::from(sample_rate);
-            let mut playhead = VisualPlayhead::new(0.0);
-            let mut now = 20.0;
-            let initial = playhead.update(
-                now,
-                transport(base_samples, 1.0, 1, true),
-                sample_rate,
-                duration,
-            );
-            assert!((initial - base_sec).abs() < 1e-9);
+            for fps in [60.0_f64, 120.0] {
+                let dt = 1.0 / fps;
+                let mut playhead = VisualPlayhead::new(0.0);
+                let mut now = 10.0;
+                let first = playhead.update(now, snapshot, sample_rate, duration);
+                assert!((first - 2.0).abs() < 1e-9, "initial update must snap");
 
-            let mut previous_error = 0.0;
-            for frame in 1..=30 {
-                now += dt;
-                let true_sec = base_sec + frame as f64 * dt;
-                let snap_samples =
-                    (base_samples as i64 + (frame as i64 * 800) + lead_samples) as u64;
-                let position = playhead.update(
+                let mut previous = first;
+                for frame in 1..=8 {
+                    now += dt;
+                    let position = playhead.update(now, snapshot, sample_rate, duration);
+                    assert!(position.is_finite());
+                    assert!(
+                        position > previous,
+                        "{fps} Hz frame {frame}: {position} did not advance beyond {previous}"
+                    );
+                    assert!(
+                        position < 2.0 + frame as f64 * dt + 1e-9,
+                        "{fps} Hz frame {frame}: playhead outran the audio clock"
+                    );
+                    assert!(
+                        position < 2.0 + MAX_PLAYHEAD_JUMP_SEC,
+                        "{fps} Hz frame {frame}: playhead drifted beyond snap threshold"
+                    );
+                    previous = position;
+                }
+                assert!(
+                    previous > 2.03,
+                    "{fps} Hz playhead should visibly advance between callbacks: {previous}"
+                );
+            }
+        }
+        {
+            // Visual playhead converges gently to small drift.
+            let sample_rate = 48_000;
+            let duration = 240.0;
+            let base_sec = 2.0;
+            let base_samples = (base_sec * f64::from(sample_rate)) as u64;
+            let dt = 1.0 / 60.0;
+            let alpha = dt * PLAYHEAD_DRIFT_RATE;
+
+            for lead_samples in [480_i64, -480] {
+                // +/- 10 ms at 48 kHz.
+                let lead_sec = lead_samples as f64 / f64::from(sample_rate);
+                let mut playhead = VisualPlayhead::new(0.0);
+                let mut now = 20.0;
+                let initial = playhead.update(
                     now,
-                    transport(snap_samples, 1.0, 1, true),
+                    transport(base_samples, 1.0, 1, true),
                     sample_rate,
                     duration,
                 );
-                assert!(position.is_finite());
-                let error = position - true_sec;
+                assert!((initial - base_sec).abs() < 1e-9);
 
-                if frame == 1 {
-                    // A snap would jump the whole 10 ms; drift correction only moves 20% of it.
-                    assert!(
-                        error.abs() < lead_sec.abs() * (alpha + 0.05),
-                        "10 ms drift must blend gently, got error {error} for lead {lead_sec}"
+                let mut previous_error = 0.0;
+                for frame in 1..=30 {
+                    now += dt;
+                    let true_sec = base_sec + frame as f64 * dt;
+                    let snap_samples =
+                        (base_samples as i64 + (frame as i64 * 800) + lead_samples) as u64;
+                    let position = playhead.update(
+                        now,
+                        transport(snap_samples, 1.0, 1, true),
+                        sample_rate,
+                        duration,
                     );
+                    assert!(position.is_finite());
+                    let error = position - true_sec;
+
+                    if frame == 1 {
+                        // A snap would jump the whole 10 ms; drift correction only moves 20% of it.
+                        assert!(
+                            error.abs() < lead_sec.abs() * (alpha + 0.05),
+                            "10 ms drift must blend gently, got error {error} for lead {lead_sec}"
+                        );
+                    }
+                    if lead_sec > 0.0 {
+                        assert!(
+                            error > previous_error,
+                            "frame {frame}: lead error {error} did not grow toward {lead_sec}"
+                        );
+                        assert!(
+                            error < lead_sec + 1e-9,
+                            "frame {frame}: overshot lead: {error}"
+                        );
+                    } else {
+                        assert!(
+                            error < previous_error,
+                            "frame {frame}: lag error {error} did not move toward {lead_sec}"
+                        );
+                        assert!(
+                            error > lead_sec - 1e-9,
+                            "frame {frame}: overshot lag: {error}"
+                        );
+                    }
+                    previous_error = error;
                 }
-                if lead_sec > 0.0 {
-                    assert!(
-                        error > previous_error,
-                        "frame {frame}: lead error {error} did not grow toward {lead_sec}"
-                    );
-                    assert!(
-                        error < lead_sec + 1e-9,
-                        "frame {frame}: overshot lead: {error}"
-                    );
-                } else {
-                    assert!(
-                        error < previous_error,
-                        "frame {frame}: lag error {error} did not move toward {lead_sec}"
-                    );
-                    assert!(
-                        error > lead_sec - 1e-9,
-                        "frame {frame}: overshot lag: {error}"
-                    );
-                }
-                previous_error = error;
+                assert!(
+                    (previous_error - lead_sec).abs() < 5e-4,
+                    "error should converge toward {lead_sec}, ended at {previous_error}"
+                );
             }
-            assert!(
-                (previous_error - lead_sec).abs() < 5e-4,
-                "error should converge toward {lead_sec}, ended at {previous_error}"
-            );
         }
-    }
+        {
+            // Visual playhead snaps on seek wrap pause and direction change.
+            let sample_rate = 48_000;
+            let duration = 240.0;
+            let mut playhead = VisualPlayhead::new(0.0);
+            let mut now = 5.0;
 
-    #[test]
-    fn visual_playhead_snaps_on_seek_wrap_pause_and_direction_change() {
-        let sample_rate = 48_000;
-        let duration = 240.0;
-        let mut playhead = VisualPlayhead::new(0.0);
-        let mut now = 5.0;
+            let start = transport(96_000, 1.0, 1, true); // 2.0 s
+            assert!((playhead.update(now, start, sample_rate, duration) - 2.0).abs() < 1e-9);
 
-        let start = transport(96_000, 1.0, 1, true); // 2.0 s
-        assert!((playhead.update(now, start, sample_rate, duration) - 2.0).abs() < 1e-9);
+            // Seek forward by 3 s.
+            now += 1.0 / 60.0;
+            let seek =
+                playhead.update(now, transport(240_000, 1.0, 1, true), sample_rate, duration);
+            assert!((seek - 5.0).abs() < 1e-9, "seek must snap, got {seek}");
 
-        // Seek forward by 3 s.
-        now += 1.0 / 60.0;
-        let seek = playhead.update(now, transport(240_000, 1.0, 1, true), sample_rate, duration);
-        assert!((seek - 5.0).abs() < 1e-9, "seek must snap, got {seek}");
+            // Loop wrap / hot cue backwards to 0.5 s.
+            now += 1.0 / 60.0;
+            let wrap = playhead.update(now, transport(24_000, 1.0, 1, true), sample_rate, duration);
+            assert!((wrap - 0.5).abs() < 1e-9, "wrap must snap, got {wrap}");
 
-        // Loop wrap / hot cue backwards to 0.5 s.
-        now += 1.0 / 60.0;
-        let wrap = playhead.update(now, transport(24_000, 1.0, 1, true), sample_rate, duration);
-        assert!((wrap - 0.5).abs() < 1e-9, "wrap must snap, got {wrap}");
+            // Pause: snap to the stopped position even though direction is still forward.
+            now += 1.0 / 60.0;
+            let paused_sec = 26_000.0 / 48_000.0;
+            let paused = transport(26_000, 1.0, 1, false);
+            let position = playhead.update(now, paused, sample_rate, duration);
+            assert!(
+                (position - paused_sec).abs() < 1e-9,
+                "pause must snap, got {position}"
+            );
+            now += 1.0 / 60.0;
+            let position = playhead.update(now, paused, sample_rate, duration);
+            assert!((position - paused_sec).abs() < 1e-9);
 
-        // Pause: snap to the stopped position even though direction is still forward.
-        now += 1.0 / 60.0;
-        let paused_sec = 26_000.0 / 48_000.0;
-        let paused = transport(26_000, 1.0, 1, false);
-        let position = playhead.update(now, paused, sample_rate, duration);
-        assert!(
-            (position - paused_sec).abs() < 1e-9,
-            "pause must snap, got {position}"
-        );
-        now += 1.0 / 60.0;
-        let position = playhead.update(now, paused, sample_rate, duration);
-        assert!((position - paused_sec).abs() < 1e-9);
+            // Resume: play-state toggle snaps to the new snapshot even when within the drift window.
+            now += 1.0 / 60.0;
+            let resumed_sec = 26_400.0 / 48_000.0;
+            let position =
+                playhead.update(now, transport(26_400, 1.0, 1, true), sample_rate, duration);
+            assert!(
+                (position - resumed_sec).abs() < 1e-9,
+                "play toggle must snap, got {position}"
+            );
 
-        // Resume: play-state toggle snaps to the new snapshot even when within the drift window.
-        now += 1.0 / 60.0;
-        let resumed_sec = 26_400.0 / 48_000.0;
-        let position = playhead.update(now, transport(26_400, 1.0, 1, true), sample_rate, duration);
-        assert!(
-            (position - resumed_sec).abs() < 1e-9,
-            "play toggle must snap, got {position}"
-        );
-
-        // Direction reversal (DVS scratch backwards): snaps immediately despite tiny delta.
-        now += 1.0 / 120.0;
-        let reverse_sec = 26_300.0 / 48_000.0;
-        let reverse = transport(26_300, 1.0, -1, true);
-        let position = playhead.update(now, reverse, sample_rate, duration);
-        assert!(
-            (position - reverse_sec).abs() < 1e-9,
-            "direction reversal must snap, got {position}"
-        );
-
-        // Reverse playback between identical snapshots extrapolates backwards smoothly.
-        let mut previous = position;
-        for _ in 0..4 {
+            // Direction reversal (DVS scratch backwards): snaps immediately despite tiny delta.
             now += 1.0 / 120.0;
+            let reverse_sec = 26_300.0 / 48_000.0;
+            let reverse = transport(26_300, 1.0, -1, true);
             let position = playhead.update(now, reverse, sample_rate, duration);
             assert!(
-                position < previous,
-                "reverse playback must move backwards: {position} >= {previous}"
+                (position - reverse_sec).abs() < 1e-9,
+                "direction reversal must snap, got {position}"
             );
-            assert!(position >= 0.0);
-            previous = position;
+
+            // Reverse playback between identical snapshots extrapolates backwards smoothly.
+            let mut previous = position;
+            for _ in 0..4 {
+                now += 1.0 / 120.0;
+                let position = playhead.update(now, reverse, sample_rate, duration);
+                assert!(
+                    position < previous,
+                    "reverse playback must move backwards: {position} >= {previous}"
+                );
+                assert!(position >= 0.0);
+                previous = position;
+            }
+
+            // Zero direction while marked playing is also a discontinuity.
+            now += 1.0 / 120.0;
+            let parked_sec = 26_200.0 / 48_000.0;
+            let position =
+                playhead.update(now, transport(26_200, 1.0, 0, true), sample_rate, duration);
+            assert!((position - parked_sec).abs() < 1e-9);
         }
+        {
+            // Visual playhead survives invalid inputs.
+            let sample_rate = 48_000;
+            let duration = 30.0;
 
-        // Zero direction while marked playing is also a discontinuity.
-        now += 1.0 / 120.0;
-        let parked_sec = 26_200.0 / 48_000.0;
-        let position = playhead.update(now, transport(26_200, 1.0, 0, true), sample_rate, duration);
-        assert!((position - parked_sec).abs() < 1e-9);
-    }
+            let mut playhead = VisualPlayhead::new(f64::NAN);
+            assert_eq!(playhead.position(), 0.0);
 
-    #[test]
-    fn visual_playhead_survives_invalid_inputs() {
-        let sample_rate = 48_000;
-        let duration = 30.0;
+            // Non-finite timestamp + zero sample rate + non-finite rate + huge playhead.
+            let bad = transport(u64::MAX, f32::NAN, 1, true);
+            let position = playhead.update(f64::NAN, bad, 0, duration);
+            assert!(position.is_finite());
+            assert!((0.0..=duration).contains(&position));
+            assert!((position - duration).abs() < 1e-9);
 
-        let mut playhead = VisualPlayhead::new(f64::NAN);
-        assert_eq!(playhead.position(), 0.0);
+            // Non-finite duration collapses to a finite zero position.
+            let position =
+                playhead.update(1.0, transport(48_000, 1.0, 1, true), sample_rate, f64::NAN);
+            assert!(position.is_finite());
+            assert_eq!(position, 0.0);
 
-        // Non-finite timestamp + zero sample rate + non-finite rate + huge playhead.
-        let bad = transport(u64::MAX, f32::NAN, 1, true);
-        let position = playhead.update(f64::NAN, bad, 0, duration);
-        assert!(position.is_finite());
-        assert!((0.0..=duration).contains(&position));
-        assert!((position - duration).abs() < 1e-9);
+            // Negative dt must not rewind or produce NaN.
+            let mut playhead = VisualPlayhead::new(0.0);
+            let snapshot = transport(48_000, 1.0, 1, true); // 1.0 s
+            let start = playhead.update(10.0, snapshot, sample_rate, duration);
+            assert!((start - 1.0).abs() < 1e-9);
+            let backwards = playhead.update(9.0, snapshot, sample_rate, duration);
+            assert!(backwards.is_finite());
+            assert!((backwards - start).abs() < 1e-9);
 
-        // Non-finite duration collapses to a finite zero position.
-        let position = playhead.update(1.0, transport(48_000, 1.0, 1, true), sample_rate, f64::NAN);
-        assert!(position.is_finite());
-        assert_eq!(position, 0.0);
+            // Non-finite playback rate and infinite timestamp stay finite and in range.
+            let position = playhead.update(
+                f64::INFINITY,
+                transport(60_000, f32::INFINITY, 1, true),
+                sample_rate,
+                duration,
+            );
+            assert!(position.is_finite());
+            assert!((0.0..=duration).contains(&position));
 
-        // Negative dt must not rewind or produce NaN.
-        let mut playhead = VisualPlayhead::new(0.0);
-        let snapshot = transport(48_000, 1.0, 1, true); // 1.0 s
-        let start = playhead.update(10.0, snapshot, sample_rate, duration);
-        assert!((start - 1.0).abs() < 1e-9);
-        let backwards = playhead.update(9.0, snapshot, sample_rate, duration);
-        assert!(backwards.is_finite());
-        assert!((backwards - start).abs() < 1e-9);
+            // Huge playhead clamps to duration.
+            let position = playhead.update(
+                11.0,
+                transport(u64::MAX, 2.0, 1, true),
+                sample_rate,
+                duration,
+            );
+            assert!(position.is_finite());
+            assert!((position - duration).abs() < 1e-9);
 
-        // Non-finite playback rate and infinite timestamp stay finite and in range.
-        let position = playhead.update(
-            f64::INFINITY,
-            transport(60_000, f32::INFINITY, 1, true),
-            sample_rate,
-            duration,
-        );
-        assert!(position.is_finite());
-        assert!((0.0..=duration).contains(&position));
-
-        // Huge playhead clamps to duration.
-        let position = playhead.update(
-            11.0,
-            transport(u64::MAX, 2.0, 1, true),
-            sample_rate,
-            duration,
-        );
-        assert!(position.is_finite());
-        assert!((position - duration).abs() < 1e-9);
-
-        // Reset with non-finite seconds snaps to 0.0.
-        playhead.reset(f64::NEG_INFINITY);
-        assert_eq!(playhead.position(), 0.0);
-        let position = playhead.update(12.0, transport(48_000, 1.0, 1, true), sample_rate, 2.0);
-        assert!(position.is_finite());
-        assert!((0.0..=2.0).contains(&position));
+            // Reset with non-finite seconds snaps to 0.0.
+            playhead.reset(f64::NEG_INFINITY);
+            assert_eq!(playhead.position(), 0.0);
+            let position = playhead.update(12.0, transport(48_000, 1.0, 1, true), sample_rate, 2.0);
+            assert!(position.is_finite());
+            assert!((0.0..=2.0).contains(&position));
+        }
     }
 }

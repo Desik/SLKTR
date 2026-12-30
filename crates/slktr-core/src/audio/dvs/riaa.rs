@@ -190,81 +190,82 @@ mod tests {
     }
 
     #[test]
-    fn matches_the_analog_curve_across_the_audio_band() {
-        // Published values, so an error in `analog_power` cannot hide.
-        for (freq, db) in [
-            (20.0, 19.27),
-            (50.0, 16.95),
-            (100.0, 13.09),
-            (500.0, 2.65),
-            (1_000.0, 0.0),
-            (2_122.0, -2.87),
-            (10_000.0, -13.73),
-            (20_000.0, -19.62),
-        ] {
-            assert!((analog_db(freq) - db).abs() < 0.02, "{freq} Hz");
-        }
-        for rate in RATES {
-            let eq = RiaaEq::new(rate);
-            for step in 0..=300 {
-                let freq = 20.0 * 1_000.0_f64.powf(f64::from(step) / 300.0);
-                let error = eq.magnitude_db(freq) - analog_db(freq);
-                assert!(error.abs() < 0.05, "{rate} Hz: {error} dB at {freq} Hz");
+    fn riaa_matches_the_curve_and_stays_stable() {
+        {
+            // Matches the analog curve across the audio band.
+            // Published values, so an error in `analog_power` cannot hide.
+            for (freq, db) in [
+                (20.0, 19.27),
+                (50.0, 16.95),
+                (100.0, 13.09),
+                (500.0, 2.65),
+                (1_000.0, 0.0),
+                (2_122.0, -2.87),
+                (10_000.0, -13.73),
+                (20_000.0, -19.62),
+            ] {
+                assert!((analog_db(freq) - db).abs() < 0.02, "{freq} Hz");
+            }
+            for rate in RATES {
+                let eq = RiaaEq::new(rate);
+                for step in 0..=300 {
+                    let freq = 20.0 * 1_000.0_f64.powf(f64::from(step) / 300.0);
+                    let error = eq.magnitude_db(freq) - analog_db(freq);
+                    assert!(error.abs() < 0.05, "{rate} Hz: {error} dB at {freq} Hz");
+                }
             }
         }
-    }
-
-    #[test]
-    fn processed_audio_follows_the_reported_response() {
-        for rate in RATES {
-            for freq in [100.0, 1_000.0, 10_000.0] {
-                let mut eq = RiaaEq::new(rate);
-                eq.set_mode(PhonoEq::Riaa);
-                let mut energy = [0.0_f64; 2];
-                for n in 0..rate * 2 {
-                    let (sin, cos) = (TAU * freq * f64::from(n) / f64::from(rate)).sin_cos();
-                    let (l, r) = eq.process(0.1 * cos as f32, 0.1 * sin as f32);
-                    if n >= rate {
-                        energy[0] += f64::from(l).powi(2);
-                        energy[1] += f64::from(r).powi(2);
+        {
+            // Processed audio follows the reported response.
+            for rate in RATES {
+                for freq in [100.0, 1_000.0, 10_000.0] {
+                    let mut eq = RiaaEq::new(rate);
+                    eq.set_mode(PhonoEq::Riaa);
+                    let mut energy = [0.0_f64; 2];
+                    for n in 0..rate * 2 {
+                        let (sin, cos) = (TAU * freq * f64::from(n) / f64::from(rate)).sin_cos();
+                        let (l, r) = eq.process(0.1 * cos as f32, 0.1 * sin as f32);
+                        if n >= rate {
+                            energy[0] += f64::from(l).powi(2);
+                            energy[1] += f64::from(r).powi(2);
+                        }
+                    }
+                    for sum in energy {
+                        let db = 10.0 * (sum / (0.005 * f64::from(rate))).log10();
+                        assert!(
+                            (db - eq.magnitude_db(freq)).abs() < 0.01,
+                            "{rate}/{freq}: {db}"
+                        );
                     }
                 }
-                for sum in energy {
-                    let db = 10.0 * (sum / (0.005 * f64::from(rate))).log10();
-                    assert!(
-                        (db - eq.magnitude_db(freq)).abs() < 0.01,
-                        "{rate}/{freq}: {db}"
-                    );
-                }
             }
         }
-    }
-
-    #[test]
-    fn unusual_rates_stay_stable_and_hostile_input_stays_finite() {
-        for rate in [0, 8_000, 16_000, 32_000, 192_000, 384_000, u32::MAX] {
-            let mut eq = RiaaEq::new(rate);
-            assert_eq!(eq.process(0.25, f32::NAN), (0.25, 0.0));
-            eq.set_mode(PhonoEq::Riaa);
-            for bad in [
-                f32::NAN,
-                f32::INFINITY,
-                f32::MAX,
-                f32::MIN,
-                f32::from_bits(1),
-            ] {
-                let (l, r) = eq.process(bad, -bad);
-                assert!(l.is_finite() && r.is_finite(), "{rate}");
-            }
-            for _ in 0..100_000 {
-                let (l, r) = eq.process(0.0, 0.0);
-                assert!(l.abs() < 1_000.0 && r.abs() < 1_000.0, "{rate}: {l} {r}");
-            }
-            if rate <= 384_000 {
-                assert_eq!(
-                    eq.state, [[[0.0; 2]; 2]; 2],
-                    "{rate}: state must settle to zero"
-                );
+        {
+            // Unusual rates stay stable and hostile input stays finite.
+            for rate in [0, 8_000, 16_000, 32_000, 192_000, 384_000, u32::MAX] {
+                let mut eq = RiaaEq::new(rate);
+                assert_eq!(eq.process(0.25, f32::NAN), (0.25, 0.0));
+                eq.set_mode(PhonoEq::Riaa);
+                for bad in [
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::MAX,
+                    f32::MIN,
+                    f32::from_bits(1),
+                ] {
+                    let (l, r) = eq.process(bad, -bad);
+                    assert!(l.is_finite() && r.is_finite(), "{rate}");
+                }
+                for _ in 0..100_000 {
+                    let (l, r) = eq.process(0.0, 0.0);
+                    assert!(l.abs() < 1_000.0 && r.abs() < 1_000.0, "{rate}: {l} {r}");
+                }
+                if rate <= 384_000 {
+                    assert_eq!(
+                        eq.state, [[[0.0; 2]; 2]; 2],
+                        "{rate}: state must settle to zero"
+                    );
+                }
             }
         }
     }

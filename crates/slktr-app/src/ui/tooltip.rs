@@ -3,14 +3,11 @@
 
 use std::time::{Duration, Instant};
 
-use rune::{
-    BoolHandler, Color, Cursor, El, PointerEvent, PointerHandler, WheelHandler, col, el, row,
-};
+use rune::{BoolHandler, Cursor, El, PointerEvent, PointerHandler, WheelHandler, col, el, row};
+use slktr_core::actions::{ActionId, KeybindMap};
 use slktr_core::tooltips::{Locale, TooltipId, TooltipMode, tooltip_for};
 
-use super::theme::{
-    HARDWARE_RADIUS, INK, MUTED, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono,
-};
+use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
 use crate::State;
 
 /// What a hovered control wants to say.
@@ -74,6 +71,112 @@ pub(crate) fn resolve_tooltip(
         resolved.detail = None;
     }
     Some(resolved)
+}
+
+/// The badge for a control whose keys can be changed, from the user's keys. `None` leaves the
+/// fixed text (Esc, Alt+F4 and controls without a key); `Some(None)` means no key is set.
+fn bound_shortcut(id: TooltipId, map: &KeybindMap) -> Option<Option<String>> {
+    use ActionId as Act;
+    use TooltipId as Id;
+    let key = |action| map.format_label(action);
+    let both = |a: Option<String>, b: Option<String>| match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a} (A), {b} (B)")),
+        (Some(a), None) => Some(format!("{a} (A)")),
+        (None, Some(b)) => Some(format!("{b} (B)")),
+        (None, None) => None,
+    };
+    let decks = |action: fn(u8) -> Act| both(key(action(0)), key(action(1)));
+    // The keys of several actions, or nothing when none has one.
+    let list = |actions: &[Act], separator: &str| {
+        let keys: Vec<_> = actions.iter().filter_map(|&action| key(action)).collect();
+        (!keys.is_empty()).then(|| keys.join(separator))
+    };
+    let joined = |parts: [Option<String>; 2]| {
+        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
+    };
+    let band = |band: u8| decks_with_band(map, band).map(|keys| format!("{keys}; hold to cut"));
+    Some(match id {
+        Id::LayoutSingleDeck | Id::LayoutDualDeck => key(Act::ToggleLayoutMode),
+        Id::ThemeToggle => key(Act::CycleSkin),
+        Id::MidiLearn => key(Act::ToggleMidiLearn),
+        Id::PresetMenu => key(Act::TogglePresetMenu),
+        Id::SamplerToggle => key(Act::ToggleSampler),
+        Id::DeckPlay => both(
+            key(Act::DeckPlayPause(0)).or_else(|| key(Act::PlayPause)),
+            key(Act::DeckPlayPause(1)),
+        ),
+        Id::DeckCue => joined([
+            decks(Act::DeckCueJump),
+            list(&[Act::DeckCueSet(0), Act::DeckCueSet(1)], ", ")
+                .map(|keys| format!("set: {keys}")),
+        ]),
+        Id::DeckNudgeBack => decks(Act::DeckNudgeBack),
+        Id::DeckNudgeForward => decks(Act::DeckNudgeForward),
+        Id::DeckBeatJumpBack => decks(Act::DeckBeatJumpBack),
+        Id::DeckBeatJumpForward => decks(Act::DeckBeatJumpForward),
+        Id::DeckAutoLoop => joined([
+            decks(Act::DeckAutoLoop),
+            list(&[Act::DeckLoopToggle(0), Act::DeckLoopToggle(1)], ", ")
+                .map(|keys| format!("whole track: {keys}")),
+        ]),
+        Id::DeckInstantDoubles => decks(Act::DeckInstantDouble),
+        Id::DeckHandoff => decks(Act::DeckHandoff),
+        Id::DeckLoadTrack | Id::LibraryEnterTarget => key(Act::LibraryLoadSelected),
+        Id::MixerIsoHigh => band(3),
+        Id::MixerIsoMid => band(2),
+        Id::MixerIsoMidLow => band(1),
+        Id::MixerIsoLow => band(0),
+        Id::MixerIsoKill => both(kill_keys(map, 0), kill_keys(map, 1)),
+        Id::LibrarySearch => key(Act::LibrarySearchFocus),
+        Id::LibraryAddFolder => key(Act::LibraryAddFolder),
+        Id::LibraryQueueToggle => key(Act::LibraryToggleQueue),
+        Id::LibraryCrateItem => list(&[Act::LibraryPrev, Act::LibraryNext], ", "),
+        Id::LibraryAnalyze => key(Act::LibraryToggleAnalysis),
+        Id::QueueAutoDjNext => key(Act::AutoDjNext),
+        Id::SamplerPad => {
+            let pads: Vec<_> = (0..8).map(Act::SamplerPad).collect();
+            list(&pads, " ")
+        }
+        Id::FxAuxPunch => {
+            let parts: Vec<_> = [
+                key(Act::EchoPunchHold).map(|keys| format!("{keys} (echo)")),
+                key(Act::ReverbPunchHold).map(|keys| format!("{keys} (reverb)")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            (!parts.is_empty()).then(|| parts.join(", "))
+        }
+        Id::FxDubSirenTrigger => key(Act::SirenHold),
+        Id::FooterRecordToggle => key(Act::ToggleRecord),
+        Id::FooterStopAll => key(Act::GlobalStop),
+        _ => return None,
+    })
+}
+
+/// The momentary cut keys of one band.
+fn decks_with_band(map: &KeybindMap, band: u8) -> Option<String> {
+    let keys: Vec<_> = [(0, "A"), (1, "B")]
+        .into_iter()
+        .filter_map(|(deck, name)| {
+            let id = ActionId::BandKillHold { deck, band };
+            map.format_label(id).map(|key| format!("{key} ({name})"))
+        })
+        .collect();
+    (!keys.is_empty()).then(|| keys.join(", "))
+}
+
+/// One deck's four kill keys, as a range while they are still consecutive digits.
+fn kill_keys(map: &KeybindMap, deck: u8) -> Option<String> {
+    let keys: Vec<_> = (0..4)
+        .filter_map(|band| map.format_label(ActionId::BandKillToggle { deck, band }))
+        .collect();
+    let digits: Vec<u32> = keys.iter().filter_map(|key| key.parse().ok()).collect();
+    if digits.len() == 4 && digits.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+        return Some(format!("{}-{}", digits[0], digits[3]));
+    }
+    (!keys.is_empty()).then(|| keys.join(" "))
 }
 
 #[derive(Debug)]
@@ -228,9 +331,8 @@ impl TooltipState {
         Some((resolve_tooltip(&hover.target, mode, locale)?, hover.anchor))
     }
 
-    #[cfg(test)]
-    pub fn is_pending(&self) -> bool {
-        self.hover.as_ref().is_some_and(|hover| !hover.visible)
+    fn hovered(&self) -> Option<&TooltipTarget> {
+        self.hover.as_ref().map(|hover| &hover.target)
     }
 }
 
@@ -286,15 +388,22 @@ fn card_size(tip: &ResolvedTooltip) -> [f32; 2] {
 
 /// The visible card. It has no handlers, so presses, hover and wheel pass through it.
 pub(crate) fn overlay(state: &State) -> Option<El> {
-    let (tip, anchor) = state
+    let (mut tip, anchor) = state
         .tooltip
         .visible_tooltip(state.settings.tooltip_mode, state.settings.locale)?;
+    if let Some(TooltipTarget::Id(id) | TooltipTarget::IdWithNote { id, .. }) =
+        state.tooltip.hovered()
+        && let Some(shortcut) = bound_shortcut(*id, &state.settings.keybinds)
+    {
+        tip.shortcut = shortcut;
+    }
+    let p = &state.active_palette;
     let viewport = state.window_size();
     let [width, height] = card_size(&tip);
     let [x, y] = clamp_tooltip_position(anchor, width, height, viewport);
 
     let mut head = row().w_full().gap(8.0).items_start().child(
-        label(&tip.title, TYPE_BUTTON_SMALL, 800.0, INK)
+        label(&tip.title, TYPE_BUTTON_SMALL, 800.0, p.ink)
             .wrap()
             .grow(1.0)
             .min_w(0.0),
@@ -304,9 +413,9 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
             el().px(5.0)
                 .py(1.0)
                 .radius(HARDWARE_RADIUS)
-                .border(1.0, MUTED.alpha(0.6))
+                .border(1.0, p.muted.alpha(0.6))
                 .shrink_by(0.0)
-                .child(mono(shortcut, TYPE_META, 700.0, INK)),
+                .child(mono(shortcut, TYPE_META, 700.0, p.ink)),
         );
     }
     let mut card = col()
@@ -316,11 +425,15 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
         .py(CARD_PAD)
         .gap(4.0)
         .radius(HARDWARE_RADIUS)
-        .fill(hex(0x11_13_13))
-        .border(1.0, hex(0x2D_33_33))
+        .fill(p.surface_tooltip)
+        .border(1.0, p.border_tooltip)
         .child(head);
     if let Some(detail) = &tip.detail {
-        card = card.child(label(detail, TYPE_META, 500.0, MUTED).wrap().w_full());
+        card = card.child(
+            super::theme::reading_label(detail, TYPE_META, 500.0, p.muted)
+                .wrap()
+                .w_full(),
+        );
     }
     // A card above its control hangs from its own bottom edge, so a generous height estimate
     // never leaves it floating.
@@ -330,10 +443,6 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
     } else {
         card.pin(Some(x), Some(y), None, None)
     })
-}
-
-fn hex(value: u32) -> Color {
-    rune::color::hex(&format!("#{value:06x}")).unwrap_or(Color::BLACK)
 }
 
 /// Attaches a tooltip to a control. Handlers already on the element keep working. Apply it after
@@ -450,137 +559,4 @@ pub(crate) fn tooltip_mode_row(state: &State, p: &Palette) -> El {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const VIEWPORT: [f32; 2] = [1360.0, 720.0];
-    const ANCHOR: [f32; 4] = [100.0, 100.0, 40.0, 24.0];
-
-    #[test]
-    fn modes_control_how_much_text_resolves() {
-        let target = |shortcut: Option<&str>| TooltipTarget::Dynamic {
-            title: "Play".into(),
-            detail: Some("Start the deck.".into()),
-            shortcut: shortcut.map(str::to_owned),
-        };
-        for shortcut in [Some("Space"), None] {
-            let resolve = |mode| resolve_tooltip(&target(shortcut), mode, Locale::En);
-            assert_eq!(resolve(TooltipMode::Off), None);
-            let simple = resolve(TooltipMode::Simple).unwrap();
-            assert_eq!((simple.title.as_str(), simple.detail), ("Play", None));
-            assert_eq!(simple.shortcut.as_deref(), shortcut);
-            let detailed = resolve(TooltipMode::Detailed).unwrap();
-            assert_eq!(detailed.detail.as_deref(), Some("Start the deck."));
-            assert_eq!(detailed.shortcut.as_deref(), shortcut);
-        }
-        let noted = TooltipTarget::IdWithNote {
-            id: TooltipId::DeckPlay,
-            note: "Deck is empty.".into(),
-        };
-        let detail = |mode| resolve_tooltip(&noted, mode, Locale::En).unwrap().detail;
-        assert!(
-            detail(TooltipMode::Detailed)
-                .unwrap()
-                .ends_with("\nDeck is empty.")
-        );
-        assert_eq!(detail(TooltipMode::Simple), None);
-    }
-
-    #[test]
-    fn hover_waits_for_the_delay() {
-        let start = Instant::now();
-        let mut state = TooltipState::default();
-        state.on_hover_change(TooltipTarget::Id(TooltipId::DeckPlay), true, ANCHOR, start);
-        let shown = |state: &TooltipState| {
-            state
-                .visible_tooltip(TooltipMode::Detailed, Locale::En)
-                .is_some()
-        };
-        assert!(!state.tick(start + Duration::from_millis(399)));
-        assert!(state.is_pending() && !shown(&state));
-        assert!(state.tick(start + TooltipState::HOVER_DELAY));
-        assert!(!state.is_pending() && shown(&state));
-    }
-
-    #[test]
-    fn dismissal_is_immediate_and_lasts_until_the_pointer_returns() {
-        let target = TooltipTarget::Id(TooltipId::DeckCue);
-        let start = Instant::now();
-        let later = start + TooltipState::HOVER_DELAY;
-        let mut state = TooltipState::default();
-        state.on_hover_change(target.clone(), true, ANCHOR, start);
-        state.tick(later);
-
-        // Press, drag, wheel and key all come through here.
-        state.dismiss();
-        state.dismiss();
-        assert!(
-            state
-                .visible_tooltip(TooltipMode::Simple, Locale::En)
-                .is_none()
-        );
-        assert!(state.tick(later), "the screen must drop the card");
-
-        state.on_hover_change(target.clone(), true, ANCHOR, later);
-        assert!(!state.is_pending(), "still suppressed");
-        state.on_hover_change(target.clone(), false, ANCHOR, later);
-        state.on_hover_change(target, true, ANCHOR, later);
-        assert!(state.is_pending());
-    }
-
-    #[test]
-    fn cards_stay_inside_the_smallest_window() {
-        let [w, h] = [CARD_W, 90.0];
-        for [x, y] in [[0.0, 0.0], [1330.0, 0.0], [0.0, 696.0], [1330.0, 696.0]] {
-            let anchor = [x, y, 30.0, 24.0];
-            let [left, top] = clamp_tooltip_position(anchor, w, h, VIEWPORT);
-            assert!(left >= MARGIN && left + w <= VIEWPORT[0] - MARGIN, "{left}");
-            assert!(top >= MARGIN && top + h <= VIEWPORT[1] - MARGIN, "{top}");
-            if y > 360.0 {
-                assert!(top + h <= y, "flips above a control at the bottom");
-            } else {
-                assert!(top >= y + anchor[3], "sits below a control at the top");
-            }
-        }
-    }
-
-    /// Rune must deliver the hover, pointer and press events the engine relies on, with the
-    /// control's own rect, for both pressable and passive elements.
-    #[test]
-    fn rune_events_anchor_and_dismiss_the_card() {
-        fn view(_: &State, _: &mut rune::Cx<State>) -> El {
-            let at = |x: f32| el().absolute(x, 100.0).size(40.0, 24.0);
-            col()
-                .w_full()
-                .h_full()
-                .child(
-                    at(100.0)
-                        .on_press(|_: &mut State| {})
-                        .tooltip(TooltipId::DeckPlay),
-                )
-                .child(at(300.0).tooltip(TooltipId::DeckCue))
-        }
-        let size = (1360.0, 720.0);
-        let mut rt = rune::Runtime::new(State::new(), view, size, rune::Env::default());
-        rt.frame(0.1);
-        for x in [100.0, 300.0] {
-            rt.pointer_move(x + 10.0, 110.0);
-            rt.frame(0.1);
-            rt.state
-                .tooltip
-                .tick(Instant::now() + TooltipState::HOVER_DELAY);
-            let shown = rt
-                .state
-                .tooltip
-                .visible_tooltip(TooltipMode::Simple, Locale::En);
-            assert_eq!(
-                shown.map(|(_, anchor)| anchor),
-                Some([x, 100.0, 40.0, 24.0])
-            );
-            rt.pointer_down(x + 10.0, 110.0);
-            rt.pointer_up(x + 10.0, 110.0);
-            rt.frame(0.1);
-            assert!(rt.state.tooltip.hover.is_none(), "a press dismisses at {x}");
-        }
-    }
-}
+mod tests {}

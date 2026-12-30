@@ -2977,552 +2977,574 @@ mod tests {
     }
 
     #[test]
-    fn every_app_check_passes_with_good_input() {
-        let (_root, store) = test_store("pass-all");
-        for check in all_checks() {
-            if matches!(check, Check::TestTracksMissing | Check::TestTracksRelinked) {
-                continue;
-            }
-            let (mut app, mut memory) = pass_app(check);
-            let result = run_until_result(check, &mut app, &mut memory, &store)
-                .unwrap_or_else(|| panic!("{check:?} did not finish"));
-            assert_eq!(
-                result.outcome,
-                Outcome::Passed,
-                "{check:?}: {}",
-                result.finding
-            );
-            assert!(!result.finding.is_empty());
-            assert!(result.finding.is_ascii());
-        }
-    }
-
-    #[test]
-    fn every_app_check_fails_when_slkr_refuses() {
-        let (_root, store) = test_store("fail-all");
-        for check in all_checks() {
-            if matches!(check, Check::TestTracksMissing | Check::TestTracksRelinked) {
-                continue;
-            }
-            let mut app = SimApp::refusing();
-            let mut memory = CheckMemory::default();
-            if check == Check::BandWaitsForPickup {
-                memory.band = Some(BandRef { deck: 0, band: 0 });
-            }
-            let now = app.now_ms;
-            let started = CheckState::start(check, &mut app, &mut memory, now, &store);
-            let result = match started {
-                Err(error) => Err(error),
-                Ok(mut state) => state.tick(&mut app, now, &mut memory, &store),
-            };
-            assert!(
-                matches!(result, Err(AppError::Refused(_))),
-                "{check:?} should pass the refusal on"
-            );
-        }
-    }
-
-    #[test]
-    fn every_app_check_times_out_without_passing() {
-        let (_root, store) = test_store("timeout-all");
-        for check in all_checks() {
-            if matches!(check, Check::TestTracksMissing | Check::TestTracksRelinked) {
-                continue;
-            }
-            let (mut app, mut memory) = timeout_app(check);
-            let result = timeout_result(check, &mut app, &mut memory, &store);
-            assert_ne!(
-                result.outcome,
-                Outcome::Passed,
-                "{check:?} should not pass on timeout: {}",
-                result.finding
-            );
-            assert!(!result.finding.is_empty());
-        }
-    }
-
-    #[test]
-    fn a_deck_still_in_abs_does_not_pass_the_rel_step() {
-        let (_root, store) = test_store("rel");
-        let mut app = SimApp::good();
-        let mut memory = CheckMemory::default();
-        let rel = Check::FollowsRecord {
-            deck: DeckId::A,
-            mode: DvsMode::Rel,
-        };
-        let mut dvs = sim_dvs_status();
-        dvs.deck_a.mode = DvsMode::Abs;
-        dvs.deck_a.effective_mode = DvsMode::Abs;
-        dvs.deck_a.lock = DvsLockState::Locked;
-        app.dvs_status = Ok(dvs.clone());
-        let mut state = start_state(rel, &mut app, &mut memory, &store);
-        assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
-        dvs.deck_a.mode = DvsMode::Rel;
-        dvs.deck_a.effective_mode = DvsMode::Rel;
-        app.dvs_status = Ok(dvs);
-        let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::Passed, "{}", result.finding);
-    }
-
-    #[test]
-    fn designated_timeouts_fail_the_test_about_that_thing() {
-        let (_root, store) = test_store("timeout-fail");
-        // NewDropouts while the deck plays and no dropout arrives.
-        let mut app = SimApp::good();
-        sim_track(&mut status_mut(&mut app).deck_a, "track-a", true);
-        let mut memory = CheckMemory::default();
-        let mut state = start_state(Check::NewDropouts, &mut app, &mut memory, &store);
-        assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
-        app.now_ms += 301_000;
-        let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-        assert!(result.finding.contains("did not rise"));
-
-        // FollowsRecord after InterfaceBack came back.
-        let mut app = SimApp::good();
-        let mut dvs = sim_dvs_status();
-        dvs.deck_a.mode = DvsMode::Abs;
-        dvs.deck_a.effective_mode = DvsMode::Abs;
-        app.dvs_status = Ok(dvs);
-        let mut memory = CheckMemory {
-            interface_returned: Some(DeckId::A),
-            ..CheckMemory::default()
-        };
-        let result = timeout_result(
-            Check::FollowsRecord {
-                deck: DeckId::A,
-                mode: DvsMode::Abs,
-            },
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-        assert!(result.finding.contains("did not follow"));
-
-        // FollowsRecord before any interface was lost only could not tell.
-        let mut memory = CheckMemory::default();
-        let result = timeout_result(
-            Check::FollowsRecord {
-                deck: DeckId::A,
-                mode: DvsMode::Abs,
-            },
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        assert_eq!(result.outcome, Outcome::NotSure, "{}", result.finding);
-
-        // LiveFellToFile never fell to FILE.
-        let mut app = SimApp::good();
-        let status = status_mut(&mut app);
-        status.deck_a.source = DeckSource::Live;
-        status.deck_a.is_playing = true;
-        let mut memory = CheckMemory::default();
-        let result = timeout_result(
-            Check::LiveFellToFile(DeckId::A),
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-    }
-
-    #[test]
-    fn volume_fader_range_needs_the_controller_and_keeps_gain_still() {
-        let (_root, store) = test_store("fader");
-        // Mouse only: the value reached 0 dB without a controller event.
-        let mut app = SimApp::good();
-        status_mut(&mut app)
-            .deck_a
-            .mixer
-            .as_mut()
-            .unwrap()
-            .volume_db = 0.0;
-        let mut memory = CheckMemory::default();
-        let result = timeout_result(
-            Check::VolumeFaderRange(DeckId::A),
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-        assert!(result.finding.contains("not from the controller"));
-
-        // GAIN moved during the sweep.
-        let mut app = SimApp::good();
-        let mut first = sim_status();
-        first.deck_a.mixer.as_mut().unwrap().gain_db = 0.0;
-        first.deck_a.mixer.as_mut().unwrap().volume_db = -60.0;
-        let mut second = first.clone();
-        second.deck_a.mixer.as_mut().unwrap().gain_db = 0.2;
-        app.status_queue.push_back(Ok(first));
-        app.status_queue.push_back(Ok(second));
-        let mut memory = CheckMemory::default();
-        let result = run_until_result(
-            Check::VolumeFaderRange(DeckId::A),
-            &mut app,
-            &mut memory,
-            &store,
-        )
-        .unwrap();
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-        assert!(result.finding.contains("GAIN moved"));
-
-        // Not mapped.
-        let mut app = SimApp::good();
-        app.midi_targets = Ok(MidiTargetsResult {
-            targets: Vec::new(),
-        });
-        let mut memory = CheckMemory::default();
-        let result = run_until_result(
-            Check::VolumeFaderRange(DeckId::A),
-            &mut app,
-            &mut memory,
-            &store,
-        )
-        .unwrap();
-        assert_eq!(result.outcome, Outcome::NotSure);
-        assert!(result.finding.contains("not mapped"));
-    }
-
-    #[test]
-    fn band_knob_range_rejects_wrong_middle_and_wrong_top() {
-        let (_root, store) = test_store("band-range");
-        let mut app = SimApp::good();
-        app.isolator_mode = IsolatorMode::Club;
-        app.push_events(vec![event(
-            1,
-            "ch1:cc5",
-            "param:sub_gain",
-            64,
-            Some(-3.0),
-            Some(-3.0),
-            false,
-        )]);
-        let mut memory = CheckMemory::default();
-        let result = run_until_result(
-            Check::BandKnobRange(IsolatorMode::Club),
-            &mut app,
-            &mut memory,
-            &store,
-        )
-        .unwrap();
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-        assert!(result.finding.contains("middle"));
-
-        let mut app = SimApp::good();
-        app.isolator_mode = IsolatorMode::Club;
-        app.push_events(vec![event(
-            1,
-            "ch1:cc5",
-            "param:sub_gain",
-            127,
-            Some(10.0),
-            Some(10.0),
-            false,
-        )]);
-        let mut memory = CheckMemory::default();
-        let result = run_until_result(
-            Check::BandKnobRange(IsolatorMode::Club),
-            &mut app,
-            &mut memory,
-            &store,
-        )
-        .unwrap();
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-        assert!(result.finding.contains("top"));
-
-        // Wrong isolator mode is only could not tell.
-        let mut app = SimApp::good();
-        app.isolator_mode = IsolatorMode::SoundSystem;
-        let mut memory = CheckMemory::default();
-        let result = run_until_result(
-            Check::BandKnobRange(IsolatorMode::Club),
-            &mut app,
-            &mut memory,
-            &store,
-        )
-        .unwrap();
-        assert_eq!(result.outcome, Outcome::NotSure);
-    }
-
-    #[test]
-    fn band_waits_for_pickup_checks_waiting_no_change_and_small_step() {
-        let (_root, store) = test_store("pickup");
-        let mut app = SimApp::good();
-        let mut memory = CheckMemory {
-            band: Some(BandRef { deck: 0, band: 0 }),
-            ..CheckMemory::default()
-        };
-        let mut state = start_state(Check::BandWaitsForPickup, &mut app, &mut memory, &store);
-        let mut first = sim_status();
-        first.deck_a.mixer.as_mut().unwrap().bands[0].playing_db = 3.0;
-        status_mut(&mut app).deck_a = first.deck_a.clone();
-        app.push_events(vec![event(
-            1,
-            "ch1:cc5",
-            "param:sub_gain",
-            64,
-            Some(3.0),
-            Some(3.0),
-            true,
-        )]);
-        assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
-        // The band changes while waiting.
-        status_mut(&mut app).deck_a.mixer.as_mut().unwrap().bands[0].playing_db = 2.0;
-        let now = app.now_ms + 1000;
-        let result = tick_at(&mut state, &mut app, now, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-        assert!(result.finding.contains("while PICKUP was waiting"));
-
-        // Too big a step when PICKUP lets go.
-        let mut app = SimApp::good();
-        let mut memory = CheckMemory {
-            band: Some(BandRef { deck: 0, band: 0 }),
-            ..CheckMemory::default()
-        };
-        status_mut(&mut app).deck_a.mixer.as_mut().unwrap().bands[0].playing_db = 3.0;
-        app.push_events(vec![event(
-            1,
-            "ch1:cc5",
-            "param:sub_gain",
-            64,
-            Some(3.0),
-            Some(3.0),
-            true,
-        )]);
-        app.push_events(vec![event(
-            2,
-            "ch1:cc5",
-            "param:sub_gain",
-            70,
-            Some(3.0),
-            Some(5.0),
-            false,
-        )]);
-        let result =
-            run_until_result(Check::BandWaitsForPickup, &mut app, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-        assert!(result.finding.contains("jumped"));
-
-        // No remembered band.
-        let mut memory = CheckMemory::default();
-        let result =
-            run_until_result(Check::BandWaitsForPickup, &mut app, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::NotSure);
-    }
-
-    #[test]
-    fn two_controls_no_jump_uses_five_percent_of_the_range() {
-        let (_root, store) = test_store("two-controls");
-        // Crossfader range is 2.0 (-1 to 1), so 5% is 0.1.
-        let mut app = SimApp::good();
-        app.push_events(vec![event(
-            1,
-            "ch1:cc3",
-            "param:crossfader",
-            64,
-            Some(0.0),
-            Some(0.5),
-            false,
-        )]);
-        app.push_events(vec![event(
-            2,
-            "ch1:cc4",
-            "param:crossfader",
-            100,
-            Some(0.5),
-            Some(0.9),
-            false,
-        )]);
-        let mut memory = CheckMemory::default();
-        let result =
-            run_until_result(Check::TwoControlsNoJump, &mut app, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-        assert!(result.finding.contains("20"));
-
-        let mut app = SimApp::good();
-        app.midi_targets = Ok(MidiTargetsResult {
-            targets: vec![sim_target("ch1:cc1", "param:deck_a_fader")],
-        });
-        let mut memory = CheckMemory::default();
-        let mut state = start_state(Check::TwoControlsNoJump, &mut app, &mut memory, &store);
-        let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::NotSure);
-        assert!(result.finding.contains("two controls"));
-    }
-
-    #[test]
-    fn no_new_dropouts_restarts_when_the_deck_stops_and_rejects_changed_output() {
-        let (_root, store) = test_store("dropouts");
-        let mut app = SimApp::good();
-        let status = status_mut(&mut app);
-        sim_track(&mut status.deck_a, "track-a", true);
-        status.audio.as_mut().unwrap().xruns = 1;
-        let mut memory = CheckMemory::default();
-        let mut state = start_state(
-            Check::NoNewDropouts { minutes: 10 },
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        // Play for two minutes, then the deck stops.
-        app.now_ms += 120_000;
-        assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
-        status_mut(&mut app).deck_a.is_playing = false;
-        app.now_ms += 1000;
-        assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
-        assert_eq!(state.seconds_left(), Some(600));
-        // Play again: the deck must play for the whole ten minutes from here.
-        status_mut(&mut app).deck_a.is_playing = true;
-        app.now_ms += 1000;
-        assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
-        app.now_ms += 599_000;
-        assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
-        app.now_ms += 1000;
-        let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::Passed, "{}", result.finding);
-
-        // Output device changed.
-        let mut app = SimApp::good();
+    fn every_app_check_passes_times_out_and_passes_refusals_on() {
+        // Every app check passes with good input.
         {
+            let (_root, store) = test_store("pass-all");
+            for check in all_checks() {
+                if matches!(check, Check::TestTracksMissing | Check::TestTracksRelinked) {
+                    continue;
+                }
+                let (mut app, mut memory) = pass_app(check);
+                let result = run_until_result(check, &mut app, &mut memory, &store)
+                    .unwrap_or_else(|| panic!("{check:?} did not finish"));
+                assert_eq!(
+                    result.outcome,
+                    Outcome::Passed,
+                    "{check:?}: {}",
+                    result.finding
+                );
+                assert!(!result.finding.is_empty());
+                assert!(result.finding.is_ascii());
+            }
+        }
+        // Every app check fails when slkr refuses.
+        {
+            let (_root, store) = test_store("fail-all");
+            for check in all_checks() {
+                if matches!(check, Check::TestTracksMissing | Check::TestTracksRelinked) {
+                    continue;
+                }
+                let mut app = SimApp::refusing();
+                let mut memory = CheckMemory::default();
+                if check == Check::BandWaitsForPickup {
+                    memory.band = Some(BandRef { deck: 0, band: 0 });
+                }
+                let now = app.now_ms;
+                let started = CheckState::start(check, &mut app, &mut memory, now, &store);
+                let result = match started {
+                    Err(error) => Err(error),
+                    Ok(mut state) => state.tick(&mut app, now, &mut memory, &store),
+                };
+                assert!(
+                    matches!(result, Err(AppError::Refused(_))),
+                    "{check:?} should pass the refusal on"
+                );
+            }
+        }
+        // Every app check times out without passing.
+        {
+            let (_root, store) = test_store("timeout-all");
+            for check in all_checks() {
+                if matches!(check, Check::TestTracksMissing | Check::TestTracksRelinked) {
+                    continue;
+                }
+                let (mut app, mut memory) = timeout_app(check);
+                let result = timeout_result(check, &mut app, &mut memory, &store);
+                assert_ne!(
+                    result.outcome,
+                    Outcome::Passed,
+                    "{check:?} should not pass on timeout: {}",
+                    result.finding
+                );
+                assert!(!result.finding.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn dvs_and_live_checks_judge_what_the_deck_did() {
+        // A deck still in abs does not pass the rel step.
+        {
+            let (_root, store) = test_store("rel");
+            let mut app = SimApp::good();
+            let mut memory = CheckMemory::default();
+            let rel = Check::FollowsRecord {
+                deck: DeckId::A,
+                mode: DvsMode::Rel,
+            };
+            let mut dvs = sim_dvs_status();
+            dvs.deck_a.mode = DvsMode::Abs;
+            dvs.deck_a.effective_mode = DvsMode::Abs;
+            dvs.deck_a.lock = DvsLockState::Locked;
+            app.dvs_status = Ok(dvs.clone());
+            let mut state = start_state(rel, &mut app, &mut memory, &store);
+            assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
+            dvs.deck_a.mode = DvsMode::Rel;
+            dvs.deck_a.effective_mode = DvsMode::Rel;
+            app.dvs_status = Ok(dvs);
+            let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::Passed, "{}", result.finding);
+        }
+        // Designated timeouts fail the test about that thing.
+        {
+            let (_root, store) = test_store("timeout-fail");
+            // NewDropouts while the deck plays and no dropout arrives.
+            let mut app = SimApp::good();
+            sim_track(&mut status_mut(&mut app).deck_a, "track-a", true);
+            let mut memory = CheckMemory::default();
+            let mut state = start_state(Check::NewDropouts, &mut app, &mut memory, &store);
+            assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
+            app.now_ms += 301_000;
+            let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+            assert!(result.finding.contains("did not rise"));
+
+            // FollowsRecord after InterfaceBack came back.
+            let mut app = SimApp::good();
+            let mut dvs = sim_dvs_status();
+            dvs.deck_a.mode = DvsMode::Abs;
+            dvs.deck_a.effective_mode = DvsMode::Abs;
+            app.dvs_status = Ok(dvs);
+            let mut memory = CheckMemory {
+                interface_returned: Some(DeckId::A),
+                ..CheckMemory::default()
+            };
+            let result = timeout_result(
+                Check::FollowsRecord {
+                    deck: DeckId::A,
+                    mode: DvsMode::Abs,
+                },
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+            assert!(result.finding.contains("did not follow"));
+
+            // FollowsRecord before any interface was lost only could not tell.
+            let mut memory = CheckMemory::default();
+            let result = timeout_result(
+                Check::FollowsRecord {
+                    deck: DeckId::A,
+                    mode: DvsMode::Abs,
+                },
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            assert_eq!(result.outcome, Outcome::NotSure, "{}", result.finding);
+
+            // LiveFellToFile never fell to FILE.
+            let mut app = SimApp::good();
+            let status = status_mut(&mut app);
+            status.deck_a.source = DeckSource::Live;
+            status.deck_a.is_playing = true;
+            let mut memory = CheckMemory::default();
+            let result = timeout_result(
+                Check::LiveFellToFile(DeckId::A),
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+        }
+        // Sticker drops reports the spread and fails over the limit.
+        {
+            let (_root, store) = test_store("sticker");
+            let mut app = SimApp::good();
+            app.dvs_queue
+                .push_back(Ok(telemetry_locked(DeckId::A, Some(10.0))));
+            app.dvs_queue.push_back(Ok(sim_telemetry(DeckId::A)));
+            app.dvs_queue
+                .push_back(Ok(telemetry_locked(DeckId::A, Some(10.0))));
+            app.dvs_queue.push_back(Ok(sim_telemetry(DeckId::A)));
+            app.dvs_queue
+                .push_back(Ok(telemetry_locked(DeckId::A, Some(10.2))));
+            let mut memory = CheckMemory::default();
+            let result = run_until_result(
+                Check::StickerDrops {
+                    deck: DeckId::A,
+                    drops: 2,
+                },
+                &mut app,
+                &mut memory,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+            assert!((result.measured.get("spread").copied().unwrap() - 0.2).abs() < 1e-6);
+
+            // Timeout with only one drop.
+            let mut app = SimApp::good();
+            app.dvs_queue
+                .push_back(Ok(telemetry_locked(DeckId::A, Some(10.0))));
+            let mut memory = CheckMemory::default();
+            let result = timeout_result(
+                Check::StickerDrops {
+                    deck: DeckId::A,
+                    drops: 2,
+                },
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            assert_eq!(result.outcome, Outcome::NotSure);
+            assert!(result.finding.contains("Only 0 of 2"));
+        }
+        // Live fell to file needs three silent seconds and fails if it comes back.
+        {
+            let (_root, store) = test_store("live-file");
+            let mut app = SimApp::good();
+            let mut memory = CheckMemory::default();
+            let mut state = start_state(
+                Check::LiveFellToFile(DeckId::A),
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
+            app.now_ms += 2000;
+            assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
+            app.now_ms += 1000;
+            let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::Passed, "{}", result.finding);
+
+            let mut app = SimApp::good();
+            let mut memory = CheckMemory::default();
+            let mut state = start_state(
+                Check::LiveFellToFile(DeckId::A),
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
+            status_mut(&mut app).deck_a.source = DeckSource::Live;
+            app.now_ms += 1000;
+            let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+        }
+    }
+
+    #[test]
+    fn controller_checks_reject_wrong_movement() {
+        // Volume fader range needs the controller and keeps gain still.
+        {
+            let (_root, store) = test_store("fader");
+            // Mouse only: the value reached 0 dB without a controller event.
+            let mut app = SimApp::good();
+            status_mut(&mut app)
+                .deck_a
+                .mixer
+                .as_mut()
+                .unwrap()
+                .volume_db = 0.0;
+            let mut memory = CheckMemory::default();
+            let result = timeout_result(
+                Check::VolumeFaderRange(DeckId::A),
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+            assert!(result.finding.contains("not from the controller"));
+
+            // GAIN moved during the sweep.
+            let mut app = SimApp::good();
+            let mut first = sim_status();
+            first.deck_a.mixer.as_mut().unwrap().gain_db = 0.0;
+            first.deck_a.mixer.as_mut().unwrap().volume_db = -60.0;
+            let mut second = first.clone();
+            second.deck_a.mixer.as_mut().unwrap().gain_db = 0.2;
+            app.status_queue.push_back(Ok(first));
+            app.status_queue.push_back(Ok(second));
+            let mut memory = CheckMemory::default();
+            let result = run_until_result(
+                Check::VolumeFaderRange(DeckId::A),
+                &mut app,
+                &mut memory,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+            assert!(result.finding.contains("GAIN moved"));
+
+            // Not mapped.
+            let mut app = SimApp::good();
+            app.midi_targets = Ok(MidiTargetsResult {
+                targets: Vec::new(),
+            });
+            let mut memory = CheckMemory::default();
+            let result = run_until_result(
+                Check::VolumeFaderRange(DeckId::A),
+                &mut app,
+                &mut memory,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(result.outcome, Outcome::NotSure);
+            assert!(result.finding.contains("not mapped"));
+        }
+        // Band knob range rejects wrong middle and wrong top.
+        {
+            let (_root, store) = test_store("band-range");
+            let mut app = SimApp::good();
+            app.isolator_mode = IsolatorMode::Club;
+            app.push_events(vec![event(
+                1,
+                "ch1:cc5",
+                "param:sub_gain",
+                64,
+                Some(-3.0),
+                Some(-3.0),
+                false,
+            )]);
+            let mut memory = CheckMemory::default();
+            let result = run_until_result(
+                Check::BandKnobRange(IsolatorMode::Club),
+                &mut app,
+                &mut memory,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+            assert!(result.finding.contains("middle"));
+
+            let mut app = SimApp::good();
+            app.isolator_mode = IsolatorMode::Club;
+            app.push_events(vec![event(
+                1,
+                "ch1:cc5",
+                "param:sub_gain",
+                127,
+                Some(10.0),
+                Some(10.0),
+                false,
+            )]);
+            let mut memory = CheckMemory::default();
+            let result = run_until_result(
+                Check::BandKnobRange(IsolatorMode::Club),
+                &mut app,
+                &mut memory,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+            assert!(result.finding.contains("top"));
+
+            // Wrong isolator mode is only could not tell.
+            let mut app = SimApp::good();
+            app.isolator_mode = IsolatorMode::SoundSystem;
+            let mut memory = CheckMemory::default();
+            let result = run_until_result(
+                Check::BandKnobRange(IsolatorMode::Club),
+                &mut app,
+                &mut memory,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(result.outcome, Outcome::NotSure);
+        }
+        // Band waits for pickup checks waiting no change and small step.
+        {
+            let (_root, store) = test_store("pickup");
+            let mut app = SimApp::good();
+            let mut memory = CheckMemory {
+                band: Some(BandRef { deck: 0, band: 0 }),
+                ..CheckMemory::default()
+            };
+            let mut state = start_state(Check::BandWaitsForPickup, &mut app, &mut memory, &store);
+            let mut first = sim_status();
+            first.deck_a.mixer.as_mut().unwrap().bands[0].playing_db = 3.0;
+            status_mut(&mut app).deck_a = first.deck_a.clone();
+            app.push_events(vec![event(
+                1,
+                "ch1:cc5",
+                "param:sub_gain",
+                64,
+                Some(3.0),
+                Some(3.0),
+                true,
+            )]);
+            assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
+            // The band changes while waiting.
+            status_mut(&mut app).deck_a.mixer.as_mut().unwrap().bands[0].playing_db = 2.0;
+            let now = app.now_ms + 1000;
+            let result = tick_at(&mut state, &mut app, now, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+            assert!(result.finding.contains("while PICKUP was waiting"));
+
+            // Too big a step when PICKUP lets go.
+            let mut app = SimApp::good();
+            let mut memory = CheckMemory {
+                band: Some(BandRef { deck: 0, band: 0 }),
+                ..CheckMemory::default()
+            };
+            status_mut(&mut app).deck_a.mixer.as_mut().unwrap().bands[0].playing_db = 3.0;
+            app.push_events(vec![event(
+                1,
+                "ch1:cc5",
+                "param:sub_gain",
+                64,
+                Some(3.0),
+                Some(3.0),
+                true,
+            )]);
+            app.push_events(vec![event(
+                2,
+                "ch1:cc5",
+                "param:sub_gain",
+                70,
+                Some(3.0),
+                Some(5.0),
+                false,
+            )]);
+            let result =
+                run_until_result(Check::BandWaitsForPickup, &mut app, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+            assert!(result.finding.contains("jumped"));
+
+            // No remembered band.
+            let mut memory = CheckMemory::default();
+            let result =
+                run_until_result(Check::BandWaitsForPickup, &mut app, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::NotSure);
+        }
+        // Two controls no jump uses five percent of the range.
+        {
+            let (_root, store) = test_store("two-controls");
+            // Crossfader range is 2.0 (-1 to 1), so 5% is 0.1.
+            let mut app = SimApp::good();
+            app.push_events(vec![event(
+                1,
+                "ch1:cc3",
+                "param:crossfader",
+                64,
+                Some(0.0),
+                Some(0.5),
+                false,
+            )]);
+            app.push_events(vec![event(
+                2,
+                "ch1:cc4",
+                "param:crossfader",
+                100,
+                Some(0.5),
+                Some(0.9),
+                false,
+            )]);
+            let mut memory = CheckMemory::default();
+            let result =
+                run_until_result(Check::TwoControlsNoJump, &mut app, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+            assert!(result.finding.contains("20"));
+
+            let mut app = SimApp::good();
+            app.midi_targets = Ok(MidiTargetsResult {
+                targets: vec![sim_target("ch1:cc1", "param:deck_a_fader")],
+            });
+            let mut memory = CheckMemory::default();
+            let mut state = start_state(Check::TwoControlsNoJump, &mut app, &mut memory, &store);
+            let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::NotSure);
+            assert!(result.finding.contains("two controls"));
+        }
+    }
+
+    #[test]
+    fn dropout_checks_restart_fail_and_stop_on_changed_output() {
+        // No new dropouts restarts when the deck stops and rejects changed output.
+        {
+            let (_root, store) = test_store("dropouts");
+            let mut app = SimApp::good();
             let status = status_mut(&mut app);
             sim_track(&mut status.deck_a, "track-a", true);
+            status.audio.as_mut().unwrap().xruns = 1;
+            let mut memory = CheckMemory::default();
+            let mut state = start_state(
+                Check::NoNewDropouts { minutes: 10 },
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            // Play for two minutes, then the deck stops.
+            app.now_ms += 120_000;
+            assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
+            status_mut(&mut app).deck_a.is_playing = false;
+            app.now_ms += 1000;
+            assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
+            assert_eq!(state.seconds_left(), Some(600));
+            // Play again: the deck must play for the whole ten minutes from here.
+            status_mut(&mut app).deck_a.is_playing = true;
+            app.now_ms += 1000;
+            assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
+            app.now_ms += 599_000;
+            assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
+            app.now_ms += 1000;
+            let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::Passed, "{}", result.finding);
+
+            // Output device changed.
+            let mut app = SimApp::good();
+            {
+                let status = status_mut(&mut app);
+                sim_track(&mut status.deck_a, "track-a", true);
+            }
+            let first = app.status.clone().unwrap();
+            app.push_status(Ok(first.clone()));
+            let mut queue_status = first;
+            queue_status.audio.as_mut().unwrap().output_id = Some("out-other".into());
+            app.push_status(Ok(queue_status));
+            let mut memory = CheckMemory::default();
+            let mut state = start_state(
+                Check::NoNewDropouts { minutes: 10 },
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            let now = app.now_ms + 1000;
+            let result = tick_at(&mut state, &mut app, now, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::NotSure);
+            assert!(result.finding.contains("output changed"));
+
+            // Count rises.
+            let mut app = SimApp::good();
+            let mut first = sim_status();
+            sim_track(&mut first.deck_a, "track-a", true);
+            let mut second = first.clone();
+            second.audio.as_mut().unwrap().xruns = 1;
+            app.push_status(Ok(first));
+            app.push_status(Ok(second));
+            let mut memory = CheckMemory::default();
+            let mut state = start_state(
+                Check::NoNewDropouts { minutes: 10 },
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            let now = app.now_ms + 1000;
+            let result = tick_at(&mut state, &mut app, now, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+
+            // Count goes down.
+            let mut app = SimApp::good();
+            let mut first = sim_status();
+            sim_track(&mut first.deck_a, "track-a", true);
+            first.audio.as_mut().unwrap().xruns = 5;
+            let mut second = first.clone();
+            second.audio.as_mut().unwrap().xruns = 4;
+            app.push_status(Ok(first));
+            app.push_status(Ok(second));
+            let mut memory = CheckMemory::default();
+            let mut state = start_state(
+                Check::NoNewDropouts { minutes: 10 },
+                &mut app,
+                &mut memory,
+                &store,
+            );
+            let now = app.now_ms + 1000;
+            let result = tick_at(&mut state, &mut app, now, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::NotSure);
+            assert!(result.finding.contains("went down"));
         }
-        let first = app.status.clone().unwrap();
-        app.push_status(Ok(first.clone()));
-        let mut queue_status = first;
-        queue_status.audio.as_mut().unwrap().output_id = Some("out-other".into());
-        app.push_status(Ok(queue_status));
-        let mut memory = CheckMemory::default();
-        let mut state = start_state(
-            Check::NoNewDropouts { minutes: 10 },
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        let now = app.now_ms + 1000;
-        let result = tick_at(&mut state, &mut app, now, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::NotSure);
-        assert!(result.finding.contains("output changed"));
-
-        // Count rises.
-        let mut app = SimApp::good();
-        let mut first = sim_status();
-        sim_track(&mut first.deck_a, "track-a", true);
-        let mut second = first.clone();
-        second.audio.as_mut().unwrap().xruns = 1;
-        app.push_status(Ok(first));
-        app.push_status(Ok(second));
-        let mut memory = CheckMemory::default();
-        let mut state = start_state(
-            Check::NoNewDropouts { minutes: 10 },
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        let now = app.now_ms + 1000;
-        let result = tick_at(&mut state, &mut app, now, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-
-        // Count goes down.
-        let mut app = SimApp::good();
-        let mut first = sim_status();
-        sim_track(&mut first.deck_a, "track-a", true);
-        first.audio.as_mut().unwrap().xruns = 5;
-        let mut second = first.clone();
-        second.audio.as_mut().unwrap().xruns = 4;
-        app.push_status(Ok(first));
-        app.push_status(Ok(second));
-        let mut memory = CheckMemory::default();
-        let mut state = start_state(
-            Check::NoNewDropouts { minutes: 10 },
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        let now = app.now_ms + 1000;
-        let result = tick_at(&mut state, &mut app, now, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::NotSure);
-        assert!(result.finding.contains("went down"));
-    }
-
-    #[test]
-    fn sticker_drops_reports_the_spread_and_fails_over_the_limit() {
-        let (_root, store) = test_store("sticker");
-        let mut app = SimApp::good();
-        app.dvs_queue
-            .push_back(Ok(telemetry_locked(DeckId::A, Some(10.0))));
-        app.dvs_queue.push_back(Ok(sim_telemetry(DeckId::A)));
-        app.dvs_queue
-            .push_back(Ok(telemetry_locked(DeckId::A, Some(10.0))));
-        app.dvs_queue.push_back(Ok(sim_telemetry(DeckId::A)));
-        app.dvs_queue
-            .push_back(Ok(telemetry_locked(DeckId::A, Some(10.2))));
-        let mut memory = CheckMemory::default();
-        let result = run_until_result(
-            Check::StickerDrops {
-                deck: DeckId::A,
-                drops: 2,
-            },
-            &mut app,
-            &mut memory,
-            &store,
-        )
-        .unwrap();
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
-        assert!((result.measured.get("spread").copied().unwrap() - 0.2).abs() < 1e-6);
-
-        // Timeout with only one drop.
-        let mut app = SimApp::good();
-        app.dvs_queue
-            .push_back(Ok(telemetry_locked(DeckId::A, Some(10.0))));
-        let mut memory = CheckMemory::default();
-        let result = timeout_result(
-            Check::StickerDrops {
-                deck: DeckId::A,
-                drops: 2,
-            },
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        assert_eq!(result.outcome, Outcome::NotSure);
-        assert!(result.finding.contains("Only 0 of 2"));
-    }
-
-    #[test]
-    fn live_fell_to_file_needs_three_silent_seconds_and_fails_if_it_comes_back() {
-        let (_root, store) = test_store("live-file");
-        let mut app = SimApp::good();
-        let mut memory = CheckMemory::default();
-        let mut state = start_state(
-            Check::LiveFellToFile(DeckId::A),
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
-        app.now_ms += 2000;
-        assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
-        app.now_ms += 1000;
-        let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::Passed, "{}", result.finding);
-
-        let mut app = SimApp::good();
-        let mut memory = CheckMemory::default();
-        let mut state = start_state(
-            Check::LiveFellToFile(DeckId::A),
-            &mut app,
-            &mut memory,
-            &store,
-        );
-        assert!(tick_s(&mut state, &mut app, &mut memory, &store).is_none());
-        status_mut(&mut app).deck_a.source = DeckSource::Live;
-        app.now_ms += 1000;
-        let result = tick_s(&mut state, &mut app, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::Failed, "{}", result.finding);
+        // New dropouts stops on changed output.
+        {
+            let (_root, store) = test_store("new-dropouts");
+            let mut app = SimApp::good();
+            let mut first = sim_status();
+            sim_track(&mut first.deck_a, "track-a", true);
+            let mut second = first.clone();
+            second.audio.as_mut().unwrap().output_id = Some("out-other".into());
+            second.audio.as_mut().unwrap().xruns = 2;
+            app.push_status(Ok(first));
+            app.push_status(Ok(second));
+            let mut memory = CheckMemory::default();
+            let mut state = start_state(Check::NewDropouts, &mut app, &mut memory, &store);
+            let now = app.now_ms + 1000;
+            let result = tick_at(&mut state, &mut app, now, &mut memory, &store).unwrap();
+            assert_eq!(result.outcome, Outcome::NotSure);
+            assert!(result.finding.contains("output changed"));
+        }
     }
 
     #[test]
@@ -3673,24 +3695,5 @@ mod tests {
         let result =
             run_until_result(Check::TestTracksRelinked, &mut app, &mut memory, &store).unwrap();
         assert_eq!(result.outcome, Outcome::Passed, "{}", result.finding);
-    }
-
-    #[test]
-    fn new_dropouts_stops_on_changed_output() {
-        let (_root, store) = test_store("new-dropouts");
-        let mut app = SimApp::good();
-        let mut first = sim_status();
-        sim_track(&mut first.deck_a, "track-a", true);
-        let mut second = first.clone();
-        second.audio.as_mut().unwrap().output_id = Some("out-other".into());
-        second.audio.as_mut().unwrap().xruns = 2;
-        app.push_status(Ok(first));
-        app.push_status(Ok(second));
-        let mut memory = CheckMemory::default();
-        let mut state = start_state(Check::NewDropouts, &mut app, &mut memory, &store);
-        let now = app.now_ms + 1000;
-        let result = tick_at(&mut state, &mut app, now, &mut memory, &store).unwrap();
-        assert_eq!(result.outcome, Outcome::NotSure);
-        assert!(result.finding.contains("output changed"));
     }
 }

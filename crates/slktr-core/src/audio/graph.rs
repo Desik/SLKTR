@@ -213,87 +213,89 @@ mod tests {
     }
 
     #[test]
-    fn cue_reaches_only_the_chosen_channels_at_every_rate_and_layout() {
-        let (full, cd) = (ENGINE_RATE, 44_100);
-        let buffered = ENGINE_RATE as usize / 10;
-        let pair = ChannelPair::new;
-        for (rate, channels, pair, buffered, audible) in [
-            (full, 2, pair(0), buffered, 0..2),
-            (cd, 2, pair(0), buffered, 0..2),
-            (full, 6, pair(0), buffered, 0..2),
-            (full, 4, pair(2), buffered, 2..4),
-            // A mono device gets a centred mix.
-            (full, 1, pair(0), buffered, 0..1),
-            // Channels 5/6 and the half-present 4/5 do not exist here: silence, never a panic.
-            (full, 4, pair(4), buffered, 0..0),
-            (full, 4, pair(3), buffered, 0..0),
-            // An empty ring overwrites stale device data with silence.
-            (full, 2, pair(0), 0, 0..0),
-        ] {
-            let context = format!("{rate} Hz, {channels} channels, {pair:?}, {buffered} frames");
+    fn cue_routing_and_ring_latency() {
+        {
+            // Cue reaches only the chosen channels at every rate and layout.
+            let (full, cd) = (ENGINE_RATE, 44_100);
+            let buffered = ENGINE_RATE as usize / 10;
+            let pair = ChannelPair::new;
+            for (rate, channels, pair, buffered, audible) in [
+                (full, 2, pair(0), buffered, 0..2),
+                (cd, 2, pair(0), buffered, 0..2),
+                (full, 6, pair(0), buffered, 0..2),
+                (full, 4, pair(2), buffered, 2..4),
+                // A mono device gets a centred mix.
+                (full, 1, pair(0), buffered, 0..1),
+                // Channels 5/6 and the half-present 4/5 do not exist here: silence, never a panic.
+                (full, 4, pair(4), buffered, 0..0),
+                (full, 4, pair(3), buffered, 0..0),
+                // An empty ring overwrites stale device data with silence.
+                (full, 2, pair(0), 0, 0..0),
+            ] {
+                let context =
+                    format!("{rate} Hz, {channels} channels, {pair:?}, {buffered} frames");
+                let (mut producer, consumer) = cue_ring();
+                fill(&mut producer, buffered);
+                let mut receiver =
+                    CueReceiver::with_pair(consumer, ENGINE_RATE, rate, ChannelPair::CH_1_2);
+                receiver.set_pair(pair);
+                let mut output = vec![0.5f32; 256 * channels];
+                receiver.render(&mut output, channels);
+
+                assert!(output.iter().all(|sample| sample.is_finite()), "{context}");
+                let mut peaks = vec![0.0f32; channels];
+                for frame in output.chunks_exact(channels) {
+                    for (peak, sample) in peaks.iter_mut().zip(frame) {
+                        *peak = peak.max(sample.abs());
+                    }
+                }
+                for (channel, peak) in peaks.iter().enumerate() {
+                    if audible.contains(&channel) {
+                        assert!(*peak > 0.001, "{context}: {peaks:?}");
+                    } else {
+                        assert_eq!(*peak, 0.0, "{context}: {peaks:?}");
+                    }
+                }
+                if audible.len() == 2 {
+                    let (left, right) = (peaks[audible.start], peaks[audible.start + 1]);
+                    assert!((right / left - 0.5).abs() < 0.01, "{context}: {peaks:?}");
+                }
+            }
+        }
+        {
+            // Cue targets are times from the given source rate.
+            for source_rate in [44_100u32, 48_000] {
+                let (_producer, consumer) = cue_ring();
+                let receiver = CueReceiver::new(consumer, source_rate, 48_000);
+                let expected = (source_rate as f32 * CUE_TARGET_SECONDS) as usize;
+                assert_eq!(receiver.target_frames, expected.max(2), "{source_rate}");
+                assert!(
+                    (receiver.target_frames as f64 / f64::from(source_rate)
+                        - f64::from(CUE_TARGET_SECONDS))
+                    .abs()
+                        < 1.0 / f64::from(source_rate) + 1e-6,
+                    "{source_rate}"
+                );
+                assert!(
+                    (receiver.step - source_rate as f32 / 48_000.0).abs() < 1e-6,
+                    "{source_rate}"
+                );
+            }
+            // The ring keeps the 48 kHz size, which still holds more than a second at 44.1 kHz.
+            const { assert!(CUE_RING_SAMPLES / 2 >= 44_100) };
+        }
+        {
+            // A full ring resyncs to the target instead of growing latency.
             let (mut producer, consumer) = cue_ring();
-            fill(&mut producer, buffered);
-            let mut receiver =
-                CueReceiver::with_pair(consumer, ENGINE_RATE, rate, ChannelPair::CH_1_2);
-            receiver.set_pair(pair);
-            let mut output = vec![0.5f32; 256 * channels];
-            receiver.render(&mut output, channels);
-
-            assert!(output.iter().all(|sample| sample.is_finite()), "{context}");
-            let mut peaks = vec![0.0f32; channels];
-            for frame in output.chunks_exact(channels) {
-                for (peak, sample) in peaks.iter_mut().zip(frame) {
-                    *peak = peak.max(sample.abs());
-                }
-            }
-            for (channel, peak) in peaks.iter().enumerate() {
-                if audible.contains(&channel) {
-                    assert!(*peak > 0.001, "{context}: {peaks:?}");
-                } else {
-                    assert_eq!(*peak, 0.0, "{context}: {peaks:?}");
-                }
-            }
-            if audible.len() == 2 {
-                let (left, right) = (peaks[audible.start], peaks[audible.start + 1]);
-                assert!((right / left - 0.5).abs() < 0.01, "{context}: {peaks:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn cue_targets_are_times_from_the_given_source_rate() {
-        for source_rate in [44_100u32, 48_000] {
-            let (_producer, consumer) = cue_ring();
-            let receiver = CueReceiver::new(consumer, source_rate, 48_000);
-            let expected = (source_rate as f32 * CUE_TARGET_SECONDS) as usize;
-            assert_eq!(receiver.target_frames, expected.max(2), "{source_rate}");
+            fill(&mut producer, ENGINE_RATE as usize);
+            let mut receiver = CueReceiver::new(consumer, ENGINE_RATE, ENGINE_RATE);
+            let mut output = vec![0.0f32; 480 * 2];
+            receiver.render(&mut output, 2);
+            let remaining = receiver.consumer.slots() / 2;
             assert!(
-                (receiver.target_frames as f64 / f64::from(source_rate)
-                    - f64::from(CUE_TARGET_SECONDS))
-                .abs()
-                    < 1.0 / f64::from(source_rate) + 1e-6,
-                "{source_rate}"
-            );
-            assert!(
-                (receiver.step - source_rate as f32 / 48_000.0).abs() < 1e-6,
-                "{source_rate}"
+                remaining <= receiver.target_frames + 480,
+                "the receiver should discard the startup backlog, left {remaining}"
             );
         }
-        // The ring keeps the 48 kHz size, which still holds more than a second at 44.1 kHz.
-        const { assert!(CUE_RING_SAMPLES / 2 >= 44_100) };
-    }
-
-    #[test]
-    fn a_full_ring_resyncs_to_the_target_instead_of_growing_latency() {
-        let (mut producer, consumer) = cue_ring();
-        fill(&mut producer, ENGINE_RATE as usize);
-        let mut receiver = CueReceiver::new(consumer, ENGINE_RATE, ENGINE_RATE);
-        let mut output = vec![0.0f32; 480 * 2];
-        receiver.render(&mut output, 2);
-        let remaining = receiver.consumer.slots() / 2;
-        assert!(
-            remaining <= receiver.target_frames + 480,
-            "the receiver should discard the startup backlog, left {remaining}"
-        );
     }
 }

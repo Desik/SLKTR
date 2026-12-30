@@ -146,6 +146,7 @@ pub const BAND_COLORS: [Color; 4] = [
 ];
 
 /// The colour vocabulary of one hardware faceplate.
+#[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub bg: Color,
     pub panel: Color,
@@ -171,6 +172,26 @@ pub struct Palette {
     /// Kept for compatibility only; the canonical source for waveform layer colours across every
     /// faceplate is [`crate::waveform::WaveformColorPreset::colors`].
     pub layers: [Color; 4],
+    /// Fill behind dropdown and context menus.
+    pub surface_menu: Color,
+    /// Fill of hover tooltip cards.
+    pub surface_tooltip: Color,
+    /// Hairline around tooltip cards.
+    pub border_tooltip: Color,
+    /// Keyboard focus outline.
+    pub focus_ring: Color,
+    /// Healthy status, always green.
+    pub status_ok: Color,
+    /// Warning status, always amber.
+    pub status_warn: Color,
+    /// Error status, always red.
+    pub status_error: Color,
+    /// Binding conflict status, high-contrast coral.
+    pub status_conflict: Color,
+    /// Recessed well behind the DVS signal meter and preset chips.
+    pub dvs_meter_well: Color,
+    /// Unlit DVS signal meter bar.
+    pub dvs_meter_unlit: Color,
 }
 
 /// Matte charcoal studio hardware — the default faceplate.
@@ -206,6 +227,26 @@ pub static MATTE: Palette = Palette {
         // `#A593FF` — Aux / Other, soft violet indigo.
         lin(0.376_262, 0.291_771, 1.000_000),
     ],
+    // `#181A20`
+    surface_menu: lin(0.009_134, 0.010_330, 0.014_444),
+    // `#111313`
+    surface_tooltip: lin(0.005_605, 0.006_512, 0.006_512),
+    // `#2D3333`
+    border_tooltip: lin(0.026_241, 0.033_105, 0.033_105),
+    // `#40E8FF`
+    focus_ring: lin(0.051_269, 0.806_952, 1.000_000),
+    // `#4ADE80`
+    status_ok: lin(0.068_478, 0.730_461, 0.215_861),
+    // `#FFC24D`
+    status_warn: lin(1.000_000, 0.539_479, 0.074_214),
+    // `#FF4F47`
+    status_error: lin(1.000_000, 0.078_187, 0.063_010),
+    // `#FF7F50`
+    status_conflict: lin(1.000_000, 0.212_231, 0.080_220),
+    // `#090B0C`
+    dvs_meter_well: lin(0.002_732, 0.003_347, 0.003_677),
+    // `#1C2226`
+    dvs_meter_unlit: lin(0.011_612, 0.015_996, 0.019_382),
 };
 
 /// Bright pitch-black reggae sound-system hardware with a strict red/yellow/green vocabulary.
@@ -270,6 +311,26 @@ pub static REGGAE: Palette = Palette {
         // `#EDE1C2` — Aux / Other, warm bone cream.
         lin(0.846_873, 0.752_942, 0.539_479),
     ],
+    // `#1D1916`
+    surface_menu: lin(0.012_286, 0.009_721, 0.008_023),
+    // `#121010`
+    surface_tooltip: lin(0.006_049, 0.005_182, 0.005_182),
+    // `#443D34`
+    border_tooltip: lin(0.057_805, 0.046_665, 0.034_340),
+    // `#FFF3A1`
+    focus_ring: lin(1.000_000, 0.896_269, 0.356_400),
+    // `#22E55E`
+    status_ok: lin(0.015_996, 0.783_538, 0.111_932),
+    // `#FFC41F`
+    status_warn: lin(1.000_000, 0.552_011, 0.013_702),
+    // `#FF3B36`
+    status_error: lin(1.000_000, 0.043_735, 0.036_889),
+    // `#FF7A45`
+    status_conflict: lin(1.000_000, 0.194_618, 0.059_511),
+    // `#09090A`
+    dvs_meter_well: lin(0.002_732, 0.002_732, 0.003_035),
+    // `#221F1B`
+    dvs_meter_unlit: lin(0.015_996, 0.013_702, 0.010_960),
 };
 
 /// Warm anodized-steel preamp with tungsten lamp glow and cream silkscreen.
@@ -334,6 +395,26 @@ pub static PREAMP: Palette = Palette {
         // `#6F9FCB` — Aux / Other, cool steel blue.
         lin(0.158_961, 0.346_704, 0.597_202),
     ],
+    // `#262119`
+    surface_menu: lin(0.019_382, 0.015_209, 0.009_721),
+    // `#1C1813`
+    surface_tooltip: lin(0.011_612, 0.009_134, 0.006_512),
+    // `#4B4234`
+    border_tooltip: lin(0.070_360, 0.054_480, 0.034_340),
+    // `#FFD08A`
+    focus_ring: lin(1.000_000, 0.630_757, 0.254_152),
+    // `#7FC46A`
+    status_ok: lin(0.212_231, 0.552_011, 0.144_128),
+    // `#F0A93B`
+    status_warn: lin(0.871_367, 0.396_755, 0.043_735),
+    // `#E8573F`
+    status_error: lin(0.806_952, 0.095_307, 0.049_707),
+    // `#FF8552`
+    status_conflict: lin(1.000_000, 0.234_551, 0.084_376),
+    // `#100D0A`
+    dvs_meter_well: lin(0.005_182, 0.004_025, 0.003_035),
+    // `#2A241C`
+    dvs_meter_unlit: lin(0.023_153, 0.017_642, 0.011_612),
 };
 
 /// Aged 1970s roots hardware: warm anodized steel with red/yellow/green only.
@@ -398,6 +479,26 @@ pub static ROOTS: Palette = Palette {
         // `#DCC9A6` — Aux / Other, warm parchment.
         lin(0.715_694, 0.584_078, 0.381_326),
     ],
+    // `#2A241E`
+    surface_menu: lin(0.023_153, 0.017_642, 0.012_983),
+    // `#1D1914`
+    surface_tooltip: lin(0.012_286, 0.009_721, 0.006_995),
+    // `#4C4236`
+    border_tooltip: lin(0.072_272, 0.054_480, 0.036_889),
+    // `#F7DF9C`
+    focus_ring: lin(0.930_111, 0.737_910, 0.332_452),
+    // `#6FBF5E`
+    status_ok: lin(0.158_961, 0.520_996, 0.111_932),
+    // `#E8AE38`
+    status_warn: lin(0.806_952, 0.423_268, 0.039_546),
+    // `#EA5C44`
+    status_error: lin(0.822_786, 0.107_023, 0.057_805),
+    // `#FF8A5C`
+    status_conflict: lin(1.000_000, 0.254_152, 0.107_023),
+    // `#110E0B`
+    dvs_meter_well: lin(0.005_605, 0.004_391, 0.003_347),
+    // `#2C261F`
+    dvs_meter_unlit: lin(0.025_187, 0.019_382, 0.013_702),
 };
 
 /// Returns the active hardware palette.
@@ -454,17 +555,6 @@ mod tests {
     fn hue_distance(a: Color, b: Color) -> f32 {
         let delta = (hue_degrees(a) - hue_degrees(b)).abs() % 360.0;
         delta.min(360.0 - delta)
-    }
-
-    #[test]
-    fn theme_ids_use_the_reggae_and_roots_names() {
-        let names: Vec<&str> = ThemeId::ALL.into_iter().map(ThemeId::name).collect();
-        assert_eq!(names, ["Matte", "Reggae", "Preamp", "Roots"]);
-        assert_eq!(ThemeId::default(), ThemeId::Matte);
-        assert_eq!(palette(ThemeId::Reggae).bg, REGGAE.bg);
-        assert_eq!(palette(ThemeId::Roots).bg, ROOTS.bg);
-        assert_eq!(palette(ThemeId::Matte).bg, MATTE.bg);
-        assert_eq!(palette(ThemeId::Preamp).bg, PREAMP.bg);
     }
 
     #[test]

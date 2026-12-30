@@ -789,779 +789,784 @@ fn protocol_errors_leave_the_session_usable() {
 // ── Library ───────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn library_works_offline_and_only_scan_creates_it() {
-    let sandbox = Sandbox::new();
-    let mut mcp = sandbox.session(&[], &[]);
-    let rules = json!([{"field": "bpm", "min": 100}]);
-    for (name, arguments) in [
-        ("slktr_library_search", json!({})),
-        ("slktr_library_tag", json!({"track": "a", "genre": "Dub"})),
-        ("slktr_library_analyze", json!({})),
-        ("slktr_crates_list", json!({})),
-        ("slktr_crates_show", json!({"crate_id_or_name": "x"})),
-        ("slktr_smart_crates_list", json!({})),
-        ("slktr_smart_crates_eval", json!({"smart_crate": "x"})),
-        (
-            "slktr_smart_crates_save",
-            json!({"name": "x", "rules": rules}),
-        ),
-    ] {
-        assert_eq!(mcp.fail(name, arguments)["kind"], "failed", "{name}");
-    }
-    assert_eq!(std::fs::read_dir(&sandbox.dir).unwrap().count(), 0);
+fn library_tools_work_offline_and_keep_user_data() {
+    // Library works offline and only scan creates it.
+    {
+        let sandbox = Sandbox::new();
+        let mut mcp = sandbox.session(&[], &[]);
+        let rules = json!([{"field": "bpm", "min": 100}]);
+        for (name, arguments) in [
+            ("slktr_library_search", json!({})),
+            ("slktr_library_tag", json!({"track": "a", "genre": "Dub"})),
+            ("slktr_library_analyze", json!({})),
+            ("slktr_crates_list", json!({})),
+            ("slktr_crates_show", json!({"crate_id_or_name": "x"})),
+            ("slktr_smart_crates_list", json!({})),
+            ("slktr_smart_crates_eval", json!({"smart_crate": "x"})),
+            (
+                "slktr_smart_crates_save",
+                json!({"name": "x", "rules": rules}),
+            ),
+        ] {
+            assert_eq!(mcp.fail(name, arguments)["kind"], "failed", "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&sandbox.dir).unwrap().count(), 0);
 
-    let a = sandbox.file("music/a.wav", b"a");
-    let b = sandbox.file("music/deeper/b.wav", b"b");
-    let c = sandbox.file("music/c.wav", b"c");
-    sandbox.file("music/notes.txt", b"n");
-    let scanned = mcp.ok(
-        "slktr_library_scan",
-        json!({"paths": [sandbox.path("music")]}),
-    );
-    assert_eq!(
-        (&scanned["found"], &scanned["added"], &scanned["reloaded"]),
-        (&json!(3), &json!(3), &json!(false)),
-        "{scanned}"
-    );
-    assert!(scanned.get("reload_error").is_none(), "{scanned}");
+        let a = sandbox.file("music/a.wav", b"a");
+        let b = sandbox.file("music/deeper/b.wav", b"b");
+        let c = sandbox.file("music/c.wav", b"c");
+        sandbox.file("music/notes.txt", b"n");
+        let scanned = mcp.ok(
+            "slktr_library_scan",
+            json!({"paths": [sandbox.path("music")]}),
+        );
+        assert_eq!(
+            (&scanned["found"], &scanned["added"], &scanned["reloaded"]),
+            (&json!(3), &json!(3), &json!(false)),
+            "{scanned}"
+        );
+        assert!(scanned.get("reload_error").is_none(), "{scanned}");
 
-    analysed(&sandbox, &a, |t| tempo_key(t, 140.0, "Am"));
-    analysed(&sandbox, &b, |t| {
-        tempo_key(t, 70.0, "C");
-        t.bpm_multiplier = BpmMultiplier::Double;
-    });
-    analysed(&sandbox, &c, |t| tempo_key(t, 174.0, "F#m"));
+        analysed(&sandbox, &a, |t| tempo_key(t, 140.0, "Am"));
+        analysed(&sandbox, &b, |t| {
+            tempo_key(t, 70.0, "C");
+            t.bpm_multiplier = BpmMultiplier::Double;
+        });
+        analysed(&sandbox, &c, |t| tempo_key(t, 174.0, "F#m"));
 
-    let tagged = mcp.ok(
-        "slktr_library_tag",
-        json!({"track": a, "riddim": "Sleng Teng", "add_tags": ["Heavy"]}),
-    );
-    assert_eq!(
-        (&tagged["changed"], &tagged["reloaded"]),
-        (&json!(true), &json!(false))
-    );
-    assert!(tagged.get("reload_error").is_none(), "{tagged}");
-    mcp.ok(
-        "slktr_library_tag",
-        json!({"track": path_cache_key(&b), "set_tags": ["heavy"]}),
-    );
-    assert_eq!(
-        mcp.fail(
+        let tagged = mcp.ok(
             "slktr_library_tag",
-            json!({"track": "nope.wav", "genre": "x"})
-        )["kind"],
-        "failed"
-    );
-
-    let range = json!({"bpm_min": 138, "bpm_max": 142, "key": "Am", "harmonic": true});
-    for (extra, expected) in [
-        (json!({}), &["a", "b"][..]),
-        (json!({"harmonic": false}), &["a"]),
-        (json!({"riddim": "sleng"}), &["a"]),
-        (json!({"tags": ["HEAVY"]}), &["a", "b"]),
-    ] {
-        let mut arguments = range.clone();
-        arguments
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        let found = mcp.ok("slktr_library_search", arguments);
-        assert_eq!(titles(&found), expected, "{extra}");
-        assert_eq!(found["total"], expected.len(), "{extra}");
-    }
-    let limited = mcp.ok("slktr_library_search", json!({"limit": 1}));
-    assert_eq!(
-        (&limited["total"], titles(&limited)),
-        (&json!(3), vec!["a"])
-    );
-
-    sandbox
-        .db()
-        .set_crate_tracks("Warmup", &[c.clone(), a.clone()])
-        .unwrap();
-    assert_eq!(
-        mcp.ok("slktr_crates_list", json!({}))["crates"],
-        json!([{"number": 1, "name": "Warmup", "tracks": 2}])
-    );
-    for wanted in ["warmup", "1"] {
-        let shown = mcp.ok("slktr_crates_show", json!({"crate_id_or_name": wanted}));
-        assert_eq!(
-            (&shown["name"], &shown["total"], titles(&shown)),
-            (&json!("Warmup"), &json!(2), vec!["c", "a"])
+            json!({"track": a, "riddim": "Sleng Teng", "add_tags": ["Heavy"]}),
         );
-    }
-    let shown = mcp.ok(
-        "slktr_crates_show",
-        json!({"crate_id_or_name": "1", "limit": 1}),
-    );
-    assert_eq!((&shown["total"], titles(&shown)), (&json!(2), vec!["c"]));
-    mcp.finish();
-}
-
-#[test]
-fn smart_crates_save_replace_rename_and_evaluate() {
-    let sandbox = Sandbox::new();
-    let mut mcp = sandbox.session(&[], &[]);
-    let files: Vec<PathBuf> = ["a.wav", "b.wav", "c.wav"]
-        .iter()
-        .map(|name| sandbox.file(name, b"x"))
-        .collect();
-    mcp.ok("slktr_library_scan", json!({"paths": files}));
-    for (file, bpm) in files.iter().zip([140.0, 90.0, 141.0]) {
-        analysed(&sandbox, file, |t| tempo_key(t, bpm, "Am"));
-    }
-
-    let fast = json!([{"field": "bpm", "min": 138, "max": 142}]);
-    let slow = json!([{"field": "bpm", "max": 100}]);
-    let first = mcp.ok(
-        "slktr_smart_crates_save",
-        json!({"name": "Heavy", "rules": fast}),
-    );
-    assert_eq!(
-        (&first["created"], &first["total"]),
-        (&json!(true), &json!(2))
-    );
-    let id = first["id"].as_str().unwrap().to_owned();
-    let replaced = mcp.ok(
-        "slktr_smart_crates_save",
-        json!({"name": "heavy", "match_mode": "any", "rules": slow}),
-    );
-    assert_eq!(
-        (&replaced["created"], &replaced["id"], &replaced["total"]),
-        (&json!(false), &json!(id), &json!(1))
-    );
-    assert_eq!(replaced["match_mode"], "any");
-    let renamed = mcp.ok(
-        "slktr_smart_crates_save",
-        json!({"id": id, "name": "Steppers", "rules": fast}),
-    );
-    assert_eq!(
-        (&renamed["created"], &renamed["id"], &renamed["name"]),
-        (&json!(false), &json!(id), &json!("Steppers"))
-    );
-    mcp.ok(
-        "slktr_smart_crates_save",
-        json!({"name": "Slow", "rules": slow}),
-    );
-    let before = mcp.ok("slktr_smart_crates_list", json!({}));
-    assert_eq!(field(&before, "smart_crates", "name"), ["Steppers", "Slow"]);
-
-    mcp.fail(
-        "slktr_smart_crates_save",
-        json!({"id": id, "name": "slow", "rules": fast}),
-    );
-    let response = mcp.request(
-        "tools/call",
-        json!({
-            "name": "slktr_smart_crates_save",
-            "arguments": {"id": id, "name": "Bad", "rules": [fast[0], {"field": "nope"}]},
-        }),
-    );
-    assert_eq!(response["error"]["code"], -32602, "{response}");
-    assert_eq!(mcp.ok("slktr_smart_crates_list", json!({})), before);
-    assert_eq!(field(&before, "smart_crates", "id")[0], id);
-    assert_eq!(before["smart_crates"][0]["tracks"], 2);
-
-    let snapshot = sandbox.load();
-    let stored = snapshot.library.smart_crate(&id).unwrap();
-    let expected = evaluate_smart_crate(&snapshot.library, &snapshot.analysis, stored);
-    assert_eq!(expected.len(), 2);
-    for wanted in ["steppers", id.as_str()] {
-        let report = mcp.ok("slktr_smart_crates_eval", json!({"smart_crate": wanted}));
-        assert_eq!(field(&report, "tracks", "path_key"), expected);
-        assert_eq!(report["total"], 2);
-    }
-
-    assert_eq!(mcp.resource("slktr://smart-crates"), before);
-    let crates = mcp.ok("slktr_crates_list", json!({}));
-    assert_eq!(mcp.resource("slktr://crates"), crates);
-    mcp.finish();
-}
-
-#[test]
-fn analyze_leaves_hand_corrections_unless_asked_to_redo() {
-    let sandbox = Sandbox::new();
-    let corrupt = sandbox.file("music/a_corrupt.wav", b"this is not audio");
-    let click = sandbox.file("music/b_click.wav", &click_wav(120.0));
-    sandbox.file("music/c_click.wav", &click_wav(120.0));
-    let mut mcp = sandbox.session(&[], &[]);
-    mcp.ok(
-        "slktr_library_scan",
-        json!({"paths": [sandbox.path("music")]}),
-    );
-    mcp.ok(
-        "slktr_library_tag",
-        json!({"track": click, "riddim": "Stalag", "add_tags": ["Heavy"]}),
-    );
-
-    let failed_only_the_corrupt_file = |report: &Value| {
-        let failed = field(report, "failed", "path");
-        assert_eq!(failed.len(), 1, "{report}");
-        assert!(failed[0].ends_with("a_corrupt.wav"), "{report}");
-    };
-    let check_click = |track: &Value| {
-        let bpm = track["bpm"].as_f64().expect("a BPM for the click track");
-        assert!((bpm - 120.0).abs() < 1.5, "BPM {bpm}");
         assert_eq!(
-            (&track["riddim"], &track["tags"]),
-            (&json!("Stalag"), &json!(["Heavy"]))
+            (&tagged["changed"], &tagged["reloaded"]),
+            (&json!(true), &json!(false))
         );
-    };
+        assert!(tagged.get("reload_error").is_none(), "{tagged}");
+        mcp.ok(
+            "slktr_library_tag",
+            json!({"track": path_cache_key(&b), "set_tags": ["heavy"]}),
+        );
+        assert_eq!(
+            mcp.fail(
+                "slktr_library_tag",
+                json!({"track": "nope.wav", "genre": "x"})
+            )["kind"],
+            "failed"
+        );
 
-    let first = mcp.ok("slktr_library_analyze", json!({"limit": 1}));
-    assert_eq!(field(&first, "analyzed", "title"), ["b_click"]);
-    assert_eq!(first["remaining"], 1, "{first}");
-    failed_only_the_corrupt_file(&first);
-    check_click(&first["analyzed"][0]);
+        let range = json!({"bpm_min": 138, "bpm_max": 142, "key": "Am", "harmonic": true});
+        for (extra, expected) in [
+            (json!({}), &["a", "b"][..]),
+            (json!({"harmonic": false}), &["a"]),
+            (json!({"riddim": "sleng"}), &["a"]),
+            (json!({"tags": ["HEAVY"]}), &["a", "b"]),
+        ] {
+            let mut arguments = range.clone();
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let found = mcp.ok("slktr_library_search", arguments);
+            assert_eq!(titles(&found), expected, "{extra}");
+            assert_eq!(found["total"], expected.len(), "{extra}");
+        }
+        let limited = mcp.ok("slktr_library_search", json!({"limit": 1}));
+        assert_eq!(
+            (&limited["total"], titles(&limited)),
+            (&json!(3), vec!["a"])
+        );
 
-    let rest = mcp.ok("slktr_library_analyze", json!({}));
-    assert_eq!(field(&rest, "analyzed", "title"), ["c_click"]);
-    let nothing = mcp.ok("slktr_library_analyze", json!({}));
-    assert_eq!(
-        (&nothing["analyzed"], &nothing["remaining"]),
-        (&json!([]), &json!(0))
-    );
-    failed_only_the_corrupt_file(&nothing);
+        sandbox
+            .db()
+            .set_crate_tracks("Warmup", &[c.clone(), a.clone()])
+            .unwrap();
+        assert_eq!(
+            mcp.ok("slktr_crates_list", json!({}))["crates"],
+            json!([{"number": 1, "name": "Warmup", "tracks": 2}])
+        );
+        for wanted in ["warmup", "1"] {
+            let shown = mcp.ok("slktr_crates_show", json!({"crate_id_or_name": wanted}));
+            assert_eq!(
+                (&shown["name"], &shown["total"], titles(&shown)),
+                (&json!("Warmup"), &json!(2), vec!["c", "a"])
+            );
+        }
+        let shown = mcp.ok(
+            "slktr_crates_show",
+            json!({"crate_id_or_name": "1", "limit": 1}),
+        );
+        assert_eq!((&shown["total"], titles(&shown)), (&json!(2), vec!["c"]));
+        mcp.finish();
+    }
+    // Smart crates save replace rename and evaluate.
+    {
+        let sandbox = Sandbox::new();
+        let mut mcp = sandbox.session(&[], &[]);
+        let files: Vec<PathBuf> = ["a.wav", "b.wav", "c.wav"]
+            .iter()
+            .map(|name| sandbox.file(name, b"x"))
+            .collect();
+        mcp.ok("slktr_library_scan", json!({"paths": files}));
+        for (file, bpm) in files.iter().zip([140.0, 90.0, 141.0]) {
+            analysed(&sandbox, file, |t| tempo_key(t, bpm, "Am"));
+        }
 
-    // A correction by hand, as the app would store it.
-    let mut edited = sandbox.load().analysis.get(&click).unwrap().clone();
-    edited.set_bpm(99.0, 1.0);
-    edited.beat_grid = BeatGrid::constant(99.0, 0.25);
-    let grid = edited.beat_grid.clone();
-    sandbox
-        .db()
-        .merge_analysis(&click, FileFingerprint::from_path(&click).unwrap(), &edited)
-        .unwrap();
+        let fast = json!([{"field": "bpm", "min": 138, "max": 142}]);
+        let slow = json!([{"field": "bpm", "max": 100}]);
+        let first = mcp.ok(
+            "slktr_smart_crates_save",
+            json!({"name": "Heavy", "rules": fast}),
+        );
+        assert_eq!(
+            (&first["created"], &first["total"]),
+            (&json!(true), &json!(2))
+        );
+        let id = first["id"].as_str().unwrap().to_owned();
+        let replaced = mcp.ok(
+            "slktr_smart_crates_save",
+            json!({"name": "heavy", "match_mode": "any", "rules": slow}),
+        );
+        assert_eq!(
+            (&replaced["created"], &replaced["id"], &replaced["total"]),
+            (&json!(false), &json!(id), &json!(1))
+        );
+        assert_eq!(replaced["match_mode"], "any");
+        let renamed = mcp.ok(
+            "slktr_smart_crates_save",
+            json!({"id": id, "name": "Steppers", "rules": fast}),
+        );
+        assert_eq!(
+            (&renamed["created"], &renamed["id"], &renamed["name"]),
+            (&json!(false), &json!(id), &json!("Steppers"))
+        );
+        mcp.ok(
+            "slktr_smart_crates_save",
+            json!({"name": "Slow", "rules": slow}),
+        );
+        let before = mcp.ok("slktr_smart_crates_list", json!({}));
+        assert_eq!(field(&before, "smart_crates", "name"), ["Steppers", "Slow"]);
 
-    let kept = mcp.ok("slktr_library_analyze", json!({"tracks": [click]}));
-    assert_eq!(kept["analyzed"], json!([]), "{kept}");
-    let stored = sandbox.load().analysis.get(&click).unwrap().clone();
-    assert_eq!((stored.bpm, stored.beat_grid), (Some(99.0), grid.clone()));
+        mcp.fail(
+            "slktr_smart_crates_save",
+            json!({"id": id, "name": "slow", "rules": fast}),
+        );
+        let response = mcp.request(
+            "tools/call",
+            json!({
+                "name": "slktr_smart_crates_save",
+                "arguments": {"id": id, "name": "Bad", "rules": [fast[0], {"field": "nope"}]},
+            }),
+        );
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert_eq!(mcp.ok("slktr_smart_crates_list", json!({})), before);
+        assert_eq!(field(&before, "smart_crates", "id")[0], id);
+        assert_eq!(before["smart_crates"][0]["tracks"], 2);
 
-    let redone = mcp.ok(
-        "slktr_library_analyze",
-        json!({"tracks": [click], "redo": true}),
-    );
-    check_click(&redone["analyzed"][0]);
-    let stored = sandbox.load().analysis.get(&click).unwrap().clone();
-    assert_ne!(stored.beat_grid, grid);
+        let snapshot = sandbox.load();
+        let stored = snapshot.library.smart_crate(&id).unwrap();
+        let expected = evaluate_smart_crate(&snapshot.library, &snapshot.analysis, stored);
+        assert_eq!(expected.len(), 2);
+        for wanted in ["steppers", id.as_str()] {
+            let report = mcp.ok("slktr_smart_crates_eval", json!({"smart_crate": wanted}));
+            assert_eq!(field(&report, "tracks", "path_key"), expected);
+            assert_eq!(report["total"], 2);
+        }
 
-    let broken = mcp.ok("slktr_library_analyze", json!({"tracks": [corrupt]}));
-    failed_only_the_corrupt_file(&broken);
-    mcp.finish();
+        assert_eq!(mcp.resource("slktr://smart-crates"), before);
+        let crates = mcp.ok("slktr_crates_list", json!({}));
+        assert_eq!(mcp.resource("slktr://crates"), crates);
+        mcp.finish();
+    }
+    // Analyze leaves hand corrections unless asked to redo.
+    {
+        let sandbox = Sandbox::new();
+        let corrupt = sandbox.file("music/a_corrupt.wav", b"this is not audio");
+        let click = sandbox.file("music/b_click.wav", &click_wav(120.0));
+        sandbox.file("music/c_click.wav", &click_wav(120.0));
+        let mut mcp = sandbox.session(&[], &[]);
+        mcp.ok(
+            "slktr_library_scan",
+            json!({"paths": [sandbox.path("music")]}),
+        );
+        mcp.ok(
+            "slktr_library_tag",
+            json!({"track": click, "riddim": "Stalag", "add_tags": ["Heavy"]}),
+        );
+
+        let failed_only_the_corrupt_file = |report: &Value| {
+            let failed = field(report, "failed", "path");
+            assert_eq!(failed.len(), 1, "{report}");
+            assert!(failed[0].ends_with("a_corrupt.wav"), "{report}");
+        };
+        let check_click = |track: &Value| {
+            let bpm = track["bpm"].as_f64().expect("a BPM for the click track");
+            assert!((bpm - 120.0).abs() < 1.5, "BPM {bpm}");
+            assert_eq!(
+                (&track["riddim"], &track["tags"]),
+                (&json!("Stalag"), &json!(["Heavy"]))
+            );
+        };
+
+        let first = mcp.ok("slktr_library_analyze", json!({"limit": 1}));
+        assert_eq!(field(&first, "analyzed", "title"), ["b_click"]);
+        assert_eq!(first["remaining"], 1, "{first}");
+        failed_only_the_corrupt_file(&first);
+        check_click(&first["analyzed"][0]);
+
+        let rest = mcp.ok("slktr_library_analyze", json!({}));
+        assert_eq!(field(&rest, "analyzed", "title"), ["c_click"]);
+        let nothing = mcp.ok("slktr_library_analyze", json!({}));
+        assert_eq!(
+            (&nothing["analyzed"], &nothing["remaining"]),
+            (&json!([]), &json!(0))
+        );
+        failed_only_the_corrupt_file(&nothing);
+
+        // A correction by hand, as the app would store it.
+        let mut edited = sandbox.load().analysis.get(&click).unwrap().clone();
+        edited.set_bpm(99.0, 1.0);
+        edited.beat_grid = BeatGrid::constant(99.0, 0.25);
+        let grid = edited.beat_grid.clone();
+        sandbox
+            .db()
+            .merge_analysis(&click, FileFingerprint::from_path(&click).unwrap(), &edited)
+            .unwrap();
+
+        let kept = mcp.ok("slktr_library_analyze", json!({"tracks": [click]}));
+        assert_eq!(kept["analyzed"], json!([]), "{kept}");
+        let stored = sandbox.load().analysis.get(&click).unwrap().clone();
+        assert_eq!((stored.bpm, stored.beat_grid), (Some(99.0), grid.clone()));
+
+        let redone = mcp.ok(
+            "slktr_library_analyze",
+            json!({"tracks": [click], "redo": true}),
+        );
+        check_click(&redone["analyzed"][0]);
+        let stored = sandbox.load().analysis.get(&click).unwrap().clone();
+        assert_ne!(stored.beat_grid, grid);
+
+        let broken = mcp.ok("slktr_library_analyze", json!({"tracks": [corrupt]}));
+        failed_only_the_corrupt_file(&broken);
+        mcp.finish();
+    }
 }
 
 // ── The running app ───────────────────────────────────────────────────────────────────────
 
 #[test]
-fn live_tools_reach_the_app() {
-    let sandbox = Sandbox::new();
-    let (_server, name, seen) = serve(answer);
-    let mut mcp = sandbox.session(&[("SLKTR_IPC_ENDPOINT", &name)], &[]);
-    let (a, b) = (DeckId::A, DeckId::B);
-    let on = |deck| DeckParams { deck };
+fn live_tools_reach_the_app_and_only_changes_reload_it() {
+    // Live tools reach the app.
+    {
+        let sandbox = Sandbox::new();
+        let (_server, name, seen) = serve(answer);
+        let mut mcp = sandbox.session(&[("SLKTR_IPC_ENDPOINT", &name)], &[]);
+        let (a, b) = (DeckId::A, DeckId::B);
+        let on = |deck| DeckParams { deck };
 
-    let status = mcp.ok("slktr_status", json!({}));
-    assert_eq!(
-        (
-            &status["version"],
-            &status["pid"],
-            &status["deck_b"]["deck"]
-        ),
-        (&json!("9.9.9"), &json!(4242), &json!("b"))
-    );
-    assert_eq!(take(&seen), [AppCommand::AppStatus(NoParams {})]);
-    assert_eq!(
-        mcp.ok("slktr_app_settings", json!({})),
-        json!({"tooltip_mode": "detailed", "locale": "en", "isolator_mode": "sound_system"})
-    );
-    assert_eq!(take(&seen), [AppCommand::AppSettings(NoParams {})]);
-    assert_eq!(
-        mcp.ok(
-            "slktr_app_set",
-            json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"})
-        ),
-        json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"})
-    );
-    assert_eq!(
-        take(&seen),
-        [AppCommand::AppSet(slktr_ipc::protocol::AppSetParams {
-            tooltip_mode: Some(TooltipMode::Simple),
-            locale: Some(Locale::Es),
-            isolator_mode: Some(IsolatorMode::Club),
-        })]
-    );
-    assert_eq!(
-        mcp.ok("slktr_deck_status", json!({"deck": "b"}))["title"],
-        "Dub One"
-    );
-    assert_eq!(take(&seen), [AppCommand::DeckStatus(on(b))]);
-
-    sandbox.file("x.wav", b"x");
-    let mut load = |track: &str| {
-        let reply = mcp.ok(
-            "slktr_deck_load",
-            json!({"deck": "b", "path_key_or_path": track}),
-        );
-        assert_eq!(reply["accepted"], true, "{reply}");
-        match take(&seen).as_slice() {
-            [
-                AppCommand::DeckLoad(DeckLoadParams {
-                    deck: DeckId::B,
-                    path_key_or_path,
-                }),
-            ] => path_key_or_path.clone(),
-            other => panic!("{other:?}"),
-        }
-    };
-    let loaded = load("x.wav");
-    assert!(Path::new(&loaded).is_absolute(), "{loaded}");
-    assert_eq!(Path::new(&loaded), sandbox.path("x.wav"));
-    assert_eq!(load("some/Library Key.wav"), "some/Library Key.wav");
-
-    let jump = AppCommand::DeckBeatJump(BeatJumpParams { deck: a, beats: -8 });
-    let double = |to| AppCommand::DeckInstantDouble(InstantDoubleParams::onto(to));
-    let transport = |action: &str| {
-        (
-            "slktr_deck_transport",
-            json!({"deck": "a", "action": action}),
-        )
-    };
-    for ((tool, arguments), expected) in [
-        (transport("play"), AppCommand::DeckPlay(on(a))),
-        (transport("pause"), AppCommand::DeckPause(on(a))),
-        (transport("toggle"), AppCommand::DeckTogglePlay(on(a))),
-        (transport("cue"), AppCommand::DeckCue(on(a))),
-        (
-            ("slktr_deck_beat_jump", json!({"deck": "a", "beats": -8})),
-            jump,
-        ),
-        (
-            ("slktr_deck_instant_double", json!({"from_deck": "a"})),
-            double(b),
-        ),
-        (
+        let status = mcp.ok("slktr_status", json!({}));
+        assert_eq!(
             (
-                "slktr_deck_instant_double",
-                json!({"from_deck": "b", "to_deck": "a"}),
+                &status["version"],
+                &status["pid"],
+                &status["deck_b"]["deck"]
             ),
-            double(a),
-        ),
-    ] {
-        let reply = mcp.ok(tool, arguments.clone());
-        assert_eq!(reply["accepted"], true, "{tool} {arguments}");
-        assert_eq!(take(&seen), [expected], "{tool} {arguments}");
-    }
+            (&json!("9.9.9"), &json!(4242), &json!("b"))
+        );
+        assert_eq!(take(&seen), [AppCommand::AppStatus(NoParams {})]);
+        assert_eq!(
+            mcp.ok("slktr_app_settings", json!({})),
+            json!({"tooltip_mode": "detailed", "locale": "en", "isolator_mode": "sound_system"})
+        );
+        assert_eq!(take(&seen), [AppCommand::AppSettings(NoParams {})]);
+        assert_eq!(
+            mcp.ok(
+                "slktr_app_set",
+                json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"})
+            ),
+            json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"})
+        );
+        assert_eq!(
+            take(&seen),
+            [AppCommand::AppSet(slktr_ipc::protocol::AppSetParams {
+                tooltip_mode: Some(TooltipMode::Simple),
+                locale: Some(Locale::Es),
+                isolator_mode: Some(IsolatorMode::Club),
+            })]
+        );
+        assert_eq!(
+            mcp.ok("slktr_deck_status", json!({"deck": "b"}))["title"],
+            "Dub One"
+        );
+        assert_eq!(take(&seen), [AppCommand::DeckStatus(on(b))]);
 
-    let mut resource = mcp.resource("slktr://status");
-    assert_eq!(
-        resource.as_object_mut().unwrap().remove("running"),
-        Some(json!(true))
-    );
-    assert_eq!(resource, status);
-    assert_eq!(resource["mic"]["capture_state"], "open");
-    assert_eq!(resource["fx"]["reverb_kind"], "spring");
-    assert_eq!(take(&seen), [AppCommand::AppStatus(NoParams {})]);
+        sandbox.file("x.wav", b"x");
+        let mut load = |track: &str| {
+            let reply = mcp.ok(
+                "slktr_deck_load",
+                json!({"deck": "b", "path_key_or_path": track}),
+            );
+            assert_eq!(reply["accepted"], true, "{reply}");
+            match take(&seen).as_slice() {
+                [
+                    AppCommand::DeckLoad(DeckLoadParams {
+                        deck: DeckId::B,
+                        path_key_or_path,
+                    }),
+                ] => path_key_or_path.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let loaded = load("x.wav");
+        assert!(Path::new(&loaded).is_absolute(), "{loaded}");
+        assert_eq!(Path::new(&loaded), sandbox.path("x.wav"));
+        assert_eq!(load("some/Library Key.wav"), "some/Library Key.wav");
 
-    let mic = mcp.ok("slktr_mic_status", json!({}));
-    assert_eq!(mic["device"], "USB Mic");
-    assert_eq!(take(&seen), [AppCommand::MicStatus(NoParams {})]);
+        let jump = AppCommand::DeckBeatJump(BeatJumpParams { deck: a, beats: -8 });
+        let double = |to| AppCommand::DeckInstantDouble(InstantDoubleParams::onto(to));
+        let transport = |action: &str| {
+            (
+                "slktr_deck_transport",
+                json!({"deck": "a", "action": action}),
+            )
+        };
+        for ((tool, arguments), expected) in [
+            (transport("play"), AppCommand::DeckPlay(on(a))),
+            (transport("pause"), AppCommand::DeckPause(on(a))),
+            (transport("toggle"), AppCommand::DeckTogglePlay(on(a))),
+            (transport("cue"), AppCommand::DeckCue(on(a))),
+            (
+                ("slktr_deck_beat_jump", json!({"deck": "a", "beats": -8})),
+                jump,
+            ),
+            (
+                ("slktr_deck_instant_double", json!({"from_deck": "a"})),
+                double(b),
+            ),
+            (
+                (
+                    "slktr_deck_instant_double",
+                    json!({"from_deck": "b", "to_deck": "a"}),
+                ),
+                double(a),
+            ),
+        ] {
+            let reply = mcp.ok(tool, arguments.clone());
+            assert_eq!(reply["accepted"], true, "{tool} {arguments}");
+            assert_eq!(take(&seen), [expected], "{tool} {arguments}");
+        }
 
-    let mic_set = mcp.ok(
-        "slktr_mic_set",
-        json!({"enabled": true, "gain_db": -6.0, "hpf_hz": 90.0, "talkover_enabled": true}),
-    );
-    assert_eq!(mic_set["enabled"], true);
-    assert_eq!(
-        take(&seen),
-        [AppCommand::MicSet(MicSetParams {
-            enabled: Some(true),
-            gain_db: Some(-6.0),
-            hpf_hz: Some(90.0),
-            talkover_enabled: Some(true),
-            ..Default::default()
-        })]
-    );
+        let mut resource = mcp.resource("slktr://status");
+        assert_eq!(
+            resource.as_object_mut().unwrap().remove("running"),
+            Some(json!(true))
+        );
+        assert_eq!(resource, status);
+        assert_eq!(resource["mic"]["capture_state"], "open");
+        assert_eq!(resource["fx"]["reverb_kind"], "spring");
+        assert_eq!(take(&seen), [AppCommand::AppStatus(NoParams {})]);
 
-    let fx = mcp.ok("slktr_fx_status", json!({}));
-    assert_eq!(fx["echo"]["division"], "1/8d");
-    assert_eq!(take(&seen), [AppCommand::FxStatus(NoParams {})]);
+        let mic = mcp.ok("slktr_mic_status", json!({}));
+        assert_eq!(mic["device"], "USB Mic");
+        assert_eq!(take(&seen), [AppCommand::MicStatus(NoParams {})]);
 
-    let fx_set = mcp.ok(
-        "slktr_fx_set",
-        json!({
-            "echo_ping_pong": true,
-            "echo_division": "1/8",
-            "reverb_kind": "room",
-            "return_kill": true,
-            "deck_a_echo_send": 0.5
-        }),
-    );
-    assert_eq!(fx_set["master_return"]["hpf_hz"], 100.0);
-    assert_eq!(
-        take(&seen),
-        [AppCommand::FxSet(FxSetParams {
-            echo_ping_pong: Some(true),
-            echo_division: Some(EchoDivision::Eighth),
-            reverb_kind: Some(ReverbKind::Room),
-            return_kill: Some(true),
-            deck_a_echo_send: Some(0.5),
-            ..Default::default()
-        })]
-    );
-
-    let devices = mcp.ok("slktr_audio_devices", json!({"refresh": true}));
-    assert_eq!(devices["generation"], 3);
-    let audio = mcp.ok("slktr_audio_status", json!({}));
-    assert_eq!(audio["routes"][0]["pair"], "3/4");
-    mcp.ok(
-        "slktr_audio_set",
-        json!({"cue_pair": "3/4", "buffer_frames": 256, "force": true}),
-    );
-    assert_eq!(
-        take(&seen),
-        [
-            AppCommand::AudioDevices(AudioDevicesParams { refresh: true }),
-            AppCommand::AudioStatus(AudioStatusParams {}),
-            AppCommand::AudioSet(AudioSetParams {
-                cue_pair: Some("3/4".into()),
-                buffer_frames: Some(256),
-                force: Some(true),
+        let mic_set = mcp.ok(
+            "slktr_mic_set",
+            json!({"enabled": true, "gain_db": -6.0, "hpf_hz": 90.0, "talkover_enabled": true}),
+        );
+        assert_eq!(mic_set["enabled"], true);
+        assert_eq!(
+            take(&seen),
+            [AppCommand::MicSet(MicSetParams {
+                enabled: Some(true),
+                gain_db: Some(-6.0),
+                hpf_hz: Some(90.0),
+                talkover_enabled: Some(true),
                 ..Default::default()
-            }),
-        ]
-    );
+            })]
+        );
 
-    let dvs = mcp.ok("slktr_dvs_status", json!({}));
-    assert_eq!(dvs["deck_b"]["effective_mode"], "rel");
-    assert_eq!(dvs["dvs_enabled"], true);
-    assert_eq!(dvs["deck_b"]["lead_in_offset_secs"], 0.0);
-    let set = mcp.ok(
+        let fx = mcp.ok("slktr_fx_status", json!({}));
+        assert_eq!(fx["echo"]["division"], "1/8d");
+        assert_eq!(take(&seen), [AppCommand::FxStatus(NoParams {})]);
+
+        let fx_set = mcp.ok(
+            "slktr_fx_set",
+            json!({
+                "echo_ping_pong": true,
+                "echo_division": "1/8",
+                "reverb_kind": "room",
+                "return_kill": true,
+                "deck_a_echo_send": 0.5
+            }),
+        );
+        assert_eq!(fx_set["master_return"]["hpf_hz"], 100.0);
+        assert_eq!(
+            take(&seen),
+            [AppCommand::FxSet(FxSetParams {
+                echo_ping_pong: Some(true),
+                echo_division: Some(EchoDivision::Eighth),
+                reverb_kind: Some(ReverbKind::Room),
+                return_kill: Some(true),
+                deck_a_echo_send: Some(0.5),
+                ..Default::default()
+            })]
+        );
+
+        let devices = mcp.ok("slktr_audio_devices", json!({"refresh": true}));
+        assert_eq!(devices["generation"], 3);
+        let audio = mcp.ok("slktr_audio_status", json!({}));
+        assert_eq!(audio["routes"][0]["pair"], "3/4");
+        mcp.ok(
+            "slktr_audio_set",
+            json!({"cue_pair": "3/4", "buffer_frames": 256, "force": true}),
+        );
+        assert_eq!(
+            take(&seen),
+            [
+                AppCommand::AudioDevices(AudioDevicesParams { refresh: true }),
+                AppCommand::AudioStatus(AudioStatusParams {}),
+                AppCommand::AudioSet(AudioSetParams {
+                    cue_pair: Some("3/4".into()),
+                    buffer_frames: Some(256),
+                    force: Some(true),
+                    ..Default::default()
+                }),
+            ]
+        );
+
+        let dvs = mcp.ok("slktr_dvs_status", json!({}));
+        assert_eq!(dvs["deck_b"]["effective_mode"], "rel");
+        assert_eq!(dvs["dvs_enabled"], true);
+        assert_eq!(dvs["deck_b"]["lead_in_offset_secs"], 0.0);
+        let set = mcp.ok(
         "slktr_dvs_set",
         json!({"deck": "b", "dvs_enabled": true, "mode": "abs", "threshold_db": -42, "lead_in_offset_secs": 12.5}),
     );
-    assert_eq!(set["deck"], "b");
-    let calibration = mcp.ok("slktr_dvs_calibrate", json!({"deck": "a"}));
-    assert_eq!(calibration["state"], "measuring");
-    let signal = mcp.ok(
-        "slktr_dvs_telemetry",
-        json!({"deck": "a", "scope_points": 512}),
-    );
-    assert_eq!(signal["scope"].as_array().unwrap().len(), 512);
-    assert_eq!(
-        take(&seen),
-        [
-            AppCommand::DvsStatus(NoParams {}),
-            AppCommand::DvsSet(DvsSetParams {
-                dvs_enabled: Some(true),
-                mode: Some(DvsMode::Abs),
-                threshold_db: Some(-42.0),
-                lead_in_offset_secs: Some(12.5),
-                ..DvsSetParams::new(DeckId::B)
-            }),
-            AppCommand::DvsCalibrate(DvsCalibrateParams {
-                deck: DeckId::A,
-                action: DvsCalibrateAction::Start,
-            }),
-            AppCommand::DvsTelemetry(DvsTelemetryParams {
-                deck: DeckId::A,
-                scope_points: 512,
-            }),
-        ]
-    );
+        assert_eq!(set["deck"], "b");
+        let calibration = mcp.ok("slktr_dvs_calibrate", json!({"deck": "a"}));
+        assert_eq!(calibration["state"], "measuring");
+        let signal = mcp.ok(
+            "slktr_dvs_telemetry",
+            json!({"deck": "a", "scope_points": 512}),
+        );
+        assert_eq!(signal["scope"].as_array().unwrap().len(), 512);
+        assert_eq!(
+            take(&seen),
+            [
+                AppCommand::DvsStatus(NoParams {}),
+                AppCommand::DvsSet(DvsSetParams {
+                    dvs_enabled: Some(true),
+                    mode: Some(DvsMode::Abs),
+                    threshold_db: Some(-42.0),
+                    lead_in_offset_secs: Some(12.5),
+                    ..DvsSetParams::new(DeckId::B)
+                }),
+                AppCommand::DvsCalibrate(DvsCalibrateParams {
+                    deck: DeckId::A,
+                    action: DvsCalibrateAction::Start,
+                }),
+                AppCommand::DvsTelemetry(DvsTelemetryParams {
+                    deck: DeckId::A,
+                    scope_points: 512,
+                }),
+            ]
+        );
 
-    let ports = mcp.ok("slktr_midi_ports", json!({"refresh": true}));
-    assert_eq!(ports["inputs"], json!(["Mixer"]));
-    let midi = mcp.ok("slktr_midi_status", json!({}));
-    assert_eq!(midi["wanted_output_port"], "Lights");
-    let monitor = mcp.ok("slktr_midi_monitor", json!({}));
-    assert_eq!(monitor["latest"], 1);
-    assert_eq!(monitor["events"][0]["waiting"], true);
-    let newer = mcp.ok("slktr_midi_monitor", json!({"after": 1}));
-    assert_eq!(newer["events"], json!([]));
-    mcp.ok(
+        let ports = mcp.ok("slktr_midi_ports", json!({"refresh": true}));
+        assert_eq!(ports["inputs"], json!(["Mixer"]));
+        let midi = mcp.ok("slktr_midi_status", json!({}));
+        assert_eq!(midi["wanted_output_port"], "Lights");
+        let monitor = mcp.ok("slktr_midi_monitor", json!({}));
+        assert_eq!(monitor["latest"], 1);
+        assert_eq!(monitor["events"][0]["waiting"], true);
+        let newer = mcp.ok("slktr_midi_monitor", json!({"after": 1}));
+        assert_eq!(newer["events"], json!([]));
+        mcp.ok(
         "slktr_midi_set",
         json!({"input_port": "auto", "output_port": "Lights", "feedback_enabled": true, "soft_takeover": false}),
     );
-    let learn = mcp.ok(
-        "slktr_midi_learn_start",
-        json!({"target": "param:x", "timeout_ms": 5000}),
-    );
-    assert_eq!(learn["armed_target"], "param:x");
-    mcp.ok("slktr_midi_learn_cancel", json!({}));
-    mcp.ok(
-        "slktr_midi_learn_bind",
-        json!({"target": "param:x", "channel": 16, "cc": 19, "fourteen_bit": true,
+        let learn = mcp.ok(
+            "slktr_midi_learn_start",
+            json!({"target": "param:x", "timeout_ms": 5000}),
+        );
+        assert_eq!(learn["armed_target"], "param:x");
+        mcp.ok("slktr_midi_learn_cancel", json!({}));
+        mcp.ok(
+            "slktr_midi_learn_bind",
+            json!({"target": "param:x", "channel": 16, "cc": 19, "fourteen_bit": true,
                "relative": "binary_offset", "sensitivity": 0.5, "invert": true}),
-    );
-    mcp.ok("slktr_midi_learn_status", json!({}));
-    let presets = mcp.ok("slktr_midi_preset_list", json!({}));
-    assert_eq!(field(&presets, "presets", "name"), ["Default", "Club"]);
-    mcp.ok("slktr_midi_preset_load", json!({"name": "Club"}));
-    let saved = mcp.ok(
-        "slktr_midi_preset_save",
-        json!({"name": "My Set", "overwrite": true}),
-    );
-    assert_eq!(saved["name"], "My Set");
-    assert_eq!(
-        take(&seen),
-        [
-            AppCommand::MidiPorts(MidiPortsParams { refresh: true }),
-            AppCommand::MidiStatus(NoParams {}),
-            AppCommand::MidiMonitor(MidiMonitorParams { after: None }),
-            AppCommand::MidiMonitor(MidiMonitorParams { after: Some(1) }),
-            AppCommand::MidiSet(MidiSetParams {
-                input_port: Some("auto".into()),
-                output_port: Some("Lights".into()),
-                feedback_enabled: Some(true),
-                soft_takeover: Some(false),
-            }),
-            AppCommand::MidiLearnStart(MidiLearnStartParams {
-                target: "param:x".into(),
-                timeout_ms: Some(5000),
-            }),
-            AppCommand::MidiLearnCancel(NoParams {}),
-            AppCommand::MidiLearnBind(MidiLearnBindParams {
-                target: "param:x".into(),
-                channel: Some(16),
-                cc: Some(19),
-                fourteen_bit: Some(true),
-                relative: Some(MidiRelativeEncoding::BinaryOffset),
-                sensitivity: Some(0.5),
-                invert: Some(true),
-                ..Default::default()
-            }),
-            AppCommand::MidiLearnStatus(NoParams {}),
-            AppCommand::MidiPresetList(NoParams {}),
-            AppCommand::MidiPresetLoad(MidiPresetLoadParams {
-                name: "Club".into(),
-            }),
-            AppCommand::MidiPresetSave(MidiPresetSaveParams {
-                name: "My Set".into(),
-                overwrite: true,
-            }),
-        ]
-    );
-    let refused = mcp.fail(
-        "slktr_deck_load",
-        json!({"deck": "a", "path_key_or_path": "refused.wav"}),
-    );
-    assert_eq!(
-        (&refused["kind"], &refused["rpc_code"]),
-        (&json!("refused"), &json!(REJECTED)),
-        "{refused}"
-    );
-    assert_eq!(REJECTED, -32000);
-    mcp.finish();
-
-    // Nothing listens on the default test endpoint.
-    let mut mcp = sandbox.session(&[], &[]);
-    let absent = mcp.fail("slktr_status", json!({}));
-    assert_eq!(absent["kind"], "not_running");
-    let message = absent["message"].as_str().unwrap();
-    assert!(
-        message.starts_with("SLKTR is not running (or is still starting); start SLKTR"),
-        "{message}"
-    );
-    assert_eq!(mcp.resource("slktr://status"), json!({"running": false}));
-    mcp.finish();
-
-    // During app shutdown, APP_CLOSING maps to not_running so slktr://status stays clean.
-    let (_closing, closing_name, _) =
-        serve(|_| Err(RpcError::new(APP_CLOSING, "SLKTR is closing")));
-    let mut mcp = sandbox.session(&[("SLKTR_IPC_ENDPOINT", &closing_name)], &[]);
-    let closing = mcp.fail("slktr_status", json!({}));
-    assert_eq!(
-        (&closing["kind"], &closing["rpc_code"]),
-        (&json!("not_running"), &json!(APP_CLOSING)),
-        "{closing}"
-    );
-    assert_eq!(mcp.resource("slktr://status"), json!({"running": false}));
-    mcp.finish();
-}
-
-#[test]
-fn only_changing_writes_reload_the_app() {
-    let sandbox = Sandbox::new();
-    sandbox.file("music/a.wav", b"a");
-    let (_server, name, seen) = serve(answer);
-    let env = [("SLKTR_IPC_ENDPOINT", name.as_str())];
-    let reload = [AppCommand::LibraryReload(NoParams {})];
-    let scan = json!({"paths": [sandbox.path("music")]});
-    let file = sandbox.path("music/a.wav");
-    let tag = |tag: &str| json!({"track": file, "add_tags": [tag]});
-
-    let mut mcp = sandbox.session(&env, &[]);
-    for (tool, arguments) in [
-        ("slktr_library_scan", scan),
-        ("slktr_library_tag", tag("One")),
-    ] {
-        assert_eq!(mcp.ok(tool, arguments.clone())["reloaded"], true, "{tool}");
-        assert_eq!(take(&seen), reload, "{tool}");
-        assert_eq!(mcp.ok(tool, arguments)["reloaded"], false, "{tool}");
-        assert!(take(&seen).is_empty(), "{tool}");
-    }
-    mcp.finish();
-
-    let mut quiet = sandbox.session(&env, &["--no-reload"]);
-    let written = quiet.ok("slktr_library_tag", tag("Two"));
-    assert_eq!(
-        (&written["changed"], &written["reloaded"]),
-        (&json!(true), &json!(false))
-    );
-    assert!(written.get("reload_error").is_none(), "{written}");
-    assert!(take(&seen).is_empty());
-    quiet.finish();
-
-    let (_refusing, refusing, _) = serve(|_| Err(RpcError::rejected("busy saving")));
-    let mut mcp = sandbox.session(&[("SLKTR_IPC_ENDPOINT", &refusing)], &[]);
-    let refused = mcp.ok("slktr_library_tag", tag("Three"));
-    assert_eq!(
-        (&refused["changed"], &refused["reloaded"]),
-        (&json!(true), &json!(false))
-    );
-    assert_eq!(refused["reload_error"], "busy saving");
-    mcp.finish();
-    let snapshot = sandbox.load();
-    assert_eq!(
-        snapshot.analysis.get(&file).unwrap().tags,
-        ["One", "Two", "Three"]
-    );
-}
-
-#[test]
-fn tcp_needs_the_token_and_never_prints_it() {
-    const TOKEN: &str = "Zq7-s3cr3t-token";
-    let sandbox = Sandbox::new();
-    let server = IpcServer::start_tcp(
-        TcpConfig::new("127.0.0.1:0".parse().unwrap(), Some(TOKEN)),
-        Arc::new(|command: AppCommand| match command {
-            AppCommand::DeckPlay(_) => Err(RpcError::rejected(format!("echo {TOKEN}"))),
-            command => answer(&command),
-        }),
-    )
-    .unwrap();
-    let address = server.tcp_addr().unwrap().to_string();
-    let clean = |text: &str| assert!(!text.contains("s3cr3t"), "{text}");
-    let env = [
-        ("SLKTR_IPC_TCP", address.as_str()),
-        ("SLKTR_IPC_TOKEN", TOKEN),
-    ];
-
-    for mut mcp in [
-        sandbox.session(&env, &[]),
-        sandbox.session(&[], &["--tcp", &address, "--token", TOKEN]),
-    ] {
-        assert_eq!(mcp.ok("slktr_status", json!({}))["version"], "9.9.9");
-        let echoed = mcp.fail(
-            "slktr_deck_transport",
-            json!({"deck": "a", "action": "play"}),
         );
-        assert_eq!(echoed["message"], "echo <redacted>");
-        let loaded = mcp.ok(
-            "slktr_deck_load",
-            json!({"deck": "a", "path_key_or_path": TOKEN}),
+        mcp.ok("slktr_midi_learn_status", json!({}));
+        let presets = mcp.ok("slktr_midi_preset_list", json!({}));
+        assert_eq!(field(&presets, "presets", "name"), ["Default", "Club"]);
+        mcp.ok("slktr_midi_preset_load", json!({"name": "Club"}));
+        let saved = mcp.ok(
+            "slktr_midi_preset_save",
+            json!({"name": "My Set", "overwrite": true}),
         );
-        assert_eq!(loaded["path_key_or_path"], "<redacted>");
-        for (method, params) in [
-            (TOKEN, json!({})),
-            ("tools/call", json!({"name": TOKEN})),
-            (
-                "tools/call",
-                json!({"name": "slktr_status", "arguments": {TOKEN: 1}}),
-            ),
-            (
-                "tools/call",
-                json!({"name": "slktr_deck_status", "arguments": {"deck": TOKEN}}),
-            ),
-            (
-                "tools/call",
-                json!({"name": "slktr_library_search", "arguments": {"key": TOKEN}}),
-            ),
-            (
-                "tools/call",
-                json!({"name": "slktr_library_scan", "arguments": {"paths": [TOKEN]}}),
-            ),
-            (
-                "tools/call",
-                json!({
-                    "name": "slktr_smart_crates_save",
-                    "arguments": {"name": "x", "rules": [{"field": TOKEN}]},
+        assert_eq!(saved["name"], "My Set");
+        assert_eq!(
+            take(&seen),
+            [
+                AppCommand::MidiPorts(MidiPortsParams { refresh: true }),
+                AppCommand::MidiStatus(NoParams {}),
+                AppCommand::MidiMonitor(MidiMonitorParams { after: None }),
+                AppCommand::MidiMonitor(MidiMonitorParams { after: Some(1) }),
+                AppCommand::MidiSet(MidiSetParams {
+                    input_port: Some("auto".into()),
+                    output_port: Some("Lights".into()),
+                    feedback_enabled: Some(true),
+                    soft_takeover: Some(false),
                 }),
-            ),
-            ("resources/read", json!({"uri": TOKEN})),
-            ("resources/read", json!({"uri": format!("slktr://{TOKEN}")})),
-        ] {
-            let response = mcp.request(method, params);
-            assert!(response.get("error").is_some(), "{method}: {response}");
-        }
-        let (stdout, stderr) = mcp.finish();
-        clean(&stdout);
-        clean(&stderr);
-    }
+                AppCommand::MidiLearnStart(MidiLearnStartParams {
+                    target: "param:x".into(),
+                    timeout_ms: Some(5000),
+                }),
+                AppCommand::MidiLearnCancel(NoParams {}),
+                AppCommand::MidiLearnBind(MidiLearnBindParams {
+                    target: "param:x".into(),
+                    channel: Some(16),
+                    cc: Some(19),
+                    fourteen_bit: Some(true),
+                    relative: Some(MidiRelativeEncoding::BinaryOffset),
+                    sensitivity: Some(0.5),
+                    invert: Some(true),
+                    ..Default::default()
+                }),
+                AppCommand::MidiLearnStatus(NoParams {}),
+                AppCommand::MidiPresetList(NoParams {}),
+                AppCommand::MidiPresetLoad(MidiPresetLoadParams {
+                    name: "Club".into(),
+                }),
+                AppCommand::MidiPresetSave(MidiPresetSaveParams {
+                    name: "My Set".into(),
+                    overwrite: true,
+                }),
+            ]
+        );
+        let refused = mcp.fail(
+            "slktr_deck_load",
+            json!({"deck": "a", "path_key_or_path": "refused.wav"}),
+        );
+        assert_eq!(
+            (&refused["kind"], &refused["rpc_code"]),
+            (&json!("refused"), &json!(REJECTED)),
+            "{refused}"
+        );
+        assert_eq!(REJECTED, -32000);
+        mcp.finish();
 
-    for args in [
-        &["--tcp", address.as_str(), "--token", "Zq7-s3cr3t-wrong"][..],
-        &["--tcp", address.as_str()],
-    ] {
-        let mut mcp = sandbox.session(&[], args);
-        let error = mcp.fail("slktr_status", json!({}));
-        assert_eq!(error["kind"], "unauthorized", "{args:?}: {error}");
-        let (stdout, stderr) = mcp.finish();
-        clean(&stdout);
-        clean(&stderr);
-    }
+        // Nothing listens on the default test endpoint.
+        let mut mcp = sandbox.session(&[], &[]);
+        let absent = mcp.fail("slktr_status", json!({}));
+        assert_eq!(absent["kind"], "not_running");
+        let message = absent["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("SLKTR is not running (or is still starting); start SLKTR"),
+            "{message}"
+        );
+        assert_eq!(mcp.resource("slktr://status"), json!({"running": false}));
+        mcp.finish();
 
-    // Exit code and stderr of a child that must not serve.
-    let startup = |env: &[(&str, &str)], args: &[&str]| {
-        let mut child = sandbox.command(env, args).spawn().unwrap();
-        drop(child.stdin.take());
-        let stdout = drain(child.stdout.take().unwrap());
-        let stderr = drain(child.stderr.take().unwrap());
-        let code = wait(&mut child).code();
-        let stderr = stderr.join().unwrap();
-        assert_eq!(stdout.join().unwrap(), "", "{args:?}: {stderr}");
-        clean(&stderr);
-        (code, stderr)
-    };
-    let joined = format!("--token{TOKEN}");
-    let with_token = [("SLKTR_IPC_TOKEN", TOKEN)];
-    for env in [&with_token[..], &[]] {
-        for args in [
-            &["--token", TOKEN][..],
-            &["--token", TOKEN, "nonsense"],
-            &[&joined],
-            &["--token", TOKEN, "--tcp", &address, "--endpoint", "x"],
-            // A token in the wrong flag.
-            &["--tcp", TOKEN],
-        ] {
-            let (code, stderr) = startup(env, args);
-            assert_eq!(code, Some(2), "{args:?}: {stderr}");
-            assert!(!stderr.is_empty(), "{args:?}");
-        }
+        // During app shutdown, APP_CLOSING maps to not_running so slktr://status stays clean.
+        let (_closing, closing_name, _) =
+            serve(|_| Err(RpcError::new(APP_CLOSING, "SLKTR is closing")));
+        let mut mcp = sandbox.session(&[("SLKTR_IPC_ENDPOINT", &closing_name)], &[]);
+        let closing = mcp.fail("slktr_status", json!({}));
+        assert_eq!(
+            (&closing["kind"], &closing["rpc_code"]),
+            (&json!("not_running"), &json!(APP_CLOSING)),
+            "{closing}"
+        );
+        assert_eq!(mcp.resource("slktr://status"), json!({"running": false}));
+        mcp.finish();
     }
-    let (code, stderr) = startup(&with_token, &[TOKEN]);
-    assert_eq!(code, Some(2), "{stderr}");
-    let (code, help) = startup(&with_token, &["--help"]);
-    assert_eq!(code, Some(0), "{help}");
-    assert!(help.contains("--token"), "{help}");
+    // Only changing writes reload the app.
+    {
+        let sandbox = Sandbox::new();
+        sandbox.file("music/a.wav", b"a");
+        let (_server, name, seen) = serve(answer);
+        let env = [("SLKTR_IPC_ENDPOINT", name.as_str())];
+        let reload = [AppCommand::LibraryReload(NoParams {})];
+        let scan = json!({"paths": [sandbox.path("music")]});
+        let file = sandbox.path("music/a.wav");
+        let tag = |tag: &str| json!({"track": file, "add_tags": [tag]});
+
+        let mut mcp = sandbox.session(&env, &[]);
+        for (tool, arguments) in [
+            ("slktr_library_scan", scan),
+            ("slktr_library_tag", tag("One")),
+        ] {
+            assert_eq!(mcp.ok(tool, arguments.clone())["reloaded"], true, "{tool}");
+            assert_eq!(take(&seen), reload, "{tool}");
+            assert_eq!(mcp.ok(tool, arguments)["reloaded"], false, "{tool}");
+            assert!(take(&seen).is_empty(), "{tool}");
+        }
+        mcp.finish();
+
+        let mut quiet = sandbox.session(&env, &["--no-reload"]);
+        let written = quiet.ok("slktr_library_tag", tag("Two"));
+        assert_eq!(
+            (&written["changed"], &written["reloaded"]),
+            (&json!(true), &json!(false))
+        );
+        assert!(written.get("reload_error").is_none(), "{written}");
+        assert!(take(&seen).is_empty());
+        quiet.finish();
+
+        let (_refusing, refusing, _) = serve(|_| Err(RpcError::rejected("busy saving")));
+        let mut mcp = sandbox.session(&[("SLKTR_IPC_ENDPOINT", &refusing)], &[]);
+        let refused = mcp.ok("slktr_library_tag", tag("Three"));
+        assert_eq!(
+            (&refused["changed"], &refused["reloaded"]),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(refused["reload_error"], "busy saving");
+        mcp.finish();
+        let snapshot = sandbox.load();
+        assert_eq!(
+            snapshot.analysis.get(&file).unwrap().tags,
+            ["One", "Two", "Three"]
+        );
+    }
 }
 
 #[test]
-fn a_broken_tcp_variable_only_disables_live_tools() {
-    let sandbox = Sandbox::new();
-    let file = sandbox.file("a.wav", b"a");
-    let mut mcp = sandbox.session(&[("SLKTR_IPC_TCP", "localhost:nope")], &[]);
-    mcp.ok("slktr_library_scan", json!({"paths": [file]}));
-    assert_eq!(mcp.ok("slktr_library_search", json!({}))["total"], 1);
-    for (tool, arguments) in [
-        ("slktr_status", json!({})),
-        ("slktr_deck_status", json!({"deck": "a"})),
-    ] {
-        assert_eq!(mcp.fail(tool, arguments)["kind"], "config", "{tool}");
+fn tcp_needs_the_token_and_a_broken_variable_only_disables_live_tools() {
+    // Tcp needs the token and never prints it.
+    {
+        const TOKEN: &str = "Zq7-s3cr3t-token";
+        let sandbox = Sandbox::new();
+        let server = IpcServer::start_tcp(
+            TcpConfig::new("127.0.0.1:0".parse().unwrap(), Some(TOKEN)),
+            Arc::new(|command: AppCommand| match command {
+                AppCommand::DeckPlay(_) => Err(RpcError::rejected(format!("echo {TOKEN}"))),
+                command => answer(&command),
+            }),
+        )
+        .unwrap();
+        let address = server.tcp_addr().unwrap().to_string();
+        let clean = |text: &str| assert!(!text.contains("s3cr3t"), "{text}");
+        let env = [
+            ("SLKTR_IPC_TCP", address.as_str()),
+            ("SLKTR_IPC_TOKEN", TOKEN),
+        ];
+
+        for mut mcp in [
+            sandbox.session(&env, &[]),
+            sandbox.session(&[], &["--tcp", &address, "--token", TOKEN]),
+        ] {
+            assert_eq!(mcp.ok("slktr_status", json!({}))["version"], "9.9.9");
+            let echoed = mcp.fail(
+                "slktr_deck_transport",
+                json!({"deck": "a", "action": "play"}),
+            );
+            assert_eq!(echoed["message"], "echo <redacted>");
+            let loaded = mcp.ok(
+                "slktr_deck_load",
+                json!({"deck": "a", "path_key_or_path": TOKEN}),
+            );
+            assert_eq!(loaded["path_key_or_path"], "<redacted>");
+            for (method, params) in [
+                (TOKEN, json!({})),
+                ("tools/call", json!({"name": TOKEN})),
+                (
+                    "tools/call",
+                    json!({"name": "slktr_status", "arguments": {TOKEN: 1}}),
+                ),
+                (
+                    "tools/call",
+                    json!({"name": "slktr_deck_status", "arguments": {"deck": TOKEN}}),
+                ),
+                (
+                    "tools/call",
+                    json!({"name": "slktr_library_search", "arguments": {"key": TOKEN}}),
+                ),
+                (
+                    "tools/call",
+                    json!({"name": "slktr_library_scan", "arguments": {"paths": [TOKEN]}}),
+                ),
+                (
+                    "tools/call",
+                    json!({
+                        "name": "slktr_smart_crates_save",
+                        "arguments": {"name": "x", "rules": [{"field": TOKEN}]},
+                    }),
+                ),
+                ("resources/read", json!({"uri": TOKEN})),
+                ("resources/read", json!({"uri": format!("slktr://{TOKEN}")})),
+            ] {
+                let response = mcp.request(method, params);
+                assert!(response.get("error").is_some(), "{method}: {response}");
+            }
+            let (stdout, stderr) = mcp.finish();
+            clean(&stdout);
+            clean(&stderr);
+        }
+
+        for args in [
+            &["--tcp", address.as_str(), "--token", "Zq7-s3cr3t-wrong"][..],
+            &["--tcp", address.as_str()],
+        ] {
+            let mut mcp = sandbox.session(&[], args);
+            let error = mcp.fail("slktr_status", json!({}));
+            assert_eq!(error["kind"], "unauthorized", "{args:?}: {error}");
+            let (stdout, stderr) = mcp.finish();
+            clean(&stdout);
+            clean(&stderr);
+        }
+
+        // Exit code and stderr of a child that must not serve.
+        let startup = |env: &[(&str, &str)], args: &[&str]| {
+            let mut child = sandbox.command(env, args).spawn().unwrap();
+            drop(child.stdin.take());
+            let stdout = drain(child.stdout.take().unwrap());
+            let stderr = drain(child.stderr.take().unwrap());
+            let code = wait(&mut child).code();
+            let stderr = stderr.join().unwrap();
+            assert_eq!(stdout.join().unwrap(), "", "{args:?}: {stderr}");
+            clean(&stderr);
+            (code, stderr)
+        };
+        let joined = format!("--token{TOKEN}");
+        let with_token = [("SLKTR_IPC_TOKEN", TOKEN)];
+        for env in [&with_token[..], &[]] {
+            for args in [
+                &["--token", TOKEN][..],
+                &["--token", TOKEN, "nonsense"],
+                &[&joined],
+                &["--token", TOKEN, "--tcp", &address, "--endpoint", "x"],
+                // A token in the wrong flag.
+                &["--tcp", TOKEN],
+            ] {
+                let (code, stderr) = startup(env, args);
+                assert_eq!(code, Some(2), "{args:?}: {stderr}");
+                assert!(!stderr.is_empty(), "{args:?}");
+            }
+        }
+        let (code, stderr) = startup(&with_token, &[TOKEN]);
+        assert_eq!(code, Some(2), "{stderr}");
+        let (code, help) = startup(&with_token, &["--help"]);
+        assert_eq!(code, Some(0), "{help}");
+        assert!(help.contains("--token"), "{help}");
     }
-    let (_, stderr) = mcp.finish();
-    assert!(stderr.contains("SLKTR_IPC_TCP"), "{stderr}");
+    // A broken tcp variable only disables live tools.
+    {
+        let sandbox = Sandbox::new();
+        let file = sandbox.file("a.wav", b"a");
+        let mut mcp = sandbox.session(&[("SLKTR_IPC_TCP", "localhost:nope")], &[]);
+        mcp.ok("slktr_library_scan", json!({"paths": [file]}));
+        assert_eq!(mcp.ok("slktr_library_search", json!({}))["total"], 1);
+        for (tool, arguments) in [
+            ("slktr_status", json!({})),
+            ("slktr_deck_status", json!({"deck": "a"})),
+        ] {
+            assert_eq!(mcp.fail(tool, arguments)["kind"], "config", "{tool}");
+        }
+        let (_, stderr) = mcp.finish();
+        assert!(stderr.contains("SLKTR_IPC_TCP"), "{stderr}");
+    }
 }
 
 #[test]

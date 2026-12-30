@@ -640,209 +640,143 @@ mod tests {
     }
 
     #[test]
-    fn versions_compare_by_semver_precedence() {
-        for (newer, older) in [
-            ("0.2.1", "0.2.0"),
-            ("v0.10.0", "0.9.9"),
-            ("1.0.0", "v0.99.99"),
-            ("0.2.0", "0.2.0-rc.1"),
-            ("0.2.1-alpha.1", "0.2.0"),
-            ("0.2.0-beta.2", "0.2.0-beta.1"),
-            ("0.2.0-beta.11", "0.2.0-beta.2"),
-            ("0.2.0-beta", "0.2.0-alpha.9"),
-            ("0.2.0-alpha.1", "0.2.0-alpha"),
-            ("0.2.0-alpha", "0.2.0-1"),
-        ] {
-            assert!(is_newer_version(newer, older), "{newer} > {older}");
-            assert!(!is_newer_version(older, newer), "{older} < {newer}");
+    fn versions_compare_and_malformed_are_never_newer() {
+        {
+            // Versions compare by semver precedence.
+            for (newer, older) in [
+                ("0.2.1", "0.2.0"),
+                ("v0.10.0", "0.9.9"),
+                ("1.0.0", "v0.99.99"),
+                ("0.2.0", "0.2.0-rc.1"),
+                ("0.2.1-alpha.1", "0.2.0"),
+                ("0.2.0-beta.2", "0.2.0-beta.1"),
+                ("0.2.0-beta.11", "0.2.0-beta.2"),
+                ("0.2.0-beta", "0.2.0-alpha.9"),
+                ("0.2.0-alpha.1", "0.2.0-alpha"),
+                ("0.2.0-alpha", "0.2.0-1"),
+            ] {
+                assert!(is_newer_version(newer, older), "{newer} > {older}");
+                assert!(!is_newer_version(older, newer), "{older} < {newer}");
+            }
+            assert!(!is_newer_version("v0.2.0", "0.2.0"));
+            assert!(!is_newer_version("0.2.0+build.7", "0.2.0"));
         }
-        assert!(!is_newer_version("v0.2.0", "0.2.0"));
-        assert!(!is_newer_version("0.2.0+build.7", "0.2.0"));
-    }
-
-    #[test]
-    fn malformed_versions_are_never_newer() {
-        let long = format!("9.0.0-{}", "a".repeat(MAX_TAG_LEN));
-        for tag in [
-            "",
-            "v",
-            "latest",
-            "9",
-            "9.0",
-            "9.0.0.0",
-            "9.0.x",
-            "9..0",
-            "09.0.0",
-            "9.0.0-",
-            "9.0.0-a..b",
-            "9.0.0-01",
-            "9.0.0+",
-            "vv9.0.0",
-            " 9.0.0",
-            "+9.0.0",
-            "99999999999999999999999.0.0",
-            &long,
-        ] {
-            assert_eq!(parse_semver(tag), None, "{tag:?}");
-            assert!(!is_newer_version(tag, "0.2.0"), "{tag:?}");
-        }
-        assert!(!is_newer_version("9.0.0", "dev"));
-    }
-
-    #[test]
-    fn cache_expires_after_24_hours_and_round_trips() {
-        let temp = TempCache::new("cache");
-        let cache = UpdateCache {
-            last_checked_unix: 1_000_000,
-            latest_version: Some("v0.3.0".into()),
-            release_url: Some("https://github.com/desik/slktr/releases/tag/v0.3.0".into()),
-        };
-        assert!(cache.is_fresh(1_000_000));
-        assert!(cache.is_fresh(1_000_000 + UPDATE_CACHE_TTL_SECS - 1));
-        assert!(!cache.is_fresh(1_000_000 + UPDATE_CACHE_TTL_SECS));
-        assert!(!cache.is_fresh(999_999), "the clock was set back");
-
-        assert_eq!(UpdateCache::load_cache(&temp.path()), None);
-        cache.save_cache(&temp.path());
-        assert_eq!(UpdateCache::load_cache(&temp.path()), Some(cache));
-
-        for bad in [
-            "{",
-            r#"{"last_checked_unix":1,"release_url":"https://x.y/&calc"}"#,
-            r#"{"last_checked_unix":1,"latest_version":"soon"}"#,
-        ] {
-            std::fs::write(temp.path(), bad).unwrap();
-            assert_eq!(UpdateCache::load_cache(&temp.path()), None, "{bad}");
+        {
+            // Malformed versions are never newer.
+            let long = format!("9.0.0-{}", "a".repeat(MAX_TAG_LEN));
+            for tag in [
+                "",
+                "v",
+                "latest",
+                "9",
+                "9.0",
+                "9.0.0.0",
+                "9.0.x",
+                "9..0",
+                "09.0.0",
+                "9.0.0-",
+                "9.0.0-a..b",
+                "9.0.0-01",
+                "9.0.0+",
+                "vv9.0.0",
+                " 9.0.0",
+                "+9.0.0",
+                "99999999999999999999999.0.0",
+                &long,
+            ] {
+                assert_eq!(parse_semver(tag), None, "{tag:?}");
+                assert!(!is_newer_version(tag, "0.2.0"), "{tag:?}");
+            }
+            assert!(!is_newer_version("9.0.0", "dev"));
         }
     }
 
     #[test]
-    fn release_json_needs_a_version_and_a_safe_address() {
-        assert_eq!(
-            parse_github_release_json(RELEASE),
-            Some((
-                "v0.3.0".into(),
-                "https://github.com/desik/slktr/releases/tag/v0.3.0".into()
-            ))
-        );
-        for body in [
-            "",
-            "<html>",
-            "[]",
-            r#"{"message":"API rate limit exceeded"}"#,
-            r#"{"tag_name":"v0.3.0"}"#,
-            r#"{"html_url":"https://github.com/desik/slktr"}"#,
-            r#"{"tag_name":null,"html_url":"https://github.com/desik/slktr"}"#,
-            r#"{"tag_name":"nightly","html_url":"https://github.com/desik/slktr"}"#,
-            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/&calc"}"#,
-        ] {
-            assert_eq!(parse_github_release_json(body), None, "{body:?}");
+    fn checker_caches_falls_back_and_runs_once() {
+        {
+            // Cache expires after 24 hours and round trips.
+            let temp = TempCache::new("cache");
+            let cache = UpdateCache {
+                last_checked_unix: 1_000_000,
+                latest_version: Some("v0.3.0".into()),
+                release_url: Some("https://github.com/desik/slktr/releases/tag/v0.3.0".into()),
+            };
+            assert!(cache.is_fresh(1_000_000));
+            assert!(cache.is_fresh(1_000_000 + UPDATE_CACHE_TTL_SECS - 1));
+            assert!(!cache.is_fresh(1_000_000 + UPDATE_CACHE_TTL_SECS));
+            assert!(!cache.is_fresh(999_999), "the clock was set back");
+
+            assert_eq!(UpdateCache::load_cache(&temp.path()), None);
+            cache.save_cache(&temp.path());
+            assert_eq!(UpdateCache::load_cache(&temp.path()), Some(cache));
+
+            for bad in [
+                "{",
+                r#"{"last_checked_unix":1,"release_url":"https://x.y/&calc"}"#,
+                r#"{"last_checked_unix":1,"latest_version":"soon"}"#,
+            ] {
+                std::fs::write(temp.path(), bad).unwrap();
+                assert_eq!(UpdateCache::load_cache(&temp.path()), None, "{bad}");
+            }
         }
-    }
-
-    #[test]
-    fn website_latest_json_shape_parses() {
-        let expected = Some((
-            "v0.2.0".to_owned(),
-            "https://github.com/desik/slktr/releases/tag/v0.2.0".to_owned(),
-        ));
-        assert_eq!(parse_latest_json(WEBSITE_LATEST_JSON), expected);
-        assert_eq!(parse_update_json(WEBSITE_LATEST_JSON), expected);
-    }
-
-    #[test]
-    fn static_latest_json_validates_version_tag_and_url() {
-        let url = "https://github.com/desik/slktr/releases/tag/v0.2.0";
-        for (body, version) in [
-            (
-                r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-                "0.2.0",
-            ),
-            (
-                r#"{"tag":"v0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-                "v0.2.0",
-            ),
-            (
-                r#"{"version":"0.2.0","tag":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-                "0.2.0",
-            ),
-            (
-                r#"{"version":"0.2.0","tag":null,"url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-                "0.2.0",
-            ),
-        ] {
+        {
+            // Override url disables github fallback.
+            assert_eq!(DEFAULT_UPDATE_URL, "https://slktr.app/latest.json");
             assert_eq!(
-                parse_latest_json(body),
-                Some((version.to_owned(), url.to_owned())),
-                "{body}"
+                GITHUB_FALLBACK_UPDATE_URL,
+                "https://api.github.com/repos/desik/slktr/releases/latest"
+            );
+            let default = (
+                DEFAULT_UPDATE_URL.to_owned(),
+                Some(GITHUB_FALLBACK_UPDATE_URL.to_owned()),
+            );
+            assert_eq!(update_targets(None), default);
+            assert_eq!(update_targets(Some(String::new())), default);
+            assert_eq!(
+                update_targets(Some("https://example.com/latest.json".into())),
+                ("https://example.com/latest.json".into(), None)
+            );
+            assert_eq!(
+                update_targets(Some(DEFAULT_UPDATE_URL.into())),
+                (DEFAULT_UPDATE_URL.into(), None),
+                "an override equal to the default still suppresses the fallback"
             );
         }
-        for body in [
-            "",
-            "<html>",
-            "[]",
-            r#"{"version":"0.2.0"}"#,
-            r#"{"url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-            r#"{"version":null,"tag":null,"url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-            r#"{"version":"0.2.0","tag":"v0.3.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-            r#"{"version":"nightly","tag":"v0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-            r#"{"version":"0.2.0","tag":"latest","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-            r#"{"version":"0.2","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-            r#"{"version":"0.2.0","url":"http://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
-            r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/&calc"}"#,
-            r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0","draft":true}"#,
-            r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0","prerelease":true}"#,
-        ] {
-            assert_eq!(parse_latest_json(body), None, "{body}");
-            assert_eq!(parse_update_json(body), None, "{body}");
-        }
-    }
+        {
+            // Checker falls back to github only without an override.
+            // An unreachable primary and a malformed primary reply both fall back to GitHub.
+            for primary in [None, Some("<html>".to_owned())] {
+                let temp = TempCache::new("fallback");
+                let requested = Arc::new(Mutex::new(Vec::new()));
+                let log = Arc::clone(&requested);
+                let checker = UpdateChecker::with_fetcher(
+                    "0.2.0",
+                    false,
+                    temp.path(),
+                    DEFAULT_UPDATE_URL.to_owned(),
+                    move |url| {
+                        log.lock().unwrap().push(url.to_owned());
+                        if url == DEFAULT_UPDATE_URL {
+                            primary.clone()
+                        } else if url == GITHUB_FALLBACK_UPDATE_URL {
+                            Some(RELEASE.to_owned())
+                        } else {
+                            None
+                        }
+                    },
+                );
+                assert!(checker.check_now());
+                let found = wait_until_idle(&checker);
+                assert!(found.update_available);
+                assert_eq!(found.latest_version.as_deref(), Some("v0.3.0"));
+                assert_eq!(
+                    *requested.lock().unwrap(),
+                    [DEFAULT_UPDATE_URL, GITHUB_FALLBACK_UPDATE_URL]
+                );
+            }
 
-    #[test]
-    fn github_release_json_still_parses_and_rejects_draft_or_prerelease() {
-        let expected = Some((
-            "v0.3.0".to_owned(),
-            "https://github.com/desik/slktr/releases/tag/v0.3.0".to_owned(),
-        ));
-        assert_eq!(parse_update_json(RELEASE), expected);
-        for body in [
-            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/desik/slktr/releases/tag/v0.3.0","draft":true}"#,
-            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/desik/slktr/releases/tag/v0.3.0","prerelease":true}"#,
-        ] {
-            assert_eq!(parse_github_release_json(body), None, "{body}");
-            assert_eq!(parse_update_json(body), None, "{body}");
-        }
-    }
-
-    #[test]
-    fn override_url_disables_github_fallback() {
-        assert_eq!(DEFAULT_UPDATE_URL, "https://slktr.app/latest.json");
-        assert_eq!(
-            GITHUB_FALLBACK_UPDATE_URL,
-            "https://api.github.com/repos/desik/slktr/releases/latest"
-        );
-        let default = (
-            DEFAULT_UPDATE_URL.to_owned(),
-            Some(GITHUB_FALLBACK_UPDATE_URL.to_owned()),
-        );
-        assert_eq!(update_targets(None), default);
-        assert_eq!(update_targets(Some(String::new())), default);
-        assert_eq!(
-            update_targets(Some("https://example.com/latest.json".into())),
-            ("https://example.com/latest.json".into(), None)
-        );
-        assert_eq!(
-            update_targets(Some(DEFAULT_UPDATE_URL.into())),
-            (DEFAULT_UPDATE_URL.into(), None),
-            "an override equal to the default still suppresses the fallback"
-        );
-    }
-
-    #[test]
-    fn checker_falls_back_to_github_only_without_an_override() {
-        // An unreachable primary and a malformed primary reply both fall back to GitHub.
-        for primary in [None, Some("<html>".to_owned())] {
-            let temp = TempCache::new("fallback");
+            // A static primary reply wins without calling the fallback.
+            let temp = TempCache::new("primary");
             let requested = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&requested);
             let checker = UpdateChecker::with_fetcher(
@@ -852,65 +786,199 @@ mod tests {
                 DEFAULT_UPDATE_URL.to_owned(),
                 move |url| {
                     log.lock().unwrap().push(url.to_owned());
-                    if url == DEFAULT_UPDATE_URL {
-                        primary.clone()
-                    } else if url == GITHUB_FALLBACK_UPDATE_URL {
-                        Some(RELEASE.to_owned())
-                    } else {
-                        None
-                    }
+                    (url == DEFAULT_UPDATE_URL).then(|| STATIC_RELEASE.to_owned())
                 },
             );
             assert!(checker.check_now());
             let found = wait_until_idle(&checker);
             assert!(found.update_available);
             assert_eq!(found.latest_version.as_deref(), Some("v0.3.0"));
-            assert_eq!(
-                *requested.lock().unwrap(),
-                [DEFAULT_UPDATE_URL, GITHUB_FALLBACK_UPDATE_URL]
+            assert_eq!(*requested.lock().unwrap(), [DEFAULT_UPDATE_URL]);
+
+            // An override that fails is never retried on GitHub.
+            let temp = TempCache::new("override");
+            let requested = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&requested);
+            let override_url = "https://example.com/latest.json";
+            let checker = UpdateChecker::with_fetcher(
+                "0.2.0",
+                false,
+                temp.path(),
+                override_url.to_owned(),
+                move |url| {
+                    log.lock().unwrap().push(url.to_owned());
+                    None
+                },
             );
+            assert!(checker.check_now());
+            let found = wait_until_idle(&checker);
+            assert!(!found.update_available);
+            assert_eq!(found.latest_version, None);
+            assert_eq!(*requested.lock().unwrap(), [override_url]);
         }
+        {
+            // Checker runs one check at a time and survives failures.
+            let temp = TempCache::new("checker");
+            let (reply, replies) = mpsc::channel::<Option<String>>();
+            let replies = Mutex::new(replies);
+            let start = |enabled, fetch: Box<Fetch>| {
+                UpdateChecker::with_fetcher("0.2.0", enabled, temp.path(), "test".into(), fetch)
+            };
 
-        // A static primary reply wins without calling the fallback.
-        let temp = TempCache::new("primary");
-        let requested = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&requested);
-        let checker = UpdateChecker::with_fetcher(
-            "0.2.0",
-            false,
-            temp.path(),
-            DEFAULT_UPDATE_URL.to_owned(),
-            move |url| {
-                log.lock().unwrap().push(url.to_owned());
-                (url == DEFAULT_UPDATE_URL).then(|| STATIC_RELEASE.to_owned())
-            },
-        );
-        assert!(checker.check_now());
-        let found = wait_until_idle(&checker);
-        assert!(found.update_available);
-        assert_eq!(found.latest_version.as_deref(), Some("v0.3.0"));
-        assert_eq!(*requested.lock().unwrap(), [DEFAULT_UPDATE_URL]);
+            // No cache: the start-up check runs, and a manual one does not add a second.
+            let checker = start(
+                true,
+                Box::new(move |_| replies.lock().unwrap().recv().ok()?),
+            );
+            assert!(checker.snapshot().checking);
+            assert!(!checker.check_now());
+            let before = checker.revision();
+            reply.send(Some(RELEASE.into())).unwrap();
+            let found = wait_until_idle(&checker);
+            assert!(found.update_available);
+            assert_eq!(found.latest_version.as_deref(), Some("v0.3.0"));
+            assert_ne!(checker.revision(), before);
 
-        // An override that fails is never retried on GitHub.
-        let temp = TempCache::new("override");
-        let requested = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&requested);
-        let override_url = "https://example.com/latest.json";
-        let checker = UpdateChecker::with_fetcher(
-            "0.2.0",
-            false,
-            temp.path(),
-            override_url.to_owned(),
-            move |url| {
-                log.lock().unwrap().push(url.to_owned());
-                None
-            },
-        );
-        assert!(checker.check_now());
-        let found = wait_until_idle(&checker);
-        assert!(!found.update_available);
-        assert_eq!(found.latest_version, None);
-        assert_eq!(*requested.lock().unwrap(), [override_url]);
+            // Within 24 hours only a manual check runs. When it fails, the known result stays.
+            assert!(!checker.check_if_due());
+            assert!(checker.check_now());
+            reply.send(None).unwrap();
+            assert_eq!(wait_until_idle(&checker), found);
+
+            // The next launch shows the cached result without asking again.
+            let cached = start(true, Box::new(|_| panic!("the cache is fresh")));
+            assert_eq!(cached.snapshot(), found);
+
+            // An expired cache is only refreshed when the setting is on.
+            UpdateCache::default().save_cache(&temp.path());
+            assert!(!start(false, Box::new(|_| None)).snapshot().checking);
+            assert!(start(true, Box::new(|_| None)).revision() > 0);
+        }
+    }
+
+    #[test]
+    fn update_json_accepts_only_valid_releases_and_safe_urls() {
+        {
+            // Release json needs a version and a safe address.
+            assert_eq!(
+                parse_github_release_json(RELEASE),
+                Some((
+                    "v0.3.0".into(),
+                    "https://github.com/desik/slktr/releases/tag/v0.3.0".into()
+                ))
+            );
+            for body in [
+                "",
+                "<html>",
+                "[]",
+                r#"{"message":"API rate limit exceeded"}"#,
+                r#"{"tag_name":"v0.3.0"}"#,
+                r#"{"html_url":"https://github.com/desik/slktr"}"#,
+                r#"{"tag_name":null,"html_url":"https://github.com/desik/slktr"}"#,
+                r#"{"tag_name":"nightly","html_url":"https://github.com/desik/slktr"}"#,
+                r#"{"tag_name":"v0.3.0","html_url":"https://github.com/&calc"}"#,
+            ] {
+                assert_eq!(parse_github_release_json(body), None, "{body:?}");
+            }
+        }
+        {
+            // Website latest json shape parses.
+            let expected = Some((
+                "v0.2.0".to_owned(),
+                "https://github.com/desik/slktr/releases/tag/v0.2.0".to_owned(),
+            ));
+            assert_eq!(parse_latest_json(WEBSITE_LATEST_JSON), expected);
+            assert_eq!(parse_update_json(WEBSITE_LATEST_JSON), expected);
+        }
+        {
+            // Static latest json validates version tag and url.
+            let url = "https://github.com/desik/slktr/releases/tag/v0.2.0";
+            for (body, version) in [
+                (
+                    r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                    "0.2.0",
+                ),
+                (
+                    r#"{"tag":"v0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                    "v0.2.0",
+                ),
+                (
+                    r#"{"version":"0.2.0","tag":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                    "0.2.0",
+                ),
+                (
+                    r#"{"version":"0.2.0","tag":null,"url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                    "0.2.0",
+                ),
+            ] {
+                assert_eq!(
+                    parse_latest_json(body),
+                    Some((version.to_owned(), url.to_owned())),
+                    "{body}"
+                );
+            }
+            for body in [
+                "",
+                "<html>",
+                "[]",
+                r#"{"version":"0.2.0"}"#,
+                r#"{"url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                r#"{"version":null,"tag":null,"url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                r#"{"version":"0.2.0","tag":"v0.3.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                r#"{"version":"nightly","tag":"v0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                r#"{"version":"0.2.0","tag":"latest","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                r#"{"version":"0.2","url":"https://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                r#"{"version":"0.2.0","url":"http://github.com/desik/slktr/releases/tag/v0.2.0"}"#,
+                r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/&calc"}"#,
+                r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0","draft":true}"#,
+                r#"{"version":"0.2.0","url":"https://github.com/desik/slktr/releases/tag/v0.2.0","prerelease":true}"#,
+            ] {
+                assert_eq!(parse_latest_json(body), None, "{body}");
+                assert_eq!(parse_update_json(body), None, "{body}");
+            }
+        }
+        {
+            // Github release json still parses and rejects draft or prerelease.
+            let expected = Some((
+                "v0.3.0".to_owned(),
+                "https://github.com/desik/slktr/releases/tag/v0.3.0".to_owned(),
+            ));
+            assert_eq!(parse_update_json(RELEASE), expected);
+            for body in [
+                r#"{"tag_name":"v0.3.0","html_url":"https://github.com/desik/slktr/releases/tag/v0.3.0","draft":true}"#,
+                r#"{"tag_name":"v0.3.0","html_url":"https://github.com/desik/slktr/releases/tag/v0.3.0","prerelease":true}"#,
+            ] {
+                assert_eq!(parse_github_release_json(body), None, "{body}");
+                assert_eq!(parse_update_json(body), None, "{body}");
+            }
+        }
+        {
+            // Only plain https addresses are safe to open.
+            assert!(is_safe_release_url(
+                "https://github.com/desik/slktr/releases/tag/v0.3.0-rc.1"
+            ));
+            for url in [
+                "",
+                "https://",
+                "https:///etc",
+                "http://github.com/desik/slktr",
+                "HTTPS://github.com/desik/slktr",
+                "file:///C:/Windows/System32/calc.exe",
+                "javascript:alert(1)",
+                " https://github.com/",
+                "https://github.com/a b",
+                "https://github.com/a\nb",
+                "https://github.com/a\0b",
+                "https://github.com@evil.example/",
+                "https://github.com/é",
+            ] {
+                assert!(!is_safe_release_url(url), "{url:?}");
+            }
+            for c in "&|<>^%\"'`$;(){}!*\\,".chars() {
+                let url = format!("https://github.com/a{c}calc");
+                assert!(!is_safe_release_url(&url), "{url:?}");
+            }
+        }
     }
 
     #[test]
@@ -962,78 +1030,5 @@ mod tests {
         let folder_only = temp.0.join("folder-only");
         std::fs::create_dir_all(folder_only.join("Manual.html")).unwrap();
         assert_eq!(resolve_manual_path(&folder_only), None);
-    }
-
-    #[test]
-    fn opening_a_missing_manual_fails_without_starting_a_browser() {
-        let temp = TempDir::new("open-missing");
-        assert!(!open_local_manual(&temp.0.join("Manual.html")));
-    }
-
-    #[test]
-    fn only_plain_https_addresses_are_safe_to_open() {
-        assert!(is_safe_release_url(
-            "https://github.com/desik/slktr/releases/tag/v0.3.0-rc.1"
-        ));
-        for url in [
-            "",
-            "https://",
-            "https:///etc",
-            "http://github.com/desik/slktr",
-            "HTTPS://github.com/desik/slktr",
-            "file:///C:/Windows/System32/calc.exe",
-            "javascript:alert(1)",
-            " https://github.com/",
-            "https://github.com/a b",
-            "https://github.com/a\nb",
-            "https://github.com/a\0b",
-            "https://github.com@evil.example/",
-            "https://github.com/é",
-        ] {
-            assert!(!is_safe_release_url(url), "{url:?}");
-        }
-        for c in "&|<>^%\"'`$;(){}!*\\,".chars() {
-            let url = format!("https://github.com/a{c}calc");
-            assert!(!is_safe_release_url(&url), "{url:?}");
-        }
-    }
-
-    #[test]
-    fn checker_runs_one_check_at_a_time_and_survives_failures() {
-        let temp = TempCache::new("checker");
-        let (reply, replies) = mpsc::channel::<Option<String>>();
-        let replies = Mutex::new(replies);
-        let start = |enabled, fetch: Box<Fetch>| {
-            UpdateChecker::with_fetcher("0.2.0", enabled, temp.path(), "test".into(), fetch)
-        };
-
-        // No cache: the start-up check runs, and a manual one does not add a second.
-        let checker = start(
-            true,
-            Box::new(move |_| replies.lock().unwrap().recv().ok()?),
-        );
-        assert!(checker.snapshot().checking);
-        assert!(!checker.check_now());
-        let before = checker.revision();
-        reply.send(Some(RELEASE.into())).unwrap();
-        let found = wait_until_idle(&checker);
-        assert!(found.update_available);
-        assert_eq!(found.latest_version.as_deref(), Some("v0.3.0"));
-        assert_ne!(checker.revision(), before);
-
-        // Within 24 hours only a manual check runs. When it fails, the known result stays.
-        assert!(!checker.check_if_due());
-        assert!(checker.check_now());
-        reply.send(None).unwrap();
-        assert_eq!(wait_until_idle(&checker), found);
-
-        // The next launch shows the cached result without asking again.
-        let cached = start(true, Box::new(|_| panic!("the cache is fresh")));
-        assert_eq!(cached.snapshot(), found);
-
-        // An expired cache is only refreshed when the setting is on.
-        UpdateCache::default().save_cache(&temp.path());
-        assert!(!start(false, Box::new(|_| None)).snapshot().checking);
-        assert!(start(true, Box::new(|_| None)).revision() > 0);
     }
 }

@@ -959,59 +959,62 @@ mod tests {
     }
 
     #[test]
-    fn consent_without_from_person_is_refused() {
-        let phase = Phase::Consent;
-        for input in [Input::Yes, Input::Next] {
-            let error =
-                require_person_for_consent(&phase, &input, AnsweredBy::Assistant).unwrap_err();
-            match error {
-                ToolError::Failed(Failure { kind, message, .. }) => {
-                    assert_eq!(kind, "refused");
-                    assert!(message.contains("person must agree"), "{message}");
+    fn consent_hearing_and_playback_need_the_person() {
+        // Consent without from person is refused.
+        {
+            let phase = Phase::Consent;
+            for input in [Input::Yes, Input::Next] {
+                let error =
+                    require_person_for_consent(&phase, &input, AnsweredBy::Assistant).unwrap_err();
+                match error {
+                    ToolError::Failed(Failure { kind, message, .. }) => {
+                        assert_eq!(kind, "refused");
+                        assert!(message.contains("person must agree"), "{message}");
+                    }
+                    other => panic!("{other:?}"),
                 }
-                other => panic!("{other:?}"),
+                assert!(
+                    require_person_for_consent(&phase, &input, AnsweredBy::PersonThroughAssistant)
+                        .is_ok()
+                );
+                assert!(
+                    require_person_for_consent(&phase, &Input::No, AnsweredBy::Assistant).is_ok()
+                );
             }
+
+            let world = TempWorld::new("consent");
+            let mut app = FakeApp::new(true);
+            let test = first_change_test();
+            advance_to_consent(&world, &mut app, test);
+            let before = view_at(&world.store).unwrap();
+            let refused = answer_at(
+                &world.store,
+                &mut app,
+                AnswerArgs {
+                    answer: Answer::Yes,
+                    text: None,
+                    from_person: false,
+                },
+            )
+            .unwrap_err();
             assert!(
-                require_person_for_consent(&phase, &input, AnsweredBy::PersonThroughAssistant)
-                    .is_ok()
+                matches!(
+                    refused,
+                    ToolError::Failed(Failure {
+                        kind: "refused",
+                        ..
+                    })
+                ),
+                "{refused:?}"
             );
-            assert!(require_person_for_consent(&phase, &Input::No, AnsweredBy::Assistant).is_ok());
+            assert_eq!(view_at(&world.store).unwrap()["phase"], before["phase"]);
+            let _ = finish_at(&world.store, &mut app, false);
         }
-
-        let world = TempWorld::new("consent");
-        let mut app = FakeApp::new(true);
-        let test = first_change_test();
-        advance_to_consent(&world, &mut app, test);
-        let before = view_at(&world.store).unwrap();
-        let refused = answer_at(
-            &world.store,
-            &mut app,
-            AnswerArgs {
-                answer: Answer::Yes,
-                text: None,
-                from_person: false,
-            },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(
-                refused,
-                ToolError::Failed(Failure {
-                    kind: "refused",
-                    ..
-                })
-            ),
-            "{refused:?}"
-        );
-        assert_eq!(view_at(&world.store).unwrap()["phase"], before["phase"]);
-        let _ = finish_at(&world.store, &mut app, false);
-    }
-
-    #[test]
-    fn assistant_answer_to_an_eye_or_ear_question_does_not_pass() {
-        let world = TempWorld::new("assistant");
-        let mut app = FakeApp::new(true);
-        let test = catalog::TESTS
+        // Assistant answer to an eye or ear question does not pass.
+        {
+            let world = TempWorld::new("assistant");
+            let mut app = FakeApp::new(true);
+            let test = catalog::TESTS
             .iter()
             .find(|test| {
                 test.steps.iter().any(|step| {
@@ -1019,200 +1022,201 @@ mod tests {
                 })
             })
             .expect("the catalog has the isolator click question");
-        let mut view = start_at(
-            &world.store,
-            &world.config,
-            &mut app,
-            start_args(vec![test.id.to_owned()], true),
-        )
-        .unwrap();
-        let mut answered_by_assistant = false;
-        let mut outcome = None;
-        for _ in 0..60 {
-            match phase(&view) {
-                "do" => view = answer_ok(&world, &mut app, Answer::Next, None, true),
-                "consent" => view = answer_ok(&world, &mut app, Answer::Yes, None, true),
-                "measuring" => view = wait_at(&world.store, &mut app, 5).unwrap(),
-                "ask" => {
-                    let question = view["question"].as_str().unwrap_or("").to_lowercase();
-                    let index = view["step"].as_u64().unwrap_or(1) as usize - 1;
-                    let good = match test.steps.get(index).map(|step| step.kind) {
-                        Some(StepKind::Ask { good, .. }) => good,
-                        _ => YesNo::No,
-                    };
-                    let answer = if good == YesNo::Yes {
-                        Answer::Yes
-                    } else {
-                        Answer::No
-                    };
-                    let from_person = !(question.contains("click") && !answered_by_assistant);
-                    if !from_person {
-                        answered_by_assistant = true;
+            let mut view = start_at(
+                &world.store,
+                &world.config,
+                &mut app,
+                start_args(vec![test.id.to_owned()], true),
+            )
+            .unwrap();
+            let mut answered_by_assistant = false;
+            let mut outcome = None;
+            for _ in 0..60 {
+                match phase(&view) {
+                    "do" => view = answer_ok(&world, &mut app, Answer::Next, None, true),
+                    "consent" => view = answer_ok(&world, &mut app, Answer::Yes, None, true),
+                    "measuring" => view = wait_at(&world.store, &mut app, 5).unwrap(),
+                    "ask" => {
+                        let question = view["question"].as_str().unwrap_or("").to_lowercase();
+                        let index = view["step"].as_u64().unwrap_or(1) as usize - 1;
+                        let good = match test.steps.get(index).map(|step| step.kind) {
+                            Some(StepKind::Ask { good, .. }) => good,
+                            _ => YesNo::No,
+                        };
+                        let answer = if good == YesNo::Yes {
+                            Answer::Yes
+                        } else {
+                            Answer::No
+                        };
+                        let from_person = !(question.contains("click") && !answered_by_assistant);
+                        if !from_person {
+                            answered_by_assistant = true;
+                        }
+                        view = answer_ok(&world, &mut app, answer, None, from_person);
                     }
-                    view = answer_ok(&world, &mut app, answer, None, from_person);
+                    "step_failed" | "step_unclear" => {
+                        let choice = view["choices"]
+                            .as_array()
+                            .and_then(|choices| {
+                                choices
+                                    .iter()
+                                    .find(|choice| choice["input"]["input"] == "next")
+                                    .or_else(|| {
+                                        choices
+                                            .iter()
+                                            .find(|choice| choice["input"]["input"] == "skip")
+                                    })
+                                    .or_else(|| choices.first())
+                            })
+                            .and_then(|choice| choice["input"]["input"].as_str())
+                            .unwrap_or("skip");
+                        let answer = match choice {
+                            "next" => Answer::Next,
+                            "yes" => Answer::Yes,
+                            "again" => Answer::Again,
+                            "back" => Answer::Back,
+                            _ => Answer::Skip,
+                        };
+                        view = answer_ok(&world, &mut app, answer, None, true);
+                    }
+                    "note" => {
+                        view = answer_ok(&world, &mut app, Answer::Note, Some(String::new()), true)
+                    }
+                    "test_done" => {
+                        outcome = view["result"]["outcome"].as_str().map(str::to_owned);
+                        break;
+                    }
+                    "all_done" => break,
+                    other => panic!("unexpected phase {other}: {view}"),
                 }
-                "step_failed" | "step_unclear" => {
-                    let choice = view["choices"]
-                        .as_array()
-                        .and_then(|choices| {
-                            choices
-                                .iter()
-                                .find(|choice| choice["input"]["input"] == "next")
-                                .or_else(|| {
-                                    choices
-                                        .iter()
-                                        .find(|choice| choice["input"]["input"] == "skip")
-                                })
-                                .or_else(|| choices.first())
-                        })
-                        .and_then(|choice| choice["input"]["input"].as_str())
-                        .unwrap_or("skip");
-                    let answer = match choice {
-                        "next" => Answer::Next,
-                        "yes" => Answer::Yes,
-                        "again" => Answer::Again,
-                        "back" => Answer::Back,
-                        _ => Answer::Skip,
-                    };
-                    view = answer_ok(&world, &mut app, answer, None, true);
-                }
-                "note" => {
-                    view = answer_ok(&world, &mut app, Answer::Note, Some(String::new()), true)
-                }
-                "test_done" => {
-                    outcome = view["result"]["outcome"].as_str().map(str::to_owned);
-                    break;
-                }
-                "all_done" => break,
-                other => panic!("unexpected phase {other}: {view}"),
             }
+            assert!(answered_by_assistant, "the click question was not asked");
+            let outcome = outcome.expect("the test finished with a result");
+            assert_ne!(
+                outcome, "passed",
+                "an assistant's answer must never pass an eye or ear question"
+            );
+            assert_eq!(outcome, "not_sure");
+            let _ = finish_at(&world.store, &mut app, false);
         }
-        assert!(answered_by_assistant, "the click question was not asked");
-        let outcome = outcome.expect("the test finished with a result");
-        assert_ne!(
-            outcome, "passed",
-            "an assistant's answer must never pass an eye or ear question"
-        );
-        assert_eq!(outcome, "not_sure");
-        let _ = finish_at(&world.store, &mut app, false);
-    }
-
-    #[test]
-    fn start_is_refused_while_a_deck_plays() {
-        let world = TempWorld::new("busy");
-        let mut app = FakeApp::new(true);
-        let test = catalog::find("A3").expect("A3 needs no equipment");
-        let error = start_at(
-            &world.store,
-            &world.config,
-            &mut app,
-            start_args(vec![test.id.to_owned()], false),
-        )
-        .unwrap_err();
-        match error {
-            ToolError::Failed(Failure { kind, message, .. }) => {
-                assert_eq!(kind, "busy");
-                assert!(message.contains("do not run equipment tests"), "{message}");
+        // Start is refused while a deck plays.
+        {
+            let world = TempWorld::new("busy");
+            let mut app = FakeApp::new(true);
+            let test = catalog::find("A3").expect("A3 needs no equipment");
+            let error = start_at(
+                &world.store,
+                &world.config,
+                &mut app,
+                start_args(vec![test.id.to_owned()], false),
+            )
+            .unwrap_err();
+            match error {
+                ToolError::Failed(Failure { kind, message, .. }) => {
+                    assert_eq!(kind, "busy");
+                    assert!(message.contains("do not run equipment tests"), "{message}");
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
-        }
-        assert!(
-            !world.store.dir.exists(),
-            "a refused start must not create a session"
-        );
-        assert_eq!(view_at(&world.store).unwrap(), json!({ "active": false }));
+            assert!(
+                !world.store.dir.exists(),
+                "a refused start must not create a session"
+            );
+            assert_eq!(view_at(&world.store).unwrap(), json!({ "active": false }));
 
-        let started = start_at(
-            &world.store,
-            &world.config,
-            &mut app,
-            start_args(vec![test.id.to_owned()], true),
-        )
-        .unwrap();
-        assert_eq!(started["active"], true);
-        let _ = finish_at(&world.store, &mut app, false);
+            let started = start_at(
+                &world.store,
+                &world.config,
+                &mut app,
+                start_args(vec![test.id.to_owned()], true),
+            )
+            .unwrap();
+            assert_eq!(started["active"], true);
+            let _ = finish_at(&world.store, &mut app, false);
+        }
     }
 
     #[test]
-    fn wait_returns_when_the_phase_changes() {
-        let world = TempWorld::new("wait");
-        let mut app = FakeApp::new(true);
-        let test = first_change_test();
-        advance_to_consent(&world, &mut app, test);
-        let after = answer_ok(&world, &mut app, Answer::Yes, None, true);
-        if phase(&after) == "measuring" {
-            let started = Instant::now();
-            let waited = wait_at(&world.store, &mut app, 5).unwrap();
-            assert_ne!(phase(&waited), "measuring", "{waited}");
-            assert!(started.elapsed() < Duration::from_secs(5));
-        } else {
-            let waited = wait_at(&world.store, &mut app, 1).unwrap();
-            assert_eq!(waited["phase"], after["phase"]);
+    fn calls_share_one_session_and_finish_asks_before_overwriting() {
+        // Wait returns when the phase changes.
+        {
+            let world = TempWorld::new("wait");
+            let mut app = FakeApp::new(true);
+            let test = first_change_test();
+            advance_to_consent(&world, &mut app, test);
+            let after = answer_ok(&world, &mut app, Answer::Yes, None, true);
+            if phase(&after) == "measuring" {
+                let started = Instant::now();
+                let waited = wait_at(&world.store, &mut app, 5).unwrap();
+                assert_ne!(phase(&waited), "measuring", "{waited}");
+                assert!(started.elapsed() < Duration::from_secs(5));
+            } else {
+                let waited = wait_at(&world.store, &mut app, 1).unwrap();
+                assert_eq!(waited["phase"], after["phase"]);
+            }
+            let _ = finish_at(&world.store, &mut app, false);
         }
-        let _ = finish_at(&world.store, &mut app, false);
-    }
+        // Finish returns pending changes and needs overwrite.
+        {
+            let world = TempWorld::new("finish");
+            let mut app = FakeApp::new(true);
+            let test = first_change_test();
+            advance_to_consent(&world, &mut app, test);
+            let after = answer_ok(&world, &mut app, Answer::Yes, None, true);
+            if phase(&after) == "measuring" {
+                let _ = wait_at(&world.store, &mut app, 5).unwrap();
+            }
+            // Simulate someone changing the isolator mode after the test changed it.
+            let someone_else = if app.isolator == IsolatorMode::Club {
+                IsolatorMode::Standard
+            } else {
+                IsolatorMode::Club
+            };
+            app.isolator = someone_else;
+            let first = finish_at(&world.store, &mut app, false).unwrap();
+            assert_eq!(first["restored"], json!([]), "{first}");
+            assert!(
+                !first["changed_since"].as_array().unwrap().is_empty(),
+                "{first}"
+            );
+            assert!(
+                !first["pending_changes"].as_array().unwrap().is_empty(),
+                "{first}"
+            );
+            assert_eq!(app.isolator, someone_else);
+            assert!(first["report"]["text"].is_string(), "{first}");
 
-    #[test]
-    fn finish_returns_pending_changes_and_needs_overwrite() {
-        let world = TempWorld::new("finish");
-        let mut app = FakeApp::new(true);
-        let test = first_change_test();
-        advance_to_consent(&world, &mut app, test);
-        let after = answer_ok(&world, &mut app, Answer::Yes, None, true);
-        if phase(&after) == "measuring" {
-            let _ = wait_at(&world.store, &mut app, 5).unwrap();
+            let second = finish_at(&world.store, &mut app, true).unwrap();
+            assert!(
+                !second["restored"].as_array().unwrap().is_empty(),
+                "{second}"
+            );
+            assert_eq!(second["pending_changes"], json!([]), "{second}");
+            assert_eq!(app.isolator, IsolatorMode::SoundSystem);
         }
-        // Simulate someone changing the isolator mode after the test changed it.
-        let someone_else = if app.isolator == IsolatorMode::Club {
-            IsolatorMode::Standard
-        } else {
-            IsolatorMode::Club
-        };
-        app.isolator = someone_else;
-        let first = finish_at(&world.store, &mut app, false).unwrap();
-        assert_eq!(first["restored"], json!([]), "{first}");
-        assert!(
-            !first["changed_since"].as_array().unwrap().is_empty(),
-            "{first}"
-        );
-        assert!(
-            !first["pending_changes"].as_array().unwrap().is_empty(),
-            "{first}"
-        );
-        assert_eq!(app.isolator, someone_else);
-        assert!(first["report"]["text"].is_string(), "{first}");
-
-        let second = finish_at(&world.store, &mut app, true).unwrap();
-        assert!(
-            !second["restored"].as_array().unwrap().is_empty(),
-            "{second}"
-        );
-        assert_eq!(second["pending_changes"], json!([]), "{second}");
-        assert_eq!(app.isolator, IsolatorMode::SoundSystem);
-    }
-
-    #[test]
-    fn the_store_folder_is_not_locked_between_calls() {
-        let world = TempWorld::new("lock");
-        let mut app = FakeApp::new(false);
-        let first = list_at(&world.store, &mut app, &[]).unwrap();
-        assert!(first["tests"].is_array(), "{first}");
-        // The lock was released when the call returned.
-        let held = Store::open(&world.store.dir).unwrap();
-        drop(held);
-        let second = list_at(&world.store, &mut app, &[]).unwrap();
-        assert_eq!(first, second);
-        // And a session call can follow another call.
-        let test = catalog::find("A3").expect("A3 needs no equipment");
-        let started = start_at(
-            &world.store,
-            &world.config,
-            &mut app,
-            start_args(vec![test.id.to_owned()], false),
-        )
-        .unwrap();
-        assert_eq!(started["active"], true);
-        assert_eq!(view_at(&world.store).unwrap()["active"], true);
-        let _ = finish_at(&world.store, &mut app, false);
+        // The store folder is not locked between calls.
+        {
+            let world = TempWorld::new("lock");
+            let mut app = FakeApp::new(false);
+            let first = list_at(&world.store, &mut app, &[]).unwrap();
+            assert!(first["tests"].is_array(), "{first}");
+            // The lock was released when the call returned.
+            let held = Store::open(&world.store.dir).unwrap();
+            drop(held);
+            let second = list_at(&world.store, &mut app, &[]).unwrap();
+            assert_eq!(first, second);
+            // And a session call can follow another call.
+            let test = catalog::find("A3").expect("A3 needs no equipment");
+            let started = start_at(
+                &world.store,
+                &world.config,
+                &mut app,
+                start_args(vec![test.id.to_owned()], false),
+            )
+            .unwrap();
+            assert_eq!(started["active"], true);
+            assert_eq!(view_at(&world.store).unwrap()["active"], true);
+            let _ = finish_at(&world.store, &mut app, false);
+        }
     }
 }

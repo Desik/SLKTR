@@ -30,7 +30,7 @@ jobs:
           set -euo pipefail
           for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-hwtest/src/lib.rs crates/slktr-cli/src/main.rs \
                       crates/slktr-mcp/src/main.rs crates/slktr-ui/src/lib.rs crates/slktr-ui/examples/gallery.rs \
-                      crates/slktr-app/src/main.rs; do
+                      crates/slktr-app/src/lib.rs crates/slktr-app/src/main.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }
           done
 
@@ -85,10 +85,10 @@ jobs:
           test "$(uname -m)" = "arm64"
           for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-hwtest/src/lib.rs crates/slktr-cli/src/main.rs \
                       crates/slktr-mcp/src/main.rs crates/slktr-ui/src/lib.rs crates/slktr-ui/examples/gallery.rs \
-                      crates/slktr-app/src/main.rs; do
+                      crates/slktr-app/src/lib.rs crates/slktr-app/src/main.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }
           done
-          grep -q 'pub const COUNT: usize = 237' crates/slktr-core/src/params.rs
+          grep -q 'pub const COUNT: usize = 246' crates/slktr-core/src/params.rs
 
       - name: Formatting
         run: cargo fmt --all -- --check
@@ -143,7 +143,7 @@ jobs:
           set -euo pipefail
           for root in crates/slktr-core/src/lib.rs crates/slktr-ipc/src/lib.rs crates/slktr-hwtest/src/lib.rs crates/slktr-cli/src/main.rs \
                       crates/slktr-mcp/src/main.rs crates/slktr-ui/src/lib.rs crates/slktr-ui/examples/gallery.rs \
-                      crates/slktr-app/src/main.rs; do
+                      crates/slktr-app/src/lib.rs crates/slktr-app/src/main.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }
           done
           # No tokio in the Linux dependency tree. cargo tree prints nothing on stdout when the

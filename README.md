@@ -25,18 +25,18 @@
 </p>
 </details>
 
-## What’s new in 0.2.2
+## What’s new in 0.2.3
 
-- **A volume fader for each deck.** **GAIN** now evens out quiet and loud tracks, and **A VOL** / **B VOL** set each deck’s volume. Pull a deck down and you still hear it in your headphones. All sound band knobs sit at normal in the middle.
-- **Tracks wait for you.** Every track you load now waits until you press **PLAY**, so nothing starts by surprise in the middle of a set. The library shows which deck `Enter` loads.
-- **Three mixer styles.** Choose four sound system bands, four club bands, or three bands with a filter. Switch in the menu at any time.
-- **Play normal records.** Connect a turntable to a line input, choose **LIVE** and turn on **RIAA**. You no longer need the timecode mode for it. If a timecode turntable is unplugged, SLKTR finds it again when it returns.
-- **Find moved music.** **RELINK** now works for every missing track and keeps its cues, tags and crates.
-- **Test your own equipment.** Open SLKTR, then type `slktr-cli test` in a terminal. It guides you one step at a time and saves a report on your computer.
+- **All settings in one place, with your own keys.** Click **SETTINGS** (`≡`) to set up sound, decks, timecode, MIDI, looks and your library without leaving the decks. Choose your own keyboard shortcuts, and SLKTR warns you when two actions want the same key.
+- **Set up the screen your way.** Mirror Deck B’s controls, move and hide the effects, sampler, microphone and library, or add your own colors with a skin file. The decks and mixer stay where your hands expect them.
+- **Plug it back in and carry on.** A MIDI controller or a **LIVE** input that drops out reconnects when it returns. Save your whole setup to one `slktr-settings.json` file and load it on another computer.
+- **Make the decks feel like yours.** Set vinyl start and brake times, the crossfader cut-in, the crossover points and the default pitch range.
+- **More control without a terminal.** Booth gain, timecode lead-in, hold and re-lock, and named MIDI setups are now on screen.
+- **See what is wrong.** **Diagnostics** shows your sound and MIDI status and recent problems, ready to copy into a bug report.
 
-> **Please read before a gig:** 0.2.2 was tested with simulated devices, not with real equipment yet. That includes the new faders on controllers, **RIAA** and turntables that come back. Try it with your own setup first. The [changelog](CHANGELOG.md) lists the open tests.
+> **Please read before a gig:** 0.2.3 was tested with simulated devices, not with real equipment yet. That includes reconnecting MIDI and **LIVE**, the new vinyl ramps, Booth gain and timecode. It has not had a first-start check on a real Mac or Linux computer either. Try it with your own setup first. The [changelog](CHANGELOG.md) lists the open tests.
 >
-> **Upgrading?** **A VOL** and **B VOL** stop at normal volume (0 dB). To make a quiet track louder, use **GAIN**. SLKTR updates your saved MIDI setup, so faders you assigned to **GAIN** now move the volume.
+> **Upgrading?** `≡` now opens **SETTINGS**. The old menu and the old audio and timecode windows are gone. Your saved settings and MIDI setup still load. **PLAY** and **PAUSE** now speed up and slow down like a turntable for a moment. To change this, open **SETTINGS → Deck / Mixer**.
 >
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
@@ -56,16 +56,16 @@ Read the [SLKTR Manual](https://slktr.app/docs/) online. It has numbered picture
 
 Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, `Library/` (sample kits) and the manual. On macOS, the app and `Library/` are inside `SLKTR.app`.
 
-- **Windows (`x64`):** `SLKTR-0.2.2-windows-x64.zip`
-- **macOS (`arm64`):** `SLKTR-0.2.2-macos-arm64.zip`
-- **Linux (`x64`):** `SLKTR-0.2.2-linux-x64.tar.gz`
+- **Windows (`x64`):** `SLKTR-0.2.3-windows-x64.zip`
+- **macOS (`arm64`):** `SLKTR-0.2.3-macos-arm64.zip`
+- **Linux (`x64`):** `SLKTR-0.2.3-linux-x64.tar.gz`
 
 <details open>
 <summary><strong>Get started on Windows</strong></summary>
 
 1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose the ZIP ending in `windows-x64.zip`.
 2. Extract the whole folder. Keep **Library** next to **slktr.exe** so the sample kits load. The kit guides and credits are also in **Library**. The folder also holds **slktr-cli.exe** and **slktr-mcp.exe** for [scripts](#command-line-control-slktr-cli) and [AI assistants](#ai-assistants-slktr-mcp), and **Manual.html** for offline help.
-3. Open **slktr.exe**. Open the menu (`☰`), check **MAIN / MASTER OUT**, turn your speakers down and press **Space**. While your library is empty, Deck A starts with a demo riddim.
+3. Open **slktr.exe**. Click **SETTINGS** (`≡`), open **Audio / Routing** and check the device for your speakers. Turn your speakers down, close Settings and press **Space**. While your library is empty, Deck A starts with a demo riddim.
 
 The portable build is tested on Windows 11 x64. It’s unsigned and needs no installer.
 
@@ -128,11 +128,11 @@ Your system needs:
 
 **Lock the clock and edit cues.** Choose **MASTER** on a deck, then **SYNC** the other deck to match tempo and beat phase; **KEY** keeps pitch steady while speed changes, and Tape Echo **CLK** locks repeats to the master clock. Each deck has four hot-cue pads. Hold `Shift` and click **Q** to set the first beat of the bar. You also get beat-grid ticks, downbeat markers, hot-cue flags and the live phase-lock indicator.
 
-**Cue the next tune.** Open the menu and choose a second output under **PHONES OUT**, or use **Main Ch 3/4** on a four-channel interface. For other channels or a booth output, open **AUDIO I/O & CHANNEL MATRIX** in the menu. Press **A CUE** or **B CUE** and adjust **CUE MIX** in your headphones.
+**Cue the next tune.** Open **SETTINGS → Audio / Routing**, choose a second device for **Cue / Phones**, or channels 3/4 on a four-channel interface, and click **APPLY**. You can set a **Booth** output there too. Press **A CUE** or **B CUE** and adjust **CUE MIX** in your headphones.
 
 **Find your sounds.** Sound Crate includes six kits covering Reggae, Roots, Steppers, Grime, UK Garage and Wheels + FX. [Browse all 96 pads](assets/presets/PADS.md) or [check keys and tempos](assets/presets/PRESETS.md). Drop your own sound onto a pad, then use **EDIT PAD** to trim the start or loop it.
 
-**Map a controller.** Click **MIDI**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings. The MIDI Learn row at the bottom of the window has a controller preset list and buttons to save, load, export and import mappings.
+**Map a controller.** Click **MIDI**, select an on-screen control and move a knob or press a pad. Look for **MAPPED**, then turn Learn off. SLKTR remembers your bindings. **SETTINGS → MIDI** has the controller presets, your own named setups and a live check of what each control sends.
 
 </details>
 
@@ -160,6 +160,9 @@ Your system needs:
 | Record / open crate | `M` / `Tab` |
 | Switch deck layout / cycle skins | `\` / `/` |
 | Global stop / panic | `Shift` + `Backspace` |
+| Open or close Settings | `Ctrl`/`Cmd` + `,` |
+
+These are the keys SLKTR starts with. Change them in **SETTINGS → Keybinds**.
 
 </details>
 
@@ -462,14 +465,14 @@ one uncontended mutex around the DSP state (Rune's `on_render` callback is an `F
 
 The default map is an 8-fader + master layout: faders 1–4 are Deck A bands, 5–8 are Deck B bands
 and fader 9 is master, with crossfader, deck sends and effect controls on the knobs. The status
-line in the footer shows the connected port; **RESCAN** drops and reopens the connection.
+line in the footer shows the connected port. SLKTR reconnects a controller when you plug it back in. **SETTINGS → MIDI** chooses the input and output ports and turns LED feedback on or off.
 
 Click **MIDI** in the top bar (or press `F6`) to arm MIDI learn. The MIDI Learn row then appears at
 the bottom of the window, left of **REC**. Click a control, then move a controller or
 send a Note On; the next message is bound to that parameter or momentary action. Backspace/Delete
 or the learn row’s **CLEAR** removes the armed target’s bindings. Mappings auto-save to the platform config directory
 (`SLKTR/mapping.json` on Windows, `slktr/mapping.json` under the XDG config directory on
-Linux, and `Application Support/SLKTR/mapping.json` on macOS). The learn row’s controller preset is a list, and its buttons are **DEF**, **SAV**, **LOD**, **EXP** and **IMP**: restore the built-in map, save or load the mapping file, and export or import JSON. While Learn is on, the selected control stays
+Linux, and `Application Support/SLKTR/mapping.json` on macOS). The learn row’s controller preset is a list, and its buttons are **Default**, **Save**, **Load**, **Export** and **Import**: restore the built-in map, save or load the mapping file, and export or import JSON. While Learn is on, the selected control stays
 highlighted and the footer shows **WAITING** until a CC or Note On arrives, then **MAPPED** with
 its channel and message number. Click the control again to remap it, or click away to clear the
 selection.
@@ -506,13 +509,20 @@ controller if an older mapping combined them.
 | 227–233 | `echo_ping_pong`, `echo_saturation`, `echo_to_reverb_send`, `reverb_pre_delay`, `fx_return_*` | Sound System FX Rack controls and master wet return bus |
 | 234–235 | `deck_a_fader`, `deck_b_fader` | Channel faders, −∞ to 0 dB. `deck_gain` and `deck_b_gain` are the trims, −12 to +12 dB |
 | 236 | `isolator_mode` | Sound System, Club or Standard. Set from the settings, not a MIDI Learn target |
+| 237–239 | `crossfader_cut_in`, `vinyl_start`, `vinyl_brake` | Crossfader cut-in lag (0–25%) and vinyl start/brake ramp times (ms). Set from the settings, not MIDI Learn targets |
+| 240 | `filter_drive` | Dub Filter DRIVE (0–100%) |
+| 241 | `filter_lfo_rate` | Dub Filter RATE (0.05–12 Hz, or a beat length with SYNC) |
+| 242 | `filter_lfo_depth` | Dub Filter DEPTH (0–100%) |
+| 243 | `filter_mix` | Dub Filter MIX (0–100%) |
+| 244 | `filter_lfo_sync` | Dub Filter SYNC ON/OFF |
+| 245 | `filter_lfo_wave` | Dub Filter LFO wave (SINE / TRI / SAW / SQR) |
 
 The two **FX HOLD** paddles and **Mic Push-to-Talk (`MicPtt`)** are extra MIDI **actions**, not parameters. Deck A FX HOLD, Deck B
 FX HOLD, and Mic `PTT` bind as momentary actions from their MIDI Learn path: a Note On/Off or a CC
 value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
 profile. Hot-cue pads, DVS modes (`dvs_mode`) and **Global Stop / Panic** (`global_stop`) are also MIDI **actions**, not parameters. They add
-no `ParamId` entries — `ParamId::COUNT` is 237 (including the sync, master, key-lock, echo-clock,
-Mic channel, and Sound System FX Rack controls) and preset schema v1 is unchanged. The built-in Akai profile maps the
+no `ParamId` entries — `ParamId::COUNT` is 246 (including the sync, master, key-lock, echo-clock,
+Mic channel, Sound System FX Rack, and deck/mixer feel controls) and preset schema v1 is unchanged. The built-in Akai profile maps the
 second pad row (pads 9–16) to notes 43–50; presets written before the 16-pad expansion load with
 the second row at its defaults.
 

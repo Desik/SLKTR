@@ -4,12 +4,21 @@
 use crate::preset::Theme;
 pub(crate) use slktr_ui::theme::{
     CONTROL_H_SMALL, DROPDOWN_MAX_ROWS, DROPDOWN_PAD, DROPDOWN_ROW_H, FOOTER_H, HARDWARE_RADIUS,
-    HEADER_H, ICON_LG, ICON_MD, ICON_SM, ICON_XS, INK, MUTED, Palette, TYPE_BRAND, TYPE_BUTTON,
+    HEADER_H, ICON_LG, ICON_MD, ICON_SM, ICON_XS, Palette, TYPE_BRAND, TYPE_BUTTON,
     TYPE_BUTTON_SMALL, TYPE_FOOTER, TYPE_KNOB, TYPE_META, TYPE_PANEL_TITLE, TYPE_SECTION_TITLE,
     TYPE_TRACK, TYPE_VALUE, ThemeId, divider, label, mono, panel_col,
 };
-#[cfg(test)]
-pub(crate) use slktr_ui::theme::{DECK_A, DECK_B};
+
+/// Proportional text for music names and prose. Controls keep the app's OpenMono face.
+pub(super) fn reading_style(size: f32, weight: f32) -> rune::TextStyle {
+    rune::TextStyle::new(size, weight).family(rune::Family::Named("Inter"))
+}
+
+pub(super) fn reading_label(value: &str, size: f32, weight: f32, color: rune::Color) -> rune::El {
+    rune::text(value.to_owned())
+        .font(reading_style(size, weight))
+        .color(color)
+}
 
 /// Maps the core preset [`Theme`] enum onto the UI kit's [`ThemeId`].
 pub(crate) const fn theme_id(theme: Theme) -> ThemeId {

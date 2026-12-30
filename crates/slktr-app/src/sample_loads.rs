@@ -233,49 +233,52 @@ mod tests {
     }
 
     #[test]
-    fn p10_failed_pad_load_keeps_new_path() {
-        let dir = TempDir::new("p10");
-        let (good, bad) = (dir.wav("good.wav", 1), dir.broken("bad.wav"));
-        let mut state = State::new();
-        state.load_sample_async(0, good.clone());
-        assert_eq!(state.sample_paths[0], None, "not before it lands");
-        settle(&mut state);
-        assert_eq!(state.sample_names[0], "good");
-        assert_eq!(state.sample_paths[0].as_ref(), Some(&good));
+    fn pad_loads_keep_the_chosen_path_and_kit_changes_wait() {
+        // P10 failed pad load keeps new path.
+        {
+            let dir = TempDir::new("p10");
+            let (good, bad) = (dir.wav("good.wav", 1), dir.broken("bad.wav"));
+            let mut state = State::new();
+            state.load_sample_async(0, good.clone());
+            assert_eq!(state.sample_paths[0], None, "not before it lands");
+            settle(&mut state);
+            assert_eq!(state.sample_names[0], "good");
+            assert_eq!(state.sample_paths[0].as_ref(), Some(&good));
 
-        state.load_sample_async(0, bad);
-        settle(&mut state);
-        assert!(state.status.contains("Could not load"), "{}", state.status);
-        assert_eq!(state.sample_names[0], "good");
-        assert_eq!(state.sample_paths[0].as_ref(), Some(&good));
-        assert!((state.sample_duration(0) - 1.0).abs() < 0.01);
-        let saved = state.snapshot_sample_kit("kit".into());
-        assert_eq!(saved.pads[0].path, Some(good));
-    }
-
-    #[test]
-    fn every_kit_change_waits_for_loading_pads() {
-        let dir = TempDir::new("busy");
-        let (pad, blank) = (dir.wav("pad.wav", 20), dir.0.join("blank.json"));
-        let mut state = State::new();
-        state.load_sample_async(3, pad.clone());
-        let changes: [&dyn Fn(&mut State); 5] = [
-            &|state| state.create_new_sample_kit_at(&blank),
-            &|state| state.load_sample_kit_from(blank.clone()),
-            &|state| state.reset_sample_kit(),
-            &|state| {
-                state.select_dropdown(DropdownAction::SelectSampleKit(0), &mut Tx::default());
-            },
-            &|state| state.clear_sample(3),
-        ];
-        for change in changes {
-            state.status.clear();
-            change(&mut state);
-            assert_eq!(state.status, "Wait for sample loading to finish.");
-            assert!(state.sample_loads.pad_is_loading(3));
+            state.load_sample_async(0, bad);
+            settle(&mut state);
+            assert!(state.status.contains("Could not load"), "{}", state.status);
+            assert_eq!(state.sample_names[0], "good");
+            assert_eq!(state.sample_paths[0].as_ref(), Some(&good));
+            assert!((state.sample_duration(0) - 1.0).abs() < 0.01);
+            let saved = state.snapshot_sample_kit("kit".into());
+            assert_eq!(saved.pads[0].path, Some(good));
         }
-        assert!(!blank.exists());
-        settle(&mut state);
-        assert_eq!(state.sample_paths[3], Some(pad));
+
+        // Every kit change waits for loading pads.
+        {
+            let dir = TempDir::new("busy");
+            let (pad, blank) = (dir.wav("pad.wav", 20), dir.0.join("blank.json"));
+            let mut state = State::new();
+            state.load_sample_async(3, pad.clone());
+            let changes: [&dyn Fn(&mut State); 5] = [
+                &|state| state.create_new_sample_kit_at(&blank),
+                &|state| state.load_sample_kit_from(blank.clone()),
+                &|state| state.reset_sample_kit(),
+                &|state| {
+                    state.select_dropdown(DropdownAction::SelectSampleKit(0), &mut Tx::default());
+                },
+                &|state| state.clear_sample(3),
+            ];
+            for change in changes {
+                state.status.clear();
+                change(&mut state);
+                assert_eq!(state.status, "Wait for sample loading to finish.");
+                assert!(state.sample_loads.pad_is_loading(3));
+            }
+            assert!(!blank.exists());
+            settle(&mut state);
+            assert_eq!(state.sample_paths[3], Some(pad));
+        }
     }
 }

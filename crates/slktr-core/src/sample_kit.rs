@@ -242,86 +242,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preset_root_resolves_candidates_in_order_preferring_existing_directory() {
-        let exe_dir = Path::new("/Applications/SLKTR.app/Contents/MacOS");
-        let cwd = Path::new("/tmp/slktr-cwd");
-        let manifest_dir = Path::new("/tmp/slktr-manifest");
-        let candidates = preset_root_candidates(exe_dir, true, Some(cwd), Some(manifest_dir));
-        assert_eq!(
-            candidates,
-            vec![
-                exe_dir.join("Library").join("Presets"),
-                exe_dir
-                    .join("..")
-                    .join("Resources")
-                    .join("Library")
-                    .join("Presets"),
-                cwd.join("assets").join("presets"),
-                manifest_dir.join("assets").join("presets"),
-                Path::new("/").join("assets").join("presets"),
-            ],
-            "candidate order should prefer portable, then macOS resources, then debug fallbacks"
-        );
-        let release_candidates = preset_root_candidates(exe_dir, true, None, None);
-        assert_eq!(
-            release_candidates,
-            vec![
-                exe_dir.join("Library").join("Presets"),
-                exe_dir
-                    .join("..")
-                    .join("Resources")
-                    .join("Library")
-                    .join("Presets"),
-            ],
-            "release candidates should omit debug fallbacks"
-        );
+    fn bundled_kit_resolves_and_decodes_in_pad_order() {
+        {
+            // Preset root resolves candidates in order preferring existing directory.
+            let exe_dir = Path::new("/Applications/SLKTR.app/Contents/MacOS");
+            let cwd = Path::new("/tmp/slktr-cwd");
+            let manifest_dir = Path::new("/tmp/slktr-manifest");
+            let candidates = preset_root_candidates(exe_dir, true, Some(cwd), Some(manifest_dir));
+            assert_eq!(
+                candidates,
+                vec![
+                    exe_dir.join("Library").join("Presets"),
+                    exe_dir
+                        .join("..")
+                        .join("Resources")
+                        .join("Library")
+                        .join("Presets"),
+                    cwd.join("assets").join("presets"),
+                    manifest_dir.join("assets").join("presets"),
+                    Path::new("/").join("assets").join("presets"),
+                ],
+                "candidate order should prefer portable, then macOS resources, then debug fallbacks"
+            );
+            let release_candidates = preset_root_candidates(exe_dir, true, None, None);
+            assert_eq!(
+                release_candidates,
+                vec![
+                    exe_dir.join("Library").join("Presets"),
+                    exe_dir
+                        .join("..")
+                        .join("Resources")
+                        .join("Library")
+                        .join("Presets"),
+                ],
+                "release candidates should omit debug fallbacks"
+            );
 
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        let base =
-            std::env::temp_dir().join(format!("slktr-kit-root-{}-{stamp}", std::process::id()));
-        let contents = base.join("SLKTR.app").join("Contents");
-        let exe_dir = contents.join("MacOS");
-        let resources = contents.join("Resources").join("Library").join("Presets");
-        std::fs::create_dir_all(&exe_dir).unwrap();
-        std::fs::create_dir_all(&resources).unwrap();
-        std::fs::create_dir_all(base.join("cwd").join("assets").join("presets")).unwrap();
-        let candidates =
-            preset_root_candidates(&exe_dir, true, Some(&base.join("cwd")), Some(&base));
-        assert_eq!(
-            resolve_preset_root(&candidates),
-            candidates[1],
-            "resolution should skip non-existent portable root and use macOS resources"
-        );
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let base =
+                std::env::temp_dir().join(format!("slktr-kit-root-{}-{stamp}", std::process::id()));
+            let contents = base.join("SLKTR.app").join("Contents");
+            let exe_dir = contents.join("MacOS");
+            let resources = contents.join("Resources").join("Library").join("Presets");
+            std::fs::create_dir_all(&exe_dir).unwrap();
+            std::fs::create_dir_all(&resources).unwrap();
+            std::fs::create_dir_all(base.join("cwd").join("assets").join("presets")).unwrap();
+            let candidates =
+                preset_root_candidates(&exe_dir, true, Some(&base.join("cwd")), Some(&base));
+            assert_eq!(
+                resolve_preset_root(&candidates),
+                candidates[1],
+                "resolution should skip non-existent portable root and use macOS resources"
+            );
 
-        let portable = candidates[0].clone();
-        std::fs::create_dir_all(&portable).unwrap();
-        assert_eq!(
-            resolve_preset_root(&candidates),
-            portable,
-            "resolution should prefer an existing portable root"
-        );
-        std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn bundled_presets_decode_in_pad_order() {
-        let root = bundled_root();
-        for (_, slug) in KITS {
-            let bank = decode(&root, slug).unwrap();
-            assert!(bank.slots.iter().all(Option::is_some));
-            if slug == "Roots" {
-                assert_eq!(bank.name(9), Some("ORGAN BUBBLE 72"));
-                assert_eq!(bank.name(10), Some("GUITAR SKANK"));
-            }
-            if slug == "UK Garage" {
-                assert_eq!(bank.name(8), Some("SKIP HATS"));
-                assert_eq!(bank.name(9), Some("TWO STEP"));
-            }
-            if slug == "Wheels + FX" {
-                assert_eq!(bank.name(9), Some("TRIPLE HORN"));
-                assert_eq!(bank.name(15), Some("DANCE WHISTLE"));
+            let portable = candidates[0].clone();
+            std::fs::create_dir_all(&portable).unwrap();
+            assert_eq!(
+                resolve_preset_root(&candidates),
+                portable,
+                "resolution should prefer an existing portable root"
+            );
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+        {
+            // Bundled presets decode in pad order.
+            let root = bundled_root();
+            for (_, slug) in KITS {
+                let bank = decode(&root, slug).unwrap();
+                assert!(bank.slots.iter().all(Option::is_some));
+                if slug == "Roots" {
+                    assert_eq!(bank.name(9), Some("ORGAN BUBBLE 72"));
+                    assert_eq!(bank.name(10), Some("GUITAR SKANK"));
+                }
+                if slug == "UK Garage" {
+                    assert_eq!(bank.name(8), Some("SKIP HATS"));
+                    assert_eq!(bank.name(9), Some("TWO STEP"));
+                }
+                if slug == "Wheels + FX" {
+                    assert_eq!(bank.name(9), Some("TRIPLE HORN"));
+                    assert_eq!(bank.name(15), Some("DANCE WHISTLE"));
+                }
             }
         }
     }

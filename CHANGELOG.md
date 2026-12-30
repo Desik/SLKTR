@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.2.3 - 2026-12-29
+
+All settings in one place, your own keyboard shortcuts, a screen you can arrange, skin files, and MIDI and **LIVE** inputs that reconnect.
+
+### Settings and keybinds
+
+- **Settings.** The **SETTINGS** (`≡`) button, or `Ctrl`/`Cmd` + `,`, opens a window over the decks. It covers **Audio / Routing**, **Recording**, **Deck / Mixer**, **DVS**, **MIDI**, **Keybinds**, **Appearance**, **Layout**, **Library**, **Performance**, **Diagnostics** and **About**. You can drag it and search its sections.
+- **`≡` now opens Settings.** The old menu and the old audio and timecode windows are gone. Their controls are in Settings. Press `F11` for full screen. **AUTO** and **MIX** still open from the top bar.
+- **A smaller top bar.** **1** / **2** for decks, **SL** / **DJ** for modes, a microphone icon, and **KEY** beside **MIDI**.
+- **KEY mode.** Set keyboard shortcuts by clicking controls on the console.
+- **Your own keys.** Change or remove keyboard shortcuts in **Keybinds**. If a key is already used, choose **Swap** or **Cancel**. **Reset All** brings the starting keys back. Tooltips show your keys in English and Spanish.
+- **More on screen.** Booth gain (-24 to +6 dB) and the timecode **Lead-in**, **Signal-Loss Hold** and **Auto Re-Lock** no longer need the command line.
+- **One file for your setup.** **Diagnostics** can export and import `slktr-settings.json`. It holds your settings, keys, layout, sound preset, MIDI mappings and skins. It does not hold your music library. SLKTR backs up your current files before an import.
+
+### Console layout and skins
+
+- **Mirrored Decks.** Turn it on to mirror the controls of Deck B. The decks and mixer stay in the same place, and both waveforms still run from left to right.
+- **Arrange the rest.** Change the order of **Library**, **FX Rack** and **Sampler**, and show or hide each one. Change the order of the effect units and the microphone. **Reset layout** puts everything back.
+- **Skin files.** The four skins are now JSON files. Put your own `.json` file in the skins folder and pick it in the **Custom** slot under **Appearance**. A faulty file falls back to **MATTE** and shows a warning in **Diagnostics**.
+
+### Mixer and turntables
+
+- **Vinyl start and brake.** **PLAY** now speeds up and **PAUSE** slows down like a turntable. The times start at 10 ms and 80 ms. Set your own, also for the backspin, under **Deck / Mixer**. Cue jumps stay instant.
+- **Crossfader cut-in.** Choose how far the crossfader moves before the other deck is heard, from 0 to 25%. It starts at 1%.
+- **Your own crossovers.** Set the split points of the sound bands. They are kept after a restart.
+- **Starting choices.** SLKTR remembers the pitch range (±8% or ±12%), the crossfader curve and split-mono cue.
+- **LIVE comes back.** If the device of a **LIVE** deck is unplugged, the deck stays on **LIVE**, silent. It resumes on the same channels when the device returns.
+
+### Dub Filter
+
+- **DRIVE** adds warm saturation to the sound that goes into the filter.
+- **RATE** and **DEPTH** make the filter sweep by itself. Choose a **SINE**, **TRI**, **SAW** or **SQR** wave.
+- **SYNC** locks the sweep to the beat, from 4 beats to 1/16 of a beat.
+- **MIX** blends the clean sound with the filtered sound.
+- At the start, **DRIVE** and **DEPTH** are at 0% and **MIX** is at 100%, so the filter sounds as it did before.
+
+### MIDI and diagnostics
+
+- **Plug in at any time.** SLKTR finds your controller again after you unplug it, or when you plug it in after SLKTR starts. Its lights come back.
+- **MIDI in Settings.** Choose the input and output ports, turn LEDs on or off, and save your own named setups.
+- **Controller check.** See the channel, control, value and target of what you just moved.
+- **Better MIDI Learn.** Choose **14-BIT** and the type of endless encoder for new mappings. SLKTR remembers both.
+- **Full words.** The MIDI row now says **Default**, **Save**, **Load**, **Export** and **Import**, not **DEF**, **SAV**, **LOD**, **EXP** and **IMP**.
+- **Diagnostics.** See your sound engine, delay, dropouts, MIDI, timecode and recent warnings. **Copy Diagnostic Details** and **Export Log File** make a text report, with your home folder hidden. **Assisted Test** runs the guided equipment tests inside SLKTR, with the same result files as `slktr-cli test`.
+- **Performance.** Cap how often waveforms redraw (**30 fps**, **60 fps** or **Display rate**), redraw less while minimized, pause hidden previews and see the live render budget.
+
+### Fixed
+
+- **Lights no longer stay on** after you switch MIDI presets.
+- **The preset name is right** after you load or import a mapping.
+- **MIDI no longer stalls the screen** while SLKTR looks for your controller.
+- **Fewer surprise shortcuts.** `F11` does nothing while you type, keys do not act on the decks while a menu is open, and a held key no longer flips a switch again and again. `Shift` no longer sticks after you switch windows.
+- **Ctrl+F while naming a new crate** no longer leaves the crate half made.
+- **Skin colors.** Tooltips and the timecode meter now use the colors of your skin.
+- **The CUE tooltip** no longer disagrees with its keys.
+
+### For developers
+
+- **One action table.** `slktr-core::actions` names every action with its default key and MIDI action. The keyboard, Keybinds and the `slktr-cli` MIDI labels use it. MIDI mapping files stay at version 3.
+- **Parameters.** `ParamId::COUNT` is 246. The new ones are `crossfader_cut_in`, `vinyl_start`, `vinyl_brake`, `filter_drive`, `filter_lfo_rate`, `filter_lfo_depth`, `filter_mix`, `filter_lfo_sync` and `filter_lfo_wave`.
+- **`slktr-ui`.** Skin loading (`skin.rs` and four JSON files), Settings controls (`settings.rs`) and a **SETTINGS** tab in the gallery. The crate still depends on no other SLKTR crate.
+- **Tests.** The zero-allocation test now runs the real mixer. The repository checks also read subfolders of the UI code.
+
+### Known limits
+
+- **Not tested on real equipment yet.** Everything in this version was checked with simulated sound and devices. These are waiting for Desik's hardware pass:
+  - **Real audio interfaces:** reconnecting **LIVE**, Booth gain, routing changes, the crossfader cut-in, vinyl ramps and custom crossovers.
+  - **MIDI:** unplugging and plugging in a controller, lights after a preset change, 14-bit and endless encoders.
+  - **Real turntables:** timecode tracking, the calibration scopes, **Sticker Lock** and the recovery settings.
+  - **macOS and Linux:** the first start on a real computer.
+  - **Older tests:** the 23 guided tests from 0.2.2 are still open.
+- **No Accessibility page yet** in Settings.
+- **No skin editor.** Make or change a skin file in a text editor.
+
 ## 0.2.2 - 2026-12-28
 
 A volume fader for each deck, three isolator modes, tracks that wait for **PLAY**, normal records without timecode, and a guided test for your own equipment.

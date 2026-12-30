@@ -233,90 +233,91 @@ mod tests {
     }
 
     #[test]
-    fn only_changed_leds_are_sent_until_invalidated_or_all_off() {
-        let mut engine = FeedbackEngine::new(vec![
-            rule(10, LedStateSource::DeckPlay(0)),
-            LedRule {
-                kind: LedMessageKind::Cc,
-                invert: true,
-                off_value: 1,
-                ..rule(11, LedStateSource::Recording)
-            },
-        ]);
-        let mut snapshot = FeedbackSnapshot::default();
-        assert_eq!(
-            diff(&mut engine, &snapshot),
-            [[0x90, 10, 0], [0xB0, 11, 127]]
-        );
-        assert!(diff(&mut engine, &snapshot).is_empty());
+    fn led_feedback_sends_only_changes_and_loads_rules() {
+        {
+            // Only changed leds are sent until invalidated or all off.
+            let mut engine = FeedbackEngine::new(vec![
+                rule(10, LedStateSource::DeckPlay(0)),
+                LedRule {
+                    kind: LedMessageKind::Cc,
+                    invert: true,
+                    off_value: 1,
+                    ..rule(11, LedStateSource::Recording)
+                },
+            ]);
+            let mut snapshot = FeedbackSnapshot::default();
+            assert_eq!(
+                diff(&mut engine, &snapshot),
+                [[0x90, 10, 0], [0xB0, 11, 127]]
+            );
+            assert!(diff(&mut engine, &snapshot).is_empty());
 
-        snapshot.deck_playing[0] = true;
-        assert_eq!(diff(&mut engine, &snapshot), [[0x90, 10, 127]]);
-        snapshot.recording = true;
-        assert_eq!(diff(&mut engine, &snapshot), [[0xB0, 11, 1]]);
+            snapshot.deck_playing[0] = true;
+            assert_eq!(diff(&mut engine, &snapshot), [[0x90, 10, 127]]);
+            snapshot.recording = true;
+            assert_eq!(diff(&mut engine, &snapshot), [[0xB0, 11, 1]]);
 
-        engine.invalidate();
-        assert_eq!(
-            diff(&mut engine, &snapshot),
-            [[0x90, 10, 127], [0xB0, 11, 1]]
-        );
+            engine.invalidate();
+            assert_eq!(
+                diff(&mut engine, &snapshot),
+                [[0x90, 10, 127], [0xB0, 11, 1]]
+            );
 
-        // "All off" sends every LED's off value. The next diff relights only what is still on.
-        let mut out = Vec::new();
-        engine.all_off(&mut out);
-        let bytes: Vec<_> = out.iter().map(|message| message.bytes).collect();
-        assert_eq!(bytes, [[0x90, 10, 0], [0xB0, 11, 1]]);
-        assert_eq!(diff(&mut engine, &snapshot), [[0x90, 10, 127]]);
-    }
+            // "All off" sends every LED's off value. The next diff relights only what is still on.
+            let mut out = Vec::new();
+            engine.all_off(&mut out);
+            let bytes: Vec<_> = out.iter().map(|message| message.bytes).collect();
+            assert_eq!(bytes, [[0x90, 10, 0], [0xB0, 11, 1]]);
+            assert_eq!(diff(&mut engine, &snapshot), [[0x90, 10, 127]]);
+        }
+        {
+            // Dvs mode leds switch cleanly.
+            let mode = |number, mode, on_value| LedRule {
+                on_value,
+                ..rule(number, LedStateSource::DeckDvsMode { deck: 0, mode })
+            };
+            let mut snapshot = FeedbackSnapshot::default();
 
-    #[test]
-    fn dvs_mode_leds_switch_cleanly() {
-        let mode = |number, mode, on_value| LedRule {
-            on_value,
-            ..rule(number, LedStateSource::DeckDvsMode { deck: 0, mode })
-        };
-        let mut snapshot = FeedbackSnapshot::default();
+            // One LED per mode: the old one goes dark and the new one lights.
+            let mut separate = FeedbackEngine::new(vec![
+                mode(1, DvsMode::Int, 127),
+                mode(2, DvsMode::Abs, 127),
+                mode(3, DvsMode::Rel, 127),
+            ]);
+            diff(&mut separate, &snapshot);
+            snapshot.deck_dvs_mode[0] = DvsMode::Abs;
+            assert_eq!(
+                diff(&mut separate, &snapshot),
+                [[0x90, 1, 0], [0x90, 2, 127]]
+            );
 
-        // One LED per mode: the old one goes dark and the new one lights.
-        let mut separate = FeedbackEngine::new(vec![
-            mode(1, DvsMode::Int, 127),
-            mode(2, DvsMode::Abs, 127),
-            mode(3, DvsMode::Rel, 127),
-        ]);
-        diff(&mut separate, &snapshot);
-        snapshot.deck_dvs_mode[0] = DvsMode::Abs;
-        assert_eq!(
-            diff(&mut separate, &snapshot),
-            [[0x90, 1, 0], [0x90, 2, 127]]
-        );
-
-        // One coloured LED for every mode: each switch sends just the new colour, in both
-        // directions through the rule list.
-        let mut shared =
-            FeedbackEngine::new(vec![mode(1, DvsMode::Abs, 20), mode(1, DvsMode::Rel, 40)]);
-        assert_eq!(diff(&mut shared, &snapshot), [[0x90, 1, 20]]);
-        snapshot.deck_dvs_mode[0] = DvsMode::Rel;
-        assert_eq!(diff(&mut shared, &snapshot), [[0x90, 1, 40]]);
-        snapshot.deck_dvs_mode[0] = DvsMode::Abs;
-        assert_eq!(diff(&mut shared, &snapshot), [[0x90, 1, 20]]);
-        snapshot.deck_dvs_mode[0] = DvsMode::Thru;
-        assert_eq!(diff(&mut shared, &snapshot), [[0x90, 1, 0]]);
-    }
-
-    #[test]
-    fn rules_from_a_file_fill_defaults_and_tolerate_unknown_decks() {
-        let rule: LedRule = serde_json::from_str(
+            // One coloured LED for every mode: each switch sends just the new colour, in both
+            // directions through the rule list.
+            let mut shared =
+                FeedbackEngine::new(vec![mode(1, DvsMode::Abs, 20), mode(1, DvsMode::Rel, 40)]);
+            assert_eq!(diff(&mut shared, &snapshot), [[0x90, 1, 20]]);
+            snapshot.deck_dvs_mode[0] = DvsMode::Rel;
+            assert_eq!(diff(&mut shared, &snapshot), [[0x90, 1, 40]]);
+            snapshot.deck_dvs_mode[0] = DvsMode::Abs;
+            assert_eq!(diff(&mut shared, &snapshot), [[0x90, 1, 20]]);
+            snapshot.deck_dvs_mode[0] = DvsMode::Thru;
+            assert_eq!(diff(&mut shared, &snapshot), [[0x90, 1, 0]]);
+        }
+        {
+            // Rules from a file fill defaults and tolerate unknown decks.
+            let rule: LedRule = serde_json::from_str(
             r#"{"channel":1,"kind":"note","number":5,"source":{"deck_hot_cue":{"deck":9,"slot":9}}}"#,
         )
         .unwrap();
-        assert_eq!(
-            (rule.on_value, rule.off_value, rule.invert),
-            (127, 0, false)
-        );
-        let mut engine = FeedbackEngine::new(vec![rule]);
-        assert_eq!(
-            diff(&mut engine, &FeedbackSnapshot::default()),
-            [[0x90, 5, 0]]
-        );
+            assert_eq!(
+                (rule.on_value, rule.off_value, rule.invert),
+                (127, 0, false)
+            );
+            let mut engine = FeedbackEngine::new(vec![rule]);
+            assert_eq!(
+                diff(&mut engine, &FeedbackSnapshot::default()),
+                [[0x90, 5, 0]]
+            );
+        }
     }
 }

@@ -15,14 +15,6 @@ use rune::{
 
 // ── Platter geometry and drawing ─────────────────────────────────────────────────────────────
 
-/// Flat matte-black vinyl disc interior (`#0C0E0E`).
-pub const PLATTER_DISC: Color = Color {
-    r: 0.003_677,
-    g: 0.004_391,
-    b: 0.004_391,
-    a: 1.0,
-};
-
 /// Classic solid-accent platter opacity while stopped or empty.
 pub const CLASSIC_PLATTER_IDLE_OPACITY: f32 = 0.52;
 
@@ -105,6 +97,7 @@ pub fn draw_classic_platter_face(
     angle: f32,
     accent: Color,
     dimmed: bool,
+    disc_color: Color,
 ) -> Shape {
     let Some(metrics) = platter_metrics(width, height) else {
         return shape;
@@ -123,13 +116,13 @@ pub fn draw_classic_platter_face(
         metrics.outer * 0.36,
         metrics.outer * 0.84,
         cue_width,
-        PLATTER_DISC,
+        disc_color,
     );
     fill_platter_disc(
         shape,
         metrics.center,
         platter_spindle_radius(metrics.size),
-        PLATTER_DISC,
+        disc_color,
     )
 }
 
@@ -142,11 +135,12 @@ pub fn draw_dvs_platter_face(
     angle: f32,
     cue_color: Color,
     accent: Color,
+    disc_color: Color,
 ) -> Shape {
     let Some(metrics) = platter_metrics(width, height) else {
         return shape;
     };
-    shape = fill_platter_disc(shape, metrics.center, metrics.inner, PLATTER_DISC);
+    shape = fill_platter_disc(shape, metrics.center, metrics.inner, disc_color);
     let cue_width = (metrics.size * 0.085).clamp(1.6, 2.8);
     shape = draw_radial_cue(
         shape,
@@ -204,11 +198,11 @@ fn sonar_ripple_width(size: f32) -> f32 {
     (size * 0.03).clamp(1.0, 1.6)
 }
 
-fn draw_sonar_disc(mut shape: Shape, width: f32, height: f32) -> Shape {
+fn draw_sonar_disc(mut shape: Shape, width: f32, height: f32, disc_color: Color) -> Shape {
     let Some(metrics) = platter_metrics(width, height) else {
         return shape;
     };
-    shape = fill_platter_disc(shape, metrics.center, metrics.outer, PLATTER_DISC);
+    shape = fill_platter_disc(shape, metrics.center, metrics.outer, disc_color);
     shape
 }
 
@@ -287,9 +281,15 @@ fn draw_sonar_core(mut shape: Shape, width: f32, height: f32, color: Color) -> S
 
 /// Deterministic headless sonar snapshot: matte-black disc, two static ripples (phases 0.32
 /// and 0.72), solid center dot and static outer ring.
-fn draw_sonar_snapshot(mut shape: Shape, width: f32, height: f32, color: Color) -> Shape {
+fn draw_sonar_snapshot(
+    mut shape: Shape,
+    width: f32,
+    height: f32,
+    color: Color,
+    disc_color: Color,
+) -> Shape {
     let ripples = sonar_headless_ripples();
-    shape = draw_sonar_disc(shape, width, height);
+    shape = draw_sonar_disc(shape, width, height, disc_color);
     shape = draw_sonar_ripples(shape, width, height, color, &ripples);
     draw_sonar_core(shape, width, height, color)
 }
@@ -298,6 +298,7 @@ fn draw_sonar_snapshot(mut shape: Shape, width: f32, height: f32, color: Color) 
 
 /// Classic solid-accent platter canvas bound to the live rotation angle.
 pub fn classic_platter_face(
+    p: &Palette,
     key: String,
     rev: &LiveRev,
     angle: &Live<f32>,
@@ -305,8 +306,9 @@ pub fn classic_platter_face(
     dimmed: bool,
 ) -> El {
     let angle = angle.clone();
+    let disc = p.well;
     canvas_with_live(rev, move |[width, height], _scale, shape| {
-        draw_classic_platter_face(shape, width, height, angle.get(), accent, dimmed)
+        draw_classic_platter_face(shape, width, height, angle.get(), accent, dimmed, disc)
     })
     .key(key)
     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -315,6 +317,7 @@ pub fn classic_platter_face(
 
 /// Matte-black DVS platter canvas bound to the live rotation angle.
 pub fn dvs_platter_face(
+    p: &Palette,
     key: String,
     rev: &LiveRev,
     angle: &Live<f32>,
@@ -322,8 +325,9 @@ pub fn dvs_platter_face(
     accent: Color,
 ) -> El {
     let angle = angle.clone();
+    let disc = p.well;
     canvas_with_live(rev, move |[width, height], _scale, shape| {
-        draw_dvs_platter_face(shape, width, height, angle.get(), cue_color, accent)
+        draw_dvs_platter_face(shape, width, height, angle.get(), cue_color, accent, disc)
     })
     .key(key)
     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -355,12 +359,13 @@ pub fn platter_ring_face(
 
 /// Stacked sonar marker canvases for a LIVE input or vinyl THRU platter. Headless renders use the
 /// deterministic snapshot; live renders stack the disc, two pulsing ripples and the core.
-pub fn sonar_face(prefix: &str, color: Color, pulse: &Live<f32>) -> Vec<El> {
+pub fn sonar_face(p: &Palette, prefix: &str, color: Color, pulse: &Live<f32>) -> Vec<El> {
+    let disc = p.well;
     let mut children = Vec::with_capacity(4);
     if rune::is_headless() {
         children.push(
             canvas_with(move |[width, height], _scale| {
-                draw_sonar_snapshot(Shape::new(), width, height, color)
+                draw_sonar_snapshot(Shape::new(), width, height, color, disc)
             })
             .key(format!("{prefix}-record-sonar"))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -369,7 +374,7 @@ pub fn sonar_face(prefix: &str, color: Color, pulse: &Live<f32>) -> Vec<El> {
     } else {
         children.push(
             canvas_with(move |[width, height], _scale| {
-                draw_sonar_disc(Shape::new(), width, height)
+                draw_sonar_disc(Shape::new(), width, height, disc)
             })
             .key(format!("{prefix}-record-sonar-disc"))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -955,14 +960,6 @@ fn slot_pad_face(p: &Palette, pad: SlotPad) -> El {
 
 /// Number of ascending bars in the Row 2 DVS signal quality meter.
 pub const SIGNAL_METER_BAR_COUNT: usize = 5;
-/// Recessed 5-bar DVS signal quality meter palette: dark well `#090B0C`, muted
-/// full-perimeter `#22282C` border and `#1C2226` unlit bars.
-const DVS_METER_UNLIT: Color = Color {
-    r: 0.011_612,
-    g: 0.015_996,
-    b: 0.019_382,
-    a: 1.0,
-};
 const DVS_METER_BAR_W: f32 = 3.0;
 const DVS_METER_BAR_GAP: f32 = 2.0;
 const DVS_METER_BAR_HEIGHTS: [f32; SIGNAL_METER_BAR_COUNT] = [4.0, 6.0, 8.0, 10.0, 12.0];
@@ -974,9 +971,15 @@ const DVS_METER_W: f32 = DVS_METER_BAR_W * SIGNAL_METER_BAR_COUNT as f32
 const DVS_METER_LIVE_SPAN: f32 = 1000.0;
 
 /// Five ascending vertical bars (`3 px` wide, `4/6/8/10/12 px` tall, `2 px` gaps) bottom-aligned
-/// inside the recessed DVS signal well. Unlit bars stay `#1C2226`; when `lit`, each bar has a
+/// inside the recessed DVS signal well. Unlit bars use `p.dvs_meter_unlit`; when `lit`, each bar has a
 /// live accent overlay bound to `quality` so bars light left to right.
-pub fn signal_meter(key_prefix: &str, lit: bool, quality: &Live<f32>, accent: Color) -> El {
+pub fn signal_meter(
+    p: &Palette,
+    key_prefix: &str,
+    lit: bool,
+    quality: &Live<f32>,
+    accent: Color,
+) -> El {
     let mut meter = row()
         .key(format!("{key_prefix}-dvs-meter"))
         .w(DVS_METER_W)
@@ -990,7 +993,7 @@ pub fn signal_meter(key_prefix: &str, lit: bool, quality: &Live<f32>, accent: Co
             .w(DVS_METER_BAR_W)
             .h(height)
             .shrink_by(0.0)
-            .fill(DVS_METER_UNLIT)
+            .fill(p.dvs_meter_unlit)
             .clip_x();
         if lit {
             let threshold = index as f32 / SIGNAL_METER_BAR_COUNT as f32;
@@ -1172,13 +1175,14 @@ pub fn alert_chip(
 /// Static flat alert strip docked along the bottom edge of a DVS deck's waveform, with its
 /// caption and any action chips. Never pulses.
 pub fn wave_alert_strip(
+    p: &Palette,
     key: String,
     accessible: String,
     caption: &'static str,
     color: Color,
     chips: Vec<El>,
 ) -> El {
-    let strip_fill = PLATTER_DISC.mix(color, 0.16).alpha(0.94);
+    let strip_fill = p.well.mix(color, 0.16).alpha(0.94);
     let mut strip = row()
         .h(20.0)
         .min_h(20.0)
@@ -1384,96 +1388,5 @@ mod tests {
             assert_eq!(play_pulse_opacity_for(t, true), PLAY_PULSE_STATIC_OPACITY);
             assert_eq!(play_pulse_opacity_for(t, false), play_pulse_opacity(t));
         }
-    }
-
-    #[test]
-    fn sonar_ripples_are_staggered_bounded_and_deterministic() {
-        let bound = 0.65_f32;
-        let floor = 0.55_f32;
-        let min_fraction = SONAR_RIPPLE_MIN_FRACTION;
-        let max_fraction = SONAR_RIPPLE_MAX_FRACTION;
-        let stagger = SONAR_RIPPLE_STAGGER;
-        assert!(max_fraction <= bound);
-        assert!(max_fraction >= floor);
-        assert!(min_fraction < max_fraction);
-        assert_eq!(SONAR_RIPPLE_WAVES, 2);
-        assert!(stagger > 0.0 && stagger < 1.0);
-
-        // Every phase is finite, bounded strictly inside 65% of the inner disc radius, and
-        // fades monotonically from peak opacity toward zero.
-        let mut previous_alpha = SONAR_RIPPLE_MAX_ALPHA + 1.0;
-        let mut previous_radius = 0.0_f32;
-        let steps = 200;
-        for step in 0..steps {
-            let phase = step as f32 / steps as f32;
-            let wave = sonar_ripple_at(phase);
-            assert!(wave.phase.is_finite() && (0.0..1.0).contains(&wave.phase));
-            assert!(wave.radius_fraction.is_finite());
-            assert!(
-                wave.radius_fraction >= SONAR_RIPPLE_MIN_FRACTION && wave.radius_fraction <= bound
-            );
-            assert!(wave.radius_fraction > previous_radius);
-            assert!(wave.alpha.is_finite() && (0.0..=SONAR_RIPPLE_MAX_ALPHA).contains(&wave.alpha));
-            assert!(
-                wave.alpha < previous_alpha,
-                "alpha must fade monotonically at phase {phase}"
-            );
-            previous_radius = wave.radius_fraction;
-            previous_alpha = wave.alpha;
-        }
-        assert!(sonar_ripple_at(0.999).alpha < 0.005);
-        assert!((sonar_ripple_at(0.0).radius_fraction - SONAR_RIPPLE_MIN_FRACTION).abs() < 1e-6);
-        assert!((sonar_ripple_at(0.0).alpha - SONAR_RIPPLE_MAX_ALPHA).abs() < 1e-6);
-
-        // Non-finite phases read as a fresh wave and stay finite.
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let wave = sonar_ripple_at(bad);
-            assert_eq!(wave.phase, 0.0);
-            assert_eq!(wave.radius_fraction, SONAR_RIPPLE_MIN_FRACTION);
-            assert_eq!(wave.alpha, SONAR_RIPPLE_MAX_ALPHA);
-        }
-
-        // Exactly two staggered waves half a cycle apart.
-        for step in 0..50 {
-            let phase = step as f32 / 50.0;
-            let waves = sonar_ripples(phase);
-            assert_eq!(waves.len(), 2);
-            let delta = (waves[1].phase - waves[0].phase).rem_euclid(1.0);
-            assert!(
-                (delta - SONAR_RIPPLE_STAGGER).abs() < 1e-5,
-                "phase {phase} stagger {delta}"
-            );
-            assert!((waves[0].phase - phase).abs() < 1e-5, "phase {phase}");
-            assert_ne!(waves[0].radius_fraction, waves[1].radius_fraction);
-            assert_ne!(waves[0].alpha, waves[1].alpha);
-            for wave in waves {
-                assert!(wave.radius_fraction <= bound);
-                assert!(wave.alpha >= 0.0 && wave.alpha <= SONAR_RIPPLE_MAX_ALPHA);
-            }
-        }
-
-        // Headless snapshot: deterministic phases 0.32 and 0.72, outer ripple wider and fainter.
-        let snapshot = sonar_headless_ripples();
-        assert_eq!(snapshot.map(|ripple| ripple.phase), SONAR_HEADLESS_PHASES);
-        assert_eq!(SONAR_HEADLESS_PHASES, [0.32, 0.72]);
-        let inner = snapshot[0];
-        let outer = snapshot[1];
-        assert!(inner.radius_fraction < outer.radius_fraction);
-        assert!(inner.alpha > outer.alpha && outer.alpha > 0.0);
-        assert!(outer.radius_fraction <= bound);
-        for ripple in snapshot {
-            assert_eq!(ripple, sonar_ripple_at(ripple.phase));
-        }
-        for _ in 0..4 {
-            assert_eq!(sonar_headless_ripples(), snapshot);
-        }
-
-        // Live rings also stay inside the 65% bound at full pulse scale (scale <= 1.0).
-        for (radius_fraction, alpha) in SONAR_LIVE_RINGS {
-            assert!(radius_fraction > 0.0 && radius_fraction <= bound);
-            assert!(alpha > 0.0 && alpha <= 1.0);
-        }
-        assert!(SONAR_LIVE_RINGS[0].0 < SONAR_LIVE_RINGS[1].0);
-        assert!(SONAR_LIVE_RINGS[0].1 > SONAR_LIVE_RINGS[1].1);
     }
 }

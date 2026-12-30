@@ -7,7 +7,9 @@ use super::cpal_input::{CaptureRequest, OpenCapture};
 use super::input::InputDeviceInfo;
 use super::track::ENGINE_RATE;
 
-/// One deck's capture stream. Everything but `Off` and `Open` ends LIVE mode for the deck.
+/// What one capture slot's stream is doing. A LIVE deck whose running stream is lost stays LIVE,
+/// silent, and reconnects by itself when its device returns. A deck returns to FILE only when a
+/// failure leaves nothing to wait for, such as an input that never opened.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CaptureState {
     #[default]

@@ -178,7 +178,7 @@ While a deck is playing, SLKTR refuses routing changes that would interrupt it, 
 
 ### DVS timecode (requires SLKTR open)
 
-DVS is off by default (`dvs_enabled: false`). Turn it on in the General menu or with `--dvs-enabled true` before switching a deck out of `int` or starting calibration.
+DVS is off by default (`dvs_enabled: false`). Turn it on in **Settings**, then **DVS**, or with `--dvs-enabled true` before switching a deck out of `int` or starting calibration.
 
 ```powershell
 slktr-cli dvs status

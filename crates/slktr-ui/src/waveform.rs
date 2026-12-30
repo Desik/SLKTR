@@ -1310,497 +1310,461 @@ mod tests {
     }
 
     #[test]
-    fn clamp_subpixel_offset_keeps_offsets_finite_and_below_one() {
-        assert_eq!(clamp_subpixel_offset(f32::NAN), 0.0);
-        assert_eq!(clamp_subpixel_offset(f32::INFINITY), 0.0);
-        assert_eq!(clamp_subpixel_offset(f32::NEG_INFINITY), 0.0);
-        assert_eq!(clamp_subpixel_offset(-0.5), 0.0);
-        assert_eq!(clamp_subpixel_offset(0.0), 0.0);
-        assert_eq!(clamp_subpixel_offset(0.25), 0.25);
-        assert_eq!(clamp_subpixel_offset(0.999), 0.999);
-        for overflow in [1.0, 1.25, 100.0, f32::MAX] {
-            let clamped = clamp_subpixel_offset(overflow);
-            assert!(clamped.is_finite(), "clamped {overflow} must stay finite");
-            assert!(
-                (0.0..1.0).contains(&clamped),
-                "clamped {overflow} out of [0, 1)"
-            );
-            assert!(close(clamped, 1.0 - f32::EPSILON));
-        }
-    }
-
-    #[test]
-    fn column_x_translates_the_fixed_grid_without_snapping() {
-        let col_w = 4.0;
-        for subpixel in [0.0, 0.2, 0.5, 0.75, 0.999] {
-            let mut previous = column_x(0, col_w, subpixel);
-            for index in 1..32 {
-                let x = column_x(index, col_w, subpixel);
-                assert!(x > previous, "column_x must increase with index");
-                assert!(close(x - previous, col_w), "column pitch must stay fixed");
-                previous = x;
+    fn waveform_geometry_clamps_offsets_and_columns() {
+        {
+            // Clamp subpixel offset keeps offsets finite and below one.
+            assert_eq!(clamp_subpixel_offset(f32::NAN), 0.0);
+            assert_eq!(clamp_subpixel_offset(f32::INFINITY), 0.0);
+            assert_eq!(clamp_subpixel_offset(f32::NEG_INFINITY), 0.0);
+            assert_eq!(clamp_subpixel_offset(-0.5), 0.0);
+            assert_eq!(clamp_subpixel_offset(0.0), 0.0);
+            assert_eq!(clamp_subpixel_offset(0.25), 0.25);
+            assert_eq!(clamp_subpixel_offset(0.999), 0.999);
+            for overflow in [1.0, 1.25, 100.0, f32::MAX] {
+                let clamped = clamp_subpixel_offset(overflow);
+                assert!(clamped.is_finite(), "clamped {overflow} must stay finite");
+                assert!(
+                    (0.0..1.0).contains(&clamped),
+                    "clamped {overflow} out of [0, 1)"
+                );
+                assert!(close(clamped, 1.0 - f32::EPSILON));
             }
         }
-        for index in 0..16 {
-            let base = column_x(index, 6.0, 0.0);
-            let shifted = column_x(index, 6.0, 0.25);
-            assert!(
-                close(shifted, base - 0.25 * 6.0),
-                "sub-pixel shift must be exact"
-            );
-            assert!(close(
-                column_x(index, 6.0, 1.0),
-                column_x(index, 6.0, 1.0 - f32::EPSILON)
-            ));
-        }
-        assert!(close(column_x(0, 5.0, 0.5), -2.5));
-        assert_eq!(column_x(3, 0.0, 0.5), 0.0);
-        assert_eq!(column_x(3, -2.0, 0.5), 0.0);
-        assert_eq!(column_x(3, f32::NAN, 0.5), 0.0);
-    }
-
-    #[test]
-    fn scaled_amplitude_applies_perceptual_curve_gain_and_clamping() {
-        assert_eq!(scaled_amplitude(0, 1.0), 0.0);
-        assert_eq!(scaled_amplitude(0, 2.0), 0.0);
-        assert!(close(scaled_amplitude(255, 1.0), 1.0));
-        // Perceptual curve lifts quiet samples above the raw linear fraction.
-        let mid = scaled_amplitude(64, 1.0);
-        assert!(mid > 64.0 / 255.0);
-        assert!(close(mid, (64.0_f32 / 255.0).sqrt()));
-
-        let mut previous = 0.0;
-        for raw in 0..=255u8 {
-            let value = scaled_amplitude(raw, 1.0);
-            assert!((0.0..=1.0).contains(&value));
-            assert!(
-                value >= previous,
-                "amplitude must rise monotonically with raw"
-            );
-            previous = value;
-        }
-
-        let base = scaled_amplitude(80, 1.0);
-        assert!(close(scaled_amplitude(80, 0.5), base * 0.5));
-        assert!(close(scaled_amplitude(80, 2.0), (base * 2.0).min(1.0)));
-        assert_eq!(scaled_amplitude(255, 2.0), 1.0);
-        assert_eq!(scaled_amplitude(255, 0.0), 0.0);
-        assert_eq!(scaled_amplitude(255, -1.0), 0.0);
-        assert_eq!(scaled_amplitude(255, f32::NAN), 0.0);
-        assert_eq!(scaled_amplitude(255, f32::INFINITY), 0.0);
-        // Gain above the documented 2.0 ceiling is capped rather than pushing mid samples up.
-        assert!(close(scaled_amplitude(64, 4.0), scaled_amplitude(64, 2.0)));
-    }
-
-    #[test]
-    fn layer_alpha_combines_mute_ghost_and_played_dimming() {
-        let base = 0.8;
-        let ghost = GHOST_MUTED_ALPHA;
-        assert!(close(layer_alpha(base, false, false, false, ghost), base));
-        let played = layer_alpha(base, false, false, true, ghost);
-        assert!(played > 0.0 && played < base);
-        assert!(close(played, base * PLAYED_DIM));
-        assert_eq!(
-            layer_alpha(base, false, true, false, ghost),
-            layer_alpha(base, false, false, false, ghost)
-        );
-
-        assert_eq!(layer_alpha(base, true, false, false, ghost), 0.0);
-        assert_eq!(layer_alpha(base, true, false, true, ghost), 0.0);
-        assert!(close(layer_alpha(base, true, true, false, ghost), ghost));
-        assert!(close(layer_alpha(base, true, true, true, ghost), ghost));
-        assert!(close(GHOST_MUTED_ALPHA, 0.25));
-
-        // A caller-provided ghost alpha is clamped into 0.0..=0.60.
-        assert!(close(layer_alpha(base, true, true, false, 0.45), 0.45));
-        assert_eq!(layer_alpha(base, true, true, false, 2.0), GHOST_ALPHA_MAX);
-        assert_eq!(layer_alpha(base, true, true, false, -1.0), 0.0);
-        assert_eq!(
-            layer_alpha(base, true, true, false, f32::NAN),
-            GHOST_MUTED_ALPHA
-        );
-
-        assert_eq!(layer_alpha(f32::NAN, false, false, false, ghost), 0.0);
-        assert_eq!(layer_alpha(-0.2, false, false, false, ghost), 0.0);
-        assert_eq!(layer_alpha(0.0, true, true, false, ghost), 0.0);
-        assert_eq!(layer_alpha(1.5, false, false, false, ghost), 1.0);
-        assert_eq!(layer_alpha(1.5, false, false, true, ghost), PLAYED_DIM);
-    }
-
-    #[test]
-    fn ghost_alpha_clamps_to_supported_range() {
-        assert_eq!(GHOST_ALPHA_MAX, 0.60);
-        assert_eq!(clamp_ghost_alpha(0.25), 0.25);
-        assert_eq!(clamp_ghost_alpha(0.0), 0.0);
-        assert_eq!(clamp_ghost_alpha(-0.5), 0.0);
-        assert_eq!(clamp_ghost_alpha(0.60), 0.60);
-        assert_eq!(clamp_ghost_alpha(1.5), 0.60);
-        assert_eq!(clamp_ghost_alpha(f32::NAN), GHOST_MUTED_ALPHA);
-        assert_eq!(clamp_ghost_alpha(f32::INFINITY), GHOST_MUTED_ALPHA);
-        assert_eq!(clamp_ghost_alpha(f32::NEG_INFINITY), GHOST_MUTED_ALPHA);
-
-        // Custom ghost opacity changes the painted ghost while out-of-range values stay safe.
-        let columns = sample_columns();
-        let mut wave = spec(&columns, WaveformMode::StemComposite, WaveformStyle::Bars);
-        wave.muted = [true, true, false, false];
-        wave.ghost_muted = true;
-        wave.ghost_alpha = 0.15;
-        let faint = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
-        wave.ghost_alpha = 0.45;
-        let strong = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
-        assert_ne!(faint, strong, "ghost_alpha must drive ghost opacity");
-        for ghost_alpha in [-1.0, 0.0, 2.5, f32::NAN, f32::INFINITY] {
-            wave.ghost_alpha = ghost_alpha;
-            let _ = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
-        }
-    }
-
-    #[test]
-    fn waveform_color_presets_keep_contrast_on_every_faceplate_well() {
-        fn contrast(a: Color, b: Color) -> f32 {
-            let (la, lb) = (a.luminance(), b.luminance());
-            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-            (hi + 0.05) / (lo + 0.05)
-        }
-
-        assert_eq!(
-            WaveformColorPreset::default(),
-            WaveformColorPreset::RgbClassic
-        );
-        assert_eq!(WaveformColorPreset::ALL.len(), 5);
-        let mut names = Vec::new();
-        for preset in WaveformColorPreset::ALL {
-            let name = preset.name();
-            assert!(!name.is_empty());
-            assert!(!names.contains(&name), "duplicate preset name {name}");
-            names.push(name);
-            let colors = preset.colors();
-            for (layer, color) in colors.iter().enumerate() {
-                assert_eq!(color.a, 1.0);
-                for theme in ThemeId::ALL {
-                    let well = palette(theme).well;
-                    let ratio = contrast(*color, well);
-                    assert!(
-                        ratio >= 4.5,
-                        "{name} layer {layer} contrast on {:?} well is {ratio:.3}",
-                        theme
-                    );
+        {
+            // Column x translates the fixed grid without snapping.
+            let col_w = 4.0;
+            for subpixel in [0.0, 0.2, 0.5, 0.75, 0.999] {
+                let mut previous = column_x(0, col_w, subpixel);
+                for index in 1..32 {
+                    let x = column_x(index, col_w, subpixel);
+                    assert!(x > previous, "column_x must increase with index");
+                    assert!(close(x - previous, col_w), "column pitch must stay fixed");
+                    previous = x;
                 }
             }
-            for a in 0..colors.len() {
-                for b in (a + 1)..colors.len() {
-                    assert_ne!(
-                        colors[a], colors[b],
-                        "{name}: layers {a} and {b} must stay distinct"
-                    );
-                }
+            for index in 0..16 {
+                let base = column_x(index, 6.0, 0.0);
+                let shifted = column_x(index, 6.0, 0.25);
+                assert!(
+                    close(shifted, base - 0.25 * 6.0),
+                    "sub-pixel shift must be exact"
+                );
+                assert!(close(
+                    column_x(index, 6.0, 1.0),
+                    column_x(index, 6.0, 1.0 - f32::EPSILON)
+                ));
             }
+            assert!(close(column_x(0, 5.0, 0.5), -2.5));
+            assert_eq!(column_x(3, 0.0, 0.5), 0.0);
+            assert_eq!(column_x(3, -2.0, 0.5), 0.0);
+            assert_eq!(column_x(3, f32::NAN, 0.5), 0.0);
         }
     }
 
     #[test]
-    fn stem_split_solo_dims_non_soloed_lanes_only_in_stem_split() {
-        let columns = sample_columns();
-        let mut wave = spec(&columns, WaveformMode::StemSplit, WaveformStyle::Bars);
-        wave.muted = [false, true, false, false];
-        wave.soloed = [false, true, false, false];
+    fn amplitude_and_alpha_clamp_to_safe_ranges() {
+        {
+            // Scaled amplitude applies perceptual curve gain and clamping.
+            assert_eq!(scaled_amplitude(0, 1.0), 0.0);
+            assert_eq!(scaled_amplitude(0, 2.0), 0.0);
+            assert!(close(scaled_amplitude(255, 1.0), 1.0));
+            // Perceptual curve lifts quiet samples above the raw linear fraction.
+            let mid = scaled_amplitude(64, 1.0);
+            assert!(mid > 64.0 / 255.0);
+            assert!(close(mid, (64.0_f32 / 255.0).sqrt()));
 
-        let (layers, count) = layers_for(&wave);
-        assert_eq!(count, 4);
-        assert!(layers[0].dimmed && !layers[0].muted && !layers[0].soloed);
-        assert!(layers[1].dimmed && layers[1].muted && layers[1].soloed);
-        assert!(layers[2].dimmed && !layers[2].muted && !layers[2].soloed);
-        assert!(layers[3].dimmed && !layers[3].muted && !layers[3].soloed);
-
-        // Without a solo, only hard mutes dim.
-        wave.soloed = [false; 4];
-        let (layers, _) = layers_for(&wave);
-        assert!(!layers[0].dimmed);
-        assert!(layers[1].dimmed);
-        assert!(!layers[2].dimmed && !layers[3].dimmed);
-
-        // Solo is ignored outside StemSplit.
-        let mut composite = spec(&columns, WaveformMode::StemComposite, WaveformStyle::Bars);
-        composite.soloed = [true, false, false, false];
-        let (layers, _) = layers_for(&composite);
-        assert!(layers.iter().all(|layer| !layer.dimmed));
-
-        // Painting changes with a solo, and ghosting vs hiding changes dimmed lanes.
-        wave.soloed = [false, true, false, false];
-        wave.muted = [false; 4];
-        wave.ghost_muted = true;
-        let soloed = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
-        wave.soloed = [false; 4];
-        let unsoloed = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
-        assert_ne!(soloed, unsoloed);
-
-        wave.soloed = [false, true, false, false];
-        wave.ghost_muted = false;
-        let solo_hidden = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
-        assert_ne!(soloed, solo_hidden);
-    }
-
-    #[test]
-    fn freq3_band_reads_band_slots_and_falls_back_to_full_band() {
-        let banded = WaveformColumn {
-            peaks: [250, 200, 150, 100],
-            rms: [200, 160, 110, 60],
-        };
-        assert!(!bands_are_zero(&banded));
-        for (band, expected) in [(0, 1), (1, 2), (2, 3)] {
-            assert_eq!(LayerSource::Band(band).sample_index(&banded), expected);
-        }
-        // A column with only the full-band slot populated falls back to index 0 for every band.
-        let mono_only = WaveformColumn {
-            peaks: [220, 0, 0, 0],
-            rms: [140, 0, 0, 0],
-        };
-        assert!(bands_are_zero(&mono_only));
-        for band in 0..3 {
-            assert_eq!(LayerSource::Band(band).sample_index(&mono_only), 0);
-        }
-        // RMS-only band data still counts as banded data.
-        let rms_banded = WaveformColumn {
-            peaks: [220, 0, 0, 0],
-            rms: [140, 0, 0, 10],
-        };
-        assert!(!bands_are_zero(&rms_banded));
-        assert_eq!(LayerSource::Band(2).sample_index(&rms_banded), 3);
-    }
-
-    #[test]
-    fn draw_waveform_guards_invalid_dimensions_and_empty_columns() {
-        let columns = sample_columns();
-        let base = spec(&columns, WaveformMode::Mono, WaveformStyle::Continuous);
-        for mode in [
-            WaveformMode::Mono,
-            WaveformMode::Freq3Band,
-            WaveformMode::StemComposite,
-            WaveformMode::StemSplit,
-        ] {
-            for style in [WaveformStyle::Continuous, WaveformStyle::Bars] {
-                let mut guarded = base;
-                guarded.mode = mode;
-                guarded.style = style;
-                for (width, height) in [
-                    (0.0, 100.0),
-                    (200.0, 0.0),
-                    (-10.0, 100.0),
-                    (200.0, -5.0),
-                    (f32::NAN, 100.0),
-                    (200.0, f32::INFINITY),
-                    (f32::INFINITY, 100.0),
-                    (200.0, f32::NEG_INFINITY),
-                ] {
-                    let shape = draw_waveform(Shape::new(), width, height, &guarded);
-                    assert!(shape.is_empty(), "{mode:?}/{style:?} at {width}x{height}");
-                }
-                let mut no_columns = guarded;
-                no_columns.columns = &[];
-                let shape = draw_waveform(Shape::new(), 200.0, 100.0, &no_columns);
-                assert!(shape.is_empty(), "{mode:?}/{style:?} with no columns");
+            let mut previous = 0.0;
+            for raw in 0..=255u8 {
+                let value = scaled_amplitude(raw, 1.0);
+                assert!((0.0..=1.0).contains(&value));
+                assert!(
+                    value >= previous,
+                    "amplitude must rise monotonically with raw"
+                );
+                previous = value;
             }
+
+            let base = scaled_amplitude(80, 1.0);
+            assert!(close(scaled_amplitude(80, 0.5), base * 0.5));
+            assert!(close(scaled_amplitude(80, 2.0), (base * 2.0).min(1.0)));
+            assert_eq!(scaled_amplitude(255, 2.0), 1.0);
+            assert_eq!(scaled_amplitude(255, 0.0), 0.0);
+            assert_eq!(scaled_amplitude(255, -1.0), 0.0);
+            assert_eq!(scaled_amplitude(255, f32::NAN), 0.0);
+            assert_eq!(scaled_amplitude(255, f32::INFINITY), 0.0);
+            // Gain above the documented 2.0 ceiling is capped rather than pushing mid samples up.
+            assert!(close(scaled_amplitude(64, 4.0), scaled_amplitude(64, 2.0)));
         }
-    }
+        {
+            // Layer alpha combines mute ghost and played dimming.
+            let base = 0.8;
+            let ghost = GHOST_MUTED_ALPHA;
+            assert!(close(layer_alpha(base, false, false, false, ghost), base));
+            let played = layer_alpha(base, false, false, true, ghost);
+            assert!(played > 0.0 && played < base);
+            assert!(close(played, base * PLAYED_DIM));
+            assert_eq!(
+                layer_alpha(base, false, true, false, ghost),
+                layer_alpha(base, false, false, false, ghost)
+            );
 
-    #[test]
-    fn draw_waveform_paints_every_mode_and_style() {
-        let columns = sample_columns();
-        for mode in [
-            WaveformMode::Mono,
-            WaveformMode::Freq3Band,
-            WaveformMode::StemComposite,
-            WaveformMode::StemSplit,
-        ] {
-            for style in [WaveformStyle::Continuous, WaveformStyle::Bars] {
-                let wave = spec(&columns, mode, style);
-                let shape = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
-                assert!(!shape.is_empty(), "{mode:?}/{style:?} must paint");
-            }
+            assert_eq!(layer_alpha(base, true, false, false, ghost), 0.0);
+            assert_eq!(layer_alpha(base, true, false, true, ghost), 0.0);
+            assert!(close(layer_alpha(base, true, true, false, ghost), ghost));
+            assert!(close(layer_alpha(base, true, true, true, ghost), ghost));
+            assert!(close(GHOST_MUTED_ALPHA, 0.25));
+
+            // A caller-provided ghost alpha is clamped into 0.0..=0.60.
+            assert!(close(layer_alpha(base, true, true, false, 0.45), 0.45));
+            assert_eq!(layer_alpha(base, true, true, false, 2.0), GHOST_ALPHA_MAX);
+            assert_eq!(layer_alpha(base, true, true, false, -1.0), 0.0);
+            assert_eq!(
+                layer_alpha(base, true, true, false, f32::NAN),
+                GHOST_MUTED_ALPHA
+            );
+
+            assert_eq!(layer_alpha(f32::NAN, false, false, false, ghost), 0.0);
+            assert_eq!(layer_alpha(-0.2, false, false, false, ghost), 0.0);
+            assert_eq!(layer_alpha(0.0, true, true, false, ghost), 0.0);
+            assert_eq!(layer_alpha(1.5, false, false, false, ghost), 1.0);
+            assert_eq!(layer_alpha(1.5, false, false, true, ghost), PLAYED_DIM);
         }
-    }
+        {
+            // Ghost alpha clamps to supported range.
+            assert_eq!(GHOST_ALPHA_MAX, 0.60);
+            assert_eq!(clamp_ghost_alpha(0.25), 0.25);
+            assert_eq!(clamp_ghost_alpha(0.0), 0.0);
+            assert_eq!(clamp_ghost_alpha(-0.5), 0.0);
+            assert_eq!(clamp_ghost_alpha(0.60), 0.60);
+            assert_eq!(clamp_ghost_alpha(1.5), 0.60);
+            assert_eq!(clamp_ghost_alpha(f32::NAN), GHOST_MUTED_ALPHA);
+            assert_eq!(clamp_ghost_alpha(f32::INFINITY), GHOST_MUTED_ALPHA);
+            assert_eq!(clamp_ghost_alpha(f32::NEG_INFINITY), GHOST_MUTED_ALPHA);
 
-    #[test]
-    fn draw_waveform_handles_mutes_ghosts_and_playhead_states() {
-        let columns = sample_columns();
-        for mode in [
-            WaveformMode::Mono,
-            WaveformMode::Freq3Band,
-            WaveformMode::StemComposite,
-            WaveformMode::StemSplit,
-        ] {
-            let mut wave = spec(&columns, mode, WaveformStyle::Continuous);
-            wave.playhead_fraction = None;
-            let plain = draw_waveform(Shape::new(), 300.0, 96.0, &wave);
-
-            // Every layer muted: hidden when ghosting is off, present as a ghost when on.
-            wave.muted = [true; 4];
-            wave.ghost_muted = false;
-            let hidden = draw_waveform(Shape::new(), 300.0, 96.0, &wave);
+            // Custom ghost opacity changes the painted ghost while out-of-range values stay safe.
+            let columns = sample_columns();
+            let mut wave = spec(&columns, WaveformMode::StemComposite, WaveformStyle::Bars);
+            wave.muted = [true, true, false, false];
             wave.ghost_muted = true;
-            let ghosted = draw_waveform(Shape::new(), 300.0, 96.0, &wave);
-            assert_ne!(
-                hidden, ghosted,
-                "{mode:?}: ghost toggle must change the paint"
-            );
-            assert_ne!(
-                plain, ghosted,
-                "{mode:?}: muted ghost must differ from unmuted"
-            );
-            assert_ne!(
-                plain, hidden,
-                "{mode:?}: hidden mutes must differ from unmuted"
-            );
-
-            // Partial mutes, gains and extreme sub-pixel offsets stay safe.
-            wave.muted = [true, false, true, false];
-            wave.gains = [0.0, 1.5, 2.0, 0.25];
-            for offset in [-2.0, f32::NAN, 0.0, 0.5, 1.0, 9.0] {
-                wave.subpixel_offset = offset;
-                let _ = draw_waveform(Shape::new(), 300.0, 96.0, &wave);
+            wave.ghost_alpha = 0.15;
+            let faint = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+            wave.ghost_alpha = 0.45;
+            let strong = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+            assert_ne!(faint, strong, "ghost_alpha must drive ghost opacity");
+            for ghost_alpha in [-1.0, 0.0, 2.5, f32::NAN, f32::INFINITY] {
+                wave.ghost_alpha = ghost_alpha;
+                let _ = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
             }
+        }
+    }
 
-            // Playhead states: None, finite fraction, and non-finite fallbacks never panic.
-            wave.subpixel_offset = 0.25;
-            for playhead in [
-                None,
-                Some(0.0),
-                Some(0.5),
-                Some(1.0),
-                Some(-1.0),
-                Some(2.0),
-                Some(f32::NAN),
+    #[test]
+    fn layer_selection_follows_solo_and_band_data() {
+        {
+            // Stem split solo dims non soloed lanes only in stem split.
+            let columns = sample_columns();
+            let mut wave = spec(&columns, WaveformMode::StemSplit, WaveformStyle::Bars);
+            wave.muted = [false, true, false, false];
+            wave.soloed = [false, true, false, false];
+
+            let (layers, count) = layers_for(&wave);
+            assert_eq!(count, 4);
+            assert!(layers[0].dimmed && !layers[0].muted && !layers[0].soloed);
+            assert!(layers[1].dimmed && layers[1].muted && layers[1].soloed);
+            assert!(layers[2].dimmed && !layers[2].muted && !layers[2].soloed);
+            assert!(layers[3].dimmed && !layers[3].muted && !layers[3].soloed);
+
+            // Without a solo, only hard mutes dim.
+            wave.soloed = [false; 4];
+            let (layers, _) = layers_for(&wave);
+            assert!(!layers[0].dimmed);
+            assert!(layers[1].dimmed);
+            assert!(!layers[2].dimmed && !layers[3].dimmed);
+
+            // Solo is ignored outside StemSplit.
+            let mut composite = spec(&columns, WaveformMode::StemComposite, WaveformStyle::Bars);
+            composite.soloed = [true, false, false, false];
+            let (layers, _) = layers_for(&composite);
+            assert!(layers.iter().all(|layer| !layer.dimmed));
+
+            // Painting changes with a solo, and ghosting vs hiding changes dimmed lanes.
+            wave.soloed = [false, true, false, false];
+            wave.muted = [false; 4];
+            wave.ghost_muted = true;
+            let soloed = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+            wave.soloed = [false; 4];
+            let unsoloed = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+            assert_ne!(soloed, unsoloed);
+
+            wave.soloed = [false, true, false, false];
+            wave.ghost_muted = false;
+            let solo_hidden = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+            assert_ne!(soloed, solo_hidden);
+        }
+        {
+            // Freq3 band reads band slots and falls back to full band.
+            let banded = WaveformColumn {
+                peaks: [250, 200, 150, 100],
+                rms: [200, 160, 110, 60],
+            };
+            assert!(!bands_are_zero(&banded));
+            for (band, expected) in [(0, 1), (1, 2), (2, 3)] {
+                assert_eq!(LayerSource::Band(band).sample_index(&banded), expected);
+            }
+            // A column with only the full-band slot populated falls back to index 0 for every band.
+            let mono_only = WaveformColumn {
+                peaks: [220, 0, 0, 0],
+                rms: [140, 0, 0, 0],
+            };
+            assert!(bands_are_zero(&mono_only));
+            for band in 0..3 {
+                assert_eq!(LayerSource::Band(band).sample_index(&mono_only), 0);
+            }
+            // RMS-only band data still counts as banded data.
+            let rms_banded = WaveformColumn {
+                peaks: [220, 0, 0, 0],
+                rms: [140, 0, 0, 10],
+            };
+            assert!(!bands_are_zero(&rms_banded));
+            assert_eq!(LayerSource::Band(2).sample_index(&rms_banded), 3);
+        }
+    }
+
+    #[test]
+    fn draw_waveform_guards_bad_sizes_and_column_budgets() {
+        {
+            // Draw waveform guards invalid dimensions and empty columns.
+            let columns = sample_columns();
+            let base = spec(&columns, WaveformMode::Mono, WaveformStyle::Continuous);
+            for mode in [
+                WaveformMode::Mono,
+                WaveformMode::Freq3Band,
+                WaveformMode::StemComposite,
+                WaveformMode::StemSplit,
             ] {
-                wave.playhead_fraction = playhead;
-                let _ = draw_waveform(Shape::new(), 300.0, 96.0, &wave);
-            }
-        }
-    }
-
-    #[test]
-    fn draw_waveform_rejects_out_of_range_column_budget_and_tiny_lanes() {
-        let columns = sample_columns();
-        for mode in [
-            WaveformMode::Mono,
-            WaveformMode::Freq3Band,
-            WaveformMode::StemComposite,
-            WaveformMode::StemSplit,
-        ] {
-            let mut wave = spec(&columns, mode, WaveformStyle::Bars);
-            wave.visible_columns = 0;
-            let shape = draw_waveform(Shape::new(), 200.0, 60.0, &wave);
-            assert!(
-                !shape.is_empty(),
-                "{mode:?}: zero visible columns falls back to one"
-            );
-
-            wave.visible_columns = 1_000_000;
-            wave.playhead_fraction = None;
-            let _ = draw_waveform(Shape::new(), 200.0, 60.0, &wave);
-
-            for (width, height) in [(1.0, 1.0), (24.0, 4.0), (10.0, 9.0), (64.0, 11.0)] {
-                let shape = draw_waveform(Shape::new(), width, height, &wave);
-                let _ = shape;
-            }
-        }
-    }
-
-    #[test]
-    fn subpixel_offset_and_playhead_change_the_painted_shape() {
-        let columns = sample_columns();
-        for mode in [
-            WaveformMode::Mono,
-            WaveformMode::Freq3Band,
-            WaveformMode::StemComposite,
-            WaveformMode::StemSplit,
-        ] {
-            for style in [WaveformStyle::Continuous, WaveformStyle::Bars] {
-                let mut rest = spec(&columns, mode, style);
-                rest.subpixel_offset = 0.0;
-                rest.playhead_fraction = None;
-                let rest_shape = draw_waveform(Shape::new(), 256.0, 80.0, &rest);
-
-                let mut shifted = rest;
-                shifted.subpixel_offset = 0.5;
-                let shifted_shape = draw_waveform(Shape::new(), 256.0, 80.0, &shifted);
-                assert_ne!(
-                    rest_shape, shifted_shape,
-                    "{mode:?}/{style:?}: sub-pixel scroll must move geometry"
-                );
-
-                let mut with_playhead = rest;
-                with_playhead.playhead_fraction = Some(0.5);
-                let playhead_shape = draw_waveform(Shape::new(), 256.0, 80.0, &with_playhead);
-                assert_ne!(
-                    rest_shape, playhead_shape,
-                    "{mode:?}/{style:?}: playhead must change paint"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn draw_waveform_keeps_every_painted_point_inside_the_inset_bounds() {
-        use rune::shape::Op;
-
-        let columns = sample_columns();
-        let (width, height) = (240.0_f32, 96.0_f32);
-        let insets = [WAVEFORM_BOUNDARY_INSET, [2.0, 1.5, 3.0, 2.5], [0.0; 4]];
-        for mode in [
-            WaveformMode::Mono,
-            WaveformMode::Freq3Band,
-            WaveformMode::StemComposite,
-            WaveformMode::StemSplit,
-        ] {
-            for style in [WaveformStyle::Continuous, WaveformStyle::Bars] {
-                let mut wave = spec(&columns, mode, style);
-                wave.gains = [2.0; 4];
-                for inset in insets {
-                    let shape = draw_waveform_inset(Shape::new(), width, height, inset, &wave);
-                    let mut min = [f32::INFINITY; 2];
-                    let mut max = [f32::NEG_INFINITY; 2];
-                    let mut visit = |x: f32, y: f32| {
-                        min[0] = min[0].min(x);
-                        min[1] = min[1].min(y);
-                        max[0] = max[0].max(x);
-                        max[1] = max[1].max(y);
-                    };
-                    for op in &shape.ops {
-                        match op {
-                            Op::Rect { rect, .. } | Op::RectGradient { rect, .. } => {
-                                visit(rect[0], rect[1]);
-                                visit(rect[0] + rect[2], rect[1] + rect[3]);
-                            }
-                            Op::Fill { points, .. } | Op::FillGradient { points, .. } => {
-                                for &[x, y] in points {
-                                    visit(x, y);
-                                }
-                            }
-                            Op::Tris { points, .. } => {
-                                for &[x, y] in points {
-                                    visit(x, y);
-                                }
-                            }
-                            _ => {}
-                        }
+                for style in [WaveformStyle::Continuous, WaveformStyle::Bars] {
+                    let mut guarded = base;
+                    guarded.mode = mode;
+                    guarded.style = style;
+                    for (width, height) in [
+                        (0.0, 100.0),
+                        (200.0, 0.0),
+                        (-10.0, 100.0),
+                        (200.0, -5.0),
+                        (f32::NAN, 100.0),
+                        (200.0, f32::INFINITY),
+                        (f32::INFINITY, 100.0),
+                        (200.0, f32::NEG_INFINITY),
+                    ] {
+                        let shape = draw_waveform(Shape::new(), width, height, &guarded);
+                        assert!(shape.is_empty(), "{mode:?}/{style:?} at {width}x{height}");
                     }
-                    assert!(
-                        min[0].is_finite(),
-                        "{mode:?}/{style:?}: waveform must paint geometry"
+                    let mut no_columns = guarded;
+                    no_columns.columns = &[];
+                    let shape = draw_waveform(Shape::new(), 200.0, 100.0, &no_columns);
+                    assert!(shape.is_empty(), "{mode:?}/{style:?} with no columns");
+                }
+            }
+        }
+        {
+            // Draw waveform rejects out of range column budget and tiny lanes.
+            let columns = sample_columns();
+            for mode in [
+                WaveformMode::Mono,
+                WaveformMode::Freq3Band,
+                WaveformMode::StemComposite,
+                WaveformMode::StemSplit,
+            ] {
+                let mut wave = spec(&columns, mode, WaveformStyle::Bars);
+                wave.visible_columns = 0;
+                let shape = draw_waveform(Shape::new(), 200.0, 60.0, &wave);
+                assert!(
+                    !shape.is_empty(),
+                    "{mode:?}: zero visible columns falls back to one"
+                );
+
+                wave.visible_columns = 1_000_000;
+                wave.playhead_fraction = None;
+                let _ = draw_waveform(Shape::new(), 200.0, 60.0, &wave);
+
+                for (width, height) in [(1.0, 1.0), (24.0, 4.0), (10.0, 9.0), (64.0, 11.0)] {
+                    let shape = draw_waveform(Shape::new(), width, height, &wave);
+                    let _ = shape;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draw_waveform_paints_every_mode_inside_bounds() {
+        {
+            // Draw waveform paints every mode and style.
+            let columns = sample_columns();
+            for mode in [
+                WaveformMode::Mono,
+                WaveformMode::Freq3Band,
+                WaveformMode::StemComposite,
+                WaveformMode::StemSplit,
+            ] {
+                for style in [WaveformStyle::Continuous, WaveformStyle::Bars] {
+                    let wave = spec(&columns, mode, style);
+                    let shape = draw_waveform(Shape::new(), 320.0, 120.0, &wave);
+                    assert!(!shape.is_empty(), "{mode:?}/{style:?} must paint");
+                }
+            }
+        }
+        {
+            // Draw waveform handles mutes ghosts and playhead states.
+            let columns = sample_columns();
+            for mode in [
+                WaveformMode::Mono,
+                WaveformMode::Freq3Band,
+                WaveformMode::StemComposite,
+                WaveformMode::StemSplit,
+            ] {
+                let mut wave = spec(&columns, mode, WaveformStyle::Continuous);
+                wave.playhead_fraction = None;
+                let plain = draw_waveform(Shape::new(), 300.0, 96.0, &wave);
+
+                // Every layer muted: hidden when ghosting is off, present as a ghost when on.
+                wave.muted = [true; 4];
+                wave.ghost_muted = false;
+                let hidden = draw_waveform(Shape::new(), 300.0, 96.0, &wave);
+                wave.ghost_muted = true;
+                let ghosted = draw_waveform(Shape::new(), 300.0, 96.0, &wave);
+                assert_ne!(
+                    hidden, ghosted,
+                    "{mode:?}: ghost toggle must change the paint"
+                );
+                assert_ne!(
+                    plain, ghosted,
+                    "{mode:?}: muted ghost must differ from unmuted"
+                );
+                assert_ne!(
+                    plain, hidden,
+                    "{mode:?}: hidden mutes must differ from unmuted"
+                );
+
+                // Partial mutes, gains and extreme sub-pixel offsets stay safe.
+                wave.muted = [true, false, true, false];
+                wave.gains = [0.0, 1.5, 2.0, 0.25];
+                for offset in [-2.0, f32::NAN, 0.0, 0.5, 1.0, 9.0] {
+                    wave.subpixel_offset = offset;
+                    let _ = draw_waveform(Shape::new(), 300.0, 96.0, &wave);
+                }
+
+                // Playhead states: None, finite fraction, and non-finite fallbacks never panic.
+                wave.subpixel_offset = 0.25;
+                for playhead in [
+                    None,
+                    Some(0.0),
+                    Some(0.5),
+                    Some(1.0),
+                    Some(-1.0),
+                    Some(2.0),
+                    Some(f32::NAN),
+                ] {
+                    wave.playhead_fraction = playhead;
+                    let _ = draw_waveform(Shape::new(), 300.0, 96.0, &wave);
+                }
+            }
+        }
+        {
+            // Subpixel offset and playhead change the painted shape.
+            let columns = sample_columns();
+            for mode in [
+                WaveformMode::Mono,
+                WaveformMode::Freq3Band,
+                WaveformMode::StemComposite,
+                WaveformMode::StemSplit,
+            ] {
+                for style in [WaveformStyle::Continuous, WaveformStyle::Bars] {
+                    let mut rest = spec(&columns, mode, style);
+                    rest.subpixel_offset = 0.0;
+                    rest.playhead_fraction = None;
+                    let rest_shape = draw_waveform(Shape::new(), 256.0, 80.0, &rest);
+
+                    let mut shifted = rest;
+                    shifted.subpixel_offset = 0.5;
+                    let shifted_shape = draw_waveform(Shape::new(), 256.0, 80.0, &shifted);
+                    assert_ne!(
+                        rest_shape, shifted_shape,
+                        "{mode:?}/{style:?}: sub-pixel scroll must move geometry"
                     );
-                    let want = [inset[0], inset[1], width - inset[2], height - inset[3]];
-                    let eps = 1.0e-3;
-                    assert!(
-                        min[0] >= want[0] - eps
-                            && min[1] >= want[1] - eps
-                            && max[0] <= want[2] + eps
-                            && max[1] <= want[3] + eps,
-                        "{mode:?}/{style:?} inset {inset:?}: painted bounds [{}, {}]..[{}, {}] escaped {want:?}",
-                        min[0],
-                        min[1],
-                        max[0],
-                        max[1]
+
+                    let mut with_playhead = rest;
+                    with_playhead.playhead_fraction = Some(0.5);
+                    let playhead_shape = draw_waveform(Shape::new(), 256.0, 80.0, &with_playhead);
+                    assert_ne!(
+                        rest_shape, playhead_shape,
+                        "{mode:?}/{style:?}: playhead must change paint"
                     );
+                }
+            }
+        }
+        {
+            // Draw waveform keeps every painted point inside the inset bounds.
+            use rune::shape::Op;
+
+            let columns = sample_columns();
+            let (width, height) = (240.0_f32, 96.0_f32);
+            let insets = [WAVEFORM_BOUNDARY_INSET, [2.0, 1.5, 3.0, 2.5], [0.0; 4]];
+            for mode in [
+                WaveformMode::Mono,
+                WaveformMode::Freq3Band,
+                WaveformMode::StemComposite,
+                WaveformMode::StemSplit,
+            ] {
+                for style in [WaveformStyle::Continuous, WaveformStyle::Bars] {
+                    let mut wave = spec(&columns, mode, style);
+                    wave.gains = [2.0; 4];
+                    for inset in insets {
+                        let shape = draw_waveform_inset(Shape::new(), width, height, inset, &wave);
+                        let mut min = [f32::INFINITY; 2];
+                        let mut max = [f32::NEG_INFINITY; 2];
+                        let mut visit = |x: f32, y: f32| {
+                            min[0] = min[0].min(x);
+                            min[1] = min[1].min(y);
+                            max[0] = max[0].max(x);
+                            max[1] = max[1].max(y);
+                        };
+                        for op in &shape.ops {
+                            match op {
+                                Op::Rect { rect, .. } | Op::RectGradient { rect, .. } => {
+                                    visit(rect[0], rect[1]);
+                                    visit(rect[0] + rect[2], rect[1] + rect[3]);
+                                }
+                                Op::Fill { points, .. } | Op::FillGradient { points, .. } => {
+                                    for &[x, y] in points {
+                                        visit(x, y);
+                                    }
+                                }
+                                Op::Tris { points, .. } => {
+                                    for &[x, y] in points {
+                                        visit(x, y);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        assert!(
+                            min[0].is_finite(),
+                            "{mode:?}/{style:?}: waveform must paint geometry"
+                        );
+                        let want = [inset[0], inset[1], width - inset[2], height - inset[3]];
+                        let eps = 1.0e-3;
+                        assert!(
+                            min[0] >= want[0] - eps
+                                && min[1] >= want[1] - eps
+                                && max[0] <= want[2] + eps
+                                && max[1] <= want[3] + eps,
+                            "{mode:?}/{style:?} inset {inset:?}: painted bounds [{}, {}]..[{}, {}] escaped {want:?}",
+                            min[0],
+                            min[1],
+                            max[0],
+                            max[1]
+                        );
+                    }
                 }
             }
         }

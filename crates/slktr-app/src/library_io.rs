@@ -465,12 +465,6 @@ impl State {
         self.persistence.edited(EDIT_DELAY);
     }
 
-    #[cfg(test)]
-    pub(crate) fn attach_test_library_store(&mut self, store: SharedStore) {
-        self.persistence.store = Some(store.clone());
-        self.persistence.worker = Some(LibraryWorker::start(Some(store)).unwrap());
-    }
-
     /// For analysis results: waits longer while more are on their way.
     pub(crate) fn schedule_analysis_save(&mut self) {
         let idle = self.analysis_seen.is_empty() && self.bulk_analysis.is_none();

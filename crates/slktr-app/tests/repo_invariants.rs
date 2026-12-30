@@ -12,6 +12,18 @@ fn app_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Calls `visit` with the path and text of every `.rs` file in `dir` and its subfolders.
+fn visit_rs_files(dir: &Path, visit: &mut dyn FnMut(&Path, &str)) {
+    for entry in fs::read_dir(dir).expect("read source dir") {
+        let path = entry.expect("read source dir entry").path();
+        if path.is_dir() {
+            visit_rs_files(&path, visit);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            visit(&path, &fs::read_to_string(&path).expect("read rust source"));
+        }
+    }
+}
+
 fn extract_quoted<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("{key} = \"");
     let start = line.find(&needle)? + needle.len();
@@ -98,25 +110,36 @@ fn clean_checkout_has_no_dev_repo_coupling() {
         "App/web/ must not be recreated; use ../Web/"
     );
 
-    fn visit_rs(dir: &Path, violations: &mut Vec<String>) {
-        let entries = fs::read_dir(dir).expect("read crates dir");
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                visit_rs(&path, violations);
-            } else if path.extension().and_then(|s| s.to_str()) == Some("rs")
-                && path.file_name().and_then(|s| s.to_str()) != Some("repo_invariants.rs")
-            {
-                let content = fs::read_to_string(&path).expect("read rust source");
-                if content.contains("App-dev") || content.contains("Web-dev") {
-                    violations.push(path.display().to_string());
-                }
-            }
+    // App/docs/ holds user-facing manual pages only; internal audits/plans/reports belong in App-dev.
+    let mut internal_docs = Vec::new();
+    for entry in fs::read_dir(root.join("docs"))
+        .expect("read App/docs")
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".md")
+            && (name.contains("phase")
+                || name.contains("audit")
+                || name.contains("report")
+                || name.contains("plan")
+                || name.contains("pre-tag"))
+        {
+            internal_docs.push(entry.path().display().to_string());
         }
     }
+    assert!(
+        internal_docs.is_empty(),
+        "App/docs/ is for user-facing manual pages only; move internal docs to ../App-dev/docs/<version>/: {internal_docs:?}"
+    );
 
     let mut violations = Vec::new();
-    visit_rs(&root.join("crates"), &mut violations);
+    visit_rs_files(&root.join("crates"), &mut |path, content| {
+        if path.file_name().and_then(|s| s.to_str()) != Some("repo_invariants.rs")
+            && (content.contains("App-dev") || content.contains("Web-dev"))
+        {
+            violations.push(path.display().to_string());
+        }
+    });
     assert!(
         violations.is_empty(),
         "Rust sources must work from a clean checkout without App-dev/Web-dev: {violations:?}"
@@ -131,12 +154,7 @@ fn ui_forbids_vertical_side_accent_borders() {
         app_root().join("crates/slktr-app/src/ui"),
         app_root().join("crates/slktr-ui/src"),
     ] {
-        for entry in fs::read_dir(&ui_dir).expect("read ui dir").flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
-            }
-            let content = fs::read_to_string(&path).expect("read ui file");
+        visit_rs_files(&ui_dir, &mut |path, content| {
             for (idx, line) in content.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") {
@@ -146,7 +164,7 @@ fn ui_forbids_vertical_side_accent_borders() {
                     violations.push(format!("{}:{}", path.display(), idx + 1));
                 }
             }
-        }
+        });
     }
 
     assert!(
@@ -167,7 +185,8 @@ fn readme_param_count_matches_core() {
 
 #[test]
 fn release_workflow_param_count_matches_core() {
-    let workflow = fs::read_to_string(app_root().join(".github/workflows/release.yml"))
+    let root = app_root();
+    let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))
         .expect("read .github/workflows/release.yml");
     let expected = format!(
         "pub const COUNT: usize = {}",
@@ -176,6 +195,14 @@ fn release_workflow_param_count_matches_core() {
     assert!(
         workflow.contains(&expected),
         ".github/workflows/release.yml ParamId::COUNT check drifted; expected {expected:?}"
+    );
+
+    let reviewed = fs::read_to_string(root.join("docs/reviewed-for.txt"))
+        .expect("read App/docs/reviewed-for.txt");
+    assert_eq!(
+        reviewed.trim(),
+        env!("CARGO_PKG_VERSION"),
+        "App/docs/reviewed-for.txt must match workspace version before release"
     );
 }
 
@@ -190,6 +217,7 @@ fn every_crate_root_forbids_unsafe_code() {
         "slktr-mcp/src/main.rs",
         "slktr-ui/src/lib.rs",
         "slktr-ui/examples/gallery.rs",
+        "slktr-app/src/lib.rs",
         "slktr-app/src/main.rs",
     ] {
         let source = fs::read_to_string(crates.join(root)).expect("read crate root");
@@ -275,12 +303,7 @@ fn every_tooltip_is_referenced_in_the_ui() {
 
     let ui = app_root().join("crates/slktr-app/src/ui");
     let mut referenced = HashSet::new();
-    for entry in fs::read_dir(&ui).expect("read src/ui") {
-        let path = entry.expect("read src/ui entry").path();
-        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
-        }
-        let source = fs::read_to_string(&path).expect("read UI source");
+    visit_rs_files(&ui, &mut |_, source| {
         for line in source.lines() {
             let code = line.split("//").next().unwrap_or("");
             for prefix in ["TooltipId::", "Tip::"] {
@@ -297,7 +320,7 @@ fn every_tooltip_is_referenced_in_the_ui() {
                 }
             }
         }
-    }
+    });
     let missing: Vec<_> = TooltipId::ALL
         .iter()
         .map(|id| format!("{id:?}"))
@@ -316,12 +339,7 @@ fn ui_uses_only_the_slktr_tooltip_overlay() {
         app_root().join("crates/slktr-app/src/ui"),
         app_root().join("crates/slktr-ui/src"),
     ] {
-        for entry in fs::read_dir(&ui).expect("read ui dir") {
-            let path = entry.expect("read ui entry").path();
-            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
-            }
-            let source = fs::read_to_string(&path).expect("read UI source");
+        visit_rs_files(&ui, &mut |path, source| {
             for (index, line) in source.lines().enumerate() {
                 assert!(
                     !line.contains(".help(") && !line.contains(".help_when_truncated("),
@@ -330,6 +348,6 @@ fn ui_uses_only_the_slktr_tooltip_overlay() {
                     index + 1
                 );
             }
-        }
+        });
     }
 }

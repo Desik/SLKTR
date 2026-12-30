@@ -182,11 +182,11 @@ pub static ARROW_LEFT_BOLD: Icon = Icon {
     body: r#"<path fill="currentColor" d="M20,9V15H12V19.84L4.16,12L12,4.16V9H20Z"/>"#,
 };
 
-/// Vinyl disc wrapped by a clockwise MDI-style refresh arrow (`nf-md-refresh` + `nf-md-disc`).
+/// Vinyl record between opposing chevrons for replacing the standby track.
 pub static SWAP_DISC: Icon = Icon {
     name: "slktr-swap-disc",
-    view: 24.0,
-    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M21.87,15.59 A10.5,10.5 0 1,1 19.42,4.58 L21.6,2.4 V9.2 H14.8 L17.80,6.20 A8.2,8.2 0 1,0 19.71,14.80 Z M12,6.8 A5.2,5.2 0 1,0 12,17.2 A5.2,5.2 0 1,0 12,6.8 Z M12,10.2 A1.8,1.8 0 1,1 12,13.8 A1.8,1.8 0 1,1 12,10.2 Z"/>"#,
+    view: 22.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M5 6L0 11L5 16L6.3 14.7L2.6 11L6.3 7.3ZM17 6L22 11L17 16L15.7 14.7L19.4 11L15.7 7.3ZM11 6A5 5 0 1 0 11 16A5 5 0 1 0 11 6ZM11 9.3A1.7 1.7 0 1 0 11 12.7A1.7 1.7 0 1 0 11 9.3Z"/>"#,
 };
 
 // ── Prominent 16 pt integer-aligned glyphs (ICON_LG = 16) ───────────────────
@@ -195,7 +195,7 @@ pub static SWAP_DISC: Icon = Icon {
 pub static LIBRARY: Icon = Icon {
     name: "slktr-library",
     view: 16.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.6" d="M2 2V14M6 2V14M10 3L14 14"/>"#,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M1 2H3V14H1ZM5 2H7V14H5ZM9 3L11 2L15 13L13 14Z"/>"#,
 };
 
 pub static CONSOLE: Icon = Icon {
@@ -213,7 +213,13 @@ pub static SAMPLER: Icon = Icon {
 pub static MIDI: Icon = Icon {
     name: "slktr-midi",
     view: 16.0,
-    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M1 2H15V14H1ZM2 3H4V9H5V13H2ZM7 3H9V9H10V13H6V9H7ZM12 3H14V13H11V9H12Z"/>"#,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M0 1H16V15H0ZM3 2H6V9H5V14H4V9H3ZM10 2H13V9H12V14H11V9H10Z"/>"#,
+};
+
+pub static PRESET_MENU: Icon = Icon {
+    name: "slktr-preset-menu",
+    view: 16.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M3 1H13V15L8 12L3 15ZM5 4H11V6H5ZM5 7H9V9H5Z"/>"#,
 };
 
 pub static PRESET: Icon = Icon {
@@ -237,19 +243,19 @@ pub static HEADPHONES: Icon = Icon {
 pub static MIC: Icon = Icon {
     name: "slktr-mic",
     view: 16.0,
-    body: r#"<path fill="currentColor" d="M8 1A3 3 0 0 0 5 4V8A3 3 0 0 0 11 8V4A3 3 0 0 0 8 1ZM3 7H4.5V8A3.5 3.5 0 0 0 11.5 8V7H13V8A5 5 0 0 1 8.75 12.94V14.5H11V16H5V14.5H7.25V12.94A5 5 0 0 1 3 8Z"/>"#,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M7.1 4.8A4 4 0 1 1 11.2 8.9ZM6.5 5.9L10.1 9.5L3.5 14.5L1.5 12.5Z"/>"#,
 };
 
 pub static FOLDER_PLUS: Icon = Icon {
     name: "slktr-folder-plus",
     view: 16.0,
-    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M1 2H7L8 4H15V14H1ZM7 6H9V8H11V10H9V12H7V10H5V8H7Z"/>"#,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M0 3H6L8 5H16V14H0ZM7 6V8H5V10H7V12H9V10H11V8H9V6Z"/>"#,
 };
 
 pub static IMPORT: Icon = Icon {
     name: "slktr-import",
     view: 16.0,
-    body: r#"<path fill="currentColor" d="M7 1H9V7H12L8 11L4 7H7ZM2 12H14V14H2Z"/>"#,
+    body: r#"<path fill="currentColor" d="M0 6H3V8H2V13H14V8H13V6H16V15H0ZM7 0H9V6H12L8 11L4 6H7Z"/>"#,
 };
 
 pub static ANALYZE: Icon = Icon {
@@ -271,6 +277,50 @@ pub static SMART_CRATE: Icon = Icon {
     body: r#"<path fill="currentColor" fill-rule="evenodd" d="M1 6H15V15H1ZM2 7V14H14V7ZM3 9H13V10H3ZM3 12H8V13H3Z"/><path fill="currentColor" d="M12 1L12.6 2.4L14 3L12.6 3.6L12 5L11.4 3.6L10 3L11.4 2.4Z"/>"#,
 };
 
+// ── Header letter keys and keyboard marks (OpenMono Kinky Bold, baked paths) ─
+
+/// Framed K for the keyboard mapping mode.
+pub static KEY_LEARN: Icon = Icon {
+    name: "slktr-key-learn",
+    view: 16.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M1 1H15V15H1ZM3 3V13H13V3ZM5 4H7V7L10 4H12L8.5 8L12 12H9.5L7 9V12H5Z"/>"#,
+};
+
+/// Framed 10 px `K` for the Keybinds entry in the Settings sidebar.
+pub static KEYBINDS_SIDEBAR: Icon = Icon {
+    name: "slktr-keybinds-sidebar",
+    view: 16.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M1 1H15V15H1ZM2 2V14H14V2Z"/><path fill="currentColor" d="M4.877 13V3H6.587V7.101L9.181 3H11.123L7.848 8L11.123 13H9.181L6.587 8.899V13Z"/>"#,
+};
+
+/// `1`: the 1-deck layout key.
+pub static DECK_ONE: Icon = Icon {
+    name: "slktr-deck-one",
+    view: 16.0,
+    body: r#"<path fill="currentColor" d="M8.399 13.5V4.445L6.772 5.943L5.72 4.971L8.399 2.5H10.28V13.5Z"/>"#,
+};
+
+/// `2`: the 2-deck layout key.
+pub static DECK_TWO: Icon = Icon {
+    name: "slktr-deck-two",
+    view: 16.0,
+    body: r#"<path fill="currentColor" d="M4.557 13.5V11.89L8.367 7.841Q8.59 7.601 8.813 7.354Q9.036 7.107 9.212 6.828Q9.387 6.549 9.483 6.238Q9.578 5.928 9.578 5.593Q9.578 5.274 9.491 4.955Q9.403 4.636 9.18 4.405Q8.957 4.174 8.638 4.078Q8.319 3.983 8 3.983Q7.697 3.983 7.394 4.062Q7.091 4.142 6.868 4.349Q6.645 4.557 6.533 4.851Q6.422 5.146 6.422 5.449V5.513H4.525V5.386Q4.525 4.955 4.636 4.533Q4.748 4.11 4.987 3.743Q5.226 3.377 5.569 3.098Q5.912 2.819 6.31 2.659Q6.709 2.5 7.139 2.436Q7.57 2.372 8 2.372Q8.446 2.372 8.893 2.444Q9.339 2.516 9.754 2.691Q10.168 2.867 10.511 3.17Q10.854 3.472 11.077 3.863Q11.3 4.254 11.388 4.7Q11.475 5.146 11.475 5.593Q11.475 6.071 11.348 6.541Q11.22 7.012 10.973 7.426Q10.726 7.841 10.407 8.207Q10.088 8.574 9.754 8.925V8.941L6.964 11.89H11.412V13.5Z"/>"#,
+};
+
+/// `SL`: the Selector console key. Draw it at 26 pt so the letters stay 11 pt tall.
+pub static MODE_SL: Icon = Icon {
+    name: "slktr-mode-sl",
+    view: 26.0,
+    body: r#"<path fill="currentColor" d="M5.496 15.63V15.487H7.393V15.551Q7.393 15.87 7.521 16.164Q7.649 16.459 7.888 16.659Q8.127 16.858 8.438 16.938Q8.749 17.017 9.067 17.017Q9.37 17.017 9.673 16.954Q9.976 16.89 10.223 16.722Q10.47 16.555 10.614 16.276Q10.757 15.997 10.757 15.694Q10.757 15.296 10.534 14.945Q10.311 14.594 9.992 14.363Q9.673 14.132 9.299 13.98Q8.924 13.829 8.557 13.678Q8.191 13.526 7.84 13.351Q7.489 13.175 7.162 12.944Q6.836 12.713 6.557 12.426Q6.278 12.139 6.07 11.796Q5.863 11.454 5.759 11.071Q5.656 10.688 5.656 10.29Q5.656 9.859 5.775 9.445Q5.895 9.03 6.126 8.68Q6.357 8.329 6.7 8.066Q7.043 7.803 7.433 7.643Q7.824 7.484 8.246 7.428Q8.669 7.372 9.099 7.372Q9.53 7.372 9.96 7.436Q10.391 7.5 10.781 7.659Q11.172 7.819 11.514 8.098Q11.857 8.377 12.088 8.736Q12.32 9.094 12.431 9.517Q12.543 9.939 12.543 10.37V10.513H10.646V10.449Q10.646 10.146 10.542 9.851Q10.438 9.557 10.215 9.357Q9.992 9.158 9.697 9.07Q9.402 8.983 9.099 8.983Q8.812 8.983 8.525 9.046Q8.238 9.11 8.015 9.293Q7.792 9.477 7.664 9.748Q7.537 10.019 7.537 10.306Q7.537 10.704 7.752 11.055Q7.967 11.406 8.294 11.637Q8.621 11.868 8.988 12.02Q9.354 12.171 9.721 12.322Q10.088 12.474 10.446 12.649Q10.805 12.825 11.132 13.056Q11.459 13.287 11.738 13.574Q12.017 13.861 12.216 14.196Q12.415 14.53 12.527 14.921Q12.638 15.312 12.638 15.71Q12.638 16.141 12.511 16.563Q12.383 16.986 12.136 17.336Q11.889 17.687 11.53 17.95Q11.172 18.213 10.765 18.364Q10.359 18.516 9.928 18.572Q9.498 18.628 9.067 18.628Q8.637 18.628 8.199 18.572Q7.76 18.516 7.354 18.357Q6.947 18.197 6.588 17.926Q6.23 17.655 5.983 17.288Q5.736 16.922 5.616 16.499Q5.496 16.077 5.496 15.63ZM14.238 18.5V7.5H16.12V16.89H20.504V18.5Z"/>"#,
+};
+
+/// `DJ`: the DJ console key. Draw it at 26 pt so the letters stay 11 pt tall.
+pub static MODE_DJ: Icon = Icon {
+    name: "slktr-mode-dj",
+    view: 26.0,
+    body: r#"<path fill="currentColor" d="M9.554 18.5H5.361V7.5H9.554Q9.92 7.5 10.279 7.556Q10.638 7.612 10.972 7.771Q11.307 7.93 11.578 8.178Q11.849 8.425 12.025 8.751Q12.2 9.078 12.272 9.437Q12.343 9.796 12.343 10.162V15.838Q12.343 16.204 12.272 16.563Q12.2 16.922 12.025 17.249Q11.849 17.575 11.578 17.822Q11.307 18.07 10.972 18.229Q10.638 18.388 10.279 18.444Q9.92 18.5 9.554 18.5ZM7.258 16.89H9.554Q9.745 16.89 9.936 16.81Q10.128 16.73 10.247 16.579Q10.367 16.428 10.407 16.228Q10.446 16.029 10.446 15.838V10.162Q10.446 9.971 10.407 9.772Q10.367 9.572 10.247 9.421Q10.128 9.27 9.936 9.19Q9.745 9.11 9.554 9.11H7.258ZM17.291 18.628Q16.877 18.628 16.454 18.564Q16.032 18.5 15.641 18.333Q15.251 18.165 14.924 17.886Q14.597 17.607 14.374 17.249Q14.151 16.89 14.047 16.475Q13.943 16.061 13.943 15.63V15.487H15.825V15.551Q15.825 15.854 15.92 16.133Q16.016 16.412 16.223 16.627Q16.43 16.842 16.717 16.93Q17.004 17.017 17.291 17.017Q17.53 17.017 17.778 16.986Q18.025 16.954 18.24 16.842Q18.455 16.73 18.599 16.523Q18.742 16.316 18.742 16.077V7.5H20.639V16.077Q20.639 16.475 20.528 16.858Q20.416 17.241 20.169 17.551Q19.922 17.862 19.579 18.078Q19.236 18.293 18.862 18.412Q18.487 18.532 18.088 18.58Q17.69 18.628 17.291 18.628Z"/>"#,
+};
+
 // ── Custom domain marks ─────────────────────────────────────────────────────
 
 // Cue uses the waveform's tick.
@@ -280,14 +330,11 @@ pub static CUE: Icon = Icon {
     body: r#"<path fill="currentColor" d="M5 0h2v12H5z"/>"#,
 };
 
-/// Two overlapping vinyl platters on one horizontal centerline (`cy = 19`) in a `38×38`
-/// viewBox: solid rear left disc centered at `(11, 19)` (no hole) and front right disc at
-/// `(27, 19)` (`d = 16`, `R = 10`) with a closed `r = 4` label cutout and `r = 1` spindle dot
-/// matching `ALBUM_DISC`. The right disc clears the left disc with a `Rc = 11` cutout arc.
+/// Two offset records with a gap around the front disc.
 pub static DOUBLE_DISCS: Icon = Icon {
     name: "slktr-double-discs",
-    view: 38.0,
-    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M18.344,12.213 A10,10 0 1,0 18.344,25.787 A11,11 0 0,1 18.344,12.213 Z M27,9 A10,10 0 1,0 27,29 A10,10 0 1,0 27,9 Z M27,15 A4,4 0 1,0 27,23 A4,4 0 1,0 27,15 Z M27,18 A1,1 0 1,0 27,20 A1,1 0 1,0 27,18 Z"/>"#,
+    view: 20.0,
+    body: r#"<path transform="translate(0 4)" fill="currentColor" fill-rule="evenodd" d="M9.5 2.25A5.5 5.5 0 1 0 9.5 9.75A6.5 6.5 0 0 1 9.5 2.25ZM14.5.5A5.5 5.5 0 1 0 14.5 11.5A5.5 5.5 0 1 0 14.5.5ZM14.5 4A2 2 0 1 0 14.5 8A2 2 0 1 0 14.5 4Z"/>"#,
 };
 
 pub static DECK_RECORD_MARK: Icon = Icon {

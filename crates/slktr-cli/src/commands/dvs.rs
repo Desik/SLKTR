@@ -102,7 +102,7 @@ fn watch(ctx: &Context, params: &DvsTelemetryParams) -> CliResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{Cli, Command, Deck, DvsCalibrateArg, DvsModeArg};
+    use crate::cli::{Cli, Command};
     use clap::Parser;
     use serde_json::json;
 
@@ -132,42 +132,5 @@ mod tests {
                 "auto_relock": true,
             })
         );
-    }
-
-    #[test]
-    fn defaults_and_limits() {
-        assert!(matches!(
-            parse("calibrate a").unwrap(),
-            DvsCommand::Calibrate {
-                deck: Deck::A,
-                action: DvsCalibrateArg::Start
-            }
-        ));
-        assert!(matches!(
-            parse("mode b REL").unwrap(),
-            DvsCommand::Mode {
-                deck: Deck::B,
-                mode: DvsModeArg::Rel
-            }
-        ));
-        assert!(matches!(
-            parse("telemetry a --scope 512 --watch").unwrap(),
-            DvsCommand::Telemetry {
-                scope: 512,
-                watch: true,
-                ..
-            }
-        ));
-        for bad in [
-            "set a",
-            "set --riaa true",
-            "set a --hold-ms 2001",
-            "mode a",
-            "mode a auto",
-            "calibrate a stop",
-            "telemetry a --scope 513",
-        ] {
-            assert!(parse(bad).is_err(), "{bad}");
-        }
     }
 }

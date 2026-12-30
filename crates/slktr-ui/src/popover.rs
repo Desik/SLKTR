@@ -9,9 +9,9 @@ pub const POPOVER_SECTION_FONT: f32 = 10.0;
 pub const POPOVER_SEGMENT_H: f32 = 24.0;
 pub const POPOVER_DROPDOWN_H: f32 = 26.0;
 
-/// Unified elevated shell for header popovers (`AUTO`, `MIX`, `Settings`).
-/// Uses `p.panel`, a crisp visible outer border (`p.control_hover_line`), layered flat black
-/// elevation shadows, uniform `12 px` outer padding, and `10 px` section spacing.
+/// Unified shell for header popovers (`AUTO`, `MIX`, `Settings`).
+/// Flat hardware with no shadow: `p.panel`, a crisp visible outer border
+/// (`p.control_hover_line`), uniform `12 px` outer padding, and `10 px` section spacing.
 pub fn popover_shell<S: 'static>(key: &'static str, p: &Palette, width: f32) -> El {
     col()
         .key(key)
@@ -22,8 +22,6 @@ pub fn popover_shell<S: 'static>(key: &'static str, p: &Palette, width: f32) -> 
         .fill(p.panel)
         .border(1.0, p.control_hover_line)
         .radius(HARDWARE_RADIUS)
-        .shadow(2.0, 8.0, Color::BLACK.alpha(0.45))
-        .shadow(8.0, 24.0, Color::BLACK.alpha(0.60))
         .on_press(|_: &mut S| {})
 }
 
@@ -56,6 +54,44 @@ pub fn popover_segmented_button<S: 'static, F>(
 where
     F: Fn(&mut S) + 'static,
 {
+    segmented_button(p, key, caption, active, accent, on_press, 800.0)
+}
+
+/// A settings choice uses bold text only while selected.
+pub fn settings_segmented_button<S: 'static, F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &str,
+    active: bool,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut S) + 'static,
+{
+    segmented_button(
+        p,
+        key,
+        caption,
+        active,
+        accent,
+        on_press,
+        if active { 700.0 } else { 500.0 },
+    )
+}
+
+fn segmented_button<S: 'static, F>(
+    p: &Palette,
+    key: impl Into<String>,
+    caption: &str,
+    active: bool,
+    accent: Color,
+    on_press: F,
+    weight: f32,
+) -> El
+where
+    F: Fn(&mut S) + 'static,
+{
     el().key(key)
         .role("button")
         .label(caption)
@@ -79,7 +115,7 @@ where
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut S| on_press(state))
         .child(
-            theme::label(caption, 10.0, 800.0, if active { p.ink } else { p.muted })
+            theme::label(caption, 10.0, weight, if active { p.ink } else { p.muted })
                 .group_color(p.ink),
         )
 }

@@ -52,7 +52,7 @@ Keep the `Library` folder beside `slktr`.
 ## Check your sound
 
 1. Turn your speakers down.
-2. Open the menu (`☰`) at the top left. Under **MAIN / MASTER OUT**, choose your speakers.
+2. Click **SETTINGS** (`≡`) at the top left and choose **Audio Routing**. Under **Audio Backend & Device**, choose your speakers and click **APPLY**. Press `Esc` to close Settings.
 3. Press `Space`. A demo tune plays on Deck A.
 4. Turn your speakers up slowly. Press `Space` again to stop.
 
@@ -102,4 +102,4 @@ If the echo gets out of hand, press **FX KILL**.
 - [Keyboard and Mouse](keyboard-and-mouse.md) lists every shortcut.
 - [Test Your Equipment](equipment-tests.md) checks your interface, headphones, controller and turntables.
 
-For the whole manual on your computer, open the menu (`☰`) and choose **HELP / MANUAL** in the **GENERAL** section. SLKTR opens `Manual.html`. If that file is missing, it opens the online manual.
+For the whole manual on your computer, open Settings, choose **About** and click **Manual ↗**. SLKTR opens `Manual.html`. If that file is missing, it opens the online manual.

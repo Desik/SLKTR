@@ -1,0 +1,1314 @@
+//! Diagnostics: an Overview page (live values, actions, portable settings, recent log) and an
+//! Assisted Test page that runs the guided tests of `slktr-hwtest` inside SLKTR.
+//!
+//! The runner uses the same engine, store and result files as `slktr-cli test`. It reaches SLKTR
+//! through the IPC command handler on the UI thread, so it needs no connection. `State::poll`
+//! drives it with [`State::poll_assisted_test`], also while Settings is closed, because most
+//! steps need the console.
+
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::{DiagnosticsPage, hairline, pane, section_title};
+use crate::State;
+use crate::diagnostics::{
+    AssistedTestCase, AssistedTestReport, DiagnosticLogEntry, LogLevel, TestOutcome,
+    collect_summary, equipment_tests_dir, load_latest_equipment_test_report,
+};
+use crate::preset::config_dir;
+use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
+use crate::ui::tooltip::TooltipExt;
+use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use slktr_core::tooltips::TooltipId;
+use slktr_hwtest::catalog::{self, TESTS};
+use slktr_hwtest::{
+    AnsweredBy, App, AppError, Audience, Engine, Group, Input, Outcome, Phase, StepKind, Store,
+    TestDef, UndoList, View, YesNo, build_report, readiness, told_before,
+};
+use slktr_ipc::protocol::{
+    AppSetParams, AppStatusResult, AudioDevicesParams, AudioDevicesResult, AudioSetParams, Command,
+    DeckId, DvsStatusResult, DvsTelemetryParams, DvsTelemetryResult, IsolatorMode,
+    METHOD_NOT_FOUND, MidiMonitorParams, MidiMonitorResult, MidiSetParams, MidiStatusResult,
+    MidiTargetsResult, NoParams, REJECTED, Reply, RpcError,
+};
+use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
+
+/// Height of the log well before it scrolls.
+const LOG_H: f32 = 132.0;
+/// How long the test results are kept before the file is read again.
+const REPORT_EVERY: Duration = Duration::from_secs(2);
+
+/// When the results were read, the settings folder then, and what was found.
+type CachedReport = (Instant, PathBuf, Option<AssistedTestReport>);
+
+thread_local! {
+    static REPORT: RefCell<Option<CachedReport>> = const { RefCell::new(None) };
+}
+
+fn latest_report() -> Option<AssistedTestReport> {
+    let dir = config_dir();
+    REPORT.with_borrow_mut(|cache| {
+        if let Some((read, from, report)) = cache
+            && *from == dir
+            && read.elapsed() < REPORT_EVERY
+        {
+            return report.clone();
+        }
+        let report = load_latest_equipment_test_report(&dir);
+        *cache = Some((Instant::now(), dir, report.clone()));
+        report
+    })
+}
+
+// ── Shared pieces ────────────────────────────────────────────────────────────────────────────
+
+fn button_face(p: &Palette, key: &'static str, caption: &'static str) -> El {
+    el().key(key)
+        .role("button")
+        .label(caption)
+        .focusable(true)
+        .press_on_return()
+        .h(24.0)
+        .min_h(24.0)
+        .px(8.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .hover_fill(p.control_hover)
+        .hover_border(p.control_hover_line)
+        .cursor(Cursor::Pointer)
+        .child(label(caption, TYPE_META, 700.0, p.ink))
+}
+
+fn heading(p: &Palette, title: &str) -> El {
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(6.0)
+        .child(section_title(p, title))
+        .child(hairline(p))
+}
+
+fn note(p: &Palette, copy: &str) -> El {
+    label(copy, TYPE_META, 500.0, p.muted)
+        .wrap()
+        .w_full()
+        .shrink_by(0.0)
+}
+
+fn card(p: &Palette) -> El {
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .padding(8.0)
+        .gap(6.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.line)
+}
+
+// ── Overview ─────────────────────────────────────────────────────────────────────────────────
+
+/// One half of a telemetry row: the name over the value.
+fn metric(p: &Palette, name: &str, value: String, color: Color) -> El {
+    col()
+        .grow(1.0)
+        .w(0.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(label(name, TYPE_META, 500.0, p.muted))
+        .child(mono(value, TYPE_BUTTON_SMALL, 500.0, color).wrap().w_full())
+}
+
+fn pair(left: El, right: El) -> El {
+    row()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(10.0)
+        .child(left)
+        .child(right)
+}
+
+fn telemetry(state: &State, p: &Palette) -> El {
+    let summary = collect_summary(state);
+    let engine_color = if summary.engine_state == "Running" {
+        p.status_ok
+    } else {
+        p.amber
+    };
+    let device = summary
+        .output_device
+        .clone()
+        .unwrap_or_else(|| "No output".to_owned());
+    let count_color = |count: u64| if count == 0 { p.ink } else { p.amber };
+    let port_color = |waiting: bool| if waiting { p.amber } else { p.ink };
+    let dropouts = summary
+        .output_dropouts
+        .saturating_add(summary.input_underruns)
+        .saturating_add(summary.input_overruns);
+    card(p)
+        .gap(8.0)
+        .child(pair(
+            metric(
+                p,
+                "Audio engine",
+                summary.engine_state.to_owned(),
+                engine_color,
+            ),
+            metric(
+                p,
+                "Backend / device",
+                format!("{} · {device}", summary.backend),
+                p.ink,
+            ),
+        ))
+        .child(pair(
+            metric(p, "Sample rate", summary.sample_rate_text(), p.ink),
+            metric(p, "Buffer size", summary.buffer_text(), p.ink),
+        ))
+        .child(pair(
+            metric(p, "Est. latency", summary.latency_text(), p.ink),
+            metric(
+                p,
+                "Xruns / dropouts",
+                summary.dropout_text(),
+                count_color(dropouts),
+            ),
+        ))
+        .child(pair(
+            metric(
+                p,
+                "MIDI in",
+                summary.midi_input.text(),
+                port_color(summary.midi_input.is_waiting()),
+            ),
+            metric(
+                p,
+                "MIDI out",
+                summary.midi_output.text(),
+                port_color(summary.midi_output.is_waiting()),
+            ),
+        ))
+        .child(pair(
+            metric(p, "DVS", summary.dvs_text(), p.ink),
+            metric(
+                p,
+                "Skin / version",
+                format!("{} · {}", summary.skin_id, summary.app_version),
+                p.ink,
+            ),
+        ))
+}
+
+fn actions(p: &Palette) -> El {
+    row()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(5.0)
+        .child(
+            button_face(p, "settings-diagnostics-rescan", "Rescan Devices")
+                .on_press(|state: &mut State| state.rescan_audio_routing())
+                .tooltip(TooltipId::AudioSettingsRefresh),
+        )
+        .child(
+            button_face(p, "settings-diagnostics-copy", "Copy Diagnostic Details")
+                .on_press(|state: &mut State, tx: &mut Tx| state.copy_diagnostic_details(tx))
+                .dynamic_tooltip(
+                    "Copy diagnostic details",
+                    Some("Copy these values and the recent log as plain text.".to_owned()),
+                ),
+        )
+        .child(
+            button_face(p, "settings-diagnostics-export", "Export Log File")
+                .on_press(|state: &mut State, tx: &mut Tx| state.export_diagnostic_log(tx))
+                .dynamic_tooltip(
+                    "Export log file",
+                    Some("Save the same text to a file you choose.".to_owned()),
+                ),
+        )
+}
+
+fn portable(p: &Palette) -> El {
+    card(p)
+        .child(note(
+            p,
+            "Save or restore settings, keybinds, MIDI presets and skins in one \
+             slktr-settings.json file.",
+        ))
+        .child(
+            row()
+                .w_full()
+                .shrink_by(0.0)
+                .gap(5.0)
+                .child(
+                    button_face(p, "settings-diagnostics-export-settings", "Export Settings")
+                        .on_press(|state: &mut State, tx: &mut Tx| {
+                            state.export_portable_settings(tx)
+                        })
+                        .dynamic_tooltip(
+                            "Export settings",
+                            Some("Save your setup to a slktr-settings.json file.".to_owned()),
+                        ),
+                )
+                .child(
+                    button_face(p, "settings-diagnostics-import-settings", "Import Settings")
+                        .on_press(|state: &mut State, tx: &mut Tx| {
+                            state.import_portable_settings(tx)
+                        })
+                        .dynamic_tooltip(
+                            "Import settings",
+                            Some("Restore your setup from a slktr-settings.json file.".to_owned()),
+                        ),
+                ),
+        )
+}
+
+fn log_row(p: &Palette, entry: &DiagnosticLogEntry) -> El {
+    let color = match entry.level {
+        LogLevel::Info => p.muted,
+        LogLevel::Warn => p.amber,
+        LogLevel::Error => p.red,
+    };
+    row()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(6.0)
+        .child(mono(entry.clock(), TYPE_META, 500.0, p.dim).shrink_by(0.0))
+        .child(chip(p, entry.level.label(), color, 40.0))
+        .child(
+            label(entry.category.label(), TYPE_META, 500.0, p.muted)
+                .w(40.0)
+                .min_w(40.0)
+                .shrink_by(0.0),
+        )
+        .child(
+            label(&entry.message, TYPE_META, 500.0, p.ink)
+                .wrap()
+                .grow(1.0)
+                .w(0.0)
+                .min_w(0.0),
+        )
+}
+
+/// A small status badge with its text in the status colour.
+fn chip(p: &Palette, caption: &str, color: Color, width: f32) -> El {
+    el().w(width)
+        .min_w(width)
+        .h(15.0)
+        .min_h(15.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, color.alpha(0.5))
+        .child(label(caption, 9.0, 800.0, color))
+}
+
+fn recent_log(state: &State, p: &Palette) -> El {
+    let entries = state.diagnostics_log.entries();
+    let header = row()
+        .w_full()
+        .shrink_by(0.0)
+        .items_center()
+        .gap(6.0)
+        .child(section_title(p, "RECENT LOG ENTRIES (UTC)").grow(1.0))
+        .child(
+            button_face(p, "settings-diagnostics-clear", "Clear")
+                .on_press(|state: &mut State| state.diagnostics_log.clear())
+                .dynamic_tooltip("Clear the log", Some("Remove every entry.".to_owned())),
+        );
+    let well = if entries.is_empty() {
+        card(p).child(note(p, "No warnings or errors recorded."))
+    } else {
+        col()
+            .key("settings-diagnostics-log")
+            .w_full()
+            .h(LOG_H)
+            .min_h(LOG_H)
+            .shrink_by(0.0)
+            .padding(6.0)
+            .gap(4.0)
+            .radius(HARDWARE_RADIUS)
+            .fill(p.well)
+            .border(1.0, p.line)
+            .scroll(ScrollSpec::default())
+            // Newest first, so the latest problem shows without scrolling.
+            .children(entries.iter().rev().map(|entry| log_row(p, entry)))
+    };
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(6.0)
+        .child(header)
+        .child(hairline(p))
+        .child(well)
+}
+
+fn overview(state: &State, p: &Palette) -> El {
+    pane()
+        .child(telemetry(state, p))
+        .child(actions(p))
+        .child(heading(p, "PORTABLE CONFIG"))
+        .child(portable(p))
+        .child(recent_log(state, p))
+}
+
+// ── Assisted test: state ─────────────────────────────────────────────────────────────────────
+
+/// How often a running measurement is looked at.
+const TICK_EVERY: Duration = Duration::from_millis(250);
+const SPEAKER_WARNING: &str = "Turn your speakers and booth monitors down before you start. Use a \
+    small system, not a club system. Do not test during a set.";
+
+/// Which tests START runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Selection {
+    #[default]
+    All,
+    Category(Group),
+    One(&'static str),
+}
+
+/// Everything the runner remembers. It outlives the popup, so a test keeps running while the
+/// person uses the console.
+#[derive(Default)]
+pub(crate) struct AssistedTestUiState {
+    selection: Selection,
+    /// Holds the lock of the test folder, so it exists only while a test is open.
+    engine: Option<Engine>,
+    view: Option<View>,
+    /// The store being opened and the safety copy being made, off the UI thread.
+    opening: Option<mpsc::Receiver<Result<Store, String>>>,
+    /// Continue the saved session once the store is open, instead of starting the selection.
+    resuming: bool,
+    last_tick: Option<Instant>,
+    note: TextEdit,
+    message: Option<String>,
+    #[cfg(debug_assertions)]
+    staged_once: bool,
+}
+
+// ── Assisted test: SLKTR as the suite sees it ────────────────────────────────────────────────
+
+/// [`App`] on the UI thread: the same command handler IPC uses, without a connection.
+struct InProcess<'a> {
+    state: &'a mut State,
+}
+
+fn app_error(error: RpcError) -> AppError {
+    match error.code {
+        REJECTED => AppError::Refused(error.message),
+        METHOD_NOT_FOUND => AppError::TooOld,
+        _ => AppError::Other(error.message),
+    }
+}
+
+impl InProcess<'_> {
+    fn call(&mut self, command: Command) -> Result<Reply, AppError> {
+        let mut changed = false;
+        self.state
+            .ipc_command(command, &mut changed)
+            .map_err(app_error)
+    }
+}
+
+fn wrong_answer() -> AppError {
+    AppError::Other("SLKTR gave an unexpected answer.".into())
+}
+
+macro_rules! ask {
+    ($app:ident, $command:expr, $reply:pat => $value:expr) => {
+        match $app.call($command)? {
+            $reply => Ok($value),
+            _ => Err(wrong_answer()),
+        }
+    };
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+impl App for InProcess<'_> {
+    fn now_ms(&mut self) -> u64 {
+        unix_ms()
+    }
+
+    fn status(&mut self) -> Result<AppStatusResult, AppError> {
+        ask!(self, Command::AppStatus(NoParams {}), Reply::AppStatus(value) => *value)
+    }
+
+    fn isolator_mode(&mut self) -> Result<IsolatorMode, AppError> {
+        ask!(self, Command::AppSettings(NoParams {}), Reply::AppSettings(value) => value.isolator_mode)
+    }
+
+    fn audio_devices(&mut self) -> Result<AudioDevicesResult, AppError> {
+        let params = AudioDevicesParams { refresh: false };
+        ask!(self, Command::AudioDevices(params), Reply::AudioDevices(value) => value)
+    }
+
+    fn dvs_status(&mut self) -> Result<DvsStatusResult, AppError> {
+        ask!(self, Command::DvsStatus(NoParams {}), Reply::DvsStatus(value) => *value)
+    }
+
+    fn dvs_telemetry(&mut self, deck: DeckId) -> Result<DvsTelemetryResult, AppError> {
+        let params = DvsTelemetryParams {
+            deck,
+            scope_points: 0,
+        };
+        ask!(self, Command::DvsTelemetry(params), Reply::DvsTelemetry(value) => *value)
+    }
+
+    fn midi_status(&mut self) -> Result<MidiStatusResult, AppError> {
+        ask!(self, Command::MidiStatus(NoParams {}), Reply::MidiStatus(value) => *value)
+    }
+
+    fn midi_targets(&mut self) -> Result<MidiTargetsResult, AppError> {
+        ask!(self, Command::MidiTargets(NoParams {}), Reply::MidiTargets(value) => value)
+    }
+
+    fn midi_monitor(&mut self, after: Option<u64>) -> Result<MidiMonitorResult, AppError> {
+        let params = MidiMonitorParams { after };
+        ask!(self, Command::MidiMonitor(params), Reply::MidiMonitor(value) => value)
+    }
+
+    fn set_isolator_mode(&mut self, mode: IsolatorMode) -> Result<(), AppError> {
+        let params = AppSetParams {
+            isolator_mode: Some(mode),
+            ..AppSetParams::default()
+        };
+        self.call(Command::AppSet(params)).map(drop)
+    }
+
+    fn set_pickup(&mut self, on: bool) -> Result<(), AppError> {
+        let params = MidiSetParams {
+            soft_takeover: Some(on),
+            ..MidiSetParams::default()
+        };
+        self.call(Command::MidiSet(params)).map(drop)
+    }
+
+    fn set_audio(&mut self, params: &AudioSetParams) -> Result<(), AppError> {
+        // Nothing here may use `force`.
+        let mut params = params.clone();
+        params.force = None;
+        self.call(Command::AudioSet(params)).map(drop)
+    }
+
+    fn reload_library(&mut self) -> Result<(), AppError> {
+        self.state
+            .reload_library_in_process()
+            .map_err(AppError::Refused)
+    }
+}
+
+// ── Assisted test: actions ───────────────────────────────────────────────────────────────────
+
+fn runs_here(def: &TestDef) -> bool {
+    match def.audience {
+        Audience::Everyone => true,
+        Audience::Windows => cfg!(windows),
+        Audience::Mac => cfg!(target_os = "macos"),
+        Audience::Linux => cfg!(target_os = "linux"),
+        Audience::Developer => false,
+    }
+}
+
+/// A batch leaves out tests for other systems. One chosen test always runs.
+fn selected_ids(selection: Selection) -> Vec<String> {
+    TESTS
+        .iter()
+        .filter(|def| match selection {
+            Selection::All => runs_here(def),
+            Selection::Category(group) => def.group == group && runs_here(def),
+            Selection::One(id) => def.id == id,
+        })
+        .map(|def| def.id.to_owned())
+        .collect()
+}
+
+fn group_name(group: Group) -> &'static str {
+    match group {
+        Group::Audio => "Audio",
+        Group::Midi => "MIDI",
+        Group::Vinyl => "Vinyl",
+        Group::Library => "Library",
+        Group::Platform => "Platform",
+    }
+}
+
+/// The ID, place and count of the interrupted test, read without taking the folder's lock.
+fn saved_session() -> Option<(String, usize, usize)> {
+    let text = std::fs::read_to_string(equipment_tests_dir().join("session.json")).ok()?;
+    let session: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let tests = session.get("tests")?.as_array()?;
+    let current = usize::try_from(session.get("current")?.as_u64()?).ok()?;
+    let id = tests.get(current)?.as_str()?.to_owned();
+    Some((id, current + 1, tests.len()))
+}
+
+/// Puts back what a test changed. Returns a sentence about anything that stayed changed.
+fn restore_changes(state: &mut State, engine: &mut Engine) -> Option<String> {
+    let pending = UndoList::new(engine.store()).pending().unwrap_or_default();
+    if pending.is_empty() {
+        return None;
+    }
+    let restored = UndoList::new(engine.store()).restore(&mut InProcess { state }, false);
+    let left = UndoList::new(engine.store()).pending().unwrap_or_default();
+    if left.len() < pending.len()
+        && let Err(error) = engine.restart_if_changed()
+    {
+        return Some(error);
+    }
+    if !left.is_empty() {
+        let list: Vec<String> = left.iter().map(|entry| entry.describe()).collect();
+        return Some(format!("Still changed by the test: {}.", list.join("; ")));
+    }
+    restored.err().map(|error| error.to_string())
+}
+
+fn write_report(engine: &Engine) -> Result<(), String> {
+    let results = engine.store().results()?;
+    let Some(gear) = results.last().map(|result| result.gear.clone()) else {
+        return Ok(());
+    };
+    let report = build_report(&results, &gear, unix_ms());
+    std::fs::write(
+        engine.store().dir().join(&report.file_name),
+        report.text.as_bytes(),
+    )
+    .map_err(|error| format!("Could not save the report: {error}"))
+}
+
+impl State {
+    /// Opens the test folder and makes the safety copy off the UI thread.
+    fn open_assisted_test(&mut self, resume: bool) {
+        let assisted = &mut self.settings_ui.assisted;
+        if assisted.opening.is_some() || assisted.engine.is_some() {
+            return;
+        }
+        let (send, receive) = mpsc::channel();
+        let config = config_dir();
+        let dir = equipment_tests_dir();
+        let spawned = std::thread::Builder::new()
+            .name("assisted-test-open".into())
+            .spawn(move || {
+                let opened = Store::open(&dir).and_then(|store| {
+                    if !resume {
+                        let library = slktr_core::db::LibraryDb::default_path();
+                        store
+                            .safety_copy(&config, &library, unix_ms())
+                            .map_err(|error| format!("Could not make a safety copy: {error}"))?;
+                    }
+                    Ok(store)
+                });
+                let _ = send.send(opened);
+            });
+        match spawned {
+            Ok(_) => {
+                assisted.opening = Some(receive);
+                assisted.resuming = resume;
+                assisted.message = None;
+            }
+            Err(error) => assisted.message = Some(format!("Could not start the test: {error}")),
+        }
+    }
+
+    fn assisted_test_opened(&mut self, store: Store) -> Result<(), String> {
+        let mut engine = Engine::open(store)?;
+        // Changes left by a test that was cut off are put back first.
+        self.settings_ui.assisted.message = restore_changes(self, &mut engine);
+        if !self.settings_ui.assisted.resuming {
+            let told = engine
+                .store()
+                .results()?
+                .last()
+                .map(|result| told_before(&result.gear))
+                .unwrap_or_default();
+            let found = readiness(&mut InProcess { state: self }, &told)
+                .map_err(|error| error.to_string())?;
+            let ids = selected_ids(self.settings_ui.assisted.selection);
+            engine.start(&ids, found.found.gear)?;
+        }
+        let assisted = &mut self.settings_ui.assisted;
+        assisted.view = engine.view();
+        if assisted.view.is_none() {
+            return Err("There is no interrupted test to continue.".into());
+        }
+        assisted.engine = Some(engine);
+        assisted.note = TextEdit::default();
+        Ok(())
+    }
+
+    fn assisted_input(&mut self, input: Input) {
+        let Some(mut engine) = self.settings_ui.assisted.engine.take() else {
+            return;
+        };
+        let answer = engine.input(&mut InProcess { state: self }, input, AnsweredBy::Person);
+        match answer {
+            Ok(view) => {
+                let finished = matches!(view.phase, Phase::AllDone);
+                let assisted = &mut self.settings_ui.assisted;
+                assisted.message = None;
+                if !matches!(view.phase, Phase::Note) {
+                    assisted.note = TextEdit::default();
+                }
+                assisted.view = Some(view);
+                REPORT.with_borrow_mut(|cache| *cache = None);
+                if finished {
+                    let left = restore_changes(self, &mut engine);
+                    let report = write_report(&engine).err();
+                    let ended = engine.end().err();
+                    let assisted = &mut self.settings_ui.assisted;
+                    assisted.message = left.or(report).or(ended);
+                    assisted.view = None;
+                    self.status = "Assisted test finished.".into();
+                    return;
+                }
+            }
+            Err(error) => self.settings_ui.assisted.message = Some(error),
+        }
+        self.settings_ui.assisted.engine = Some(engine);
+    }
+
+    /// Puts changes back, keeps the place and releases the test folder.
+    pub(crate) fn stop_assisted_test(&mut self) {
+        let Some(mut engine) = self.settings_ui.assisted.engine.take() else {
+            return;
+        };
+        let left = restore_changes(self, &mut engine);
+        let report = write_report(&engine).err();
+        let assisted = &mut self.settings_ui.assisted;
+        assisted.view = None;
+        assisted.message = left.or(report);
+        REPORT.with_borrow_mut(|cache| *cache = None);
+        self.status = "Assisted test stopped. Your place is saved.".into();
+    }
+
+    /// Drives the running test. Returns true when the view must be rebuilt.
+    pub(crate) fn poll_assisted_test(&mut self) -> bool {
+        if let Some(receive) = &self.settings_ui.assisted.opening {
+            let opened = match receive.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => Err("Could not open the test folder.".into()),
+                Ok(opened) => opened,
+            };
+            self.settings_ui.assisted.opening = None;
+            if let Err(error) = opened.and_then(|store| self.assisted_test_opened(store)) {
+                self.status = format!("Assisted test: {error}");
+                self.settings_ui.assisted.message = Some(error);
+            }
+            return true;
+        }
+        let assisted = &mut self.settings_ui.assisted;
+        let measuring = assisted
+            .view
+            .as_ref()
+            .is_some_and(|view| matches!(view.phase, Phase::Measuring { .. }));
+        if !measuring
+            || assisted
+                .last_tick
+                .is_some_and(|at| at.elapsed() < TICK_EVERY)
+        {
+            return false;
+        }
+        let Some(mut engine) = assisted.engine.take() else {
+            return false;
+        };
+        assisted.last_tick = Some(Instant::now());
+        let ticked = engine.tick(&mut InProcess { state: self });
+        match ticked {
+            Ok(view) => {
+                let assisted = &mut self.settings_ui.assisted;
+                assisted.engine = Some(engine);
+                if assisted.view.as_ref() == Some(&view) {
+                    return false;
+                }
+                // With Settings closed, the footer says what to do next.
+                let moved = assisted.view.as_ref().is_none_or(|old| {
+                    old.step != view.step || old.test_id != view.test_id || old.phase != view.phase
+                });
+                let waiting = matches!(view.phase, Phase::Measuring { .. });
+                let line = if waiting {
+                    format!("Test {}, step {}: {}", view.test_id, view.step, view.text)
+                } else {
+                    format!(
+                        "Test {}: open Settings > Diagnostics to answer.",
+                        view.test_id
+                    )
+                };
+                assisted.view = Some(view);
+                if moved && !self.settings_open() {
+                    self.status = line;
+                }
+                true
+            }
+            Err(error) => {
+                let left = restore_changes(self, &mut engine);
+                let assisted = &mut self.settings_ui.assisted;
+                assisted.message = Some(match left {
+                    Some(left) => format!("{error} {left}"),
+                    None => error,
+                });
+                assisted.view = None;
+                true
+            }
+        }
+    }
+
+    /// `SLKTR_STAGE_ASSISTED_TEST` shows a running step for a screenshot. The variable can name a
+    /// test ID; otherwise the first test is shown. No safety copy and no changes are made.
+    #[cfg(debug_assertions)]
+    pub(crate) fn stage_active_assisted_test(&mut self) {
+        if std::mem::replace(&mut self.settings_ui.assisted.staged_once, true) {
+            return;
+        }
+        let wanted = std::env::var("SLKTR_STAGE_ASSISTED_TEST").unwrap_or_default();
+        let id = catalog::find(wanted.trim()).map_or("A1", |def| def.id);
+        let staged = Store::open(&equipment_tests_dir())
+            .and_then(Engine::open)
+            .and_then(|mut engine| {
+                if engine.session().is_none() {
+                    engine.start(&[id.to_owned()], slktr_hwtest::Gear::default())?;
+                }
+                Ok(engine)
+            });
+        let assisted = &mut self.settings_ui.assisted;
+        match staged {
+            Ok(engine) => {
+                assisted.view = engine.view();
+                assisted.engine = Some(engine);
+            }
+            Err(error) => assisted.message = Some(error),
+        }
+    }
+}
+
+// ── Assisted test: view ──────────────────────────────────────────────────────────────────────
+
+fn outcome_color(p: &Palette, outcome: TestOutcome) -> Color {
+    match outcome {
+        TestOutcome::Passed => p.status_ok,
+        TestOutcome::Failed => p.red,
+        TestOutcome::NotSure => p.amber,
+        TestOutcome::NotTested => p.muted,
+    }
+}
+
+fn shown_outcome(outcome: Outcome) -> TestOutcome {
+    match outcome {
+        Outcome::Passed => TestOutcome::Passed,
+        Outcome::Failed => TestOutcome::Failed,
+        Outcome::NotSure => TestOutcome::NotSure,
+        Outcome::NotTested => TestOutcome::NotTested,
+    }
+}
+
+fn text_line(copy: &str, color: Color) -> El {
+    label(copy, TYPE_BUTTON_SMALL, 500.0, color)
+        .wrap()
+        .w_full()
+        .shrink_by(0.0)
+}
+
+fn warning(p: &Palette) -> El {
+    card(p)
+        .border(1.0, p.amber)
+        .child(text_line(SPEAKER_WARNING, p.amber))
+}
+
+fn action_button(p: &Palette, key: String, caption: &str) -> El {
+    el().key(key)
+        .role("button")
+        .label(caption)
+        .focusable(true)
+        .press_on_return()
+        .h(24.0)
+        .min_h(24.0)
+        .px(8.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .hover_fill(p.control_hover)
+        .hover_border(p.control_hover_line)
+        .cursor(Cursor::Pointer)
+        .child(label(caption, TYPE_META, 700.0, p.ink))
+}
+
+fn button_row(buttons: Vec<El>) -> El {
+    row()
+        .w_full()
+        .shrink_by(0.0)
+        .flex_wrap()
+        .gap(5.0)
+        .children(buttons)
+}
+
+fn input_button(p: &Palette, index: usize, caption: &str, input: Input) -> El {
+    action_button(p, format!("assisted-input-{index}"), caption)
+        .on_press(move |state: &mut State| state.assisted_input(input.clone()))
+}
+
+/// The buttons the current phase accepts, in words a person expects.
+fn choice_buttons(p: &Palette, view: &View, note: &TextEdit) -> Vec<El> {
+    // Which answer passes an eye or ear question.
+    let good = catalog::find(&view.test_id)
+        .and_then(|def| def.steps.get(view.step.saturating_sub(1)))
+        .and_then(|step| match step.kind {
+            StepKind::Ask { good, .. } => Some(good),
+            _ => None,
+        });
+    let mut buttons: Vec<El> = view
+        .choices
+        .iter()
+        .enumerate()
+        .map(|(index, choice)| {
+            let caption = match (&view.phase, &choice.input) {
+                (Phase::Ask { .. }, Input::Yes) if good == Some(YesNo::Yes) => "Pass (yes)",
+                (Phase::Ask { .. }, Input::Yes) => "Fail (yes)",
+                (Phase::Ask { .. }, Input::No) if good == Some(YesNo::No) => "Pass (no)",
+                (Phase::Ask { .. }, Input::No) => "Fail (no)",
+                (Phase::Consent, Input::Yes) => "Yes, change it",
+                (Phase::Consent, Input::No) => "Skip",
+                (Phase::Do, Input::Next) => "Done",
+                (_, Input::NotSure) => "Not sure",
+                (_, Input::Again) => "Retry",
+                (_, Input::Back) => "Back",
+                (_, Input::Skip) => "Skip",
+                (_, Input::StopWaiting) => "Stop waiting",
+                (Phase::StepFailed { .. }, Input::Next) => "Fail and continue",
+                (Phase::StepUnclear { .. }, Input::Next) => "Not sure, continue",
+                (Phase::Note, _) => "Skip note",
+                (Phase::TestDone { .. }, Input::Next) if view.number < view.of => "Next test",
+                (Phase::TestDone { .. }, Input::Next) => "Finish",
+                _ => choice.label,
+            };
+            input_button(p, index, caption, choice.input.clone())
+        })
+        .collect();
+    if matches!(view.phase, Phase::Note) && !note.text.trim().is_empty() {
+        let text = note.text.clone();
+        buttons.insert(
+            0,
+            input_button(p, view.choices.len(), "Save note", Input::Note(text)),
+        );
+    }
+    buttons
+}
+
+fn note_field(p: &Palette, note: &TextEdit) -> El {
+    let style = TextStyle::new(TYPE_BUTTON_SMALL, 500.0);
+    row()
+        .w_full()
+        .h(28.0)
+        .min_h(28.0)
+        .shrink_by(0.0)
+        .px(4.0)
+        .items_center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .border(1.0, p.line)
+        .child(
+            text_input(note, style)
+                .key("assisted-note")
+                .label("Note for the report")
+                .single_line()
+                .placeholder("Note for the report (no names or paths)", p.dim)
+                .color(p.ink)
+                .caret_color(p.deck_a)
+                .selection_color(p.deck_a.alpha(0.30))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(22.0)
+                .px(2.0)
+                .py(4.0)
+                .fill(Color::TRANSPARENT)
+                .on_edit(|state: &mut State| &mut state.settings_ui.assisted.note),
+        )
+}
+
+fn progress_bar(p: &Palette, done: usize, total: usize) -> El {
+    let done = done.min(total);
+    row()
+        .w_full()
+        .h(6.0)
+        .min_h(6.0)
+        .shrink_by(0.0)
+        .radius(HARDWARE_RADIUS)
+        .fill(p.well)
+        .child(el().h(6.0).w(0.0).grow(done as f32).fill(p.green))
+        .child(el().h(6.0).w(0.0).grow((total - done) as f32))
+}
+
+fn bullet_list(p: &Palette, items: &[String]) -> El {
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(3.0)
+        .children(items.iter().map(|item| note(p, &format!("- {item}"))))
+}
+
+fn runner(p: &Palette, view: &View, assisted: &AssistedTestUiState) -> El {
+    let group = catalog::find(&view.test_id).map_or("", |def| group_name(def.group));
+    // Finished tests plus the share of this one.
+    let finished = usize::from(matches!(view.phase, Phase::TestDone { .. }));
+    let done = (view.number - 1) * view.steps + (view.step - 1) + finished;
+    let mut step = card(p)
+        .gap(8.0)
+        .child(text_line(&view.text, p.ink))
+        .children(view.hint.as_deref().map(|hint| note(p, hint)))
+        .child(note(p, &format!("Expected: {}", view.expected)));
+    step = match &view.phase {
+        Phase::Ask { question } => step.child(text_line(question, p.amber)),
+        Phase::Consent => step.child(text_line(
+            "SLKTR will make this change and put it back afterwards. Go on?",
+            p.amber,
+        )),
+        Phase::Measuring {
+            message,
+            seconds_left,
+        } => {
+            let left = seconds_left
+                .map(|seconds| format!(" {seconds} s left."))
+                .unwrap_or_default();
+            step.child(text_line(&format!("{message}{left}"), p.status_ok))
+        }
+        Phase::StepFailed { reason, help } => step
+            .child(text_line(reason, p.red))
+            .child(bullet_list(p, help)),
+        Phase::StepUnclear { reason, help } => step
+            .child(text_line(reason, p.amber))
+            .child(bullet_list(p, help)),
+        Phase::Note => step.child(note_field(p, &assisted.note)),
+        Phase::TestDone { result } => {
+            let outcome = shown_outcome(result.outcome);
+            step.child(chip(p, outcome.label(), outcome_color(p, outcome), 80.0))
+        }
+        Phase::Do | Phase::AllDone => step,
+    };
+    let mut console = vec![
+        action_button(p, "assisted-console".into(), "Go to console")
+            .on_press(|state: &mut State| state.close_settings())
+            .dynamic_tooltip(
+                "Go to console",
+                Some(
+                    "Close Settings to use the decks. The test keeps running; open Diagnostics to \
+                     go on."
+                        .to_owned(),
+                ),
+            ),
+    ];
+    console.push(
+        action_button(p, "assisted-stop".into(), "Stop & Resume later")
+            .on_press(|state: &mut State| state.stop_assisted_test())
+            .dynamic_tooltip(
+                "Stop and resume later",
+                Some("Put changes back and keep your place.".to_owned()),
+            ),
+    );
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(8.0)
+        .child(note(
+            p,
+            &format!(
+                "Test {} of {}  |  {group}  |  {}  {}  |  step {} of {}",
+                view.number, view.of, view.test_id, view.title, view.step, view.steps
+            ),
+        ))
+        .child(progress_bar(p, done, view.of * view.steps))
+        .child(step)
+        .child(button_row(choice_buttons(p, view, &assisted.note)))
+        .child(hairline(p))
+        .child(button_row(console))
+        .children((!view.findings.is_empty()).then(|| bullet_list(p, &view.findings)))
+}
+
+fn selection_chip(p: &Palette, key: &'static str, caption: &str, to: Selection, on: bool) -> El {
+    popover_segmented_button(p, key, caption, on, p.green, move |state: &mut State| {
+        state.settings_ui.assisted.selection = to;
+    })
+}
+
+fn test_row(
+    p: &Palette,
+    def: &'static TestDef,
+    chosen: bool,
+    result: Option<&AssistedTestCase>,
+) -> El {
+    let (caption, color) = result.map_or(("NOT RUN", p.dim), |case| {
+        (case.outcome.label(), outcome_color(p, case.outcome))
+    });
+    let detail = match result {
+        Some(case) if !case.finding.is_empty() => format!("{}: {}", def.title, case.finding),
+        Some(case) => format!("{} ({} UTC)", def.title, case.finished),
+        None if !runs_here(def) => format!("{} (not for this system)", def.title),
+        None => def.title.to_owned(),
+    };
+    let mut line = row()
+        .key(format!("assisted-test-{}", def.id))
+        .role("button")
+        .label(def.title)
+        .focusable(true)
+        .press_on_return()
+        .w_full()
+        .min_h(22.0)
+        .shrink_by(0.0)
+        .items_center()
+        .gap(7.0)
+        .px(4.0)
+        .radius(HARDWARE_RADIUS)
+        .hover_fill(p.control_hover)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| {
+            state.settings_ui.assisted.selection = Selection::One(def.id);
+        })
+        .child(chip(p, caption, color, 66.0))
+        .child(
+            label(def.id, TYPE_BUTTON_SMALL, 800.0, p.ink)
+                .w(26.0)
+                .min_w(26.0)
+                .shrink_by(0.0),
+        )
+        .child(
+            label(
+                &detail,
+                TYPE_META,
+                500.0,
+                if chosen { p.ink } else { p.muted },
+            )
+            .wrap()
+            .grow(1.0)
+            .w(0.0)
+            .min_w(0.0),
+        );
+    if chosen {
+        line = line.fill(p.panel_hi);
+    }
+    line
+}
+
+fn summary(p: &Palette, report: &AssistedTestReport) -> El {
+    let not_sure = report
+        .cases
+        .iter()
+        .filter(|case| case.outcome == TestOutcome::NotSure)
+        .count();
+    let count_color = |count: usize, color: Color| if count == 0 { p.ink } else { color };
+    card(p)
+        .child(note(p, &format!("Latest test: {} UTC", report.finished)))
+        .child(
+            row()
+                .w_full()
+                .shrink_by(0.0)
+                .gap(10.0)
+                .child(metric(p, "Passed", report.passed.to_string(), p.status_ok))
+                .child(metric(
+                    p,
+                    "Failed",
+                    report.failed.to_string(),
+                    count_color(report.failed, p.red),
+                ))
+                .child(metric(
+                    p,
+                    "Not sure",
+                    not_sure.to_string(),
+                    count_color(not_sure, p.amber),
+                ))
+                .child(metric(
+                    p,
+                    "Skipped",
+                    report.skipped.saturating_sub(not_sure).to_string(),
+                    p.ink,
+                )),
+        )
+}
+
+fn chooser(p: &Palette, assisted: &AssistedTestUiState) -> El {
+    let report = latest_report();
+    let cases: BTreeMap<&str, &AssistedTestCase> = report
+        .iter()
+        .flat_map(|report| report.cases.iter())
+        .map(|case| (case.id.as_str(), case))
+        .collect();
+    let selection = assisted.selection;
+    let chips = [
+        ("assisted-all", "All", Selection::All),
+        ("assisted-audio", "Audio", Selection::Category(Group::Audio)),
+        ("assisted-midi", "MIDI", Selection::Category(Group::Midi)),
+        ("assisted-vinyl", "Vinyl", Selection::Category(Group::Vinyl)),
+        (
+            "assisted-library",
+            "Library",
+            Selection::Category(Group::Library),
+        ),
+        (
+            "assisted-platform",
+            "Platform",
+            Selection::Category(Group::Platform),
+        ),
+    ]
+    .map(|(key, caption, to)| selection_chip(p, key, caption, to, selection == to));
+    let ids = selected_ids(selection);
+    let minutes: u32 = ids
+        .iter()
+        .filter_map(|id| catalog::find(id))
+        .map(|def| u32::from(def.minutes))
+        .sum();
+    let count = match ids.len() {
+        1 => "1 test".to_owned(),
+        n => format!("{n} tests"),
+    };
+    let mut buttons = Vec::new();
+    if assisted.opening.is_some() {
+        buttons.push(note(p, "Making a safety copy of your settings..."));
+    } else {
+        if !ids.is_empty() {
+            buttons.push(
+                action_button(p, "assisted-start".into(), "Start")
+                    .on_press(|state: &mut State| state.open_assisted_test(false))
+                    .dynamic_tooltip(
+                        "Start",
+                        Some("Save a safety copy, then run the chosen tests.".to_owned()),
+                    ),
+            );
+        }
+        if let Some((id, number, of)) = saved_session() {
+            buttons.push(
+                action_button(
+                    p,
+                    "assisted-resume".into(),
+                    &format!("Resume {id} ({number} of {of})"),
+                )
+                .on_press(|state: &mut State| state.open_assisted_test(true))
+                .dynamic_tooltip(
+                    "Resume",
+                    Some("Continue the interrupted test run.".to_owned()),
+                ),
+            );
+        }
+    }
+    buttons.push(
+        action_button(
+            p,
+            "settings-diagnostics-reports".into(),
+            "Open reports folder",
+        )
+        .on_press(|state: &mut State| state.open_equipment_reports_folder())
+        .dynamic_tooltip(
+            "Open reports folder",
+            Some("Show the saved test results and reports.".to_owned()),
+        ),
+    );
+    buttons.push(
+        action_button(p, "settings-diagnostics-refresh".into(), "Refresh")
+            .on_press(|state: &mut State| {
+                REPORT.with_borrow_mut(|cache| *cache = None);
+                state.status = "Test results refreshed.".into();
+            })
+            .dynamic_tooltip("Refresh", Some("Read the test results again.".to_owned())),
+    );
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(8.0)
+        .children(report.as_ref().map(|report| summary(p, report)))
+        .child(
+            row()
+                .w_full()
+                .shrink_by(0.0)
+                .flex_wrap()
+                .gap(4.0)
+                .children(chips),
+        )
+        .child(note(
+            p,
+            &format!(
+                "{count} chosen, about {minutes} minutes. Click one test to run only that one."
+            ),
+        ))
+        .child(button_row(buttons))
+        .child(heading(p, "TESTS"))
+        .child(
+            col()
+                .w_full()
+                .shrink_by(0.0)
+                .gap(3.0)
+                .children(TESTS.iter().map(|def| {
+                    let chosen = ids.iter().any(|id| id == def.id);
+                    test_row(p, def, chosen, cases.get(def.id).copied())
+                })),
+        )
+}
+
+fn assisted_page(state: &State, p: &Palette) -> El {
+    let assisted = &state.settings_ui.assisted;
+    let body = match &assisted.view {
+        Some(view) if !matches!(view.phase, Phase::AllDone) => {
+            runner(p, view, assisted).key("assisted-runner")
+        }
+        _ => chooser(p, assisted).key("assisted-chooser"),
+    };
+    let page = pane()
+        .child(warning(p).key("assisted-warning"))
+        .children(assisted.message.as_deref().map(|message| {
+            card(p)
+                .key("assisted-message")
+                .child(text_line(message, p.amber))
+        }))
+        .child(body);
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SLKTR_STAGE_ASSISTED_TEST").is_some() {
+        return page
+            .key("assisted-staged")
+            .on_mount(|state: &mut State, _: &mut Tx| state.stage_active_assisted_test());
+    }
+    page
+}
+
+// ── Tab ──────────────────────────────────────────────────────────────────────────────────────
+
+pub(super) fn view(state: &State, p: &Palette) -> El {
+    let current = state.settings_ui.diagnostics_page;
+    let pages = [
+        (
+            DiagnosticsPage::Overview,
+            "Overview",
+            "settings-diagnostics-overview",
+        ),
+        (
+            DiagnosticsPage::AssistedTest,
+            "Assisted Test",
+            "settings-diagnostics-assisted",
+        ),
+    ]
+    .map(|(page, caption, key)| {
+        popover_segmented_button(
+            p,
+            key,
+            caption,
+            current == page,
+            p.green,
+            move |state: &mut State| state.settings_ui.diagnostics_page = page,
+        )
+    });
+    pane()
+        .child(row().w_full().gap(4.0).children(pages))
+        .child(match current {
+            DiagnosticsPage::Overview => overview(state, p),
+            DiagnosticsPage::AssistedTest => assisted_page(state, p),
+        })
+}

@@ -1,30 +1,122 @@
 ---
 title: Settings, Updates and Files
-description: Change the look and language, save sound presets, update SLKTR and back up your library.
+description: Use the Settings window, change the look and layout, check for problems, move your setup to another computer and back up your library.
 order: 11
 ---
 
 # Settings, Updates and Files
 
+## Open Settings
+
+Click **SETTINGS** (`≡`) at the top left, or press `Ctrl` + `,`. On a Mac, use `Cmd` instead of `Ctrl`.
+
+![The Settings window with five numbered parts](images/settings-window.webp)
+
+1. **SETTINGS.** Drag this heading, or the heading of the page, to move the window.
+2. **Find a setting.** Type a word, such as `booth` or `skin`, to find the right page.
+3. **Sections.** Click one to open its page.
+4. **Page heading.** The name of the open page.
+5. **×.** Closes the window. You can also press `Esc`.
+
+Your music keeps playing while Settings is open. Keyboard shortcuts for the decks and the mouse wheel on the console do not work until you close it.
+
+| Section | What it holds |
+| --- | --- |
+| **Audio Routing** | Speakers, headphones, booth and inputs. See [Audio Setup](audio-setup.md). |
+| **Recording** | What **REC** does. See [Record your mix](mic-effects-and-sampler.md#record-your-mix). |
+| **Decks & Mixer** | Isolators, pitch range, crossfader and vinyl ramps. See [Set how the decks and mixer feel](decks-and-mixing.md#set-how-the-decks-and-mixer-feel). |
+| **DVS** | Timecode vinyl. See [Timecode Vinyl](timecode-vinyl.md). |
+| **MIDI** | Controllers. See [MIDI Controllers](midi-controllers.md). |
+| **Keybinds** | Your own keyboard shortcuts. See [Change a shortcut](keyboard-and-mouse.md#change-a-shortcut). |
+| **Appearance** | Skin, waveforms, tooltips, language and key names. |
+| **Layout** | Which panels show, and in what order. |
+| **Library** | Music folders, analysis and library cleanup. |
+| **Performance** | How often the screen redraws. See [Set how often the screen redraws](#set-how-often-the-screen-redraws). |
+| **Diagnostics** | Live status, log, equipment tests and your settings file. |
+| **About** | Version, manual and updates. |
+
 ## Change how it looks
 
-- **Skins:** click the colored squares in the top bar and choose **MATTE**, **REGGAE**, **PREAMP** or **ROOTS**. Press `/` for the next one. SLKTR remembers your skin.
-- **Waveforms:** open the menu (`☰`) and look in the **GENERAL** section. The **WAVEFORM** row switches between **MONO** (one color) and **3-BAND** (low, mid and high colors), and between **CONT** (a smooth outline) and **BARS**. The **WAVE COLORS** row chooses the colors for **3-BAND**: **RGB**, **RBX**, **DUB**, **COOL** or **IR**.
-- **Full screen:** press `F11`.
-- **Panels:** click **LIBRARY**, **CONSOLE**, **MIC** and **SAMPLER** to show or hide them.
-- **Width:** drag the edge of the crate list or the queue. Double-click the edge to reset it.
+Open Settings and choose **Appearance**.
 
-Your skin and your waveform choices are saved in `settings.json`.
+![The Appearance page with seven numbered parts](images/settings-appearance.webp)
+
+1. **Preview.** Shows your choices on a sample waveform. Choose **Deck A** or **Deck B** to see each color.
+2. **SKIN.** Choose **Matte**, **Reggae**, **Preamp** or **Roots**.
+3. **Custom.** Your own skin. See [Make your own skin](#make-your-own-skin).
+4. **Open skins folder.** Opens the folder for your skin files.
+5. **3-Band / Mono.** Three colors for low, mid and high sounds, or one deck color.
+6. **Smooth / Bars.** A smooth outline, or bars.
+7. **Waveform colors.** **RGB**, **3-Band**, **Dub**, **Cool** or **Infrared**. Choosing one also turns on **3-Band**.
+
+Under **INTERFACE**:
+
+- **TOOLTIPS:** **DETAILED** shows the name, an explanation and the shortcut. **SIMPLE** leaves out the explanation. **OFF** shows nothing.
+- **EN** or **ES:** English or Spanish. This changes the tooltips only. The buttons stay in English.
+- **Key notation:** how the library and decks show musical keys. **Standard** shows names such as Am, **Camelot** shows numbers such as 8A, and **Open Key** shows numbers such as 1m.
+
+**Reset appearance** puts back the normal skin, waveforms, tooltips and language.
+
+You can also pick a skin from the colored squares in the top bar, or press `/` for the next one. Press `F11` for full screen. Drag the edge of the crate list or the queue to change its width, and double-click the edge to reset it.
 
 Version 0.2.1 renamed the **RASTA** skin to **REGGAE**. If you used it, SLKTR keeps it after the update.
 
-## Tooltips and language
+### Make your own skin
 
-Open the menu (`☰`).
+A skin is a small `.json` text file with your colors.
 
-- **TOOLTIPS:** **DETAILED** shows the name, an explanation and the shortcut. **SIMPLE** leaves out the explanation. **OFF** shows nothing.
-- **KEYS:** how the library and decks show musical keys. **STANDARD** shows names such as Am, **CAMELOT** shows numbers such as 8A, and **OPEN KEY** shows numbers such as 1m.
-- **LANGUAGE:** **EN** for English or **ES** for Spanish. This changes the tooltips only. The buttons stay in English.
+1. In **Appearance**, click **Open skins folder**.
+2. Save your file there, for example `night-shift.json`.
+3. Click the **Custom** card to use it. With more than one file, **Next custom skin** moves to the next one.
+
+A skin file looks like this. Every color is `#` and six characters.
+
+```json
+{
+  "schema_version": 1,
+  "id": "night-shift",
+  "name": "Night Shift",
+  "colors": {
+    "bg": "#121316", "panel": "#0C0D10", "panel_hi": "#181A20",
+    "control_hover": "#20232B", "control_hover_line": "#3A3F4A",
+    "well": "#060608", "line": "#2A2D35",
+    "ink": "#E8EAEE", "muted": "#AEB4BF", "dim": "#7E8592",
+    "green": "#3FE0B0", "red": "#FF4F47", "amber": "#FFC24D",
+    "violet": "#B08CFF", "blue": "#5CC8FF", "learn": "#40E8FF",
+    "deck_a": "#3FE0B0", "deck_b": "#63B7FF",
+    "slot_accents": ["#FF4F47", "#FFC24D", "#B08CFF", "#5CC8FF"],
+    "band_colors": ["#FF5C5C", "#FFD84D", "#59F28B", "#4FB3FF"]
+  }
+}
+```
+
+Use your own `id`, made of letters, numbers, `-` and `_`. If the file has a mistake, SLKTR does not offer it. If the skin you use stops loading, SLKTR shows **Matte** and writes the reason in **Diagnostics**.
+
+## Choose the layout
+
+The two decks and the mixer always stay at the top, with the crossfader below the mixer. You can change what is below them. Open Settings and choose **Layout**.
+
+![The Layout page with three numbered parts](images/settings-layout.webp)
+
+1. **Mirrored Decks.** Turns Deck B's controls around, so the two decks match each other. The waveforms still move from left to right on both.
+2. **FULL-WIDTH ROWS.** Move **Library**, **FX Rack** and **Sampler** up or down with the arrows. **HIDE** and **SHOW** switch them off and on. With **Library** hidden, large isolator faders take its place.
+3. **UNIT SLOTS (FX RACK & MIC).** Change the order of **Tape Echo**, **Reverb**, **Dub Filter**, **Aux Punch**, **Dub Siren** and **Mic**. **Mic** also has **SHOW** and **HIDE**. On a wide window, the mic sits in the effects row. On a narrower one, it sits above it.
+
+**Reset to Default** puts everything back.
+
+The **LIBRARY**, **CONSOLE**, **MIC** and **SAMPLER** buttons in the top bar also show and hide these panels.
+
+## Set how often the screen redraws
+
+Open Settings and choose **Performance**. Change these only if the screen is slow or your computer runs hot. SLKTR remembers them.
+
+![The Performance page with three numbered controls](images/settings-performance.webp)
+
+1. **Waveform Refresh Cap.** How often the waveforms may redraw: **30 fps**, **60 fps** (normal) or **Display rate**. A lower number uses less computer power.
+2. **Reduce rendering when minimized.** Redraws much less often while the window is minimized. Normal is on.
+3. **Pause hidden previews.** Stops the turntable markers on the decks while Settings covers them. Normal is on.
+
+Below them, **LIVE RENDER BUDGET** shows the **Frame time**, the **Effective FPS** and the **Target budget**. They measure the time between screen updates while Settings is open. With **30 fps** or **60 fps**, the bar turns amber when updates are too slow.
 
 ## Sound presets
 
@@ -54,16 +146,41 @@ It does not touch your tracks, cues, loops, pitch, **GAIN**, **A VOL**, **B VOL*
 
 Click the number beside a preset in the list to remove it from your favorites. Favorites are saved in `settings.json` and stay when you restart SLKTR. For more about effect presets, see [Effects, Microphone and Sampler](mic-effects-and-sampler.md).
 
+## Check for problems
+
+Open Settings and choose **Diagnostics**. It has two pages: **Overview** and **Assisted Test**.
+
+![The Diagnostics page with seven numbered parts](images/settings-diagnostics.webp)
+
+1. **Overview.** Shows the audio engine, device, sample rate, buffer, delay, dropouts, MIDI, DVS, skin and version, and below them the recent log.
+2. **Assisted Test.** Runs the [equipment tests](equipment-tests.md) inside SLKTR and shows your results.
+3. **Rescan Devices.** Looks again for audio devices.
+4. **Copy Diagnostic Details.** Copies the values and the recent log as plain text. Your home folder is shortened to `~`. Read it before you share it, because it names your devices.
+5. **Export Log File.** Saves the same text to a file.
+6. **Export Settings.** See [Move your setup to another computer](#move-your-setup-to-another-computer).
+7. **Import Settings.** Brings a saved file back.
+
+**Clear** empties the recent log.
+
+## Move your setup to another computer
+
+**Export Settings** saves your settings, keyboard shortcuts, sound preset, MIDI mapping and presets, and skins in one file, `slktr-settings.json`. It does not contain your library, music, recordings or test results.
+
+1. In **Diagnostics**, click **Export Settings** and choose where to save the file.
+2. On the other computer, click **Import Settings** and choose the file.
+
+SLKTR checks the whole file first. It then copies your current files to `backups/pre-import-<date and time>` in [the settings folder](#where-slktr-keeps-its-files), and uses the new ones at once. The sound can stop for a moment, so do not import during a set. MIDI presets and skins that are not in the file stay. Device names differ between computers, so check **Audio Routing** afterwards.
+
 ## The manual
 
-Open the menu (`☰`) and choose **HELP / MANUAL** in the **GENERAL** section. It opens `Manual.html` in your browser, so the manual works without the internet. If the file is missing, it opens the online manual at [slktr.app/docs](https://slktr.app/docs/).
+Open Settings, choose **About** and click **Manual ↗**. It opens `Manual.html` in your browser, so the manual works without the internet. If the file is missing, it opens the online manual at [slktr.app/docs](https://slktr.app/docs/).
 
 ## Updates
 
 SLKTR looks for a new version once a day. When there is one, a small label appears in the top bar. Click it to open the download page.
 
-- To check now, open the menu and choose **CHECK NOW**.
-- To stop the daily check, turn off **CHECK FOR UPDATES**.
+- To check now, open Settings, choose **About** and click **Check for Updates**.
+- To stop the daily check, turn off **CHECK FOR UPDATES**, which appears on the same page after a check.
 
 SLKTR never downloads or installs anything by itself.
 
@@ -90,15 +207,17 @@ On Windows, paste the folder name into the address bar of File Explorer.
 | File | What it holds |
 | --- | --- |
 | `library.db` | Your crates, tags, cues, beat grids and analysis |
-| `settings.json` | Your settings, sound devices, skin, waveform choices and favorite effect presets |
+| `settings.json` | Your settings, sound devices, skin, layout, keyboard shortcuts, waveform choices and favorite effect presets |
 | `preset.json` | Your saved sound preset |
 | `mapping.json` and `midi` | Your controller setups |
+| `skins` | Your own skins |
+| `backups` | Copies made before you imported a settings file |
 | `update_check.json` | The result of the last update check |
 | `equipment-tests` | Test results, an unfinished test, settings to put back, and the last five safety copies |
 | `asio_starting.lock` | Present while SLKTR starts your saved ASIO driver (Windows) |
 | `asio_skipped.lock` | Present while SLKTR skips a saved ASIO driver (Windows) |
 
-On Windows, you may also see the two ASIO lock files. If SLKTR closes while a saved ASIO driver starts, it skips that driver at each launch and uses **System Default**. A message tells you why. To try the driver again, open **AUDIO I/O & CHANNEL MATRIX** and click **APPLY**, or choose an output in the menu. See [Audio Setup](audio-setup.md#if-a-driver-closes-slktr).
+On Windows, you may also see the two ASIO lock files. If SLKTR closes while a saved ASIO driver starts, it skips that driver at each launch and uses **System Default**. A message tells you why. To try the driver again, open **Audio Routing** and click **APPLY**. See [Audio Setup](audio-setup.md#if-a-driver-closes-slktr).
 
 ## Back up your settings and library
 
@@ -109,7 +228,7 @@ To restore it, close SLKTR and copy the folder back. This is not a copy of your 
 
 ## Start again
 
-- **Empty the library only:** open the menu and choose **RESET LIBRARY**.
+- **Empty the library only:** open Settings, choose **Library** and click **RESET LIBRARY**.
 - **Reset everything:** close SLKTR and rename its folder. SLKTR makes a new one the next time you open it.
 
 ## Remove SLKTR
@@ -120,4 +239,4 @@ Delete the SLKTR folder or `SLKTR.app`. To remove your library and settings too,
 
 SLKTR plays, mixes and records without a connection. It only goes online to look for a new version and, if `Manual.html` is missing, to open the online manual. These requests contain nothing about your music.
 
-The manual works without the internet too: **HELP / MANUAL** in the menu opens `Manual.html` from the folder you downloaded.
+The manual works without the internet too: **Manual ↗** in Settings opens `Manual.html` from the folder you downloaded.

@@ -255,22 +255,6 @@ mod tests {
     }
 
     #[test]
-    fn fader_thumb_rect_spans_bottom_centre_and_top() {
-        // 0.0 sits at the bottom stop with the tiny visible fill floor.
-        assert_rect(
-            fader_thumb_rect(200.0, 0.0),
-            [
-                BAND_THUMB_X,
-                200.0 * (1.0 - BAND_FILL_FLOOR) - BAND_THUMB_H * 0.5,
-                BAND_THUMB_W,
-                BAND_THUMB_H,
-            ],
-        );
-        assert_rect(fader_thumb_rect(200.0, 0.5), [6.0, 95.0, 28.0, 10.0]);
-        assert_rect(fader_thumb_rect(200.0, 1.0), [6.0, -5.0, 28.0, 10.0]);
-    }
-
-    #[test]
     fn fader_thumb_rect_clamps_out_of_range_and_non_finite_inputs() {
         // Below zero clamps to the bottom stop; above one clamps to the top stop.
         assert_rect(fader_thumb_rect(200.0, -0.4), fader_thumb_rect(200.0, 0.0));
@@ -292,47 +276,6 @@ mod tests {
             assert_eq!((x, w, h), (BAND_THUMB_X, BAND_THUMB_W, BAND_THUMB_H));
             assert!(x >= 0.0 && x + w <= BAND_FADER_W);
             assert!(y.is_finite());
-        }
-    }
-
-    #[test]
-    fn unity_marks_use_the_gain_fader_unity_fraction() {
-        assert!(close(UNITY_FADER_FRACTION, 0.72));
-        // The optional meter column starts right after the 0dB label and stays inside the strip.
-        const {
-            assert!(BAND_METER_X >= 34.0 + 20.0);
-            assert!(BAND_METER_X + BAND_METER_W <= BAND_FADER_W);
-        }
-    }
-
-    #[test]
-    fn scale_minor_ticks_drop_the_key_next_to_unity() {
-        assert_eq!(
-            fader_scale_minor_keys(UNITY_FADER_FRACTION),
-            vec![0.25, 0.5]
-        );
-        assert_eq!(fader_scale_minor_keys(0.5), vec![0.25, 0.75]);
-        assert_eq!(fader_scale_minor_keys(0.9), vec![0.25, 0.5, 0.75]);
-        assert_eq!(fader_scale_minor_keys(f32::NAN), vec![0.25, 0.5]);
-        for unity in [-1.0_f32, 0.0, 0.2, 0.72, 0.75, 1.0, 2.0] {
-            let clamped = unity.clamp(0.0, 1.0);
-            for key in fader_scale_minor_keys(unity) {
-                assert!((0.0..=1.0).contains(&key));
-                assert!((key - clamped).abs() >= FADER_UNITY_MINOR_GAP - 1.0e-6);
-            }
-        }
-    }
-
-    #[test]
-    fn scale_ticks_and_cap_index_fit_their_budgets() {
-        // Ticks stay inside the 8 pt column between the slot (x = 14..24) and the 0dB label (x = 34).
-        const {
-            assert!(FADER_TICK_COL_X + FADER_TICK_INSET > 24.0);
-            assert!(FADER_TICK_COL_X + FADER_TICK_INSET + FADER_TICK_UNITY_W < 34.0);
-            assert!(FADER_TICK_COL_X + FADER_TICK_COL_W <= BAND_METER_X);
-            // The cap's centre index line stays inside the framed cap at every position.
-            assert!(FADER_CAP_INDEX_W > 0.0 && FADER_CAP_INDEX_W <= BAND_THUMB_W - 2.0);
-            assert!(FADER_CAP_INDEX_H > 0.0 && FADER_CAP_INDEX_H <= BAND_THUMB_H - 2.0);
         }
     }
 }

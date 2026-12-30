@@ -218,103 +218,108 @@ fn seconds_to_lock(
 // ── Steady playback ───────────────────────────────────────────────────────────────────────
 
 #[test]
-fn steady_playback_locks_and_tracks_every_format_in_both_directions() {
-    for &id in TimecodeId::ALL {
-        for (speed, start, position_error, speed_error) in
-            [(1.0, 5.0, 0.03, 0.01), (-1.0, 20.0, 0.05, 0.015)]
-        {
-            let context = format!("{id:?} at speed {speed}");
-            let mut decoder = decoder(id, config());
-            let mut needle = Needle::new(id, start);
-            settle(&mut decoder, &mut needle, speed, 0.5);
+fn timecode_locks_and_tracks_every_format_and_pitch() {
+    {
+        // Steady playback locks and tracks every format in both directions.
+        for &id in TimecodeId::ALL {
+            for (speed, start, position_error, speed_error) in
+                [(1.0, 5.0, 0.03, 0.01), (-1.0, 20.0, 0.05, 0.015)]
+            {
+                let context = format!("{id:?} at speed {speed}");
+                let mut decoder = decoder(id, config());
+                let mut needle = Needle::new(id, start);
+                settle(&mut decoder, &mut needle, speed, 0.5);
 
-            let mut previous = None;
-            for _ in 0..blocks(0.5) {
-                let block = decoder.process_stereo_block(&needle.block(speed));
-                assert_finite(&block, &context);
-                assert_locked_at(&block, needle.seconds(), position_error, &context);
-                assert_velocity(&block, speed, speed_error, &context);
-                assert!(block.confidence > 0.7, "{context}: {block:?}");
-                assert!(block.signal_quality > 0.7, "{context}: {block:?}");
-                let seconds = block.position_seconds.unwrap();
-                if let Some(previous) = previous {
-                    assert!(
-                        (seconds - previous) * speed > 0.0,
-                        "{context}: position went from {previous} to {seconds}"
-                    );
+                let mut previous = None;
+                for _ in 0..blocks(0.5) {
+                    let block = decoder.process_stereo_block(&needle.block(speed));
+                    assert_finite(&block, &context);
+                    assert_locked_at(&block, needle.seconds(), position_error, &context);
+                    assert_velocity(&block, speed, speed_error, &context);
+                    assert!(block.confidence > 0.7, "{context}: {block:?}");
+                    assert!(block.signal_quality > 0.7, "{context}: {block:?}");
+                    let seconds = block.position_seconds.unwrap();
+                    if let Some(previous) = previous {
+                        assert!(
+                            (seconds - previous) * speed > 0.0,
+                            "{context}: position went from {previous} to {seconds}"
+                        );
+                    }
+                    previous = Some(seconds);
                 }
-                previous = Some(seconds);
             }
         }
     }
-}
-
-#[test]
-fn serato_locks_and_tracks_eight_percent_pitch_at_44_1_and_48_khz() {
-    let id = TimecodeId::SeratoVinylA;
-    let rec = record(id);
-    let block_frames = 256usize;
-    for capture_rate in [44_100u32, 48_000] {
-        let rate = f64::from(capture_rate);
-        let context = format!("Serato at {capture_rate} Hz capture");
-        let mut decoder =
-            DvsDecoder::with_config(capture_rate, &rec.format, Arc::clone(&rec.table), config());
-        let mut theta = (5.0 * f64::from(rec.format.carrier_hz)).floor() * TAU + 0.3 * TAU;
-        let blocks = capture_rate as usize / block_frames;
-        let mut velocity_sum = 0.0;
-        let mut velocity_count = 0usize;
-        let mut last = DvsBlock::default();
-        for index in 0..blocks {
-            let mut audio = Vec::with_capacity(block_frames * 2);
-            for _ in 0..block_frames {
-                let bit_index = (theta / TAU).floor() as usize;
-                let one = *rec
-                    .bits
-                    .get(bit_index)
-                    .expect("test ran off the synthesised record");
-                let envelope = AMPLITUDE * if one { 1.0 } else { 0.5 };
-                let (sin, cos) = theta.sin_cos();
-                audio.push((envelope * cos) as f32);
-                audio.push((envelope * sin) as f32);
-                theta += TAU * f64::from(rec.format.carrier_hz) * 1.08 / rate;
+    {
+        // Serato locks and tracks eight percent pitch at 44 1 and 48 khz.
+        let id = TimecodeId::SeratoVinylA;
+        let rec = record(id);
+        let block_frames = 256usize;
+        for capture_rate in [44_100u32, 48_000] {
+            let rate = f64::from(capture_rate);
+            let context = format!("Serato at {capture_rate} Hz capture");
+            let mut decoder = DvsDecoder::with_config(
+                capture_rate,
+                &rec.format,
+                Arc::clone(&rec.table),
+                config(),
+            );
+            let mut theta = (5.0 * f64::from(rec.format.carrier_hz)).floor() * TAU + 0.3 * TAU;
+            let blocks = capture_rate as usize / block_frames;
+            let mut velocity_sum = 0.0;
+            let mut velocity_count = 0usize;
+            let mut last = DvsBlock::default();
+            for index in 0..blocks {
+                let mut audio = Vec::with_capacity(block_frames * 2);
+                for _ in 0..block_frames {
+                    let bit_index = (theta / TAU).floor() as usize;
+                    let one = *rec
+                        .bits
+                        .get(bit_index)
+                        .expect("test ran off the synthesised record");
+                    let envelope = AMPLITUDE * if one { 1.0 } else { 0.5 };
+                    let (sin, cos) = theta.sin_cos();
+                    audio.push((envelope * cos) as f32);
+                    audio.push((envelope * sin) as f32);
+                    theta += TAU * f64::from(rec.format.carrier_hz) * 1.08 / rate;
+                }
+                last = decoder.process_stereo_block(&audio);
+                assert_finite(&last, &context);
+                if index >= blocks * 3 / 4 {
+                    velocity_sum += last.velocity;
+                    velocity_count += 1;
+                }
             }
-            last = decoder.process_stereo_block(&audio);
-            assert_finite(&last, &context);
-            if index >= blocks * 3 / 4 {
-                velocity_sum += last.velocity;
-                velocity_count += 1;
-            }
+            assert_eq!(last.lock, LockState::Locked, "{context}: {last:?}");
+            assert_locked_at(
+                &last,
+                theta / TAU / f64::from(rec.format.carrier_hz),
+                0.05,
+                &context,
+            );
+            let mean = velocity_sum / velocity_count as f64;
+            assert!(
+                (mean - 1.08).abs() <= 1.08 * 0.002,
+                "{context}: mean velocity {mean}, expected +8%"
+            );
         }
-        assert_eq!(last.lock, LockState::Locked, "{context}: {last:?}");
-        assert_locked_at(
-            &last,
-            theta / TAU / f64::from(rec.format.carrier_hz),
-            0.05,
-            &context,
-        );
-        let mean = velocity_sum / velocity_count as f64;
-        assert!(
-            (mean - 1.08).abs() <= 1.08 * 0.002,
-            "{context}: mean velocity {mean}, expected +8%"
-        );
     }
-}
+    {
+        // Pitch sweep minus 50 to plus 50 percent.
+        let id = TimecodeId::SeratoVinylA;
+        let mut decoder = decoder(id, config());
+        let mut needle = Needle::new(id, 5.0);
+        settle(&mut decoder, &mut needle, 0.5, 0.5);
 
-#[test]
-fn pitch_sweep_minus_50_to_plus_50_percent() {
-    let id = TimecodeId::SeratoVinylA;
-    let mut decoder = decoder(id, config());
-    let mut needle = Needle::new(id, 5.0);
-    settle(&mut decoder, &mut needle, 0.5, 0.5);
-
-    let count = blocks(4.0);
-    for index in 0..=count {
-        let velocity = 0.5 + index as f64 / count as f64;
-        let block = decoder.process_stereo_block(&needle.block(velocity));
-        let context = format!("sweep at {velocity:.3}");
-        assert_finite(&block, &context);
-        assert_velocity(&block, velocity, velocity * 0.03, &context);
-        assert_locked_at(&block, needle.seconds(), 0.05, &context);
+        let count = blocks(4.0);
+        for index in 0..=count {
+            let velocity = 0.5 + index as f64 / count as f64;
+            let block = decoder.process_stereo_block(&needle.block(velocity));
+            let context = format!("sweep at {velocity:.3}");
+            assert_finite(&block, &context);
+            assert_velocity(&block, velocity, velocity * 0.03, &context);
+            assert_locked_at(&block, needle.seconds(), 0.05, &context);
+        }
     }
 }
 
@@ -345,166 +350,269 @@ impl DirectionScore {
 }
 
 #[test]
-fn rapid_baby_and_chirp_scratches() {
-    let id = TimecodeId::SeratoVinylA;
+fn scratches_and_needle_drops_relock() {
+    {
+        // Rapid baby and chirp scratches.
+        let id = TimecodeId::SeratoVinylA;
 
-    // Baby scratches: the hand moves back and forth without a cut.
-    type Wave = fn(f64) -> f64;
-    let sine: Wave = |cycles| (cycles * TAU).sin();
-    let triangle: Wave = |cycles| (cycles * TAU).sin().asin() / (PI / 2.0);
-    for (name, wave, hz) in [
-        ("sine 4 Hz", sine, 4.0),
-        ("sine 6 Hz", sine, 6.0),
-        ("triangle 5 Hz", triangle, 5.0),
-    ] {
+        // Baby scratches: the hand moves back and forth without a cut.
+        type Wave = fn(f64) -> f64;
+        let sine: Wave = |cycles| (cycles * TAU).sin();
+        let triangle: Wave = |cycles| (cycles * TAU).sin().asin() / (PI / 2.0);
+        for (name, wave, hz) in [
+            ("sine 4 Hz", sine, 4.0),
+            ("sine 6 Hz", sine, 6.0),
+            ("triangle 5 Hz", triangle, 5.0),
+        ] {
+            let mut decoder = decoder(id, config());
+            let mut needle = Needle::new(id, 10.0);
+            settle(&mut decoder, &mut needle, 1.0, 0.3);
+
+            let (mut forward, mut backward) =
+                (DirectionScore::default(), DirectionScore::default());
+            let (mut fastest, mut slowest) = (0.0_f64, 0.0_f64);
+            for index in 0..blocks(1.5) {
+                let hand = |frame: usize| {
+                    let seconds = (index * BLOCK + frame) as f64 / RATE;
+                    2.5 * wave(seconds * hz)
+                };
+                let audio: Vec<f32> = (0..BLOCK)
+                    .flat_map(|frame| needle.frame(hand(frame)))
+                    .collect();
+                let block = decoder.process_stereo_block(&audio);
+                assert_finite(&block, name);
+                fastest = fastest.max(block.velocity);
+                slowest = slowest.min(block.velocity);
+                // Near the turning points the direction is ambiguous, so score only firm movement.
+                let truth = hand(BLOCK / 2);
+                if truth > 1.25 {
+                    forward.add(&block, truth);
+                } else if truth < -1.25 {
+                    backward.add(&block, truth);
+                }
+            }
+            forward.assert_at_least(0.95, &format!("{name}, forward strokes"));
+            backward.assert_at_least(0.95, &format!("{name}, backward strokes"));
+            assert!(
+                (1.8..3.2).contains(&fastest) && (-3.2..-1.8).contains(&slowest),
+                "{name}: stroke peaks were {slowest}..{fastest}, expected about ±2.5"
+            );
+            seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.25, name);
+        }
+
+        // Chirps: fast strokes in alternating directions, separated by silent cuts.
         let mut decoder = decoder(id, config());
         let mut needle = Needle::new(id, 10.0);
         settle(&mut decoder, &mut needle, 1.0, 0.3);
-
-        let (mut forward, mut backward) = (DirectionScore::default(), DirectionScore::default());
-        let (mut fastest, mut slowest) = (0.0_f64, 0.0_f64);
-        for index in 0..blocks(1.5) {
-            let hand = |frame: usize| {
-                let seconds = (index * BLOCK + frame) as f64 / RATE;
-                2.5 * wave(seconds * hz)
-            };
-            let audio: Vec<f32> = (0..BLOCK)
-                .flat_map(|frame| needle.frame(hand(frame)))
-                .collect();
-            let block = decoder.process_stereo_block(&audio);
-            assert_finite(&block, name);
-            fastest = fastest.max(block.velocity);
-            slowest = slowest.min(block.velocity);
-            // Near the turning points the direction is ambiguous, so score only firm movement.
-            let truth = hand(BLOCK / 2);
-            if truth > 1.25 {
-                forward.add(&block, truth);
-            } else if truth < -1.25 {
-                backward.add(&block, truth);
+        let mut score = DirectionScore::default();
+        for stroke in 0..12 {
+            let velocity = if stroke % 2 == 0 { 2.5 } else { -2.5 };
+            let stroke_blocks = blocks(0.08);
+            for index in 0..stroke_blocks {
+                let block = decoder.process_stereo_block(&needle.block(velocity));
+                assert_finite(&block, "chirp stroke");
+                // Allow the first quarter of the stroke (about 20 ms) to pick up the signal again.
+                if index >= stroke_blocks / 4 {
+                    score.add(&block, velocity);
+                }
+            }
+            for _ in 0..blocks(0.03) {
+                let block = decoder.process_stereo_block(&[0.0; BLOCK * 2]);
+                assert_finite(&block, "chirp cut");
             }
         }
-        forward.assert_at_least(0.95, &format!("{name}, forward strokes"));
-        backward.assert_at_least(0.95, &format!("{name}, backward strokes"));
-        assert!(
-            (1.8..3.2).contains(&fastest) && (-3.2..-1.8).contains(&slowest),
-            "{name}: stroke peaks were {slowest}..{fastest}, expected about ±2.5"
-        );
-        seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.25, name);
+        score.assert_at_least(0.95, "chirp strokes");
+        seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.25, "after chirps");
     }
+    {
+        // Needle drop relocks to new absolute position.
+        let id = TimecodeId::SeratoVinylA;
+        let mut decoder = decoder(id, config());
+        let mut needle = Needle::new(id, 5.0);
+        settle(&mut decoder, &mut needle, 1.0, 0.5);
+        let before = decoder.process_stereo_block(&needle.block(1.0));
+        assert_locked_at(&before, needle.seconds(), 0.05, "before the first drop");
 
-    // Chirps: fast strokes in alternating directions, separated by silent cuts.
-    let mut decoder = decoder(id, config());
-    let mut needle = Needle::new(id, 10.0);
-    settle(&mut decoder, &mut needle, 1.0, 0.3);
-    let mut score = DirectionScore::default();
-    for stroke in 0..12 {
-        let velocity = if stroke % 2 == 0 { 2.5 } else { -2.5 };
-        let stroke_blocks = blocks(0.08);
-        for index in 0..stroke_blocks {
-            let block = decoder.process_stereo_block(&needle.block(velocity));
-            assert_finite(&block, "chirp stroke");
-            // Allow the first quarter of the stroke (about 20 ms) to pick up the signal again.
-            if index >= stroke_blocks / 4 {
-                score.add(&block, velocity);
+        let mut relocks = before.relocks;
+        for target in [35.0, 12.0] {
+            let context = format!("needle drop to {target} s");
+            needle.drop_at(target);
+            seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.15, &context);
+
+            // The new position must hold, not just flash past the right value.
+            let mut last = relocks;
+            for _ in 0..blocks(0.3) {
+                let block = decoder.process_stereo_block(&needle.block(1.0));
+                assert_locked_at(&block, needle.seconds(), 0.05, &context);
+                last = block.relocks;
             }
+            assert!(last > relocks, "{context}: relocks stayed at {relocks}");
+            relocks = last;
         }
-        for _ in 0..blocks(0.03) {
-            let block = decoder.process_stereo_block(&[0.0; BLOCK * 2]);
-            assert_finite(&block, "chirp cut");
-        }
-    }
-    score.assert_at_least(0.95, "chirp strokes");
-    seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.25, "after chirps");
-}
-
-#[test]
-fn needle_drop_relocks_to_new_absolute_position() {
-    let id = TimecodeId::SeratoVinylA;
-    let mut decoder = decoder(id, config());
-    let mut needle = Needle::new(id, 5.0);
-    settle(&mut decoder, &mut needle, 1.0, 0.5);
-    let before = decoder.process_stereo_block(&needle.block(1.0));
-    assert_locked_at(&before, needle.seconds(), 0.05, "before the first drop");
-
-    let mut relocks = before.relocks;
-    for target in [35.0, 12.0] {
-        let context = format!("needle drop to {target} s");
-        needle.drop_at(target);
-        seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.15, &context);
-
-        // The new position must hold, not just flash past the right value.
-        let mut last = relocks;
-        for _ in 0..blocks(0.3) {
-            let block = decoder.process_stereo_block(&needle.block(1.0));
-            assert_locked_at(&block, needle.seconds(), 0.05, &context);
-            last = block.relocks;
-        }
-        assert!(last > relocks, "{context}: relocks stayed at {relocks}");
-        relocks = last;
     }
 }
 
 // ── Imperfect signals ─────────────────────────────────────────────────────────────────────
 
 #[test]
-fn dc_offset_vinyl_rumble_and_crackle_resilience() {
-    let id = TimecodeId::SeratoVinylA;
-    let mut decoder = decoder(id, config());
-    let mut needle = Needle::new(id, 5.0);
-    let mut noise = Xorshift64(0x9E37_79B9_7F4A_7C15);
-    // Uniform noise has an RMS of peak / √3. This puts it 28 dB below the carrier peak.
-    let noise_peak = AMPLITUDE * 10.0_f64.powf(-28.0 / 20.0) * 3.0_f64.sqrt();
+fn noisy_miswired_and_riaa_signals_are_handled() {
+    {
+        // Dc offset vinyl rumble and crackle resilience.
+        let id = TimecodeId::SeratoVinylA;
+        let mut decoder = decoder(id, config());
+        let mut needle = Needle::new(id, 5.0);
+        let mut noise = Xorshift64(0x9E37_79B9_7F4A_7C15);
+        // Uniform noise has an RMS of peak / √3. This puts it 28 dB below the carrier peak.
+        let noise_peak = AMPLITUDE * 10.0_f64.powf(-28.0 / 20.0) * 3.0_f64.sqrt();
 
-    let mut frame_index = 0_usize;
-    let mut next_crackle = 1_500_usize;
-    let mut crackle = 0.0_f64;
-    let mut dirty_block = |needle: &mut Needle| -> Vec<f32> {
-        (0..BLOCK)
-            .flat_map(|_| {
-                let [left, right] = needle.frame(1.0);
-                let rumble = 0.08 * (TAU * 25.0 * frame_index as f64 / RATE).sin();
-                if frame_index == next_crackle {
-                    crackle = if noise.next() & 1 == 0 { 0.6 } else { -0.6 };
-                    next_crackle += 2_400 + (noise.next() % 2_400) as usize;
+        let mut frame_index = 0_usize;
+        let mut next_crackle = 1_500_usize;
+        let mut crackle = 0.0_f64;
+        let mut dirty_block = |needle: &mut Needle| -> Vec<f32> {
+            (0..BLOCK)
+                .flat_map(|_| {
+                    let [left, right] = needle.frame(1.0);
+                    let rumble = 0.08 * (TAU * 25.0 * frame_index as f64 / RATE).sin();
+                    if frame_index == next_crackle {
+                        crackle = if noise.next() & 1 == 0 { 0.6 } else { -0.6 };
+                        next_crackle += 2_400 + (noise.next() % 2_400) as usize;
+                    }
+                    let click = crackle;
+                    crackle *= 0.4;
+                    frame_index += 1;
+                    [
+                        (f64::from(left) + 0.2 + rumble + click + noise_peak * noise.bipolar())
+                            as f32,
+                        (f64::from(right) - 0.15 + 0.7 * rumble - 0.8 * click
+                            + noise_peak * noise.bipolar()) as f32,
+                    ]
+                })
+                .collect()
+        };
+
+        for _ in 0..blocks(1.0) {
+            let block = decoder.process_stereo_block(&dirty_block(&mut needle));
+            assert_finite(&block, "dirty signal, settling");
+        }
+
+        let count = blocks(2.0);
+        let mut velocity_sum = 0.0;
+        let mut accurate = 0;
+        for _ in 0..count {
+            let block = decoder.process_stereo_block(&dirty_block(&mut needle));
+            assert_finite(&block, "dirty signal");
+            assert_locked_at(&block, needle.seconds(), 0.05, "dirty signal");
+            // These clicks are louder than the carrier, so one may jolt a single 5 ms block.
+            assert_velocity(&block, 1.0, 0.35, "dirty signal, worst block");
+            accurate += usize::from((block.velocity - 1.0).abs() <= 0.02);
+            velocity_sum += block.velocity;
+        }
+        let mean = velocity_sum / count as f64;
+        assert!(
+            (mean - 1.0).abs() <= 0.02,
+            "dirty signal: mean velocity {mean}"
+        );
+        assert!(
+            accurate * 10 >= count * 9,
+            "dirty signal: only {accurate} of {count} blocks within 2%"
+        );
+    }
+    {
+        // Software riaa preamp deemphasis recovery.
+        // A cartridge plugged straight into a line input: 28 dB quieter and still pre-emphasised.
+        let gain_db = 28.0_f32;
+        for id in [TimecodeId::SeratoVinylA, TimecodeId::TraktorVinylA] {
+            let context = format!("{id:?} through software RIAA");
+            let mut decoder = decoder(
+                id,
+                DvsConfig {
+                    phono_eq: PhonoEq::Riaa,
+                    input_gain_db: gain_db,
+                    ..config()
+                },
+            );
+            let mut needle = Needle::new(id, 5.0);
+            needle.amplitude = AMPLITUDE / 10.0_f64.powf(f64::from(gain_db) / 20.0);
+            let mut recording = RecordingEq::new();
+
+            for index in 0..blocks(1.5) {
+                let mut audio = needle.block(1.0);
+                recording.process(&mut audio);
+                let block = decoder.process_stereo_block(&audio);
+                assert_finite(&block, &context);
+                if index >= blocks(1.0) {
+                    assert_locked_at(&block, needle.seconds(), 0.05, &context);
+                    assert_velocity(&block, 1.0, 0.01, &context);
                 }
-                let click = crackle;
-                crackle *= 0.4;
-                frame_index += 1;
-                [
-                    (f64::from(left) + 0.2 + rumble + click + noise_peak * noise.bipolar()) as f32,
-                    (f64::from(right) - 0.15 + 0.7 * rumble - 0.8 * click
-                        + noise_peak * noise.bipolar()) as f32,
-                ]
-            })
-            .collect()
-    };
-
-    for _ in 0..blocks(1.0) {
-        let block = decoder.process_stereo_block(&dirty_block(&mut needle));
-        assert_finite(&block, "dirty signal, settling");
+            }
+        }
     }
+    {
+        // Wiring faults mono inverted and swapped channels.
+        let id = TimecodeId::SeratoVinylA;
 
-    let count = blocks(2.0);
-    let mut velocity_sum = 0.0;
-    let mut accurate = 0;
-    for _ in 0..count {
-        let block = decoder.process_stereo_block(&dirty_block(&mut needle));
-        assert_finite(&block, "dirty signal");
-        assert_locked_at(&block, needle.seconds(), 0.05, "dirty signal");
-        // These clicks are louder than the carrier, so one may jolt a single 5 ms block.
-        assert_velocity(&block, 1.0, 0.35, "dirty signal, worst block");
-        accurate += usize::from((block.velocity - 1.0).abs() <= 0.02);
-        velocity_sum += block.velocity;
+        // Runs one wiring for 1 s. Returns the mean |phase_error| and the last half second of blocks.
+        let run = |config: DvsConfig, wire: fn(f32, f32) -> [f32; 2]| {
+            let mut decoder = decoder(id, config);
+            let mut needle = Needle::new(id, 5.0);
+            let mut tail = Vec::new();
+            for index in 0..blocks(1.0) {
+                let mut audio = needle.block(1.0);
+                for frame in audio.as_chunks_mut::<2>().0 {
+                    *frame = wire(frame[0], frame[1]);
+                }
+                let block = decoder.process_stereo_block(&audio);
+                assert_finite(&block, "wiring fault");
+                if index >= blocks(0.5) {
+                    tail.push(block);
+                }
+            }
+            let error = tail
+                .iter()
+                .map(|block| f64::from(block.phase_error.abs()))
+                .sum::<f64>()
+                / tail.len() as f64;
+            (error, tail, needle.seconds())
+        };
+
+        let (healthy_error, _, _) = run(config(), |left, right| [left, right]);
+        type Wire = fn(f32, f32) -> [f32; 2];
+        let faults: [(&str, Wire); 3] = [
+            ("mono", |left, _| [left, left]),
+            ("inverted", |left, _| [left, -left]),
+            ("missing right", |left, _| [left, 0.0]),
+        ];
+        for (name, wire) in faults {
+            let (error, tail, _) = run(config(), wire);
+            assert!(
+                error > 0.25 && error > 3.0 * healthy_error,
+                "{name}: mean phase error {error}, healthy {healthy_error}"
+            );
+            for block in &tail {
+                assert!(block.confidence < 0.4, "{name}: {block:?}");
+                assert_ne!(block.lock, LockState::Locked, "{name}: {block:?}");
+            }
+        }
+
+        // Swapped plugs look like a record that spins backwards, until the user corrects them.
+        let swap: Wire = |left, right| [right, left];
+        let (_, tail, _) = run(config(), swap);
+        for block in &tail {
+            assert_velocity(block, -1.0, 0.02, "swapped, uncorrected");
+        }
+        let (_, tail, seconds) = run(
+            DvsConfig {
+                swap_channels: true,
+                ..config()
+            },
+            swap,
+        );
+        for block in &tail {
+            assert_velocity(block, 1.0, 0.01, "swapped, corrected");
+            assert_eq!(block.lock, LockState::Locked, "swapped, corrected");
+        }
+        assert_locked_at(tail.last().unwrap(), seconds, 0.03, "swapped, corrected");
     }
-    let mean = velocity_sum / count as f64;
-    assert!(
-        (mean - 1.0).abs() <= 0.02,
-        "dirty signal: mean velocity {mean}"
-    );
-    assert!(
-        accurate * 10 >= count * 9,
-        "dirty signal: only {accurate} of {count} blocks within 2%"
-    );
 }
 
 /// RIAA recording curve (bass cut, treble boost), unity gain at 1 kHz.
@@ -549,104 +657,6 @@ impl RecordingEq {
             }
         }
     }
-}
-
-#[test]
-fn software_riaa_preamp_deemphasis_recovery() {
-    // A cartridge plugged straight into a line input: 28 dB quieter and still pre-emphasised.
-    let gain_db = 28.0_f32;
-    for id in [TimecodeId::SeratoVinylA, TimecodeId::TraktorVinylA] {
-        let context = format!("{id:?} through software RIAA");
-        let mut decoder = decoder(
-            id,
-            DvsConfig {
-                phono_eq: PhonoEq::Riaa,
-                input_gain_db: gain_db,
-                ..config()
-            },
-        );
-        let mut needle = Needle::new(id, 5.0);
-        needle.amplitude = AMPLITUDE / 10.0_f64.powf(f64::from(gain_db) / 20.0);
-        let mut recording = RecordingEq::new();
-
-        for index in 0..blocks(1.5) {
-            let mut audio = needle.block(1.0);
-            recording.process(&mut audio);
-            let block = decoder.process_stereo_block(&audio);
-            assert_finite(&block, &context);
-            if index >= blocks(1.0) {
-                assert_locked_at(&block, needle.seconds(), 0.05, &context);
-                assert_velocity(&block, 1.0, 0.01, &context);
-            }
-        }
-    }
-}
-
-#[test]
-fn wiring_faults_mono_inverted_and_swapped_channels() {
-    let id = TimecodeId::SeratoVinylA;
-
-    // Runs one wiring for 1 s. Returns the mean |phase_error| and the last half second of blocks.
-    let run = |config: DvsConfig, wire: fn(f32, f32) -> [f32; 2]| {
-        let mut decoder = decoder(id, config);
-        let mut needle = Needle::new(id, 5.0);
-        let mut tail = Vec::new();
-        for index in 0..blocks(1.0) {
-            let mut audio = needle.block(1.0);
-            for frame in audio.as_chunks_mut::<2>().0 {
-                *frame = wire(frame[0], frame[1]);
-            }
-            let block = decoder.process_stereo_block(&audio);
-            assert_finite(&block, "wiring fault");
-            if index >= blocks(0.5) {
-                tail.push(block);
-            }
-        }
-        let error = tail
-            .iter()
-            .map(|block| f64::from(block.phase_error.abs()))
-            .sum::<f64>()
-            / tail.len() as f64;
-        (error, tail, needle.seconds())
-    };
-
-    let (healthy_error, _, _) = run(config(), |left, right| [left, right]);
-    type Wire = fn(f32, f32) -> [f32; 2];
-    let faults: [(&str, Wire); 3] = [
-        ("mono", |left, _| [left, left]),
-        ("inverted", |left, _| [left, -left]),
-        ("missing right", |left, _| [left, 0.0]),
-    ];
-    for (name, wire) in faults {
-        let (error, tail, _) = run(config(), wire);
-        assert!(
-            error > 0.25 && error > 3.0 * healthy_error,
-            "{name}: mean phase error {error}, healthy {healthy_error}"
-        );
-        for block in &tail {
-            assert!(block.confidence < 0.4, "{name}: {block:?}");
-            assert_ne!(block.lock, LockState::Locked, "{name}: {block:?}");
-        }
-    }
-
-    // Swapped plugs look like a record that spins backwards, until the user corrects them.
-    let swap: Wire = |left, right| [right, left];
-    let (_, tail, _) = run(config(), swap);
-    for block in &tail {
-        assert_velocity(block, -1.0, 0.02, "swapped, uncorrected");
-    }
-    let (_, tail, seconds) = run(
-        DvsConfig {
-            swap_channels: true,
-            ..config()
-        },
-        swap,
-    );
-    for block in &tail {
-        assert_velocity(block, 1.0, 0.01, "swapped, corrected");
-        assert_eq!(block.lock, LockState::Locked, "swapped, corrected");
-    }
-    assert_locked_at(tail.last().unwrap(), seconds, 0.03, "swapped, corrected");
 }
 
 // ── Telemetry and robustness ──────────────────────────────────────────────────────────────
@@ -728,123 +738,123 @@ fn telemetry_bus_and_lissajous_scope_ring() {
 }
 
 #[test]
-fn nan_inf_and_arbitrary_block_sizes_are_safe() {
-    let id = TimecodeId::SeratoVinylA;
-    let mut decoder = decoder(id, config());
-    let mut needle = Needle::new(id, 5.0);
+fn hostile_and_silent_input_stays_safe() {
+    {
+        // Nan inf and arbitrary block sizes are safe.
+        let id = TimecodeId::SeratoVinylA;
+        let mut decoder = decoder(id, config());
+        let mut needle = Needle::new(id, 5.0);
 
-    assert_finite(&decoder.process(&[]), "empty before any audio");
-    settle(&mut decoder, &mut needle, 1.0, 0.5);
+        assert_finite(&decoder.process(&[]), "empty before any audio");
+        settle(&mut decoder, &mut needle, 1.0, 0.5);
 
-    // Isolated bad samples, then whole blocks of them.
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let context = format!("{bad} input");
-        let mut audio = needle.block(1.0);
-        for sample in audio.iter_mut().step_by(37) {
-            *sample = bad;
+        // Isolated bad samples, then whole blocks of them.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let context = format!("{bad} input");
+            let mut audio = needle.block(1.0);
+            for sample in audio.iter_mut().step_by(37) {
+                *sample = bad;
+            }
+            assert_finite(&decoder.process_stereo_block(&audio), &context);
+            assert_finite(
+                &decoder.process_stereo_block(&[bad; BLOCK * 2]),
+                &format!("{context}, whole block"),
+            );
+            seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.3, &context);
         }
-        assert_finite(&decoder.process_stereo_block(&audio), &context);
-        assert_finite(
-            &decoder.process_stereo_block(&[bad; BLOCK * 2]),
-            &format!("{context}, whole block"),
+
+        // Awkward sizes. An odd trailing sample is half a frame and must not swap the channels.
+        assert_finite(&decoder.process_stereo_block(&[]), "empty");
+        assert_finite(&decoder.process_stereo_block(&[0.1]), "half a frame");
+        for frames in [1, 7, 63, 441, 5_120] {
+            let audio = needle.frames(frames, 1.0);
+            let context = format!("{frames} frames");
+            assert_finite(&decoder.process_stereo_block(&audio), &context);
+        }
+        let mut odd = needle.frames(101, 1.0);
+        odd.push(0.25);
+        assert_finite(&decoder.process_stereo_block(&odd), "odd length");
+        seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.3, "after odd sizes");
+        let block = decoder.process_stereo_block(&needle.frames(5_120, 1.0));
+        assert_locked_at(&block, needle.seconds(), 0.03, "5,120-frame block");
+        assert_velocity(&block, 1.0, 0.01, "5,120-frame block");
+
+        // Finite but absurd samples must not overflow. `reset` then gives a clean start.
+        for extreme in [f32::MAX, f32::MIN] {
+            let block = decoder.process_stereo_block(&[extreme; BLOCK * 2]);
+            assert_finite(&block, "extreme samples");
+        }
+        decoder.reset();
+        seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.3, "after reset");
+
+        // A dropped capture block is reported, and decoding carries on.
+        needle.frames(960, 1.0);
+        decoder.notify_discontinuity();
+        let block = decoder.process_stereo_block(&needle.block(1.0));
+        assert_finite(&block, "after a dropped block");
+        assert!(block.discontinuity, "gap was not reported: {block:?}");
+        seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.3, "after a gap");
+    }
+    {
+        // Repeated decay without a flush sticks at a subnormal value, which slows every later sample.
+        let id = TimecodeId::SeratoVinylA;
+        let mut decoder = decoder(id, config());
+        let mut needle = Needle::new(id, 5.0);
+        settle(&mut decoder, &mut needle, 1.0, 0.5);
+
+        let mut block = DvsBlock::default();
+        for _ in 0..blocks(4.0) {
+            block = decoder.process_stereo_block(&[0.0; BLOCK * 2]);
+            assert_finite(&block, "silence");
+            assert!(
+                !block.velocity.is_subnormal()
+                    && !block.confidence.is_subnormal()
+                    && !block.signal_quality.is_subnormal(),
+                "subnormal output {block:?}"
+            );
+        }
+        assert_eq!(block.lock, LockState::Unlocked);
+        assert_eq!(block.velocity, 0.0);
+        assert_eq!(block.confidence, 0.0);
+        assert_eq!(block.signal_quality, 0.0);
+
+        seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.3, "after long silence");
+    }
+    {
+        // Riaa at full gain survives hostile input and relocks.
+        let id = TimecodeId::SeratoVinylA;
+        let mut decoder = decoder(
+            id,
+            DvsConfig {
+                phono_eq: PhonoEq::Riaa,
+                input_gain_db: 48.0,
+                ..config()
+            },
         );
-        seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.3, &context);
+        let mut needle = Needle::new(id, 5.0);
+        needle.amplitude = AMPLITUDE / 251.0;
+        let mut recording = RecordingEq::new();
+        let hostile = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            f32::from_bits(1),
+            -f32::MIN_POSITIVE / 2.0,
+        ];
+        for length in [1, 2, 3, 65, 511, 512] {
+            let audio: Vec<f32> = (0..length).map(|n| hostile[n % hostile.len()]).collect();
+            let block = decoder.process_stereo_block(&audio);
+            assert_finite(&block, &format!("{length} hostile samples"));
+        }
+        let mut last = DvsBlock::default();
+        for _ in 0..blocks(2.0) {
+            let mut audio = needle.block(1.0);
+            recording.process(&mut audio);
+            last = decoder.process_stereo_block(&audio);
+            assert_finite(&last, "recovery");
+        }
+        assert_locked_at(&last, needle.seconds(), 0.05, "recovery");
     }
-
-    // Awkward sizes. An odd trailing sample is half a frame and must not swap the channels.
-    assert_finite(&decoder.process_stereo_block(&[]), "empty");
-    assert_finite(&decoder.process_stereo_block(&[0.1]), "half a frame");
-    for frames in [1, 7, 63, 441, 5_120] {
-        let audio = needle.frames(frames, 1.0);
-        let context = format!("{frames} frames");
-        assert_finite(&decoder.process_stereo_block(&audio), &context);
-    }
-    let mut odd = needle.frames(101, 1.0);
-    odd.push(0.25);
-    assert_finite(&decoder.process_stereo_block(&odd), "odd length");
-    seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.3, "after odd sizes");
-    let block = decoder.process_stereo_block(&needle.frames(5_120, 1.0));
-    assert_locked_at(&block, needle.seconds(), 0.03, "5,120-frame block");
-    assert_velocity(&block, 1.0, 0.01, "5,120-frame block");
-
-    // Finite but absurd samples must not overflow. `reset` then gives a clean start.
-    for extreme in [f32::MAX, f32::MIN] {
-        let block = decoder.process_stereo_block(&[extreme; BLOCK * 2]);
-        assert_finite(&block, "extreme samples");
-    }
-    decoder.reset();
-    seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.3, "after reset");
-
-    // A dropped capture block is reported, and decoding carries on.
-    needle.frames(960, 1.0);
-    decoder.notify_discontinuity();
-    let block = decoder.process_stereo_block(&needle.block(1.0));
-    assert_finite(&block, "after a dropped block");
-    assert!(block.discontinuity, "gap was not reported: {block:?}");
-    seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.3, "after a gap");
-}
-
-/// Repeated decay without a flush sticks at a subnormal value, which slows every later sample.
-#[test]
-fn silence_after_a_lock_settles_without_subnormal_values() {
-    let id = TimecodeId::SeratoVinylA;
-    let mut decoder = decoder(id, config());
-    let mut needle = Needle::new(id, 5.0);
-    settle(&mut decoder, &mut needle, 1.0, 0.5);
-
-    let mut block = DvsBlock::default();
-    for _ in 0..blocks(4.0) {
-        block = decoder.process_stereo_block(&[0.0; BLOCK * 2]);
-        assert_finite(&block, "silence");
-        assert!(
-            !block.velocity.is_subnormal()
-                && !block.confidence.is_subnormal()
-                && !block.signal_quality.is_subnormal(),
-            "subnormal output {block:?}"
-        );
-    }
-    assert_eq!(block.lock, LockState::Unlocked);
-    assert_eq!(block.velocity, 0.0);
-    assert_eq!(block.confidence, 0.0);
-    assert_eq!(block.signal_quality, 0.0);
-
-    seconds_to_lock(&mut decoder, &mut needle, 1.0, 0.3, "after long silence");
-}
-
-#[test]
-fn riaa_at_full_gain_survives_hostile_input_and_relocks() {
-    let id = TimecodeId::SeratoVinylA;
-    let mut decoder = decoder(
-        id,
-        DvsConfig {
-            phono_eq: PhonoEq::Riaa,
-            input_gain_db: 48.0,
-            ..config()
-        },
-    );
-    let mut needle = Needle::new(id, 5.0);
-    needle.amplitude = AMPLITUDE / 251.0;
-    let mut recording = RecordingEq::new();
-    let hostile = [
-        f32::NAN,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::MAX,
-        f32::MIN,
-        f32::from_bits(1),
-        -f32::MIN_POSITIVE / 2.0,
-    ];
-    for length in [1, 2, 3, 65, 511, 512] {
-        let audio: Vec<f32> = (0..length).map(|n| hostile[n % hostile.len()]).collect();
-        let block = decoder.process_stereo_block(&audio);
-        assert_finite(&block, &format!("{length} hostile samples"));
-    }
-    let mut last = DvsBlock::default();
-    for _ in 0..blocks(2.0) {
-        let mut audio = needle.block(1.0);
-        recording.process(&mut audio);
-        last = decoder.process_stereo_block(&audio);
-        assert_finite(&last, "recovery");
-    }
-    assert_locked_at(&last, needle.seconds(), 0.05, "recovery");
 }

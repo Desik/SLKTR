@@ -7,3 +7,8 @@
 # it directly as lld-link.
 [target.x86_64-pc-windows-msvc]
 linker = "scripts/lld-link.cmd"
+
+# Hard safety floor: even if someone accidentally invokes `cargo test` directly instead of
+# `scripts/verify.ps1`, cap concurrent test threads so audio-engine tests cannot freeze the PC.
+[env]
+RUST_TEST_THREADS = "4"

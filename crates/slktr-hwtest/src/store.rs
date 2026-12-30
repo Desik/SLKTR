@@ -364,56 +364,57 @@ mod tests {
     }
 
     #[test]
-    fn second_lock_fails_with_a_clear_message_and_releases_on_drop() {
-        let temp = TempDir::new("lock");
-        let dir = temp.path().join("tests");
-        let first = Store::open(&dir).unwrap();
-        let error = Store::open(&dir).err().unwrap();
-        assert!(error.contains("Another test window"), "{error}");
-        assert!(error.contains("Close it first"), "{error}");
-        drop(first);
-        let second = Store::open(&dir).unwrap();
-        assert_eq!(second.dir(), dir.as_path());
-    }
-
-    #[test]
-    fn damaged_files_are_reported_and_kept_under_another_name() {
-        for name in [RESULTS_FILE, SESSION_FILE, UNDO_FILE] {
-            let temp = TempDir::new("damaged");
+    fn a_store_is_locked_and_damaged_files_are_kept() {
+        // Second lock fails with a clear message and releases on drop.
+        {
+            let temp = TempDir::new("lock");
+            let dir = temp.path().join("tests");
+            let first = Store::open(&dir).unwrap();
+            let error = Store::open(&dir).err().unwrap();
+            assert!(error.contains("Another test window"), "{error}");
+            assert!(error.contains("Close it first"), "{error}");
+            drop(first);
+            let second = Store::open(&dir).unwrap();
+            assert_eq!(second.dir(), dir.as_path());
+        }
+        // Damaged files are reported and kept under another name.
+        {
+            for name in [RESULTS_FILE, SESSION_FILE, UNDO_FILE] {
+                let temp = TempDir::new("damaged");
+                let dir = temp.path().join("tests");
+                drop(Store::open(&dir).unwrap());
+                let original = "{ this is not valid json";
+                std::fs::write(dir.join(name), original).unwrap();
+                let error = Store::open(&dir).err().unwrap();
+                assert!(error.contains(name), "{error}");
+                assert!(error.contains("damaged"), "{error}");
+                let kept = dir.join(format!("{name}.damaged"));
+                assert_eq!(std::fs::read_to_string(&kept).unwrap(), original);
+                assert!(!dir.join(name).exists());
+                // The next open starts clean and does not overwrite the kept file.
+                let store = Store::open(&dir).unwrap();
+                assert!(store.results().unwrap().is_empty());
+                assert!(store.session().unwrap().is_none());
+            }
+        }
+        // A second damaged file keeps the first kept copy.
+        {
+            let temp = TempDir::new("damaged-twice");
             let dir = temp.path().join("tests");
             drop(Store::open(&dir).unwrap());
-            let original = "{ this is not valid json";
-            std::fs::write(dir.join(name), original).unwrap();
-            let error = Store::open(&dir).err().unwrap();
-            assert!(error.contains(name), "{error}");
-            assert!(error.contains("damaged"), "{error}");
-            let kept = dir.join(format!("{name}.damaged"));
-            assert_eq!(std::fs::read_to_string(&kept).unwrap(), original);
-            assert!(!dir.join(name).exists());
-            // The next open starts clean and does not overwrite the kept file.
-            let store = Store::open(&dir).unwrap();
-            assert!(store.results().unwrap().is_empty());
-            assert!(store.session().unwrap().is_none());
+            std::fs::write(dir.join(RESULTS_FILE), "first damage").unwrap();
+            assert!(Store::open(&dir).is_err());
+            std::fs::write(dir.join(RESULTS_FILE), "second damage").unwrap();
+            assert!(Store::open(&dir).is_err());
+            assert_eq!(
+                std::fs::read_to_string(dir.join("results.json.damaged")).unwrap(),
+                "first damage"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("results.json.damaged.1")).unwrap(),
+                "second damage"
+            );
         }
-    }
-
-    #[test]
-    fn a_second_damaged_file_keeps_the_first_kept_copy() {
-        let temp = TempDir::new("damaged-twice");
-        let dir = temp.path().join("tests");
-        drop(Store::open(&dir).unwrap());
-        std::fs::write(dir.join(RESULTS_FILE), "first damage").unwrap();
-        assert!(Store::open(&dir).is_err());
-        std::fs::write(dir.join(RESULTS_FILE), "second damage").unwrap();
-        assert!(Store::open(&dir).is_err());
-        assert_eq!(
-            std::fs::read_to_string(dir.join("results.json.damaged")).unwrap(),
-            "first damage"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("results.json.damaged.1")).unwrap(),
-            "second damage"
-        );
     }
 
     #[test]
@@ -450,31 +451,33 @@ mod tests {
     }
 
     #[test]
-    fn safety_copy_copies_settings_midi_and_an_open_wal_library_whole() {
-        use slktr_core::crate_list::CrateEntry;
-        use slktr_core::db::LibraryDb;
+    fn safety_copies_are_whole_and_only_the_newest_five_stay() {
+        // Safety copy copies settings midi and an open wal library whole.
+        {
+            use slktr_core::crate_list::CrateEntry;
+            use slktr_core::db::LibraryDb;
 
-        let temp = TempDir::new("copy");
-        let config = temp.path().join("config");
-        let store_dir = config.join("equipment-tests");
-        std::fs::create_dir_all(config.join("midi")).unwrap();
-        std::fs::write(config.join("settings.json"), "{\"settings\":1}").unwrap();
-        std::fs::write(config.join("mapping.json"), "{\"mapping\":1}").unwrap();
-        std::fs::write(config.join("preset.json"), "{\"preset\":1}").unwrap();
-        std::fs::write(config.join("midi").join("mine.json"), "{\"midi\":1}").unwrap();
+            let temp = TempDir::new("copy");
+            let config = temp.path().join("config");
+            let store_dir = config.join("equipment-tests");
+            std::fs::create_dir_all(config.join("midi")).unwrap();
+            std::fs::write(config.join("settings.json"), "{\"settings\":1}").unwrap();
+            std::fs::write(config.join("mapping.json"), "{\"mapping\":1}").unwrap();
+            std::fs::write(config.join("preset.json"), "{\"preset\":1}").unwrap();
+            std::fs::write(config.join("midi").join("mine.json"), "{\"midi\":1}").unwrap();
 
-        let library = config.join("library.db");
-        let mut db = LibraryDb::open(&library).unwrap();
-        let first = CrateEntry::from_path(PathBuf::from("C:/music/first.wav")).unwrap();
-        db.import_tracks(std::slice::from_ref(&first)).unwrap();
+            let library = config.join("library.db");
+            let mut db = LibraryDb::open(&library).unwrap();
+            let first = CrateEntry::from_path(PathBuf::from("C:/music/first.wav")).unwrap();
+            db.import_tracks(std::slice::from_ref(&first)).unwrap();
 
-        // A second connection is an open WAL writer: one committed row stays in the WAL and
-        // one uncommitted row is only in that writer.
-        let writer = rusqlite::Connection::open(&library).unwrap();
-        writer
-            .busy_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        writer
+            // A second connection is an open WAL writer: one committed row stays in the WAL and
+            // one uncommitted row is only in that writer.
+            let writer = rusqlite::Connection::open(&library).unwrap();
+            writer
+                .busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            writer
             .execute_batch(
                 "INSERT INTO tracks (path_key, path, in_library, title)
                  VALUES ('c:/music/second.wav', 'C:/music/second.wav', 1, 'Second');
@@ -484,82 +487,82 @@ mod tests {
             )
             .unwrap();
 
-        let store = Store::open_with_library(&store_dir, &library).unwrap();
-        let copy = store
-            .safety_copy(&config, &library, 1_798_502_340_000)
-            .unwrap();
-        assert!(copy.starts_with(store_dir.join("copies")));
-        assert_eq!(
-            std::fs::read_to_string(copy.join("settings.json")).unwrap(),
-            "{\"settings\":1}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(copy.join("mapping.json")).unwrap(),
-            "{\"mapping\":1}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(copy.join("preset.json")).unwrap(),
-            "{\"preset\":1}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(copy.join("midi").join("mine.json")).unwrap(),
-            "{\"midi\":1}"
-        );
+            let store = Store::open_with_library(&store_dir, &library).unwrap();
+            let copy = store
+                .safety_copy(&config, &library, 1_798_502_340_000)
+                .unwrap();
+            assert!(copy.starts_with(store_dir.join("copies")));
+            assert_eq!(
+                std::fs::read_to_string(copy.join("settings.json")).unwrap(),
+                "{\"settings\":1}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(copy.join("mapping.json")).unwrap(),
+                "{\"mapping\":1}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(copy.join("preset.json")).unwrap(),
+                "{\"preset\":1}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(copy.join("midi").join("mine.json")).unwrap(),
+                "{\"midi\":1}"
+            );
 
-        let copied = LibraryDb::open(&copy.join("library.db")).unwrap();
-        let snapshot = copied.load().unwrap();
-        let paths: Vec<String> = snapshot
-            .library
-            .entries
-            .iter()
-            .map(|entry| entry.path.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(paths.len(), 2, "{paths:?}");
-        assert!(paths.iter().any(|p| p.ends_with("first.wav")), "{paths:?}");
-        assert!(paths.iter().any(|p| p.ends_with("second.wav")), "{paths:?}");
-        assert!(
-            !paths.iter().any(|p| p.ends_with("uncommitted.wav")),
-            "{paths:?}"
-        );
-        drop(copied);
-        drop(writer);
-        drop(db);
-        drop(store);
-    }
-
-    #[test]
-    fn safety_copy_keeps_the_newest_five_and_deletes_nothing_else() {
-        let temp = TempDir::new("prune");
-        let config = temp.path().join("config");
-        let store_dir = config.join("equipment-tests");
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("settings.json"), "{}").unwrap();
-        let library = config.join("library.db");
-        let store = Store::open_with_library(&store_dir, &library).unwrap();
-
-        let copies = store_dir.join("copies");
-        std::fs::create_dir_all(copies.join("keep-me")).unwrap();
-        std::fs::write(copies.join("keep-me").join("note.txt"), "keep").unwrap();
-        std::fs::write(copies.join("loose.txt"), "keep").unwrap();
-        let outside = config.join("outside.txt");
-        std::fs::write(&outside, "keep").unwrap();
-
-        let mut made = Vec::new();
-        for step in 0..7u64 {
-            let now = 1_798_502_340_000 + step * 60_000;
-            made.push(store.safety_copy(&config, &library, now).unwrap());
+            let copied = LibraryDb::open(&copy.join("library.db")).unwrap();
+            let snapshot = copied.load().unwrap();
+            let paths: Vec<String> = snapshot
+                .library
+                .entries
+                .iter()
+                .map(|entry| entry.path.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(paths.len(), 2, "{paths:?}");
+            assert!(paths.iter().any(|p| p.ends_with("first.wav")), "{paths:?}");
+            assert!(paths.iter().any(|p| p.ends_with("second.wav")), "{paths:?}");
+            assert!(
+                !paths.iter().any(|p| p.ends_with("uncommitted.wav")),
+                "{paths:?}"
+            );
+            drop(copied);
+            drop(writer);
+            drop(db);
+            drop(store);
         }
-        let kept: Vec<PathBuf> = (0..7)
-            .filter(|step| made[*step as usize].exists())
-            .map(|step| made[step as usize].clone())
-            .collect();
-        assert_eq!(kept.len(), KEEP_COPIES, "{kept:?}");
-        assert!(!made[0].exists());
-        assert!(!made[1].exists());
-        assert!(made[2].exists());
-        assert!(made[6].exists());
-        assert!(copies.join("keep-me").join("note.txt").exists());
-        assert!(copies.join("loose.txt").exists());
-        assert!(outside.exists());
+        // Safety copy keeps the newest five and deletes nothing else.
+        {
+            let temp = TempDir::new("prune");
+            let config = temp.path().join("config");
+            let store_dir = config.join("equipment-tests");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(config.join("settings.json"), "{}").unwrap();
+            let library = config.join("library.db");
+            let store = Store::open_with_library(&store_dir, &library).unwrap();
+
+            let copies = store_dir.join("copies");
+            std::fs::create_dir_all(copies.join("keep-me")).unwrap();
+            std::fs::write(copies.join("keep-me").join("note.txt"), "keep").unwrap();
+            std::fs::write(copies.join("loose.txt"), "keep").unwrap();
+            let outside = config.join("outside.txt");
+            std::fs::write(&outside, "keep").unwrap();
+
+            let mut made = Vec::new();
+            for step in 0..7u64 {
+                let now = 1_798_502_340_000 + step * 60_000;
+                made.push(store.safety_copy(&config, &library, now).unwrap());
+            }
+            let kept: Vec<PathBuf> = (0..7)
+                .filter(|step| made[*step as usize].exists())
+                .map(|step| made[step as usize].clone())
+                .collect();
+            assert_eq!(kept.len(), KEEP_COPIES, "{kept:?}");
+            assert!(!made[0].exists());
+            assert!(!made[1].exists());
+            assert!(made[2].exists());
+            assert!(made[6].exists());
+            assert!(copies.join("keep-me").join("note.txt").exists());
+            assert!(copies.join("loose.txt").exists());
+            assert!(outside.exists());
+        }
     }
 }

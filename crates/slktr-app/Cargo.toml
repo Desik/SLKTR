@@ -23,6 +23,7 @@ asio = ["cpal/asio", "slktr-core/asio"]
 
 [dependencies]
 slktr-core.workspace = true
+slktr-hwtest.workspace = true
 slktr-ipc.workspace = true
 slktr-ui.workspace = true
 rune.workspace = true

@@ -8,7 +8,7 @@
 use super::controls::{
     popover_divider, popover_section_header, popover_segmented_button, popover_shell,
 };
-use super::theme::{HARDWARE_RADIUS, Palette, label, mono, palette};
+use super::theme::{HARDWARE_RADIUS, Palette, label, mono};
 use super::tooltip::TooltipExt;
 use crate::HeaderPopover;
 use crate::State;
@@ -96,41 +96,6 @@ fn type_row(
             .truncate()
             .w_full(),
         )
-}
-
-/// Shared with the general settings popover: horizontal `CROSSFADER` label flush-left and the
-/// `BLEND | CUT | LIN` segmented group aligned flush-right.
-pub(super) fn curve_controls(state: &State) -> El {
-    use crate::params::ParamId;
-    let p = palette(state.settings.theme);
-    let id = ParamId::CROSSFADER_CURVE;
-    let buttons = row().items_center().gap(3.0).children(
-        ["BLEND", "CUT", "LIN"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| {
-                popover_segmented_button(
-                    p,
-                    format!("curve-{i}"),
-                    name,
-                    state.params.get_choice(id) == i,
-                    p.amber,
-                    move |s| {
-                        if !s.arm_learn(id) {
-                            s.params.set(id, i as f32);
-                        }
-                    },
-                )
-                .min_w(46.0)
-                .tooltip(TooltipId::MixerCrossfaderCurve)
-            }),
-    );
-    row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .child(popover_section_header(p, "CROSSFADER").grow(1.0))
-        .child(buttons)
 }
 
 /// AUTO popover: automation rules and silence trimming only.
@@ -328,7 +293,7 @@ fn mix_card(state: &State, p: &Palette) -> El {
 }
 
 pub(crate) fn overlay(state: &State) -> Option<El> {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let (anchor, card, overlay_key) = match state.popover {
         Some(Popover::Header(HeaderPopover::Auto)) => (
             state.auto_popover_anchor,

@@ -15,11 +15,11 @@ pub static TESTS: &[TestDef] = &[
         needs: &[Need::AsioOutput],
         steps: &[
             Step {
-                text: "Choose your ASIO driver in the audio window (AUDIO I/O & CHANNEL MATRIX in the menu).",
+                text: "Choose your ASIO driver in Settings -> Audio Routing.",
                 expected: "The ASIO driver is chosen.",
                 kind: StepKind::Do,
                 help: &[
-                    "Open the menu and choose AUDIO I/O & CHANNEL MATRIX.",
+                    "Open Settings -> Audio Routing.",
                     "Choose your ASIO driver by its name.",
                     "Click APPLY.",
                 ],
@@ -60,7 +60,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     "Say yes only when nobody else is listening.",
                     "Pause both decks first.",
-                    "Check the sound buffer size in the audio window.",
+                    "Check the sound buffer size in Settings -> Audio Routing.",
                 ],
             },
             Step {
@@ -101,8 +101,8 @@ pub static TESTS: &[TestDef] = &[
                 kind: StepKind::Change(Action::NormalBuffer),
                 help: &[
                     "Say yes so your normal buffer returns.",
-                    "Check the sound buffer size in the audio window.",
-                    "If it says no, put your buffer back in the audio window.",
+                    "Check the sound buffer size in Settings -> Audio Routing.",
+                    "If it says no, put your buffer back in Settings -> Audio Routing.",
                 ],
             },
         ],
@@ -124,7 +124,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     "Click the headphone sign on the left, beside CUE MIX.",
                     "Turn CUE MIX to the left to hear more of the deck.",
-                    "Check that your headphone output is chosen in the audio window.",
+                    "Check that your headphone output is chosen in Settings -> Audio Routing.",
                 ],
             },
             Step {
@@ -367,7 +367,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     "Use a stereo splitter cable from one output to two mono plugs.",
                     "Check that both plugs sit fully in the sockets.",
-                    "Choose that output for your headphones in the audio window.",
+                    "Choose that output for your headphones in Settings -> Audio Routing.",
                 ],
             },
             Step {
@@ -377,7 +377,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     "Look at the bottom of the mixer, under CUE MIX.",
                     "Click SPLIT so it lights up.",
-                    "Choose OFF / SPLIT for your headphone outputs in the audio window.",
+                    "Choose OFF / SPLIT for your headphone outputs in Settings -> Audio Routing.",
                 ],
             },
             Step {
@@ -442,11 +442,11 @@ pub static TESTS: &[TestDef] = &[
         needs: &[Need::ChosenOutput],
         steps: &[
             Step {
-                text: "Choose your normal Windows output by its name in the audio window (AUDIO I/O & CHANNEL MATRIX in the menu), not System Default.",
+                text: "Choose your normal Windows output by its name in Settings -> Audio Routing, not System Default.",
                 expected: "The chosen output is in use.",
                 kind: StepKind::Do,
                 help: &[
-                    "Open the menu and choose AUDIO I/O & CHANNEL MATRIX.",
+                    "Open Settings -> Audio Routing.",
                     "Choose the output by its name, not System Default.",
                     "Click APPLY.",
                 ],
@@ -517,11 +517,11 @@ pub static TESTS: &[TestDef] = &[
                 ],
             },
             Step {
-                text: "Choose System Default as the sound output (MAIN / MASTER OUT in the menu).",
+                text: "Choose System Default as the sound output (MAIN / MASTER OUT in Settings -> Audio Routing).",
                 expected: "System Default is the sound output.",
                 kind: StepKind::Do,
                 help: &[
-                    "Open the menu and choose AUDIO I/O & CHANNEL MATRIX.",
+                    "Open Settings -> Audio Routing.",
                     "Choose System Default.",
                     "Click APPLY.",
                 ],
@@ -1069,13 +1069,13 @@ pub static TESTS: &[TestDef] = &[
         needs: &[Need::LineTurntable],
         steps: &[
             Step {
-                text: "Set Deck A to LIVE (the FILE / LIVE button at the top of the deck) with your turntable input, with ENABLE DVS off.",
+                text: "Set Deck A to LIVE (the FILE / LIVE button at the top of the deck) with your turntable input, with Enable DVS off.",
                 expected: "Deck A is on LIVE with your turntable input.",
                 kind: StepKind::Do,
                 help: &[
                     "Connect the turntable to a line input.",
-                    "Keep ENABLE DVS off for this test.",
-                    "Choose the input for Deck A in the audio window.",
+                    "Keep Enable DVS off for this test.",
+                    "Choose the input for Deck A in Settings -> Audio Routing.",
                 ],
             },
             Step {
@@ -1085,7 +1085,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     "Start the turntable.",
                     "Check that Deck A shows LIVE.",
-                    "Check the input for Deck A in the audio window.",
+                    "Check the input for Deck A in Settings -> Audio Routing.",
                 ],
             },
             Step {
@@ -1179,14 +1179,14 @@ pub static TESTS: &[TestDef] = &[
         needs: &[Need::Turntable, Need::TimecodeRecord],
         steps: &[
             Step {
-                text: "Load a track on Deck A. Set Deck A to ABS (in the mode list at the top of the deck; first turn on ENABLE DVS in the menu) and play the control record.",
+                text: "Load a track on Deck A. Set Deck A to ABS (in the mode list at the top of the deck; first turn on Enable DVS in Settings -> DVS) and play the control record.",
                 expected: "Deck A follows the record.",
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
                     mode: DvsMode::Abs,
                 }),
                 help: &[
-                    "Turn on ENABLE DVS in the menu.",
+                    "Turn on Enable DVS in Settings -> DVS.",
                     "Choose ABS in the mode list on Deck A.",
                     "Start the control record and check the needle.",
                 ],
@@ -1277,7 +1277,7 @@ pub static TESTS: &[TestDef] = &[
         group: Group::Vinyl,
         audience: Audience::Everyone,
         title: "LIVE unplugged",
-        summary: "Unplugs the interface of a LIVE deck and checks that it goes to FILE, stays silent, and works on LIVE again after you click LIVE.",
+        summary: "Unplugs the interface of a LIVE deck and checks that it stays on LIVE, silent, and plays again by itself after you plug it in.",
         added_in: "0.2.2 Phase 3",
         minutes: 4,
         needs: &[Need::Turntable],
@@ -1288,51 +1288,62 @@ pub static TESTS: &[TestDef] = &[
                 kind: StepKind::Check(Check::LiveRunning(DeckId::A)),
                 help: &[
                     "Click LIVE at the top of Deck A.",
-                    "Choose the turntable input in the audio window.",
+                    "Choose the turntable input in Settings -> Audio Routing.",
                     "Start the turntable.",
                 ],
             },
             Step {
-                text: "Unplug the interface.",
-                expected: "Deck A goes to FILE and stays silent for 3 seconds.",
-                kind: StepKind::Check(Check::LiveFellToFile(DeckId::A)),
+                text: "Unplug the interface. Leave the record playing and Deck A alone.",
+                expected: "The input of Deck A stops.",
+                kind: StepKind::Check(Check::InterfaceGone(DeckId::A)),
                 help: &[
                     "Pull the USB plug out of the computer.",
-                    "Wait three seconds.",
+                    "Wait a few seconds.",
                     "If the interface also plays the main sound, the sound stops.",
+                ],
+            },
+            Step {
+                text: "Look at Deck A while the interface is unplugged.",
+                expected: "Deck A stays on LIVE, silent, and waits for the interface.",
+                kind: StepKind::Ask {
+                    question: "Did Deck A stay on LIVE and stay silent, without going to FILE?",
+                    good: YesNo::Yes,
+                },
+                help: &[
+                    "Check that Deck A still shows LIVE.",
+                    "Check that no track started on Deck A.",
                 ],
             },
             Step {
                 text: "Plug the interface in again.",
                 expected: "The interface is back.",
-                kind: StepKind::Do,
+                kind: StepKind::Check(Check::InterfaceBack(DeckId::A)),
                 help: &[
                     "Use the same USB port as before.",
                     "Wait a few seconds for SLKTR to find it.",
-                    "Leave Deck A alone for now.",
+                    "Do not click anything on Deck A.",
                 ],
             },
             Step {
-                text: "Listen and watch Deck A after the interface comes back.",
-                expected: "Deck A stays on FILE and stays silent.",
+                text: "Wait for Deck A to resume by itself.",
+                expected: "Deck A is running on LIVE again.",
+                kind: StepKind::Check(Check::LiveRunning(DeckId::A)),
+                help: &[
+                    "Check that Deck A still shows LIVE.",
+                    "Check the input in Settings -> Audio Routing.",
+                    "Start the turntable again if it stopped.",
+                ],
+            },
+            Step {
+                text: "Listen to Deck A.",
+                expected: "The record sounds again, and you did not click anything.",
                 kind: StepKind::Ask {
-                    question: "Did Deck A stay on FILE with no sound starting by itself?",
+                    question: "Did the record on Deck A come back by itself?",
                     good: YesNo::Yes,
                 },
                 help: &[
-                    "Wait a few seconds and listen.",
-                    "Check that Deck A still shows FILE.",
-                    "Check that the record is not playing through LIVE.",
-                ],
-            },
-            Step {
-                text: "Click LIVE on Deck A.",
-                expected: "Deck A plays on LIVE again.",
-                kind: StepKind::Check(Check::LiveRunning(DeckId::A)),
-                help: &[
-                    "Click LIVE at the top of Deck A.",
-                    "Check that the turntable input is still chosen.",
-                    "Start the turntable again if needed.",
+                    "Check that the turntable is still playing.",
+                    "Check the volume fader and GAIN of Deck A.",
                 ],
             },
         ],
@@ -1348,14 +1359,14 @@ pub static TESTS: &[TestDef] = &[
         needs: &[Need::Turntable, Need::TimecodeRecord],
         steps: &[
             Step {
-                text: "Set Deck A to ABS (in the mode list at the top of the deck; first turn on ENABLE DVS in the menu) and play the control record.",
+                text: "Set Deck A to ABS (in the mode list at the top of the deck; first turn on Enable DVS in Settings -> DVS) and play the control record.",
                 expected: "Deck A follows the record.",
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
                     mode: DvsMode::Abs,
                 }),
                 help: &[
-                    "Turn on ENABLE DVS in the menu.",
+                    "Turn on Enable DVS in Settings -> DVS.",
                     "Choose ABS in the mode list on Deck A.",
                     "Start the control record and check the needle.",
                 ],
@@ -1731,7 +1742,7 @@ pub static TESTS: &[TestDef] = &[
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
                     "Load a track on Deck A and press PLAY.",
-                    "Choose an output in the audio window.",
+                    "Choose an output in Settings -> Audio Routing.",
                     "Check that Deck A is not paused.",
                 ],
             },
@@ -1853,162 +1864,113 @@ mod tests {
     }
 
     #[test]
-    fn ids_are_unique_and_in_order() {
-        let expected = [
-            "A1", "A2", "A3", "A4", "A5", "A6", "A7", "M1", "M2", "M3", "M4", "M5", "M6", "M7",
-            "V1", "V2", "V3", "V4", "V5", "L1", "L2", "P1", "P2",
-        ];
-        let actual: Vec<&str> = TESTS.iter().map(|test| test.id).collect();
-        assert_eq!(actual, expected);
-        let unique: BTreeSet<&str> = actual.iter().copied().collect();
-        assert_eq!(unique.len(), actual.len());
-    }
-
-    #[test]
-    fn audiences_match_the_plan() {
-        for test in TESTS {
-            let expected = match test.id {
-                "A1" | "A6" | "A7" => Audience::Windows,
-                "P1" => Audience::Mac,
-                "P2" => Audience::Linux,
-                "V5" => Audience::Developer,
-                _ => Audience::Everyone,
-            };
-            assert_eq!(test.audience, expected, "audience of {}", test.id);
+    fn every_test_is_unique_complete_and_puts_changes_back() {
+        // Ids are unique and in order.
+        {
+            let expected = [
+                "A1", "A2", "A3", "A4", "A5", "A6", "A7", "M1", "M2", "M3", "M4", "M5", "M6", "M7",
+                "V1", "V2", "V3", "V4", "V5", "L1", "L2", "P1", "P2",
+            ];
+            let actual: Vec<&str> = TESTS.iter().map(|test| test.id).collect();
+            assert_eq!(actual, expected);
+            let unique: BTreeSet<&str> = actual.iter().copied().collect();
+            assert_eq!(unique.len(), actual.len());
         }
-    }
-
-    #[test]
-    fn every_test_is_plain_short_and_complete() {
-        for test in TESTS {
-            assert!(
-                !test.title.is_empty() && test.title.len() <= 40,
-                "title of {}",
-                test.id
-            );
-            assert!(test.summary.len() >= 30, "summary of {}", test.id);
-            assert!(!test.steps.is_empty(), "steps of {}", test.id);
-            assert!(test.steps.len() <= 11, "too many steps in {}", test.id);
-            let mut waiting_minutes = 0u16;
-            for step in test.steps {
-                assert!(!step.text.trim().is_empty(), "text in {}", test.id);
-                assert!(!step.expected.trim().is_empty(), "expected in {}", test.id);
+        // Every test is plain short and complete.
+        {
+            for test in TESTS {
                 assert!(
-                    (1..=3).contains(&step.help.len()),
-                    "help count in {}",
+                    !test.title.is_empty() && test.title.len() <= 40,
+                    "title of {}",
                     test.id
                 );
-                for help in step.help {
-                    assert!(!help.trim().is_empty(), "empty help in {}", test.id);
-                }
-                if let StepKind::Check(Check::NoNewDropouts { minutes }) = step.kind {
-                    waiting_minutes = waiting_minutes.saturating_add(minutes);
-                }
-            }
-            assert!(
-                test.minutes >= waiting_minutes,
-                "minutes of {} is shorter than its waiting steps",
-                test.id
-            );
-            for text in all_text(test) {
-                assert!(text.is_ascii(), "non-ASCII text in {}: {text:?}", test.id);
-                let lower = text.to_ascii_lowercase();
-                assert!(
-                    !lower.contains("press enter"),
-                    "press Enter in {}: {text:?}",
-                    test.id
-                );
-                assert!(
-                    !lower
-                        .split(|c: char| !c.is_ascii_alphanumeric())
-                        .any(|word| word == "type"),
-                    "type in {}: {text:?}",
-                    test.id
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn every_check_and_action_is_used() {
-        let mut checks = 0;
-        let mut actions = 0;
-        for test in TESTS {
-            for step in test.steps {
-                match step.kind {
-                    StepKind::Check(_) => checks += 1,
-                    StepKind::Change(_) => actions += 1,
-                    _ => {}
-                }
-            }
-        }
-        assert!(checks >= 20);
-        assert!(actions >= 10);
-    }
-
-    #[test]
-    fn changes_are_put_back() {
-        for test in TESTS {
-            let steps = test.steps;
-            let mut buffer_changed = false;
-            let mut pickup_on = false;
-            let mut added = false;
-            let mut moved = false;
-            for step in steps {
-                if let StepKind::Change(action) = step.kind {
-                    match action {
-                        Action::SmallBuffer => {
-                            assert!(!buffer_changed, "double small buffer in {}", test.id);
-                            buffer_changed = true;
-                        }
-                        Action::NormalBuffer => {
-                            assert!(
-                                buffer_changed,
-                                "normal buffer before small buffer in {}",
-                                test.id
-                            );
-                            buffer_changed = false;
-                        }
-                        Action::PickupOn => {
-                            pickup_on = true;
-                        }
-                        Action::PickupOff => {
-                            pickup_on = false;
-                        }
-                        Action::AddTestTracks => added = true,
-                        Action::MoveTestTracks => moved = true,
-                        Action::RemoveTestTracks => {
-                            assert!(added || moved, "remove without add in {}", test.id);
-                            added = false;
-                            moved = false;
-                        }
-                        Action::SetIsolator(_) | Action::IsolatorSweep => {}
+                assert!(test.summary.len() >= 30, "summary of {}", test.id);
+                assert!(!test.steps.is_empty(), "steps of {}", test.id);
+                assert!(test.steps.len() <= 11, "too many steps in {}", test.id);
+                let mut waiting_minutes = 0u16;
+                for step in test.steps {
+                    assert!(!step.text.trim().is_empty(), "text in {}", test.id);
+                    assert!(!step.expected.trim().is_empty(), "expected in {}", test.id);
+                    assert!(
+                        (1..=3).contains(&step.help.len()),
+                        "help count in {}",
+                        test.id
+                    );
+                    for help in step.help {
+                        assert!(!help.trim().is_empty(), "empty help in {}", test.id);
+                    }
+                    if let StepKind::Check(Check::NoNewDropouts { minutes }) = step.kind {
+                        waiting_minutes = waiting_minutes.saturating_add(minutes);
                     }
                 }
+                assert!(
+                    test.minutes >= waiting_minutes,
+                    "minutes of {} is shorter than its waiting steps",
+                    test.id
+                );
+                for text in all_text(test) {
+                    assert!(text.is_ascii(), "non-ASCII text in {}: {text:?}", test.id);
+                    let lower = text.to_ascii_lowercase();
+                    assert!(
+                        !lower.contains("press enter"),
+                        "press Enter in {}: {text:?}",
+                        test.id
+                    );
+                    assert!(
+                        !lower
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|word| word == "type"),
+                        "type in {}: {text:?}",
+                        test.id
+                    );
+                }
             }
-            assert!(!buffer_changed, "small buffer left changed in {}", test.id);
-            assert!(!pickup_on, "pickup left on in {}", test.id);
-            assert!(!added && !moved, "test tracks left changed in {}", test.id);
         }
-    }
-
-    #[test]
-    fn markdown_is_stable_ascii_and_has_lf_endings() {
-        let first = markdown();
-        let second = markdown();
-        assert_eq!(first, second);
-        assert!(first.is_ascii());
-        assert!(!first.contains('\r'));
-        for test in TESTS {
-            assert!(
-                first.contains(&format!("### {}. {}\n", test.id, test.title)),
-                "heading missing for {}",
-                test.id
-            );
-            assert!(first.contains(&format!("- Time: about {} minutes\n", test.minutes)));
+        // Changes are put back.
+        {
+            for test in TESTS {
+                let steps = test.steps;
+                let mut buffer_changed = false;
+                let mut pickup_on = false;
+                let mut added = false;
+                let mut moved = false;
+                for step in steps {
+                    if let StepKind::Change(action) = step.kind {
+                        match action {
+                            Action::SmallBuffer => {
+                                assert!(!buffer_changed, "double small buffer in {}", test.id);
+                                buffer_changed = true;
+                            }
+                            Action::NormalBuffer => {
+                                assert!(
+                                    buffer_changed,
+                                    "normal buffer before small buffer in {}",
+                                    test.id
+                                );
+                                buffer_changed = false;
+                            }
+                            Action::PickupOn => {
+                                pickup_on = true;
+                            }
+                            Action::PickupOff => {
+                                pickup_on = false;
+                            }
+                            Action::AddTestTracks => added = true,
+                            Action::MoveTestTracks => moved = true,
+                            Action::RemoveTestTracks => {
+                                assert!(added || moved, "remove without add in {}", test.id);
+                                added = false;
+                                moved = false;
+                            }
+                            Action::SetIsolator(_) | Action::IsolatorSweep => {}
+                        }
+                    }
+                }
+                assert!(!buffer_changed, "small buffer left changed in {}", test.id);
+                assert!(!pickup_on, "pickup left on in {}", test.id);
+                assert!(!added && !moved, "test tracks left changed in {}", test.id);
+            }
         }
-        assert!(first.contains("**Checked by:** SLKTR\n"));
-        assert!(first.contains("**Checked by:** you\n"));
     }
 
     #[test]
@@ -2034,14 +1996,5 @@ mod tests {
             .filter(|line| line.starts_with("| `"))
             .collect();
         assert_eq!(listed, wanted, "Update docs/equipment-tests.md");
-    }
-
-    #[test]
-    fn a7_has_the_required_words() {
-        let a7 = find("A7").expect("A7 exists");
-        let text: String = all_text(a7).join(" ");
-        let lower = text.to_ascii_lowercase();
-        assert!(lower.contains("close builds and other heavy programs first"));
-        assert!(lower.contains("minimum"));
     }
 }

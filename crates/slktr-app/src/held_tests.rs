@@ -42,208 +42,216 @@ fn held(state: &State) -> [bool; 5] {
 const KEYS: [&str; 5] = ["d", "f", "s", "[", "z"];
 
 #[test]
-fn p06_held_keys_released_under_modal() {
-    let mut state = dual_deck_state();
-    press(&mut state, &KEYS);
-    assert_eq!(held(&state), [true; 5]);
-    state.request_stop();
-    release(&mut state, &KEYS);
-    assert_eq!(held(&state), [false; 5], "released under the modal");
-    state.resolve_stop(false);
-    assert_eq!(held(&state), [false; 5]);
+fn held_controls_release_under_modals_learn_and_source_loss() {
+    // P06 held keys released under modal.
+    {
+        let mut state = dual_deck_state();
+        press(&mut state, &KEYS);
+        assert_eq!(held(&state), [true; 5]);
+        state.request_stop();
+        release(&mut state, &KEYS);
+        assert_eq!(held(&state), [false; 5], "released under the modal");
+        state.resolve_stop(false);
+        assert_eq!(held(&state), [false; 5]);
 
-    press(&mut state, &KEYS);
-    state.request_stop();
-    state.resolve_stop(true);
-    assert_eq!(held(&state), [false; 5], "STOP releases what is still held");
-}
+        press(&mut state, &KEYS);
+        state.request_stop();
+        state.resolve_stop(true);
+        assert_eq!(held(&state), [false; 5], "STOP releases what is still held");
+    }
 
-#[test]
-fn p07_learn_toggled_while_held() {
-    let mut state = dual_deck_state();
-    press(&mut state, &KEYS);
-    state.toggle_midi_learn();
-    release(&mut state, &KEYS);
-    assert_eq!(held(&state), [false; 5]);
-    assert_eq!(state.learn.armed(), None, "a release must not arm learn");
-}
+    // P07 learn toggled while held.
+    {
+        let mut state = dual_deck_state();
+        press(&mut state, &KEYS);
+        state.toggle_midi_learn();
+        release(&mut state, &KEYS);
+        assert_eq!(held(&state), [false; 5]);
+        assert_eq!(state.learn.armed(), None, "a release must not arm learn");
+    }
 
-#[test]
-fn p08_siren_latch_keyboard_vs_button() {
-    let mut state = dual_deck_state();
-    state.toggle_siren_latch();
-    let keyboard = [(); 2].map(|()| {
-        press(&mut state, &["s"]);
-        release(&mut state, &["s"]);
-        state.params.get_bool(ParamId::SIREN_TRIGGER)
-    });
-    let button = [(); 2].map(|()| {
-        state.hold_with_pointer(HeldControl::Siren, true);
-        state.hold_with_pointer(HeldControl::Siren, false);
-        state.params.get_bool(ParamId::SIREN_TRIGGER)
-    });
-    assert_eq!(keyboard, [true, false]);
-    assert_eq!(button, keyboard);
-}
+    // P08 siren latch keyboard vs button.
+    {
+        let mut state = dual_deck_state();
+        state.toggle_siren_latch();
+        let keyboard = [(); 2].map(|()| {
+            press(&mut state, &["s"]);
+            release(&mut state, &["s"]);
+            state.params.get_bool(ParamId::SIREN_TRIGGER)
+        });
+        let button = [(); 2].map(|()| {
+            state.hold_with_pointer(HeldControl::Siren, true);
+            state.hold_with_pointer(HeldControl::Siren, false);
+            state.params.get_bool(ParamId::SIREN_TRIGGER)
+        });
+        assert_eq!(keyboard, [true, false]);
+        assert_eq!(button, keyboard);
+    }
 
-#[test]
-fn a_modifier_held_at_release_does_not_stick_the_control() {
-    let mut state = dual_deck_state();
-    let ctrl = rune::Mods {
-        ctrl: true,
-        ..Default::default()
-    };
-    let alt = rune::Mods {
-        alt: true,
-        ..Default::default()
-    };
-    // Rune reports Ctrl + a character as a command.
-    for (key, mods) in [(Key::Command('d'), ctrl), (Key::Text("d".into()), alt)] {
-        press(&mut state, &["d"]);
-        assert!(state.params.get_bool(ParamId::ECHO_PUNCH));
-        assert!(on_key_up(
-            &mut state,
-            &KeyEvent { key, mods },
-            &mut Tx::default()
-        ));
-        assert!(!state.params.get_bool(ParamId::ECHO_PUNCH));
+    // A modifier held at release does not stick the control.
+    {
+        let mut state = dual_deck_state();
+        let ctrl = rune::Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        let alt = rune::Mods {
+            alt: true,
+            ..Default::default()
+        };
+        // Rune reports Ctrl + a character as a command.
+        for (key, mods) in [(Key::Command('d'), ctrl), (Key::Text("d".into()), alt)] {
+            press(&mut state, &["d"]);
+            assert!(state.params.get_bool(ParamId::ECHO_PUNCH));
+            assert!(on_key_up(
+                &mut state,
+                &KeyEvent { key, mods },
+                &mut Tx::default()
+            ));
+            assert!(!state.params.get_bool(ParamId::ECHO_PUNCH));
+        }
+    }
+
+    // Losing one source releases only its holds.
+    {
+        let mut state = dual_deck_state();
+        let tx = &mut Tx::default();
+        // The built-in profile's echo and reverb punch pads.
+        let note = |note, velocity| MidiEvent::Note {
+            channel: 1,
+            note,
+            velocity,
+        };
+        assert!(state.handle_midi(note(29, 127), tx));
+        assert!(state.handle_midi(note(30, 127), tx));
+        press(&mut state, &["d", "z"]);
+
+        state.release_window_holds();
+        assert_eq!(held(&state), [true, true, false, false, false]);
+
+        // Learn must not swallow the pad's release.
+        state.toggle_midi_learn();
+        state.learn.arm(ParamId::MASTER_GAIN);
+        assert!(state.handle_midi(note(30, 0), tx));
+        assert_eq!(held(&state), [true, false, false, false, false]);
+        assert!(state.learn.armed().is_some());
+
+        state.release_midi_holds();
+        assert_eq!(held(&state), [false; 5]);
     }
 }
 
 #[test]
-fn losing_one_source_releases_only_its_holds() {
-    let mut state = dual_deck_state();
-    let tx = &mut Tx::default();
-    // The built-in profile's echo and reverb punch pads.
-    let note = |note, velocity| MidiEvent::Note {
-        channel: 1,
-        note,
-        velocity,
-    };
-    assert!(state.handle_midi(note(29, 127), tx));
-    assert!(state.handle_midi(note(30, 127), tx));
-    press(&mut state, &["d", "z"]);
+fn mic_ptt_always_releases() {
+    // Mic ptt releases on focus loss global stop midi unplug and preset recall.
+    {
+        let mut state = dual_deck_state();
+        let tx = &mut Tx::default();
 
-    state.release_window_holds();
-    assert_eq!(held(&state), [true, true, false, false, false]);
+        // Pointer hold activates PTT and releases on focus loss.
+        state.hold_with_pointer(HeldControl::MicPtt, true);
+        assert!(state.mic_ptt_active());
+        assert!(state.engine.mic_ptt_held());
+        state.release_window_holds();
+        assert!(!state.mic_ptt_active());
+        assert!(!state.engine.mic_ptt_held());
 
-    // Learn must not swallow the pad's release.
-    state.toggle_midi_learn();
-    state.learn.arm(ParamId::MASTER_GAIN);
-    assert!(state.handle_midi(note(30, 0), tx));
-    assert_eq!(held(&state), [true, false, false, false, false]);
-    assert!(state.learn.armed().is_some());
+        // MIDI Learn binds MidiAction::MicPtt and releases cleanly on Note Off and unplug.
+        let ptt_note = |velocity| MidiEvent::Note {
+            channel: 1,
+            note: 60,
+            velocity,
+        };
+        state
+            .mapping
+            .learn_action_binding(MidiAction::MicPtt, ptt_note(127));
+        assert!(state.handle_midi(ptt_note(127), tx));
+        assert!(state.mic_ptt_active());
+        assert!(state.engine.mic_ptt_held());
+        assert!(state.handle_midi(ptt_note(0), tx));
+        assert!(!state.mic_ptt_active());
+        assert!(!state.engine.mic_ptt_held());
 
-    state.release_midi_holds();
-    assert_eq!(held(&state), [false; 5]);
-}
+        // MIDI unplug releases held PTT.
+        assert!(state.handle_midi(ptt_note(127), tx));
+        assert!(state.mic_ptt_active());
+        state.release_midi_holds();
+        assert!(!state.mic_ptt_active());
+        assert!(!state.engine.mic_ptt_held());
 
-#[test]
-fn mic_ptt_releases_on_focus_loss_global_stop_midi_unplug_and_preset_recall() {
-    let mut state = dual_deck_state();
-    let tx = &mut Tx::default();
+        // Preset recall keeps an OFF mic silent and releases any held PTT.
+        state.params.set_bool(ParamId::MIC_ENABLED, false);
+        state.hold_with_pointer(HeldControl::MicPtt, true);
+        assert!(state.mic_ptt_active());
+        let legacy = SoundPreset::from_json(
+            r#"{"schema_version":1,"name":"Legacy","parameters":{"echo_feedback":0.55}}"#,
+        )
+        .unwrap();
+        state.apply_preset(&legacy);
+        assert!(!state.params.get_bool(ParamId::MIC_ENABLED));
+        assert!(!state.mic_ptt_active());
+        assert!(!state.engine.mic_ptt_held());
 
-    // Pointer hold activates PTT and releases on focus loss.
-    state.hold_with_pointer(HeldControl::MicPtt, true);
-    assert!(state.mic_ptt_active());
-    assert!(state.engine.mic_ptt_held());
-    state.release_window_holds();
-    assert!(!state.mic_ptt_active());
-    assert!(!state.engine.mic_ptt_held());
+        // Global Stop releases held PTT.
+        state.hold_with_pointer(HeldControl::MicPtt, true);
+        assert!(state.mic_ptt_active());
+        state.global_stop();
+        assert!(!state.mic_ptt_active());
+        assert!(!state.engine.mic_ptt_held());
+    }
 
-    // MIDI Learn binds MidiAction::MicPtt and releases cleanly on Note Off and unplug.
-    let ptt_note = |velocity| MidiEvent::Note {
-        channel: 1,
-        note: 60,
-        velocity,
-    };
-    state
-        .mapping
-        .learn_action_binding(MidiAction::MicPtt, ptt_note(127));
-    assert!(state.handle_midi(ptt_note(127), tx));
-    assert!(state.mic_ptt_active());
-    assert!(state.engine.mic_ptt_held());
-    assert!(state.handle_midi(ptt_note(0), tx));
-    assert!(!state.mic_ptt_active());
-    assert!(!state.engine.mic_ptt_held());
+    // Mic ptt releases on modals overlays and panel hide.
+    {
+        let mut state = dual_deck_state();
+        state.mic_visible = true;
 
-    // MIDI unplug releases held PTT.
-    assert!(state.handle_midi(ptt_note(127), tx));
-    assert!(state.mic_ptt_active());
-    state.release_midi_holds();
-    assert!(!state.mic_ptt_active());
-    assert!(!state.engine.mic_ptt_held());
+        type OpenOverlay = fn(&mut State);
+        let transitions: [(&str, OpenOverlay); 8] = [
+            ("stop confirm modal", |s| s.ask(PendingModal::Stop)),
+            ("exit confirm modal", |s| s.ask(PendingModal::Exit)),
+            ("smart crate editor", State::open_smart_crate_modal_create),
+            ("track tags editor", |s| {
+                s.open_track_tag_modal(PathBuf::from("staged://track.wav"));
+            }),
+            ("settings popup", |s| {
+                s.open_settings(crate::ui::settings::SettingsTab::About);
+            }),
+            ("header popover overlay", |s| {
+                s.toggle_header_popover(HeaderPopover::Auto);
+            }),
+            ("dropdown overlay", |s| {
+                s.toggle_dropdown(DropdownId::MicInput);
+            }),
+            ("library context menu", |s| {
+                s.open_library_menu(LibraryMenu::Crate("Dub".into()), 0.0, 0.0);
+            }),
+        ];
 
-    // Preset recall keeps an OFF mic silent and releases any held PTT.
-    state.params.set_bool(ParamId::MIC_ENABLED, false);
-    state.hold_with_pointer(HeldControl::MicPtt, true);
-    assert!(state.mic_ptt_active());
-    let legacy = SoundPreset::from_json(
-        r#"{"schema_version":1,"name":"Legacy","parameters":{"echo_feedback":0.55}}"#,
-    )
-    .unwrap();
-    state.apply_preset(&legacy);
-    assert!(!state.params.get_bool(ParamId::MIC_ENABLED));
-    assert!(!state.mic_ptt_active());
-    assert!(!state.engine.mic_ptt_held());
+        for (label, open) in transitions {
+            state.modal = None;
+            state.popover = None;
+            state.hold_with_pointer(HeldControl::MicPtt, true);
+            assert!(state.mic_ptt_active(), "{label}: setup failed");
+            open(&mut state);
+            assert!(
+                !state.mic_ptt_active(),
+                "{label}: MicPtt must release when opening"
+            );
+            assert!(
+                !state.engine.mic_ptt_held(),
+                "{label}: engine mic_ptt_held must clear"
+            );
+        }
 
-    // Global Stop releases held PTT.
-    state.hold_with_pointer(HeldControl::MicPtt, true);
-    assert!(state.mic_ptt_active());
-    state.global_stop();
-    assert!(!state.mic_ptt_active());
-    assert!(!state.engine.mic_ptt_held());
-}
-
-#[test]
-fn mic_ptt_releases_on_modals_overlays_and_panel_hide() {
-    let mut state = dual_deck_state();
-    state.mic_visible = true;
-
-    type OpenOverlay = fn(&mut State);
-    let transitions: [(&str, OpenOverlay); 8] = [
-        ("stop confirm modal", |s| s.ask(PendingModal::Stop)),
-        ("exit confirm modal", |s| s.ask(PendingModal::Exit)),
-        ("smart crate editor", State::open_smart_crate_modal_create),
-        ("track tags editor", |s| {
-            s.open_track_tag_modal(PathBuf::from("staged://track.wav"));
-        }),
-        ("hamburger menu overlay", State::toggle_hamburger),
-        ("header popover overlay", |s| {
-            s.toggle_header_popover(HeaderPopover::Auto);
-        }),
-        ("dropdown overlay", |s| {
-            s.toggle_dropdown(DropdownId::MicInput);
-        }),
-        ("library context menu", |s| {
-            s.open_library_menu(LibraryMenu::Crate("Dub".into()), 0.0, 0.0);
-        }),
-    ];
-
-    for (label, open) in transitions {
+        // Hiding the Mic strip while PTT is held releases PTT so an unmounted button cannot stick.
         state.modal = None;
         state.popover = None;
+        state.mic_visible = true;
         state.hold_with_pointer(HeldControl::MicPtt, true);
-        assert!(state.mic_ptt_active(), "{label}: setup failed");
-        open(&mut state);
-        assert!(
-            !state.mic_ptt_active(),
-            "{label}: MicPtt must release when opening"
-        );
-        assert!(
-            !state.engine.mic_ptt_held(),
-            "{label}: engine mic_ptt_held must clear"
-        );
+        assert!(state.mic_ptt_active());
+        state.toggle_mic_panel();
+        assert!(!state.mic_visible);
+        assert!(!state.mic_ptt_active());
+        assert!(!state.engine.mic_ptt_held());
     }
-
-    // Hiding the Mic strip while PTT is held releases PTT so an unmounted button cannot stick.
-    state.modal = None;
-    state.popover = None;
-    state.mic_visible = true;
-    state.hold_with_pointer(HeldControl::MicPtt, true);
-    assert!(state.mic_ptt_active());
-    state.toggle_mic_panel();
-    assert!(!state.mic_visible);
-    assert!(!state.mic_ptt_active());
-    assert!(!state.engine.mic_ptt_held());
 }

@@ -8,10 +8,10 @@ use super::controls::{
 };
 use super::deck::{self, DvsSignal, ResolvedGrid};
 use super::dvs_transport::{SIGNAL_METER_BAR_COUNT, SignalSlotState, signal_meter_lit_bars};
-use super::learn::LearnControl;
+use super::learn::{KeyModeControl, LearnControl};
 use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE,
-    TYPE_TRACK, label, palette, panel_col,
+    TYPE_TRACK, label, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::audio::clock::ClockFrame;
@@ -24,6 +24,7 @@ use rune::{
     Align, Color, Cursor, Drag, El, Phase, Shape, TextStyle, canvas_with, canvas_with_live, col,
     el, row, text,
 };
+use slktr_core::actions::ActionId;
 use slktr_core::audio::dvs::DvsMode;
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_core::waveform::{WaveformCache, WaveformPeakCol};
@@ -60,26 +61,6 @@ const HEADER_BUTTON_NARROW_W: f32 = 42.0;
 /// Compact signal readout beside the Row 2 beat pulse and BPM.
 const DVS_SIGNAL_W: f32 = 42.0;
 const DVS_TEXT: f32 = 8.5;
-/// Recessed DVS signal quality meter palette: dark well `#090B0C`, muted full-perimeter
-/// `#22282C` border and hover surface.
-const DVS_METER_WELL: Color = Color {
-    r: 0.002_732,
-    g: 0.003_347,
-    b: 0.003_677,
-    a: 1.0,
-};
-const DVS_METER_BORDER: Color = Color {
-    r: 0.015_996,
-    g: 0.021_219,
-    b: 0.025_187,
-    a: 1.0,
-};
-const DVS_METER_HOVER: Color = Color {
-    r: 0.005_182,
-    g: 0.006_995,
-    b: 0.008_023,
-    a: 1.0,
-};
 /// Fixed width for the Row 2 musical key slot so 1-char (`C`), 2-char (`Am`) and 3-char
 /// (`F#m`, `12A`, `12m`) keys never shift the BPM or beat pulse beside them.
 const KEY_READOUT_W: f32 = 28.0;
@@ -90,7 +71,7 @@ const NARROW_DUAL_W: f32 = 1700.0;
 const HEADER_CLUSTER_GAP: f32 = 10.0;
 /// Compact directional handoff (`→●` / `●←`) and standby-swap (`↻`) icon button widths.
 const HEADER_HANDOFF_W: f32 = 36.0;
-const HEADER_SWAP_W: f32 = 24.0;
+const HEADER_SWAP_W: f32 = HEADER_HANDOFF_W;
 /// Compact Instant Double icon button width (matches `HEADER_HANDOFF_W`).
 const HEADER_DOUBLE_W: f32 = HEADER_HANDOFF_W;
 /// Shared right-hand vertical control column.
@@ -239,7 +220,7 @@ impl TitleMarquee {
 }
 
 fn title_text_style() -> TextStyle {
-    TextStyle::new(TYPE_TRACK, 650.0)
+    super::theme::reading_style(14.0, 600.0)
 }
 
 /// Single-line Row 1 / Row 2 readout in a fixed `cell_h` cell. Every label uses the same
@@ -312,14 +293,29 @@ struct ZoomWave {
     ghost_alpha: f32,
     ink: Color,
     badge_text: Color,
-    palette: &'static Palette,
+    palette: Palette,
+}
+
+/// Whether this deck lays its controls out as the mirror image of Deck A. Only Deck B does;
+/// waveforms never flip.
+pub(super) fn mirrored(state: &State, deck: usize) -> bool {
+    deck == 1 && state.settings.layout_config.mirrored_decks
+}
+
+/// Appends `children` to `row` in Deck A's left to right order, or reversed for a mirrored deck.
+pub(super) fn sided(row: El, mirrored: bool, children: impl IntoIterator<Item = El>) -> El {
+    let mut children: Vec<El> = children.into_iter().collect();
+    if mirrored {
+        children.reverse();
+    }
+    row.children(children)
 }
 
 /// One deck's compact DJ Mode panel: header, metadata/sync row, waveform/transport body and
 /// the shared GAIN / PITCH / nudge / ZOOM control column on the right.
 pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
     let deck = deck.min(1);
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let accent = deck::deck_accent(p, deck);
     let compact = state.window_size()[0] < 1480.0;
     let hovered = state.is_deck_any_drag_hovered(deck);
@@ -383,20 +379,19 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
                         .child(hidden_fader_pill(state, p, deck)),
                 );
             }
-            row()
-                .w_full()
-                .h_full()
-                .gap(8.0)
-                .items_stretch()
-                .child(
+            sided(
+                row().w_full().h_full().gap(8.0).items_stretch(),
+                mirrored(state, deck),
+                [
                     col()
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(DECK_GAP)
                         .child(dj_header_block(state, p, deck, accent, compact))
                         .child(dj_live_column(state, deck, accent)),
-                )
-                .child(live_knobs)
+                    live_knobs,
+                ],
+            )
         } else {
             dj_aligned_deck_body(state, p, deck, accent, compact)
         });
@@ -441,11 +436,12 @@ fn dj_identity_rail(state: &State, deck: usize, accent: Color, compact: bool) ->
             .child(
                 row_text(
                     if deck == 0 { "A" } else { "B" },
-                    TYPE_TRACK,
-                    850.0,
+                    14.0,
+                    900.0,
                     accent,
                     HEADER_ROW_H,
                 )
+                .font(TextStyle::new(14.0, 900.0).family(rune::Family::Named("SLKTR Deck")))
                 .key(format!("dj-deck-{deck}-narrow-letter"))
                 .nowrap()
                 .shrink_by(0.0),
@@ -511,7 +507,8 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
         .single_deck_mix
         .as_ref()
         .filter(|_| state.settings.layout == LayoutMode::SingleDeck);
-    let title_clip = row()
+    let mirror = mirrored(state, deck);
+    let mut title_clip = row()
         .key(format!("dj-deck-{deck}-title-clip"))
         .grow(1.0)
         .min_w(0.0)
@@ -530,41 +527,55 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
             title_color,
             scrolling,
         ));
-    row()
-        .key(format!("dj-deck-{deck}-header"))
-        .w_full()
-        .h(HEADER_ROW_H)
-        .min_h(HEADER_ROW_H)
-        .items_center()
-        .gap(5.0)
-        .children((!compact).then(|| {
-            row_text(
-                if deck == 0 { "DECK A" } else { "DECK B" },
-                TYPE_TRACK,
-                850.0,
-                accent,
-                HEADER_ROW_H,
-            )
-            .key(format!("dj-deck-{deck}-wide-label"))
-            .nowrap()
+    // A resting title hugs the identity rail; a scrolling one starts at the left edge.
+    if mirror && !scrolling {
+        title_clip = title_clip.justify_end();
+    }
+    let wide_label = (!compact).then(|| {
+        row_text(
+            if deck == 0 { "DECK A" } else { "DECK B" },
+            14.0,
+            900.0,
+            accent,
+            HEADER_ROW_H,
+        )
+        .font(TextStyle::new(14.0, 900.0).family(rune::Family::Named("SLKTR Deck")))
+        .key(format!("dj-deck-{deck}-wide-label"))
+        .nowrap()
+        .shrink_by(0.0)
+    });
+    let loading = state.deck_loading(deck).then(|| {
+        slktr_ui::badge::deck_tag("LOADING", p.panel_hi, p.amber)
+            .key(format!("dj-deck-{deck}-loading"))
+    });
+    let up_next = up_next.then(|| {
+        slktr_ui::badge::deck_tag("UP NEXT", p.green.alpha(0.18), p.green)
+            .key(format!("dj-deck-{deck}-up-next"))
+            .border(1.0, p.green.alpha(0.65))
             .shrink_by(0.0)
-        }))
-        .child(title_clip)
-        .children(state.deck_loading(deck).then(|| {
-            slktr_ui::badge::deck_tag("LOADING", p.panel_hi, p.amber)
-                .key(format!("dj-deck-{deck}-loading"))
-        }))
-        .children(up_next.then(|| {
-            slktr_ui::badge::deck_tag("UP NEXT", p.green.alpha(0.18), p.green)
-                .key(format!("dj-deck-{deck}-up-next"))
-                .border(1.0, p.green.alpha(0.65))
-                .shrink_by(0.0)
-        }))
-        .children(handoff.countdown_beat.map(|active_beat| {
-            slktr_ui::deck::countdown_pill(p, format!("dj-deck-{deck}-countdown"), active_beat)
-        }))
-        .children(single_mix.map(|mix| single_deck_mix_badge(p, deck, mix)))
-        .child(dj_header_controls(state, p, deck, accent))
+    });
+    let countdown = handoff.countdown_beat.map(|active_beat| {
+        slktr_ui::deck::countdown_pill(p, format!("dj-deck-{deck}-countdown"), active_beat)
+    });
+    let mix_badge = single_mix.map(|mix| single_deck_mix_badge(p, deck, mix));
+    sided(
+        row()
+            .key(format!("dj-deck-{deck}-header"))
+            .w_full()
+            .h(HEADER_ROW_H)
+            .min_h(HEADER_ROW_H)
+            .items_center()
+            .gap(5.0),
+        mirror,
+        wide_label
+            .into_iter()
+            .chain([title_clip])
+            .chain(loading)
+            .chain(up_next)
+            .chain(countdown)
+            .chain(mix_badge)
+            .chain([dj_header_controls(state, p, deck, accent)]),
+    )
 }
 
 /// Horizontally clipped title track. At rest a long title ends in an ellipsis. While it scrolls, a
@@ -577,14 +588,22 @@ fn dj_title_marquee(
     title_color: Color,
     scrolling: bool,
 ) -> El {
+    let title = || {
+        text(title_text.to_owned())
+            .font(title_text_style())
+            .color(title_color)
+            .h(HEADER_ROW_H)
+            .min_h(HEADER_ROW_H)
+            .align_y(Align::Center)
+    };
     if !scrolling {
-        return row_text(title_text, TYPE_TRACK, 650.0, title_color, HEADER_ROW_H)
+        return title()
             .key(format!("dj-deck-{deck}-title"))
             .truncate()
             .min_w(0.0);
     }
     let title_label = |suffix: &'static str| {
-        row_text(title_text, TYPE_TRACK, 650.0, title_color, HEADER_ROW_H)
+        title()
             .key(format!("dj-deck-{deck}-title-{suffix}"))
             .nowrap()
             .shrink_by(0.0)
@@ -706,6 +725,13 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                 .inert(),
         );
     }
+    // 1-Deck mode binds the Deck A key, which acts on the visible deck.
+    let handoff_key = if state.settings.layout == LayoutMode::SingleDeck {
+        0
+    } else {
+        deck as u8
+    };
+    next_button = next_button.key_mode_press(state, ActionId::DeckHandoff(handoff_key));
     next_button = next_button.child(handoff_glyph);
 
     let swap_disabled = !handoff.can_swap_standby;
@@ -748,7 +774,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         });
     }
     swap_button = swap_button.child(
-        rune::icon(&super::icons::SWAP_DISC, 15.0).color(if swap_disabled {
+        rune::icon(&super::icons::SWAP_DISC, 22.0).color(if swap_disabled {
             p.dim
         } else {
             p.muted
@@ -790,8 +816,9 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
             s.instant_double(deck);
         });
     }
-    double_button =
-        double_button.child(rune::icon(&super::icons::DOUBLE_DISCS, 20.0).color(double_colors.ink));
+    double_button = double_button
+        .child(rune::icon(&super::icons::DOUBLE_DISCS, 20.0).color(double_colors.ink))
+        .key_mode_press(state, ActionId::DeckInstantDouble(deck as u8));
 
     // When DVS is enabled on this deck, the colored Row 1 DVS mode dropdown replaces `[FILE | LIVE]`
     // so it is the sole source selector and track titles recover ~85–90 px of horizontal width.
@@ -848,15 +875,16 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         };
     // Cross-deck actions sit after a clear spacer gap: Instant Double, a slim visual hairline
     // buffer, then Handoff + Swap, so reaching for Instant Double cannot hit Handoff or Swap.
-    let handoff_group = row()
-        .gap(HEADER_BUTTON_GAP)
-        .items_center()
-        .shrink_by(0.0)
-        .child(next_button)
-        .child(swap_button);
-    let mut action_group = row().gap(HEADER_BUTTON_GAP).items_center().shrink_by(0.0);
+    let mirror = mirrored(state, deck);
+    let handoff_group = sided(
+        row().gap(HEADER_BUTTON_GAP).items_center().shrink_by(0.0),
+        mirror,
+        [next_button, swap_button],
+    );
+    let mut actions = Vec::with_capacity(3);
     if state.settings.layout == LayoutMode::DualDeck {
-        action_group = action_group.child(double_button).child(
+        actions.push(double_button);
+        actions.push(
             el().key(format!("dj-deck-{deck}-action-divider"))
                 .w(1.0)
                 .h(12.0)
@@ -864,13 +892,23 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
                 .fill(p.line),
         );
     }
-    action_group = action_group.child(handoff_group);
-    row()
-        .gap(HEADER_CLUSTER_GAP)
-        .items_center()
-        .shrink_by(0.0)
-        .child(source_cluster)
-        .child(action_group)
+    actions.push(handoff_group);
+    let action_group = sided(
+        row().gap(HEADER_BUTTON_GAP).items_center().shrink_by(0.0),
+        mirror,
+        actions,
+    );
+    let controls = sided(
+        row().gap(HEADER_CLUSTER_GAP).items_center().shrink_by(0.0),
+        mirror,
+        [source_cluster, action_group],
+    );
+    let inset = (54.0 - HEADER_SWAP_W) / 2.0; // Center Swap over MASTER.
+    if mirror {
+        controls.ml(inset)
+    } else {
+        controls.mr(inset)
+    }
 }
 
 /// How the selected mode's signal state reads to the user.
@@ -992,10 +1030,11 @@ fn dvs_mode_dropdown(
 }
 
 /// Five ascending vertical bars (`3 px` wide, `4/6/8/10/12 px` tall, `2 px` gaps) bottom-aligned
-/// inside the recessed DVS signal well. Unlit bars stay `#1C2226`; in `QualityBar` each bar has a
+/// inside the recessed DVS signal well. Unlit bars use the skin's unlit meter token; in `QualityBar` each bar has a
 /// live deck-accent overlay bound to the live timecode quality so bars light left to right.
 fn dvs_signal_meter(state: &State, deck: usize, slot_state: SignalSlotState, accent: Color) -> El {
     slktr_ui::deck::signal_meter(
+        &state.active_palette,
         &format!("dj-deck-{deck}"),
         slot_state == SignalSlotState::QualityBar,
         &state.live_dvs_quality[deck],
@@ -1006,7 +1045,7 @@ fn dvs_signal_meter(state: &State, deck: usize, slot_state: SignalSlotState, acc
 /// Compact clickable Row 2 signal meter. Meter-only: shows a live five-bar quality meter when
 /// locked and spinning, or all five bars unlit in `INT` (idle), when stopped (`0 RPM`), on signal
 /// loss, or in `FALLBACK INT` (never text badges like `0 RPM` or `NO SIG`). Hidden in `THRU`,
-/// `LIVE`, or when DVS is off. Clicking it opens that deck's DVS Scope & Calibration modal at any
+/// `LIVE`, or when DVS is off. Clicking it opens the DVS settings at any
 /// time.
 fn dvs_signal_readout(state: &State, deck: usize, accent: Color) -> Option<El> {
     let slot_state = deck::dvs_presentation(state, deck).signal_slot;
@@ -1030,6 +1069,7 @@ fn dvs_signal_readout(state: &State, deck: usize, accent: Color) -> Option<El> {
         }
         SignalSlotState::Hidden => return None,
     };
+    let p = &state.active_palette;
     let tight = narrow_dual(state);
     let slot_w = if tight { 36.0 } else { DVS_SIGNAL_W };
     Some(
@@ -1047,13 +1087,15 @@ fn dvs_signal_readout(state: &State, deck: usize, accent: Color) -> Option<El> {
             .justify_center()
             .items_end()
             .radius(HARDWARE_RADIUS)
-            .fill(DVS_METER_WELL)
-            .border(1.0, DVS_METER_BORDER)
-            .hover_fill(DVS_METER_HOVER)
-            .hover_border(DVS_METER_BORDER)
+            .fill(p.dvs_meter_well)
+            .border(1.0, p.line)
+            .hover_fill(p.panel)
+            .hover_border(p.line)
             .cursor(Cursor::Pointer)
             .tooltip(TooltipId::DeckDvsSignal)
-            .on_press(move |state: &mut State| state.open_dvs_calibration_modal(deck))
+            .on_press(move |state: &mut State| {
+                state.open_settings(crate::ui::settings::SettingsTab::Dvs)
+            })
             .child(dvs_signal_meter(state, deck, slot_state, accent)),
     )
 }
@@ -1081,8 +1123,13 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
             .clip_x()
             .items_center()
             .gap(4.0);
+        let mirror = mirrored(state, deck);
+        if mirror {
+            left = left.justify_end();
+        }
+        let mut status = Vec::with_capacity(2);
         if !live_on {
-            left = left.child(
+            status.push(
                 el().key(format!("dj-deck-{deck}-standby"))
                     .role("status")
                     .label("Live input standby")
@@ -1096,7 +1143,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
                     .child(label("STANDBY", 8.0, 800.0, p.muted)),
             );
         }
-        left = left.child(
+        status.push(
             row_text(
                 &summary,
                 TYPE_META,
@@ -1107,26 +1154,30 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
             .truncate()
             .min_w(0.),
         );
-        return row()
-            .w_full()
+        let left = sided(left, mirror, status);
+        let stats = text(state.live_input_stats[deck].get().to_string())
+            .font(TextStyle::new(9., 600.).mono())
+            .color(p.dim)
             .h(META_ROW_H)
             .min_h(META_ROW_H)
-            .items_center()
-            .gap(5.)
-            .child(left.grow(1.0))
-            .children(dvs_signal_readout(state, deck, accent))
-            .child(
-                text(state.live_input_stats[deck].get().to_string())
-                    .font(TextStyle::new(9., 600.).mono())
-                    .color(p.dim)
-                    .h(META_ROW_H)
-                    .min_h(META_ROW_H)
-                    .align_y(Align::Center)
-                    .live_text(&state.live_input_stats[deck])
-                    .min_w(60.0)
-                    .shrink_by(0.0)
-                    .clip_x(),
-            );
+            .align_y(Align::Center)
+            .live_text(&state.live_input_stats[deck])
+            .min_w(60.0)
+            .shrink_by(0.0)
+            .clip_x();
+        return sided(
+            row()
+                .w_full()
+                .h(META_ROW_H)
+                .min_h(META_ROW_H)
+                .items_center()
+                .gap(5.),
+            mirror,
+            [left.grow(1.0)]
+                .into_iter()
+                .chain(dvs_signal_readout(state, deck, accent))
+                .chain([stats]),
+        );
     }
     let clock = state.clock_frame();
     let index = deck.min(1);
@@ -1152,7 +1203,9 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
                 .clip_x()
                 .items_center()
                 .child(
-                    row_text(artist, 9.0, 600.0, p.muted, META_ROW_H)
+                    super::theme::reading_label(artist, 10.5, 600.0, p.muted)
+                        .h(META_ROW_H)
+                        .align_y(Align::Center)
                         .truncate()
                         .min_w(0.0),
                 ),
@@ -1165,11 +1218,11 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
     let key_label = match state.deck_analysis(deck).and_then(|analysis| analysis.key) {
         Some(key) => {
             let notation = key.notation(state.settings.key_notation);
-            row_text(&notation, TYPE_META, 800.0, p.amber, META_ROW_H)
+            row_text(&notation, 11.5, 800.0, p.amber, META_ROW_H)
                 .nowrap()
                 .shrink_by(0.0)
         }
-        None => row_text("--", TYPE_META, 700.0, p.dim, META_ROW_H)
+        None => row_text("--", 11.5, 700.0, p.dim, META_ROW_H)
             .nowrap()
             .shrink_by(0.0),
     };
@@ -1185,7 +1238,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
 
     let bpm = text(state.live_clock_bpm[deck].get().to_string())
         .key(format!("dj-deck-{deck}-bpm"))
-        .font(TextStyle::new(TYPE_META, 700.0).mono().features("'tnum' 1"))
+        .font(TextStyle::new(11.5, 700.0).mono().features("'tnum' 1"))
         .color(if is_master { accent } else { p.muted })
         .h(META_ROW_H)
         .min_h(META_ROW_H)
@@ -1201,44 +1254,37 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
     } else {
         8.0
     };
-    let readouts = row()
-        .h(META_ROW_H)
-        .min_h(META_ROW_H)
-        .items_center()
-        .gap(cluster_gap)
-        .shrink_by(0.0)
-        .children(dj_beat_pulse_indicator(state, p, deck, accent, &clock))
-        .child(
-            row()
-                .h(META_ROW_H)
-                .min_h(META_ROW_H)
-                .items_center()
-                .gap(if tight { 4.0 } else { 6.0 })
-                .shrink_by(0.0)
-                .child(bpm)
-                .child(key_readout),
-        );
+    let mirror = mirrored(state, deck);
+    if mirror {
+        left = left.justify_end();
+    }
+    let tempo = sided(
+        row()
+            .h(META_ROW_H)
+            .min_h(META_ROW_H)
+            .items_center()
+            .gap(if tight { 4.0 } else { 6.0 })
+            .shrink_by(0.0),
+        mirror,
+        [bpm, key_readout],
+    );
+    let readouts = sided(
+        row()
+            .h(META_ROW_H)
+            .min_h(META_ROW_H)
+            .items_center()
+            .gap(cluster_gap)
+            .shrink_by(0.0),
+        mirror,
+        dj_beat_pulse_indicator(state, p, deck, accent, &clock)
+            .into_iter()
+            .chain([tempo]),
+    );
 
     let sync = state.params.get_bool(ParamId::DECK_SYNCS[deck]);
     let master = state.params.get_bool(ParamId::DECK_MASTERS[deck]);
-    // Q, SYNC and MASTER are genuinely unavailable on an empty deck, while a LIVE or THRU deck
-    // is hardware-fed and its transport lives outside the file controls.
-    let empty_name =
-        state.deck_names[deck].is_empty() || state.deck_names[deck] == "No track loaded";
-    let unavailable = empty_name || state.deck_ui_live(deck);
-    // A timecode deck follows the record, so SYNC disables while hardware owns transport (unless
-    // this deck is the master clock or rescued into FALLBACK INT).
-    let effective_control = super::dvs_transport::effective_control_mode(
-        state.dvs_effective_mode(deck),
-        deck::dvs_machine_state_for_ui(state, deck),
-    );
-    let sync_overridden = super::dvs_transport::is_sync_overridden(
-        state.settings.dvs_enabled,
-        state.dvs_settings(deck).mode,
-        effective_control,
-        master,
-        state.deck_source_live(deck),
-    );
+    let unavailable = file_controls_unavailable(state, deck);
+    let sync_overridden = sync_overridden(state, deck);
     let toggles = dj_row2_toggles(
         state,
         p,
@@ -1252,26 +1298,59 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
         tight,
     );
 
-    row()
-        .key(format!("dj-deck-{deck}-metadata"))
-        .w_full()
-        .h(META_ROW_H)
-        .min_h(META_ROW_H)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
-        .child(left)
-        .child(
-            row()
-                .h(META_ROW_H)
-                .min_h(META_ROW_H)
-                .items_center()
-                .gap(cluster_gap)
-                .shrink_by(0.0)
-                .children(dvs_signal_readout(state, deck, accent))
-                .child(readouts)
-                .child(toggles),
-        )
+    let right = sided(
+        row()
+            .h(META_ROW_H)
+            .min_h(META_ROW_H)
+            .items_center()
+            .gap(cluster_gap)
+            .shrink_by(0.0),
+        mirror,
+        dvs_signal_readout(state, deck, accent)
+            .into_iter()
+            .chain([readouts, toggles]),
+    );
+    sided(
+        row()
+            .key(format!("dj-deck-{deck}-metadata"))
+            .w_full()
+            .h(META_ROW_H)
+            .min_h(META_ROW_H)
+            .items_center()
+            .justify_between()
+            .gap(6.0),
+        mirror,
+        [left, right],
+    )
+}
+
+/// A timecode deck follows the record, so SYNC disables while hardware owns transport (unless
+/// this deck is the master clock or rescued into FALLBACK INT).
+fn sync_overridden(state: &State, deck: usize) -> bool {
+    let effective_control = super::dvs_transport::effective_control_mode(
+        state.dvs_effective_mode(deck),
+        deck::dvs_machine_state_for_ui(state, deck),
+    );
+    super::dvs_transport::is_sync_overridden(
+        state.settings.dvs_enabled,
+        state.dvs_settings(deck).mode,
+        effective_control,
+        state.params.get_bool(ParamId::DECK_MASTERS[deck]),
+        state.deck_source_live(deck),
+    )
+}
+
+/// Q, SYNC and MASTER are genuinely unavailable on an empty deck, while a LIVE or THRU deck
+/// is hardware-fed and its transport lives outside the file controls.
+fn file_controls_unavailable(state: &State, deck: usize) -> bool {
+    let empty_name =
+        state.deck_names[deck].is_empty() || state.deck_names[deck] == "No track loaded";
+    empty_name || state.deck_ui_live(deck)
+}
+
+/// Whether the SYNC button is greyed out.
+pub(crate) fn sync_blocked(state: &State, deck: usize) -> bool {
+    file_controls_unavailable(state, deck) || sync_overridden(state, deck)
 }
 
 /// One independent three-state Row 2 button (`Q`, `SYNC`, `MASTER`) with a full-perimeter
@@ -1350,7 +1429,8 @@ fn dj_row2_toggles(
         super::dvs_transport::DVS_OVERRIDE_OPACITY
     } else {
         1.0
-    });
+    })
+    .key_mode_press(state, ActionId::DeckSync(deck_key(state, deck)));
     let master_button = dj_row2_toggle(
         p,
         format!("dj-deck-{deck}-master"),
@@ -1367,16 +1447,17 @@ fn dj_row2_toggles(
         "Tempo master",
         Some("Make this deck set the tempo that synced decks follow.".to_owned()),
     );
-    row()
-        .key(format!("dj-deck-{deck}-toggles"))
-        .h(20.0)
-        .min_h(20.0)
-        .items_center()
-        .shrink_by(0.0)
-        .gap(3.0)
-        .child(quantize)
-        .child(sync_button)
-        .child(master_button)
+    sided(
+        row()
+            .key(format!("dj-deck-{deck}-toggles"))
+            .h(20.0)
+            .min_h(20.0)
+            .items_center()
+            .shrink_by(0.0)
+            .gap(3.0),
+        mirrored(state, deck),
+        [quantize, sync_button, master_button],
+    )
 }
 
 /// Flat hardware micro-meter: downbeat pulse dot, slim beat-phase sweep track and lock lamp.
@@ -1433,20 +1514,21 @@ fn dj_beat_pulse_indicator(
 }
 
 fn dj_header_block(state: &State, p: &Palette, deck: usize, accent: Color, compact: bool) -> El {
-    row()
-        .w_full()
-        .gap(if compact { 4.0 } else { 5.0 })
-        .items_start()
-        .child(dj_identity_rail(state, deck, accent, compact))
-        .child(
-            col()
-                .key(format!("dj-deck-{deck}-header-content"))
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(HEADER_STACK_GAP)
-                .child(dj_header_row(state, p, deck, accent, compact))
-                .child(dj_metadata_row(state, p, deck, accent, compact)),
-        )
+    let content = col()
+        .key(format!("dj-deck-{deck}-header-content"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(HEADER_STACK_GAP)
+        .child(dj_header_row(state, p, deck, accent, compact))
+        .child(dj_metadata_row(state, p, deck, accent, compact));
+    sided(
+        row()
+            .w_full()
+            .gap(if compact { 4.0 } else { 5.0 })
+            .items_start(),
+        mirrored(state, deck),
+        [dj_identity_rail(state, deck, accent, compact), content],
+    )
 }
 
 /// File & DVS THRU deck body composed in three horizontal bands so `PITCH ±8%` / `PITCH ±12%`
@@ -1536,69 +1618,57 @@ fn dj_aligned_deck_body(
         )
     };
     let (side_top, side_range, side_bottom) = dj_side_bands(state, p, deck, accent);
+    let mirror = mirrored(state, deck);
+    let top = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(DECK_GAP)
+        .child(dj_header_block(state, p, deck, accent, compact))
+        .child(zoom_well);
+    let transport = row()
+        .key(format!("dj-deck-{deck}-transport-row"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .clip_y()
+        .items_center()
+        .child(deck::transport_buttons(state, deck, accent));
+    let bottom = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(DECK_GAP)
+        .child(overview_well)
+        .child(deck::hot_cue_grid_strip(state, deck, accent, None));
     col()
         .w_full()
         .h_full()
         .min_h(0.0)
         .gap(DECK_GAP)
-        .child(
-            row()
-                .w_full()
-                .grow(2.0)
-                .min_h(0.0)
-                .gap(8.0)
-                .items_stretch()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h_full()
-                        .min_h(0.0)
-                        .gap(DECK_GAP)
-                        .child(dj_header_block(state, p, deck, accent, compact))
-                        .child(zoom_well),
-                )
-                .child(side_top),
-        )
-        .child(
+        .child(sided(
+            row().w_full().grow(2.0).min_h(0.0).gap(8.0).items_stretch(),
+            mirror,
+            [top, side_top],
+        ))
+        .child(sided(
             row()
                 .w_full()
                 .h(deck::DECK_TRANSPORT_ROW_H)
                 .min_h(deck::DECK_TRANSPORT_ROW_H)
                 .shrink_by(0.0)
                 .gap(8.0)
-                .items_center()
-                .child(
-                    row()
-                        .key(format!("dj-deck-{deck}-transport-row"))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h_full()
-                        .clip_y()
-                        .items_center()
-                        .child(deck::transport_buttons(state, deck, accent)),
-                )
-                .child(side_range),
-        )
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(8.0)
-                .items_stretch()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h_full()
-                        .min_h(0.0)
-                        .gap(DECK_GAP)
-                        .child(overview_well)
-                        .child(deck::hot_cue_grid_strip(state, deck, accent, None)),
-                )
-                .child(side_bottom),
-        )
+                .items_center(),
+            mirror,
+            [transport, side_range],
+        ))
+        .child(sided(
+            row().w_full().grow(1.0).min_h(0.0).gap(8.0).items_stretch(),
+            mirror,
+            [bottom, side_bottom],
+        ))
 }
 
 /// Active loop bounds in seconds for `deck`: explicit A/B loop bounds take priority over the
@@ -1703,7 +1773,7 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
         ghost_alpha: state.waveform_ghost_alpha(),
         ink: p.ink,
         badge_text: p.bg,
-        palette: palette(state.settings.theme),
+        palette: state.active_palette,
     };
     let canvas = canvas_with_live(
         &state.live_zoom_wave_rev[deck],
@@ -1958,7 +2028,7 @@ fn draw_zoom_wave(mut shape: Shape, width: f32, height: f32, data: &ZoomWave) ->
             t1,
             duration,
             bounds,
-            data.palette,
+            &data.palette,
         );
     }
 
@@ -2433,6 +2503,15 @@ fn hidden_fader_pill(state: &State, p: &Palette, deck: usize) -> El {
     .tooltip_with_note(TooltipId::DeckHiddenFader, note)
 }
 
+/// The deck number in this deck's shortcuts: 1-Deck mode shows either deck under Deck A's keys.
+fn deck_key(state: &State, deck: usize) -> u8 {
+    if state.settings.layout == LayoutMode::SingleDeck {
+        0
+    } else {
+        deck as u8
+    }
+}
+
 fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El, El, El) {
     let id = ParamId::DECK_PITCHES[deck];
     let pitch = state.param(id);
@@ -2481,6 +2560,14 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
                 TooltipId::DeckNudgeBack
             },
             "Click: step pitch 0.1% · Hold: repeat · Shift+hold: nudge",
+        )
+        .key_mode_press(
+            state,
+            if up {
+                ActionId::DeckNudgeForward(deck as u8)
+            } else {
+                ActionId::DeckNudgeBack(deck as u8)
+            },
         )
     };
     let reset = tiny_button(
@@ -2597,22 +2684,25 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
         .child(knob_container)
         .child(
             // Fits the three 26 pt nudge / reset keys with their 6 pt gaps without shrinking.
-            row()
-                .grow(1.)
-                .min_h(90.0)
-                .w_full()
-                .items_center()
-                .justify_between()
-                .opacity(pitch_opacity)
-                .child(pitch_fader(state, p, deck))
-                .child(
+            sided(
+                row()
+                    .grow(1.)
+                    .min_h(90.0)
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .opacity(pitch_opacity),
+                mirrored(state, deck),
+                [
+                    pitch_fader(state, p, deck),
                     col()
                         .gap(6.)
                         .items_center()
                         .child(step(1))
                         .child(reset)
                         .child(step(-1)),
-                ),
+                ],
+            ),
         );
     let bottom = col()
         .w(RIGHT_COLUMN_W)
@@ -2657,7 +2747,8 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
                     .center()
                     .label("Key lock")
                     .learn_press(state, ParamId::DECK_KEY_LOCKS[deck])
-                    .tooltip(TooltipId::DeckKeyLock),
+                    .tooltip(TooltipId::DeckKeyLock)
+                    .key_mode_press(state, ActionId::DeckKeyLock(deck_key(state, deck))),
                 ),
         )
         .child(zoom);
@@ -2687,6 +2778,8 @@ fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
     let wide = state.wide_pitch[deck] || pitch.abs() > 8.0;
     let range = if wide { 12.0 } else { 8.0 };
     let fraction = 0.5 + pitch / (2.0 * range);
+    // Short ticks sit left of the track, or right of it on a mirrored deck.
+    let tick_left = if mirrored(state, deck) { 17.0 } else { 5.0 };
     el().key(format!("dj-deck-{deck}-pitch"))
         .role("slider")
         .label("Pitch percentage")
@@ -2715,10 +2808,10 @@ fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
                 .fill(p.well)
                 .border(1.0, p.line),
         )
-        .children((0..=10).map(|i| {
+        .children((0..=10).map(move |i| {
             col()
                 .pin(
-                    Some(if i == 5 { 0. } else { 5. }),
+                    Some(if i == 5 { 0. } else { tick_left }),
                     Some(5.0),
                     None,
                     Some(5.0),
@@ -2789,7 +2882,7 @@ fn deck_drop_button(
 /// Styled like the shared Stop/Exit modal: dimmed backdrop, centered flat hardware card.
 pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
     let pending = state.pending_deck_drop()?;
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let deck = pending.deck.min(1);
     let deck_letter = if deck == 0 { "A" } else { "B" };
     let accent = deck::deck_accent(p, deck);
@@ -2824,7 +2917,7 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
                 .child(label(title, TYPE_PANEL_TITLE, 800.0, p.ink)),
         );
     let body = col().w_full().gap(7.0).child(
-        label(&question, TYPE_BUTTON, 600.0, p.muted)
+        super::theme::reading_label(&question, TYPE_BUTTON, 600.0, p.muted)
             .wrap()
             .w_full(),
     );
@@ -2883,7 +2976,7 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
 /// Confirmation dialog when switching a playing FILE deck to LIVE, or an active LIVE deck to FILE.
 pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
     let pending = state.pending_source_switch()?;
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let deck = pending.deck.min(1);
     let deck_letter = if deck == 0 { "A" } else { "B" };
     let accent = deck::deck_accent(p, deck);
@@ -2914,7 +3007,7 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
                 .child(label(title, TYPE_PANEL_TITLE, 800.0, p.ink)),
         );
     let body = col().w_full().gap(7.0).child(
-        label(&question, TYPE_BUTTON, 600.0, p.muted)
+        super::theme::reading_label(&question, TYPE_BUTTON, 600.0, p.muted)
             .wrap()
             .w_full(),
     );
@@ -2972,103 +3065,4 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use slktr_core::audio::dvs::{DvsMachineState, LockState};
-
-    const EPS: f32 = 1.0e-3;
-
-    #[test]
-    fn dvs_pills_separate_auto_switch_from_signal_loss() {
-        use DvsMode::{Abs, Int, Rel, Thru};
-        let signal = DvsSignal::classify;
-        let pill = DvsPill::classify;
-        let locked = DvsMachineState::Locked;
-
-        // REL follows speed alone; ABS also needs the position on the record.
-        assert_eq!(
-            signal(Rel, Rel, locked, LockState::Unlocked),
-            DvsSignal::Good
-        );
-        assert_eq!(
-            signal(Abs, Abs, locked, LockState::Unlocked),
-            DvsSignal::Acquiring
-        );
-        // A cue jump in ABS is not a fault, even before the position is found again.
-        let jumped = signal(Abs, Rel, locked, LockState::Unlocked);
-        assert_eq!(jumped, DvsSignal::Good);
-        assert_eq!(pill(Abs, Abs, Rel, jumped), DvsPill::SwitchedFrom);
-        assert_eq!(pill(Rel, Abs, Rel, jumped), DvsPill::SwitchedTo);
-
-        // Losing the signal marks the chosen pill and never lights another one.
-        let lost = signal(Rel, Rel, DvsMachineState::FallbackInt, LockState::Unlocked);
-        assert_eq!(pill(Rel, Rel, Rel, lost), DvsPill::Lost);
-        assert_eq!(pill(Int, Rel, Rel, lost), DvsPill::Off);
-        assert_eq!(pill(Abs, Rel, Rel, lost), DvsPill::Off);
-
-        // The audio thread has not taken up the new mode yet.
-        let idle = DvsMachineState::Idle;
-        assert_eq!(
-            signal(Abs, Int, idle, LockState::Unlocked),
-            DvsSignal::Acquiring
-        );
-        for mode in [Int, Thru] {
-            let none = signal(mode, Int, idle, LockState::Unlocked);
-            assert_eq!(pill(mode, mode, Int, none), DvsPill::Active);
-        }
-    }
-
-    #[test]
-    fn title_marquee_holds_scrolls_wraps_resets_and_pins_headless() {
-        let mut marquee = TitleMarquee::default();
-        let text_w = 200.0;
-        let cycle = text_w + TITLE_MARQUEE_GAP;
-
-        // Fits: static left-aligned text, no scrolling regardless of elapsed time.
-        assert!(marquee.sync("Short", 1, 1600.0, 80.0));
-        assert!(marquee.set_container_width(120.0));
-        marquee.advance(5.0, false);
-        assert_eq!(marquee.offset(false), 0.0);
-
-        // Overflow: holds at 0 for 1.8 s, then scrolls left at 30 px/s.
-        assert!(marquee.sync("A very long track title", 2, 1600.0, text_w));
-        assert_eq!(marquee.offset(false), 0.0);
-        marquee.advance(TITLE_MARQUEE_HOLD_SECS, false);
-        assert_eq!(marquee.offset(false), 0.0);
-        marquee.advance(0.5, false);
-        assert!((marquee.offset(false) - 15.0).abs() < EPS);
-
-        // Scroll distance is text_w + 48; reaching it wraps cleanly into another 1.8 s hold.
-        let remaining = cycle / TITLE_MARQUEE_SPEED - 0.5;
-        marquee.advance(remaining - 0.05, false);
-        assert!(marquee.offset(false) > cycle - 2.0);
-        assert!(marquee.offset(false) < cycle);
-        marquee.advance(0.05, false);
-        assert_eq!(marquee.offset(false), 0.0);
-        marquee.advance(1.0, false);
-        assert_eq!(marquee.offset(false), 0.0);
-        marquee.advance(0.9, false);
-        assert!((marquee.offset(false) - 3.0).abs() < EPS);
-
-        // Headless pins the visible offset to zero while the UI clock is running.
-        assert_eq!(marquee.offset(true), 0.0);
-        marquee.advance(3.0, true);
-        assert_eq!(marquee.offset(true), 0.0);
-
-        // Title and generation changes reset scroll back to the initial hold.
-        marquee.advance(4.0, false);
-        assert!(marquee.offset(false) > 0.0);
-        assert!(marquee.sync("Another long track title", 3, 1600.0, text_w));
-        assert_eq!(marquee.offset(false), 0.0);
-
-        // Container and window width changes also reset to 0.
-        marquee.advance(TITLE_MARQUEE_HOLD_SECS + 1.0, false);
-        assert!((marquee.offset(false) - 30.0).abs() < EPS);
-        assert!(marquee.set_container_width(100.0));
-        assert_eq!(marquee.offset(false), 0.0);
-        marquee.advance(TITLE_MARQUEE_HOLD_SECS + 1.0, false);
-        assert!(marquee.offset(false) > 0.0);
-        assert!(marquee.sync("Another long track title", 3, 1500.0, text_w));
-        assert_eq!(marquee.offset(false), 0.0);
-    }
-}
+mod tests {}

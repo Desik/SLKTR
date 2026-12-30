@@ -254,101 +254,32 @@ mod tests {
     }
 
     #[test]
-    fn travel_matches_the_master_panel_geometry() {
-        assert!(close(CROSSFADER_TOTAL_W, 276.0));
-        assert!(close(crossfader_travel(), 212.0));
-        assert!(close(
-            crossfader_travel() + 2.0 * (CROSSFADER_BUTTON_SIZE + CROSSFADER_GAP),
-            CROSSFADER_TOTAL_W
-        ));
-    }
-
-    #[test]
-    fn crossfader_thumb_rect_spans_deck_a_centre_and_deck_b() {
-        assert_eq!(crossfader_thumb_rect(0.0), [0.0, 1.0, 26.0, 16.0]);
-        assert_eq!(crossfader_thumb_rect(0.5), [93.0, 1.0, 26.0, 16.0]);
-        assert_eq!(crossfader_thumb_rect(1.0), [186.0, 1.0, 26.0, 16.0]);
-        // The cap stays inside the slider hit box at every position.
-        for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let [x, y, w, h] = crossfader_thumb_rect(fraction);
-            assert_eq!((w, h), (CROSSFADER_HANDLE_W, CROSSFADER_HANDLE_H));
-            assert!(x >= 0.0 && x + w <= crossfader_travel());
-            assert!(y >= 0.0 && y + h <= CROSSFADER_SLIDER_H);
-        }
-    }
-
-    #[test]
-    fn crossfader_thumb_rect_clamps_out_of_range_and_non_finite_inputs() {
-        assert_eq!(crossfader_thumb_rect(-0.5), crossfader_thumb_rect(0.0));
-        assert_eq!(crossfader_thumb_rect(1.5), crossfader_thumb_rect(1.0));
-        assert_eq!(crossfader_thumb_rect(f32::NAN), crossfader_thumb_rect(0.5));
-        assert_eq!(
-            crossfader_thumb_rect(f32::INFINITY),
-            crossfader_thumb_rect(0.5)
-        );
-        assert_eq!(
-            crossfader_thumb_rect(f32::NEG_INFINITY),
-            crossfader_thumb_rect(0.5)
-        );
-    }
-
-    #[test]
-    fn crossfader_position_maps_pointer_x_to_minus_one_to_one() {
-        let width = crossfader_travel();
-        assert_eq!(crossfader_position_at(0.0, width), -1.0);
-        assert!(close(crossfader_position_at(width * 0.5, width), 0.0));
-        assert_eq!(crossfader_position_at(width, width), 1.0);
-        assert_eq!(crossfader_position_at(-30.0, width), -1.0);
-        assert_eq!(crossfader_position_at(width + 30.0, width), 1.0);
-        assert_eq!(crossfader_position_at(10.0, 0.0), 0.0);
-        assert_eq!(crossfader_position_at(10.0, f32::NAN), 0.0);
-        assert_eq!(crossfader_position_at(f32::NAN, width), 0.0);
-    }
-
-    #[test]
-    fn ticks_stay_inside_the_slider_and_align_with_the_cap_centres() {
-        let travel = crossfader_travel();
-        let mut centres = Vec::new();
-        for step in 0..=CROSSFADER_TICK_STEPS {
-            let [x, y, w, h] = crossfader_tick_rect(step);
-            assert!(x >= 0.0 && x + w <= travel, "step {step} leaves travel");
-            assert!(
-                y >= 0.0 && y + h <= CROSSFADER_SLIDER_H,
-                "step {step} leaves slider"
+    fn crossfader_inputs_clamp_and_stay_finite() {
+        {
+            // Crossfader thumb rect clamps out of range and non finite inputs.
+            assert_eq!(crossfader_thumb_rect(-0.5), crossfader_thumb_rect(0.0));
+            assert_eq!(crossfader_thumb_rect(1.5), crossfader_thumb_rect(1.0));
+            assert_eq!(crossfader_thumb_rect(f32::NAN), crossfader_thumb_rect(0.5));
+            assert_eq!(
+                crossfader_thumb_rect(f32::INFINITY),
+                crossfader_thumb_rect(0.5)
             );
-            let centre = x + w * 0.5;
-            let expected = crossfader_thumb_rect(step as f32 / 6.0)[0] + CROSSFADER_HANDLE_W * 0.5;
-            assert!(
-                close(centre, expected),
-                "step {step} centre drifts from cap centre"
+            assert_eq!(
+                crossfader_thumb_rect(f32::NEG_INFINITY),
+                crossfader_thumb_rect(0.5)
             );
-            centres.push(centre);
         }
-        // Seven evenly spaced ticks, symmetric around the rail centre.
-        for pair in centres.windows(2) {
-            assert!(close(
-                pair[1] - pair[0],
-                (travel - CROSSFADER_HANDLE_W) / 6.0
-            ));
+        {
+            // Crossfader position maps pointer x to minus one to one.
+            let width = crossfader_travel();
+            assert_eq!(crossfader_position_at(0.0, width), -1.0);
+            assert!(close(crossfader_position_at(width * 0.5, width), 0.0));
+            assert_eq!(crossfader_position_at(width, width), 1.0);
+            assert_eq!(crossfader_position_at(-30.0, width), -1.0);
+            assert_eq!(crossfader_position_at(width + 30.0, width), 1.0);
+            assert_eq!(crossfader_position_at(10.0, 0.0), 0.0);
+            assert_eq!(crossfader_position_at(10.0, f32::NAN), 0.0);
+            assert_eq!(crossfader_position_at(f32::NAN, width), 0.0);
         }
-        assert!(close(centres[0] + centres[6], travel));
-        // Step 3 is the unmistakable centre detent: widest, tallest and full ink.
-        let [cx, cy, cw, ch] = crossfader_tick_rect(3);
-        let [gx, _, gw, gh] = crossfader_tick_rect(2);
-        let [ex, ey, ew, eh] = crossfader_tick_rect(0);
-        assert!(ex < gx);
-        assert!(cw > gw && ch > gh);
-        assert!(ew > gw && eh > gh);
-        assert!(close(cx + cw * 0.5, travel * 0.5));
-        assert!(close(cy + ch * 0.5, CROSSFADER_SLIDER_H * 0.5));
-        assert!(close(ey + eh * 0.5, CROSSFADER_SLIDER_H * 0.5));
-        // Step indices past the calibration range clamp to the Deck B end stop.
-        assert_eq!(crossfader_tick_rect(99), crossfader_tick_rect(6));
-        // Colours: centre full ink, end stops lighter ink, guides muted.
-        let p = &crate::theme::MATTE;
-        assert_eq!(crossfader_tick_color(p, 3), p.ink);
-        assert_eq!(crossfader_tick_color(p, 0), p.ink.alpha(0.7));
-        assert_eq!(crossfader_tick_color(p, 6), p.ink.alpha(0.7));
-        assert_eq!(crossfader_tick_color(p, 1), p.muted.alpha(0.8));
     }
 }

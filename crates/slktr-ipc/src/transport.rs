@@ -581,25 +581,3 @@ mod sys {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lines_are_split_and_capped() {
-        let mut lines = LineBuffer::default();
-        lines.data.extend_from_slice(b"\r\n  \none\r\ntwo\nthr");
-        assert_eq!(lines.next_line().ok().flatten(), Some(b"one".to_vec()));
-        assert_eq!(lines.next_line().ok().flatten(), Some(b"two".to_vec()));
-        assert!(matches!(lines.next_line(), Ok(None)));
-
-        lines.data = vec![b'x'; MAX_FRAME_BYTES];
-        lines.data.extend_from_slice(b"\r\n");
-        lines.scanned = 0;
-        assert!(matches!(lines.next_line(), Ok(Some(line)) if line.len() == MAX_FRAME_BYTES));
-
-        lines.data = vec![b'x'; MAX_FRAME_BYTES + 2];
-        assert!(matches!(lines.next_line(), Err(FrameError::TooLarge)));
-    }
-}

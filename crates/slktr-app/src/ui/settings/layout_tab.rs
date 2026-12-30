@@ -1,0 +1,335 @@
+//! Layout settings: Mirrored Decks, the order of the full-width rows and the rack's unit slots.
+
+#![forbid(unsafe_code)]
+
+use super::{SettingsTab, hairline, pane, placeholder, section_title, setting_line};
+use crate::State;
+use crate::preset::{FullRowId, LayoutConfig, LayoutMode, UnitSlotId};
+use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_META, label};
+use crate::ui::tooltip::TooltipExt;
+use rune::{Color, Cursor, El, Icon, col, el, icon, row};
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
+use slktr_ui::icons::{MENU_DOWN, MENU_UP};
+use slktr_ui::settings::{
+    SlotKind, SlotReorderSpec, ToggleSwitchSpec, slot_chip, slot_reorder_row, toggle_switch,
+};
+
+/// Copies the live panel visibility into the layout and writes the settings.
+fn persist(state: &mut State) {
+    let layout = &mut state.settings.layout_config;
+    layout.show_library = state.library_visible;
+    layout.show_fx_rack = state.fx_visible;
+    layout.show_mic = state.mic_visible;
+    layout.show_sampler = !state.settings.sampler_hidden;
+    if let Err(error) = crate::preset::save_settings(&state.settings) {
+        state.status = format!("Could not save settings: {error}");
+    }
+}
+
+fn set_library(state: &mut State, show: bool) {
+    // The header's own toggle also closes the library menu and any half-made crate.
+    if state.library_visible != show {
+        state.toggle_dj_library();
+    }
+}
+
+fn set_fx_rack(state: &mut State, show: bool) {
+    if state.fx_visible != show {
+        state.toggle_fx_console();
+    }
+}
+
+fn set_mic(state: &mut State, show: bool) {
+    if state.mic_visible != show {
+        state.toggle_mic_panel();
+    }
+}
+
+fn set_sampler(state: &mut State, show: bool) {
+    state.settings.sampler_hidden = !show;
+    // Short windows show the sampler as a drawer, so it follows the choice too.
+    state.sampler_drawer = show && state.window_size()[1] < crate::ui::INLINE_SAMPLER_HEIGHT;
+}
+
+fn row_visible(state: &State, id: FullRowId) -> bool {
+    match id {
+        FullRowId::Library => state.library_visible,
+        FullRowId::FxRack => state.fx_visible,
+        FullRowId::Sampler => !state.settings.sampler_hidden,
+    }
+}
+
+/// Swaps `item` with its neighbour, `-1` up or `1` down.
+fn shift<T: Copy + PartialEq>(list: &mut [T], item: T, direction: isize) {
+    let Some(from) = list.iter().position(|&other| other == item) else {
+        return;
+    };
+    let Some(to) = from
+        .checked_add_signed(direction)
+        .filter(|&to| to < list.len())
+    else {
+        return;
+    };
+    list.swap(from, to);
+}
+
+fn move_full_row(state: &mut State, id: FullRowId, direction: isize) {
+    state.settings.layout_config = state.settings.layout_config.sanitized();
+    shift(&mut state.settings.layout_config.full_rows, id, direction);
+    persist(state);
+}
+
+fn move_unit(state: &mut State, id: UnitSlotId, direction: isize) {
+    state.settings.layout_config = state.settings.layout_config.sanitized();
+    shift(&mut state.settings.layout_config.unit_slots, id, direction);
+    persist(state);
+}
+
+fn reset(state: &mut State) {
+    let defaults = LayoutConfig::default();
+    set_library(state, defaults.show_library);
+    set_fx_rack(state, defaults.show_fx_rack);
+    set_mic(state, defaults.show_mic);
+    set_sampler(state, defaults.show_sampler);
+    state.settings.layout_config = defaults;
+    persist(state);
+}
+
+fn note(p: &Palette, text: &str) -> El {
+    label(text, TYPE_META, 500.0, p.muted)
+        .wrap()
+        .w_full()
+        .shrink_by(0.0)
+}
+
+fn section(p: &Palette, title: &str) -> El {
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .gap(4.0)
+        .child(section_title(p, title))
+}
+
+fn decks(state: &State, p: &Palette) -> El {
+    let on = state.settings.layout_config.mirrored_decks;
+    let switch = toggle_switch(
+        p,
+        ToggleSwitchSpec {
+            key: "settings-layout-mirrored".to_owned(),
+            label: "Mirrored Decks".to_owned(),
+            on,
+            on_label: "ON".to_owned(),
+            off_label: "OFF".to_owned(),
+            disabled: false,
+            accent: None,
+        },
+        |state: &mut State| {
+            let layout = &mut state.settings.layout_config;
+            layout.mirrored_decks = !layout.mirrored_decks;
+            persist(state);
+        },
+    );
+    section(p, "DECKS")
+        .child(setting_line(p, "Mirrored Decks", switch))
+        .child(note(
+            p,
+            "Mirror Deck B controls symmetrically; waveforms still scroll left to right.",
+        ))
+}
+
+fn full_rows(state: &State, p: &Palette, order: &[FullRowId]) -> El {
+    let mut list = section(p, "FULL-WIDTH ROWS");
+    for (index, &id) in order.iter().enumerate() {
+        let (key, title, accent) = match id {
+            FullRowId::Library => ("settings-layout-row-library", "Library", p.blue),
+            FullRowId::FxRack => ("settings-layout-row-fx-rack", "FX Rack", p.green),
+            FullRowId::Sampler => ("settings-layout-row-sampler", "Sampler", p.amber),
+        };
+        let visible = row_visible(state, id);
+        list = list.child(slot_reorder_row(
+            p,
+            SlotReorderSpec {
+                key: key.to_owned(),
+                title: title.to_owned(),
+                subtitle: (id == FullRowId::Library && !visible).then(|| {
+                    if state.settings.layout == LayoutMode::DualDeck {
+                        "Hidden: the isolators sit under the decks.".to_owned()
+                    } else {
+                        "Hidden: the isolators take this row.".to_owned()
+                    }
+                }),
+                kind: SlotKind::FullRow,
+                visible,
+                accent,
+                can_move_up: index > 0,
+                can_move_down: index + 1 < order.len(),
+            },
+            move |state: &mut State| {
+                let show = !row_visible(state, id);
+                match id {
+                    FullRowId::Library => set_library(state, show),
+                    FullRowId::FxRack => set_fx_rack(state, show),
+                    FullRowId::Sampler => set_sampler(state, show),
+                }
+                persist(state);
+            },
+            move |state: &mut State| move_full_row(state, id, -1),
+            move |state: &mut State| move_full_row(state, id, 1),
+        ));
+    }
+    list
+}
+
+/// Up or down button for a slot that has no visibility switch of its own.
+fn move_button(
+    p: &Palette,
+    key: String,
+    name: String,
+    glyph: &'static Icon,
+    enabled: bool,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let face = el()
+        .key(key)
+        .role("button")
+        .label(name)
+        .size(22.0, 22.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .child(icon(glyph, 12.0).color(if enabled { p.muted } else { p.dim }));
+    if !enabled {
+        return face.focusable(false).disabled(true).opacity(0.4);
+    }
+    face.focusable(true)
+        .press_on_return()
+        .hover_fill(p.control_hover)
+        .hover_border(p.control_hover_line)
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+}
+
+fn unit_info(p: &Palette, id: UnitSlotId) -> (&'static str, &'static str, Color) {
+    match id {
+        UnitSlotId::TapeEcho => ("tape-echo", "Tape Echo", p.green),
+        UnitSlotId::Reverb => ("reverb", "Reverb", p.violet),
+        UnitSlotId::DubFilter => ("dub-filter", "Dub Filter", p.amber),
+        UnitSlotId::AuxPunch => ("aux-punch", "Aux Punch", p.green),
+        UnitSlotId::DubSiren => ("dub-siren", "Dub Siren", p.red),
+        UnitSlotId::Mic => ("mic", "Mic", p.violet),
+    }
+}
+
+fn unit_slots(state: &State, p: &Palette, order: &[UnitSlotId]) -> El {
+    let mut list = section(p, "UNIT SLOTS (FX RACK & MIC)").child(note(
+        p,
+        "Mic takes a rack slot on wide windows. On narrower ones it sits above the FX rack.",
+    ));
+    for (index, &id) in order.iter().enumerate() {
+        let (slug, title, accent) = unit_info(p, id);
+        let key = format!("settings-layout-unit-{slug}");
+        let can_move_up = index > 0;
+        let can_move_down = index + 1 < order.len();
+        let up = move |state: &mut State| move_unit(state, id, -1);
+        let down = move |state: &mut State| move_unit(state, id, 1);
+        list = list.child(if id == UnitSlotId::Mic {
+            slot_reorder_row(
+                p,
+                SlotReorderSpec {
+                    key,
+                    title: title.to_owned(),
+                    subtitle: None,
+                    kind: SlotKind::Unit,
+                    visible: state.mic_visible,
+                    accent,
+                    can_move_up,
+                    can_move_down,
+                },
+                |state: &mut State| {
+                    set_mic(state, !state.mic_visible);
+                    persist(state);
+                },
+                up,
+                down,
+            )
+        } else {
+            row()
+                .key(key.clone())
+                .w_full()
+                .shrink_by(0.0)
+                .items_center()
+                .gap(5.0)
+                .py(3.0)
+                .child(row().grow(1.0).min_w(0.0).child(slot_chip(
+                    p,
+                    format!("{key}-chip"),
+                    title,
+                    SlotKind::Unit,
+                    true,
+                    accent,
+                )))
+                .child(move_button(
+                    p,
+                    format!("{key}-up"),
+                    format!("Move {title} up"),
+                    &MENU_UP,
+                    can_move_up,
+                    up,
+                ))
+                .child(move_button(
+                    p,
+                    format!("{key}-down"),
+                    format!("Move {title} down"),
+                    &MENU_DOWN,
+                    can_move_down,
+                    down,
+                ))
+        });
+    }
+    list
+}
+
+fn reset_row(p: &Palette) -> El {
+    let button = text_button(
+        TextButton {
+            label: "Reset layout to default".to_owned(),
+            height: Some(24.0),
+            pad_x: 9.0,
+            font: 10.0,
+            press_on_return: true,
+            ..TextButton::new("settings-layout-reset".to_owned(), "Reset to Default")
+        },
+        TextButtonColors::solid(p, false, p.ink),
+    )
+    .on_press(reset)
+    .dynamic_tooltip(
+        "Reset layout",
+        Some("Put every panel back in its original place.".to_owned()),
+    );
+    row().w_full().shrink_by(0.0).child(button)
+}
+
+pub(super) fn view(state: &State, p: &Palette) -> El {
+    let shows = |words| state.settings_shows(SettingsTab::Layout, words);
+    let layout = state.settings.layout_config.sanitized();
+    let mut sections = Vec::new();
+    if shows("decks deck b mirrored mirror symmetrical waveforms") {
+        sections.push(decks(state, p));
+    }
+    if shows("full-width rows order move show hide library fx rack sampler isolators") {
+        sections.push(full_rows(state, p, &layout.full_rows));
+    }
+    if shows("unit slots order move mic tape echo reverb dub filter aux punch dub siren fx rack") {
+        sections.push(unit_slots(state, p, &layout.unit_slots));
+    }
+    if sections.is_empty() && !shows("reset default layout") {
+        return pane().child(placeholder(p, "No setting matches your search."));
+    }
+    let mut body = pane();
+    for section in sections {
+        body = body.child(section).child(hairline(p));
+    }
+    body.child(reset_row(p))
+}

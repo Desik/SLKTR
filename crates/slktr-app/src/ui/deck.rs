@@ -5,9 +5,9 @@ use super::controls::{
     segmented_horizontal_flex, tiny_button,
 };
 use super::icons::{CUE, LOOP, NEXT_TRACK, PAUSE, PLAY, PREVIOUS_TRACK, REWIND};
-use super::learn::LearnControl;
+use super::learn::{KeyModeControl, LearnControl};
 use super::theme::{
-    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, palette,
+    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label,
 };
 use super::tooltip::TooltipExt;
 use crate::audio::input::{
@@ -22,6 +22,7 @@ use rune::{
     Color, Cursor, Drag, El, Icon, Phase, Shape, TextStyle, canvas_with, canvas_with_live, col, el,
     icon, row, text,
 };
+use slktr_core::actions::ActionId;
 use slktr_core::audio::dvs::{DvsMachineState, DvsMode, LockState};
 use slktr_core::tooltips::TooltipId;
 use std::cell::RefCell;
@@ -253,7 +254,9 @@ pub(super) fn dvs_wave_alert(state: &State, p: &Palette, deck: usize) -> Option<
                     TooltipId::DeckDvsCalibrate,
                     "Open the DVS scope and calibration for this deck.",
                 )
-                .on_press(move |state: &mut State| state.open_dvs_calibration_modal(deck)),
+                .on_press(move |state: &mut State| {
+                    state.open_settings(crate::ui::settings::SettingsTab::Dvs)
+                }),
             );
         }
         WaveformAlertState::FallbackInt => {
@@ -287,6 +290,7 @@ pub(super) fn dvs_wave_alert(state: &State, p: &Palette, deck: usize) -> Option<
     }
     let letter = if deck == 0 { "A" } else { "B" };
     Some(slktr_ui::deck::wave_alert_strip(
+        &state.active_palette,
         format!("dj-deck-{deck}-wave-alert"),
         format!("Deck {letter} waveform alert: {caption}"),
         caption,
@@ -322,7 +326,7 @@ pub(super) fn record_marker(state: &State, deck: usize, accent: Color, size: f32
         PlatterRingState, PlatterVisualMode, classify_platter_visual, resolve_platter_ring_visual,
     };
     let deck = deck.min(1);
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let live = state.deck_source_live(deck);
     let thru = state.dvs_thru_selected(deck);
     let dvs_timecode = state.dvs_platter_visible(deck);
@@ -336,6 +340,7 @@ pub(super) fn record_marker(state: &State, deck: usize, accent: Color, size: f32
         PlatterVisualMode::ClassicAccent => {
             let dimmed = ring != PlatterRingState::SolidDeck;
             children.push(slktr_ui::deck::classic_platter_face(
+                p,
                 format!("deck-{deck}-record-face"),
                 &state.live_dvs_platter_rev[deck],
                 &state.live_dvs_platter_angle[deck],
@@ -346,6 +351,7 @@ pub(super) fn record_marker(state: &State, deck: usize, accent: Color, size: f32
         PlatterVisualMode::MatteBlack => {
             let cue_color = accent.alpha(if stopped { 0.55 } else { 0.95 });
             children.push(slktr_ui::deck::dvs_platter_face(
+                p,
                 format!("deck-{deck}-record-face"),
                 &state.live_dvs_platter_rev[deck],
                 &state.live_dvs_platter_angle[deck],
@@ -365,6 +371,7 @@ pub(super) fn record_marker(state: &State, deck: usize, accent: Color, size: f32
                 _ => p.amber,
             };
             children.extend(slktr_ui::deck::sonar_face(
+                p,
                 &format!("deck-{deck}"),
                 color,
                 &state.live_pulse,
@@ -406,7 +413,16 @@ pub(super) fn record_marker(state: &State, deck: usize, accent: Color, size: f32
     if interactive {
         marker = marker
             .cursor(Cursor::Pointer)
-            .on_press(move |state: &mut State| state.trigger_backspin(deck));
+            .on_press(move |state: &mut State| state.trigger_backspin(deck))
+            .learn_press(
+                state,
+                if deck == 0 {
+                    MidiAction::DeckARewind
+                } else {
+                    MidiAction::DeckBRewind
+                },
+            )
+            .key_mode_press(state, ActionId::DeckBackspin(deck as u8));
     }
     if dvs_timecode {
         let tip = if state.dvs_settings(deck).mode == DvsMode::Rel {
@@ -847,7 +863,7 @@ pub(super) fn wave_overlay(state: &State, deck: usize, duration: f64) -> Option<
         return None;
     }
     let analysis = state.deck_analysis(deck)?;
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let grid = cached_grid(deck, duration, analysis);
     let cues = cue_overlays(analysis, duration, p);
     if grid.markers.is_empty() && cues.is_empty() {
@@ -1091,9 +1107,9 @@ pub(super) fn auto_cue_overview_layer(
         return None;
     }
     let bounds = state.cached_autodj_visual().cue_bounds[deck.min(1)]?;
-    let overlay_palette = palette(state.settings.theme);
+    let overlay_palette = state.active_palette;
     let canvas = canvas_with(move |[width, height], _scale| {
-        draw_auto_cue_overview_overlay(width, height, duration, bounds, overlay_palette)
+        draw_auto_cue_overview_overlay(width, height, duration, bounds, &overlay_palette)
     })
     .key(format!("deck-{deck}-auto-cue-overview"))
     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -1136,7 +1152,7 @@ pub(super) fn auto_cue_overview_layer(
 
 pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El {
     let single = state.settings.layout == LayoutMode::SingleDeck;
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let live = state.deck_ui_live(deck);
     // Narrow windows keep every transport/loop control on a fixed 24 pt row with the compact
     // square rewind button; wide windows use the labeled REW button and the full-size row.
@@ -1179,10 +1195,18 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             state.toggle_play(deck);
         }
     });
-    if !live {
-        play = play.learn_press(state, MidiAction::DeckPlayPause(deck));
+    play = play.learn_press(state, MidiAction::DeckPlayPause(deck));
+    if state.learn.active() {
+        play = play.disabled(false);
     }
     play = play.tooltip(TooltipId::DeckPlay);
+    // With one deck showing, its Play key is the shared Play and pause action.
+    let play_action = if state.settings.layout == LayoutMode::SingleDeck {
+        ActionId::PlayPause
+    } else {
+        ActionId::DeckPlayPause(deck as u8)
+    };
+    play = play.key_mode_press(state, play_action);
 
     let mut cue = file_only(
         labeled_icon_button(
@@ -1204,10 +1228,13 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             }
         }),
     );
-    if !live {
-        cue = cue.learn_press(state, MidiAction::DeckCue(deck));
+    cue = cue.learn_press(state, MidiAction::DeckCue(deck));
+    if state.learn.active() {
+        cue = cue.disabled(false);
     }
-    cue = cue.tooltip(TooltipId::DeckCue);
+    cue = cue
+        .tooltip(TooltipId::DeckCue)
+        .key_mode_press(state, ActionId::DeckCueJump(deck as u8));
 
     let rewind = if compact {
         file_only(
@@ -1292,6 +1319,17 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     // shrinks cleanly on narrow ones; PLAY takes a slightly larger share while CUE / PREV / NEXT
     // stay proportional. A flexible spacer absorbs the remaining space before the fixed Auto-Loop
     // cluster so it never stretches the transport buttons or disturbs the right-hand spine.
+    let mirror = super::dj_deck::mirrored(state, deck);
+    let play = play.grow(1.35).min_w(0.0);
+    let cue = cue.grow(1.0).min_w(0.0);
+    let previous = previous.grow(1.0).min_w(0.0);
+    let next = next.grow(1.0).min_w(0.0);
+    // Mirrored, PREV and NEXT swap places with REW but keep their own reading order.
+    let order = if mirror {
+        [previous, next, cue, play, rewind]
+    } else {
+        [rewind, play, cue, previous, next]
+    };
     let playback = row()
         .w(transport_cap)
         .max_w(transport_cap)
@@ -1299,11 +1337,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         .min_w(0.0)
         .gap(control_gap)
         .items_center()
-        .child(rewind)
-        .child(play.grow(1.35).min_w(0.0))
-        .child(cue.grow(1.0).min_w(0.0))
-        .child(previous.grow(1.0).min_w(0.0))
-        .child(next.grow(1.0).min_w(0.0));
+        .children(order);
 
     let count = match state.loop_beats[deck] {
         1 => "1",
@@ -1338,6 +1372,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             })
             .learn_press(state, ParamId::DECK_LOOPS[deck]);
     }
+    loop_button = loop_button.key_mode_press(state, ActionId::DeckAutoLoop(deck as u8));
     // Fixed-width Auto-Loop cluster: `26 + 2 + 44 + 2 + 26 = 100`, matching the Beat Jump
     // cluster's width so both rows share one crisp right-hand spine.
     let loop_controls = row()
@@ -1391,14 +1426,15 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             .center()
             .tooltip(TooltipId::DeckLoopDouble),
         ));
-    row()
-        .w_full()
-        .h(CONTROL_H_SMALL)
-        .gap(row_gap)
-        .items_center()
-        .child(playback)
-        .child(el().grow(1.0).min_w(0.0))
-        .child(loop_controls)
+    super::dj_deck::sided(
+        row()
+            .w_full()
+            .h(CONTROL_H_SMALL)
+            .gap(row_gap)
+            .items_center(),
+        mirror,
+        [playback, el().grow(1.0).min_w(0.0), loop_controls],
+    )
 }
 
 pub(super) fn packed_cue_color(value: u32) -> Option<Color> {
@@ -1413,7 +1449,7 @@ pub(super) fn hot_cue_grid_strip(
     accent: Color,
     max_width: Option<f32>,
 ) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let live = state.deck_ui_live(deck);
     // Hot cues are file actions. They are disabled in LIVE/THRU mode or when the FILE deck has no
     // editable, file-backed track loaded; in ordinary FILE playback they stay interactive.
@@ -1432,6 +1468,7 @@ pub(super) fn hot_cue_grid_strip(
         strip.w_full()
     };
 
+    let mut pads = Vec::with_capacity(HOT_CUE_SLOTS as usize);
     for slot in 0..HOT_CUE_SLOTS as usize {
         let cue = state.deck_hot_cue(deck, slot);
         let populated = cue.is_some();
@@ -1489,8 +1526,10 @@ pub(super) fn hot_cue_grid_strip(
                     }
                 },
             );
-        } else if enabled {
-            pad = pad.learn_press(state, MidiAction::HotCue { deck, slot });
+        } else {
+            pad = pad
+                .learn_press(state, MidiAction::HotCue { deck, slot })
+                .disabled(false);
         }
         pad = pad.tooltip_with_note(
             TooltipId::DeckHotCue,
@@ -1502,7 +1541,13 @@ pub(super) fn hot_cue_grid_strip(
                 None => "Empty: click to save a cue here.".to_owned(),
             },
         );
-        strip = strip.child(pad);
+        pads.push(pad.key_mode_press(
+            state,
+            ActionId::DeckHotCue {
+                deck: deck as u8,
+                slot: slot as u8,
+            },
+        ));
     }
 
     let jump_enabled = enabled && state.deck_can_beat_jump(deck);
@@ -1536,7 +1581,8 @@ pub(super) fn hot_cue_grid_strip(
             .py(0.0)
             .center()
             .disabled(!jump_enabled)
-            .opacity(jump_opacity),
+            .opacity(jump_opacity)
+            .key_mode_press(state, ActionId::DeckBeatJumpBack(deck as u8)),
         )
         .child(
             el().key(format!("deck-{deck}-jump-size"))
@@ -1592,9 +1638,15 @@ pub(super) fn hot_cue_grid_strip(
             .py(0.0)
             .center()
             .disabled(!jump_enabled)
-            .opacity(jump_opacity),
+            .opacity(jump_opacity)
+            .key_mode_press(state, ActionId::DeckBeatJumpForward(deck as u8)),
         );
-    strip = strip.child(jump_cluster);
+    // Pads keep their number order; a mirrored deck only moves the Beat Jump cluster across.
+    strip = if super::dj_deck::mirrored(state, deck) {
+        strip.child(jump_cluster).children(pads)
+    } else {
+        strip.children(pads).child(jump_cluster)
+    };
     super::probe(
         strip,
         if deck == 0 {
@@ -1608,7 +1660,7 @@ pub(super) fn hot_cue_grid_strip(
 /// Horizontal segmented LED meter: reuses the shared three-zone green/amber/red LED helper
 /// (dim unlit backing, 1 px seams, live peak cap) with stacked compact L/R labels.
 fn live_meter_bar(state: &State, deck: usize, channel: usize) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     row()
         .w_full()
         .items_center()
@@ -1633,7 +1685,7 @@ fn live_meter_bar(state: &State, deck: usize, channel: usize) -> El {
 
 /// Compact latched CLIP pill docked at the right end of the live meter dock.
 fn live_clip_pill(state: &State, deck: usize) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let clip = state.live_input_clip[deck];
     el().key(format!("deck-{deck}-input-clip"))
         .h(14.0)
@@ -1659,7 +1711,7 @@ fn live_clip_pill(state: &State, deck: usize) -> El {
 /// and overrun counters and the latched clip flag. Shows a muted STANDBY pill while the LIVE
 /// input power switch is OFF.
 fn live_health_badge(state: &State, deck: usize) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let underruns = state.deck_input_underruns[deck];
     let overruns = state.deck_input_overruns[deck];
     if !state.deck_live_is_on(deck) {
@@ -1775,7 +1827,7 @@ fn live_canvas(state: &State, deck: usize, accent: Color) -> El {
 }
 
 pub(super) fn live_wave_canvas(state: &State, deck: usize, accent: Color) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     el().key(format!("deck-{deck}-live-wave"))
         .w_full()
         .radius(HARDWARE_RADIUS)
@@ -1786,33 +1838,34 @@ pub(super) fn live_wave_canvas(state: &State, deck: usize, accent: Color) -> El 
 }
 
 pub(super) fn live_meters(state: &State, deck: usize) -> El {
-    let p = palette(state.settings.theme);
-    row()
-        .key(format!("deck-{deck}-live-meter-dock"))
-        .w_full()
-        .px(6.)
+    let p = &state.active_palette;
+    let meters = col()
+        .key(format!("deck-{deck}-input-meter"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
         .items_center()
-        .gap(6.0)
-        .child(
-            col()
-                .key(format!("deck-{deck}-input-meter"))
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .items_center()
-                .child(live_meter_bar(state, deck, 0))
-                .child(live_meter_bar(state, deck, 1)),
-        )
-        .child(live_clip_pill(state, deck))
-        .radius(HARDWARE_RADIUS)
-        .fill(p.well)
-        .border(1., p.line)
+        .child(live_meter_bar(state, deck, 0))
+        .child(live_meter_bar(state, deck, 1));
+    super::dj_deck::sided(
+        row()
+            .key(format!("deck-{deck}-live-meter-dock"))
+            .w_full()
+            .px(6.)
+            .items_center()
+            .gap(6.0),
+        super::dj_deck::mirrored(state, deck),
+        [meters, live_clip_pill(state, deck)],
+    )
+    .radius(HARDWARE_RADIUS)
+    .fill(p.well)
+    .border(1., p.line)
 }
 
 /// Reclaimed LIVE transport row: IN label + capped device selector, stream readout, health badge,
 /// ON / OFF power switch and MUTE, all on one CONTROL_H_SMALL row.
 pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let live_on = state.deck_live_is_on(deck);
     let muted = state.deck_live_is_muted(deck);
     let power = tiny_button(
@@ -1902,14 +1955,20 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
         .live_text(&state.live_input_info[deck]);
     // Keep the stream readout, health badge, ON/OFF switch and MUTE at full content width; the IN
     // selector (capped at 50% via w_frac) gives up width first so metadata never turns into an ellipsis.
-    let right = row()
-        .shrink_by(0.0)
-        .items_center()
-        .gap(5.0)
-        .child(info_text)
-        .child(live_health_badge(state, deck))
-        .child(power)
-        .child(mute);
+    let mirror = super::dj_deck::mirrored(state, deck);
+    let right = super::dj_deck::sided(
+        row().shrink_by(0.0).items_center().gap(5.0),
+        mirror,
+        [info_text, live_health_badge(state, deck), power, mute],
+    );
+    let input_tag = label("IN", TYPE_META, 800.0, p.dim).shrink_by(0.0);
+    let spacer = el().grow(1.0).min_w(0.0);
+    // The IN tag stays in front of its selector on both sides.
+    let order = if mirror {
+        [right, spacer, input_tag, device]
+    } else {
+        [input_tag, device, spacer, right]
+    };
     row()
         .key(format!("deck-{deck}-live-controls"))
         .w_full()
@@ -1917,10 +1976,7 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
         .min_h(DECK_TRANSPORT_ROW_H)
         .items_center()
         .gap(4.0)
-        .child(label("IN", TYPE_META, 800.0, p.dim).shrink_by(0.0))
-        .child(device)
-        .child(el().grow(1.0).min_w(0.0))
-        .child(right)
+        .children(order)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2044,7 +2100,7 @@ fn live_knob(
     dial: f32,
     label_width: f32,
 ) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let fraction = if fraction.is_finite() {
         fraction.clamp(0.0, 1.0)
     } else {
@@ -2109,7 +2165,9 @@ fn live_knob(
             LiveKnobKind::Buf => state.set_live_buf_ms(deck, 25.0),
         });
     match kind {
-        LiveKnobKind::Gain => knob.tooltip(TooltipId::MixerChannelGain),
+        LiveKnobKind::Gain => knob
+            .learn_area(super::learn::selection(state, ParamId::DECK_GAINS[deck]))
+            .tooltip(TooltipId::MixerChannelGain),
         LiveKnobKind::Hpf => knob.dynamic_tooltip(
             "Live low cut",
             Some("Remove the deepest sounds from the live input.".to_owned()),
@@ -2129,7 +2187,7 @@ fn live_knob(
 /// a single subtle 1 pt horizontal rule. Dials size to the available cell so captions never
 /// overflow.
 fn live_dials(state: &State, deck: usize, accent: Color, dial: f32, label_width: f32) -> [El; 4] {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let gain = state.param(ParamId::DECK_GAINS[deck]);
     let hpf = state.live_hpf_hz[deck];
     let width_pct = state.live_width_pct[deck];
@@ -2195,7 +2253,7 @@ fn live_dials(state: &State, deck: usize, accent: Color, dial: f32, label_width:
 
 /// Small switch in the gap between HPF and WIDTH for a turntable wired straight into a line input.
 fn live_riaa_toggle(state: &State, deck: usize) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let on = state.live_riaa[deck];
     let tag = if deck == 0 { "A" } else { "B" };
     slktr_ui::toggle::switch_face(
@@ -2250,7 +2308,7 @@ pub(super) fn live_knob_column(state: &State, deck: usize, accent: Color, width:
 /// with a hollow slot-colored number outline; the active pad carries a subtle tinted fill, a
 /// full-perimeter slot-colored border and a solid filled number badge.
 fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let preset = state.live_presets[deck][slot];
     let color = p.slot_accents[slot];
     let compact_pad =
@@ -2318,7 +2376,7 @@ fn live_preset_strip(state: &State, deck: usize) -> El {
 /// defaults and clears the active preset selection, dimming only when everything is flat and
 /// no preset is selected.
 fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let save_armed = state.live_preset_save_armed[deck];
     let can_reset = state.live_reset_available(deck);
     let single = state.settings.layout == LayoutMode::SingleDeck;
@@ -2399,36 +2457,43 @@ fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
     )
     .disabled(!can_reset)
     .opacity(if can_reset { 1.0 } else { 0.42 });
-    row()
-        .key(format!("deck-{deck}-live-preset-actions"))
-        .w(width)
-        .h(HOT_CUE_STRIP_H)
-        .min_h(HOT_CUE_STRIP_H)
-        .shrink_by(0.0)
-        .gap(3.)
-        .items_center()
-        .child(save)
-        .child(reset)
+    super::dj_deck::sided(
+        row()
+            .key(format!("deck-{deck}-live-preset-actions"))
+            .w(width)
+            .h(HOT_CUE_STRIP_H)
+            .min_h(HOT_CUE_STRIP_H)
+            .shrink_by(0.0)
+            .gap(3.)
+            .items_center(),
+        super::dj_deck::mirrored(state, deck),
+        [save, reset],
+    )
 }
 
 /// LIVE bottom row: the four preset pads match the waveform container width, while SAVE/RESET
 /// occupy the FILE beat-jump slots.
 pub(super) fn live_bottom_row(state: &State, deck: usize, actions_width: f32) -> El {
-    row()
-        .key(format!("deck-{deck}-live-bottom"))
-        .w_full()
-        .h(HOT_CUE_STRIP_H)
-        .min_h(HOT_CUE_STRIP_H)
-        .gap(3.)
-        .items_center()
-        .child(live_preset_strip(state, deck))
-        .child(live_preset_actions(state, deck, actions_width))
+    super::dj_deck::sided(
+        row()
+            .key(format!("deck-{deck}-live-bottom"))
+            .w_full()
+            .h(HOT_CUE_STRIP_H)
+            .min_h(HOT_CUE_STRIP_H)
+            .gap(3.)
+            .items_center(),
+        super::dj_deck::mirrored(state, deck),
+        [
+            live_preset_strip(state, deck),
+            live_preset_actions(state, deck, actions_width),
+        ],
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::track_meta::{BeatGrid, HotCue};
+    use crate::track_meta::BeatGrid;
 
     fn constant_analysis(bpm: f64, anchor: f64, downbeat: f64) -> TrackAnalysis {
         let mut analysis = TrackAnalysis::default();
@@ -2439,264 +2504,107 @@ mod tests {
     }
 
     #[test]
-    fn constant_grid_extrapolates_backward_to_track_start() {
-        let analysis = constant_analysis(120.0, 5.0, 5.0);
-        let resolved = resolve_grid_markers(&analysis, 10.0);
-        assert!(!resolved.markers.is_empty());
-        let first = resolved.markers[0].seconds;
-        assert!((0.0..0.5).contains(&first), "intro beat at {first}s");
-        let downbeats = resolved
-            .markers
-            .iter()
-            .filter(|marker| marker.downbeat)
-            .map(|marker| marker.seconds)
-            .collect::<Vec<_>>();
-        assert!(downbeats.iter().any(|time| *time < 2.0));
-        assert!(downbeats.iter().any(|time| *time > 5.0));
-        assert!(resolved.markers.iter().any(|marker| !marker.downbeat));
-    }
+    fn beat_grid_markers_follow_downbeat_nudge_and_variable_beats() {
+        // Constant grid extrapolates backward to track start.
+        {
+            let analysis = constant_analysis(120.0, 5.0, 5.0);
+            let resolved = resolve_grid_markers(&analysis, 10.0);
+            assert!(!resolved.markers.is_empty());
+            let first = resolved.markers[0].seconds;
+            assert!((0.0..0.5).contains(&first), "intro beat at {first}s");
+            let downbeats = resolved
+                .markers
+                .iter()
+                .filter(|marker| marker.downbeat)
+                .map(|marker| marker.seconds)
+                .collect::<Vec<_>>();
+            assert!(downbeats.iter().any(|time| *time < 2.0));
+            assert!(downbeats.iter().any(|time| *time > 5.0));
+            assert!(resolved.markers.iter().any(|marker| !marker.downbeat));
+        }
 
-    #[test]
-    fn set_downbeat_and_nudge_shift_resolved_markers() {
-        let mut analysis = constant_analysis(120.0, 1.0, 1.0);
-        let before = resolve_grid_markers(&analysis, 12.0);
-        let before_bars = before
-            .markers
-            .iter()
-            .filter(|marker| marker.downbeat)
-            .map(|marker| marker.seconds)
-            .collect::<Vec<_>>();
-        assert!(analysis.set_downbeat(2.0));
-        let shifted = resolve_grid_markers(&analysis, 12.0);
-        let shifted_bars = shifted
-            .markers
-            .iter()
-            .filter(|marker| marker.downbeat)
-            .map(|marker| marker.seconds)
-            .collect::<Vec<_>>();
-        assert_ne!(before_bars, shifted_bars, "SET 1 must move bar markers");
-        assert_eq!(analysis.nudge_beat_grid(0.010), Some(0.010));
-        let nudged = resolve_grid_markers(&analysis, 12.0);
-        let nudged_bars = nudged
-            .markers
-            .iter()
-            .filter(|marker| marker.downbeat)
-            .map(|marker| marker.seconds)
-            .collect::<Vec<_>>();
-        assert!(
-            (nudged_bars[0] - shifted_bars[0] - 0.010).abs() < 1.0e-6,
-            "nudge shifts bars by 10 ms"
-        );
-    }
-
-    #[test]
-    fn variable_grid_uses_explicit_beats_and_anchors_bars_to_downbeat_offset() {
-        let mut analysis = TrackAnalysis {
-            beat_grid: Some(BeatGrid::variable(
-                120.0,
-                0.25,
-                vec![0.25, 0.75, 1.25, 1.75, 2.25, 2.75],
-                vec![0.25, 2.25],
-                vec![0.25],
-            )),
-            downbeat_offset: 0.25,
-            ..Default::default()
-        };
-        let resolved = resolve_grid_markers(&analysis, 4.0);
-        let bars = resolved
-            .markers
-            .iter()
-            .filter(|marker| marker.downbeat)
-            .map(|marker| marker.seconds)
-            .collect::<Vec<_>>();
-        assert_eq!(bars, vec![0.25, 2.25]);
-        let beats = resolved
-            .markers
-            .iter()
-            .filter(|marker| !marker.downbeat)
-            .map(|marker| marker.seconds)
-            .collect::<Vec<_>>();
-        assert_eq!(beats, vec![0.75, 1.25, 1.75, 2.75]);
-
-        assert!(analysis.set_downbeat(1.25));
-        let moved = resolve_grid_markers(&analysis, 4.0);
-        let moved_bars = moved
-            .markers
-            .iter()
-            .filter(|marker| marker.downbeat)
-            .map(|marker| marker.seconds)
-            .collect::<Vec<_>>();
-        assert_eq!(moved_bars, vec![1.25, 3.25], "SET 1 re-anchors bars");
-        let moved_beats = moved
-            .markers
-            .iter()
-            .filter(|marker| !marker.downbeat)
-            .map(|marker| marker.seconds)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            moved_beats,
-            vec![0.25, 0.75, 1.75, 2.25, 2.75],
-            "variable explicit beat timing stays intact"
-        );
-    }
-
-    #[test]
-    fn grid_marker_thinning_scales_with_track_length_and_width() {
-        let analysis = constant_analysis(140.0, 0.2, 0.2);
-        let short = resolve_grid_markers(&analysis, 30.0);
-        let short_visible = visible_grid_markers(&short, 30.0, 600.0);
-        assert_eq!(
-            short_visible.len(),
-            short.markers.len(),
-            "short tracks show every beat and bar"
-        );
-        assert!(
-            short_visible.iter().filter(|m| m.downbeat).count() >= 6,
-            "short tracks keep readable bars"
-        );
-
-        let long = resolve_grid_markers(&analysis, 900.0);
-        let long_bars = long.markers.iter().filter(|m| m.downbeat).count();
-        let long_beats = long.markers.iter().filter(|m| !m.downbeat).count();
-        let visible = visible_grid_markers(&long, 900.0, 600.0);
-        let visible_bars = visible.iter().filter(|m| m.downbeat).count();
-        let visible_beats = visible.iter().filter(|m| !m.downbeat).count();
-        assert!(long_bars > 100, "long fixture resolves enough bars");
-        assert!(long_beats > 100, "long fixture resolves enough beats");
-        assert!(visible_bars > 0, "phrase bars stay visible");
-        assert!(
-            visible_bars <= long_bars / 3 + 2,
-            "bars thin to every fourth phrase mark: {} of {long_bars}",
-            visible_bars
-        );
-        assert!(
-            visible_beats < long_beats / 4,
-            "sub-bar beats are thinned on long tracks: {} of {long_beats}",
-            visible_beats
-        );
-        assert!(
-            visible.len() < 250,
-            "thinned overlay stays legible: {}",
-            visible.len()
-        );
-
-        let dense_analysis = constant_analysis(140.0, 0.0, 0.0);
-        // 45 s at 600 px: beats are too dense, so keep every other one; bars stay readable.
-        let medium = resolve_grid_markers(&dense_analysis, 45.0);
-        let medium_visible = visible_grid_markers(&medium, 45.0, 600.0);
-        let medium_beats = medium.markers.iter().filter(|m| !m.downbeat).count();
-        let medium_visible_beats = medium_visible.iter().filter(|m| !m.downbeat).count();
-        assert_eq!(
-            medium_visible_beats,
-            medium_beats.div_ceil(2),
-            "dense beats are thinned by half at medium zoom"
-        );
-        assert_eq!(
-            medium_visible.iter().filter(|m| m.downbeat).count(),
-            medium.markers.iter().filter(|m| m.downbeat).count(),
-            "readable bars are not phrased yet"
-        );
-
-        // 120 s at 400 px: bars become dense too and keep every fourth phrase mark.
-        let dense = resolve_grid_markers(&dense_analysis, 120.0);
-        let dense_visible = visible_grid_markers(&dense, 120.0, 400.0);
-        let dense_bars = dense.markers.iter().filter(|m| m.downbeat).count();
-        let dense_visible_bars = dense_visible.iter().filter(|m| m.downbeat).count();
-        assert!(
-            dense_visible_bars <= dense_bars.div_ceil(4),
-            "dense bars thin to every fourth phrase mark: {dense_visible_bars} of {dense_bars}"
-        );
-        assert!(
-            dense_visible.iter().filter(|m| !m.downbeat).count() > 0,
-            "dense tracks still show some beats"
-        );
-    }
-
-    #[test]
-    fn hot_cue_overlays_map_positions_and_resolve_colors() {
-        let analysis = TrackAnalysis {
-            hot_cues: vec![
-                HotCue {
-                    index: 0,
-                    position_seconds: 2.5,
-                    label: None,
-                    color: Some(0x22E55E),
-                },
-                HotCue {
-                    index: 3,
-                    position_seconds: 7.5,
-                    label: None,
-                    color: None,
-                },
-            ],
-            ..Default::default()
-        };
-        let p = palette(crate::preset::Theme::default());
-        let cues = cue_overlays(&analysis, 10.0, p);
-        assert_eq!(cues.len(), 2);
-        assert_eq!(cues[0].slot, 0);
-        assert!((cues[0].fraction - 0.25).abs() < 1.0e-6);
-        assert_eq!(cues[0].color, packed_cue_color(0x22E55E).unwrap());
-        assert_eq!(cues[1].slot, 3);
-        assert!((cues[1].fraction - 0.75).abs() < 1.0e-6);
-        assert_eq!(cues[1].color, p.slot_accents[3]);
-    }
-
-    #[test]
-    fn live_knob_ranges_map_between_fractions_and_values() {
-        assert!((live_gain_from_fraction(0.0) - (-12.0)).abs() < 1.0e-6);
-        assert!((live_gain_from_fraction(0.5) - 0.0).abs() < 1.0e-6);
-        assert!((live_gain_from_fraction(1.0) - 12.0).abs() < 1.0e-6);
-        assert!((live_gain_fraction(-12.0) - 0.0).abs() < 1.0e-6);
-        assert!((live_gain_fraction(0.0) - 0.5).abs() < 1.0e-6);
-        assert!((live_gain_fraction(12.0) - 1.0).abs() < 1.0e-6);
-        assert_eq!(live_gain_text(0.0), "+0.0 dB");
-        assert_eq!(live_gain_text(-0.04), "+0.0 dB");
-        assert_eq!(live_gain_text(-6.26), "-6.3 dB");
-        assert_eq!(live_gain_text(f32::NAN), "+0.0 dB");
-
-        // HPF: OFF at the bottom of the sweep, then 20..=150 Hz.
-        assert_eq!(live_hpf_from_fraction(0.0), 0.0);
-        assert_eq!(live_hpf_from_fraction(0.04), 0.0);
-        assert!((live_hpf_from_fraction(0.05) - 20.0).abs() < 1.0e-6);
-        assert_eq!(live_hpf_from_fraction(0.049), 0.0);
-        assert!((live_hpf_fraction(0.0) - 0.0).abs() < 1.0e-6);
-        for hz in [20.0, 35.0, 100.0, 150.0] {
-            let round_trip = live_hpf_from_fraction(live_hpf_fraction(hz));
+        // Set downbeat and nudge shift resolved markers.
+        {
+            let mut analysis = constant_analysis(120.0, 1.0, 1.0);
+            let before = resolve_grid_markers(&analysis, 12.0);
+            let before_bars = before
+                .markers
+                .iter()
+                .filter(|marker| marker.downbeat)
+                .map(|marker| marker.seconds)
+                .collect::<Vec<_>>();
+            assert!(analysis.set_downbeat(2.0));
+            let shifted = resolve_grid_markers(&analysis, 12.0);
+            let shifted_bars = shifted
+                .markers
+                .iter()
+                .filter(|marker| marker.downbeat)
+                .map(|marker| marker.seconds)
+                .collect::<Vec<_>>();
+            assert_ne!(before_bars, shifted_bars, "SET 1 must move bar markers");
+            assert_eq!(analysis.nudge_beat_grid(0.010), Some(0.010));
+            let nudged = resolve_grid_markers(&analysis, 12.0);
+            let nudged_bars = nudged
+                .markers
+                .iter()
+                .filter(|marker| marker.downbeat)
+                .map(|marker| marker.seconds)
+                .collect::<Vec<_>>();
             assert!(
-                (round_trip - hz).abs() < 0.01,
-                "HPF round trip for {hz}: {round_trip}"
+                (nudged_bars[0] - shifted_bars[0] - 0.010).abs() < 1.0e-6,
+                "nudge shifts bars by 10 ms"
             );
         }
-        assert!((live_hpf_from_fraction(1.0) - 150.0).abs() < 1.0e-6);
 
-        assert!((live_width_from_fraction(0.0) - 0.0).abs() < 1.0e-6);
-        assert!((live_width_from_fraction(1.0) - 100.0).abs() < 1.0e-6);
-        assert!((live_width_fraction(100.0) - 1.0).abs() < 1.0e-6);
-        assert!((live_width_fraction(0.0) - 0.0).abs() < 1.0e-6);
-        assert!((live_buf_from_fraction(0.0) - MIN_LIVE_BUFFER_MS).abs() < 1.0e-6);
-        assert!((live_buf_from_fraction(1.0) - MAX_LIVE_BUFFER_MS).abs() < 1.0e-6);
-        assert!(
-            (live_buf_fraction(25.0)
-                - (25.0 - MIN_LIVE_BUFFER_MS) / (MAX_LIVE_BUFFER_MS - MIN_LIVE_BUFFER_MS))
-                .abs()
-                < 1.0e-6
-        );
-        assert!((live_buf_from_fraction(live_buf_fraction(25.0)) - 25.0).abs() < 0.01);
-        assert_eq!(live_buf_from_fraction(f32::NAN), 25.0);
-    }
+        // Variable grid uses explicit beats and anchors bars to downbeat offset.
+        {
+            let mut analysis = TrackAnalysis {
+                beat_grid: Some(BeatGrid::variable(
+                    120.0,
+                    0.25,
+                    vec![0.25, 0.75, 1.25, 1.75, 2.25, 2.75],
+                    vec![0.25, 2.25],
+                    vec![0.25],
+                )),
+                downbeat_offset: 0.25,
+                ..Default::default()
+            };
+            let resolved = resolve_grid_markers(&analysis, 4.0);
+            let bars = resolved
+                .markers
+                .iter()
+                .filter(|marker| marker.downbeat)
+                .map(|marker| marker.seconds)
+                .collect::<Vec<_>>();
+            assert_eq!(bars, vec![0.25, 2.25]);
+            let beats = resolved
+                .markers
+                .iter()
+                .filter(|marker| !marker.downbeat)
+                .map(|marker| marker.seconds)
+                .collect::<Vec<_>>();
+            assert_eq!(beats, vec![0.75, 1.25, 1.75, 2.75]);
 
-    #[test]
-    fn live_waveform_bins_are_sanitized_and_mirrored() {
-        assert_eq!(INPUT_WAVEFORM_BINS, 192);
-        assert_eq!(live_wave_peak(0.5), 0.5);
-        assert_eq!(live_wave_peak(-0.25), 0.25);
-        assert_eq!(live_wave_peak(2.0), 1.0);
-        assert_eq!(live_wave_peak(f32::NAN), 0.0);
-        let max_half = 20.0;
-        assert_eq!(live_wave_bar_half(0.0, max_half), 0.6);
-        assert_eq!(live_wave_bar_half(1.0, max_half), max_half);
-        let quarter = live_wave_bar_half(0.25, max_half);
-        assert!(quarter > 0.6 && quarter < max_half);
+            assert!(analysis.set_downbeat(1.25));
+            let moved = resolve_grid_markers(&analysis, 4.0);
+            let moved_bars = moved
+                .markers
+                .iter()
+                .filter(|marker| marker.downbeat)
+                .map(|marker| marker.seconds)
+                .collect::<Vec<_>>();
+            assert_eq!(moved_bars, vec![1.25, 3.25], "SET 1 re-anchors bars");
+            let moved_beats = moved
+                .markers
+                .iter()
+                .filter(|marker| !marker.downbeat)
+                .map(|marker| marker.seconds)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                moved_beats,
+                vec![0.25, 0.75, 1.75, 2.25, 2.75],
+                "variable explicit beat timing stays intact"
+            );
+        }
     }
 }

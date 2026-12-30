@@ -333,7 +333,7 @@ impl IpcSlot {
 
 fn dvs_off_error() -> RpcError {
     RpcError::rejected(
-        "DVS is turned off, so decks stay in INT mode. Turn on ENABLE DVS in the SLKTR menu, or \
+        "DVS is turned off, so decks stay in INT mode. Turn on Enable DVS in SLKTR Settings, or \
          send dvs_enabled: true with dvs.set.",
     )
 }
@@ -629,11 +629,11 @@ impl State {
 
     /// Executes queued requests. Returns true when state the view reads changed.
     pub(crate) fn drain_ipc(&mut self) -> bool {
-        // The Audio I/O window shows this too, so it is sampled without a server as well.
+        // The Settings popup shows this too, so it is sampled without a server as well.
         self.sample_ipc();
         let audio = self.audio_engine_state();
-        let mut changed = std::mem::replace(&mut self.ipc.shown_audio, audio) != audio
-            && self.audio_settings_editor().is_some();
+        let mut changed =
+            std::mem::replace(&mut self.ipc.shown_audio, audio) != audio && self.settings_open();
         if self.ipc.host.is_none() {
             return changed;
         }
@@ -729,7 +729,11 @@ impl State {
         changed
     }
 
-    fn ipc_command(&mut self, command: Command, changed: &mut bool) -> Result<Reply, RpcError> {
+    pub(crate) fn ipc_command(
+        &mut self,
+        command: Command,
+        changed: &mut bool,
+    ) -> Result<Reply, RpcError> {
         match command {
             Command::AppStatus(_) => Ok(Reply::AppStatus(Box::new(self.ipc_app_status()))),
             Command::AppSettings(_) => Ok(Reply::AppSettings(self.ipc_app_settings())),
@@ -1573,6 +1577,7 @@ impl State {
             // The trim is smoothed while playing, so no stream has to be touched.
             self.engine.set_booth_gain_db(next.booth_gain_db());
             self.settings.audio_routing = next;
+            self.sync_audio_routing_ui();
             #[cfg(not(test))]
             {
                 let _ = crate::preset::save_settings(&self.settings);
@@ -1597,6 +1602,7 @@ impl State {
 
         self.settings.audio_routing = next;
         self.settings.mirror_routing_to_legacy_fields();
+        self.sync_audio_routing_ui();
         self.output_devices = self.engine.output_devices();
         self.phones_output_devices = self.engine.phones_output_devices();
         self.main_ch34_available = self.engine.main_supports_ch34();
@@ -1749,6 +1755,7 @@ impl State {
                     self.settings.audio_routing.mic.device =
                         next_device.clone().map(DeviceRef::from_name);
                     self.settings.mirror_routing_to_legacy_fields();
+                    self.sync_audio_routing_ui();
                     #[cfg(not(test))]
                     {
                         let _ = crate::preset::save_settings(&self.settings);
@@ -2133,6 +2140,21 @@ impl State {
                 }
             }
         }
+    }
+
+    /// `library.reload` for the in-app assisted test, which has no connection to answer.
+    pub(crate) fn reload_library_in_process(&mut self) -> Result<(), String> {
+        if let Some(error) = &self.ipc.library_error {
+            return Err(format!("The library is unavailable: {error}"));
+        }
+        let (reply, _) = mpsc::sync_channel(1);
+        self.ipc.waiting.push(Caller {
+            deadline: Instant::now() + Duration::from_secs(60),
+            state: Arc::new(AtomicU8::new(QUEUED)),
+            reply,
+        });
+        self.dispatch_reload();
+        Ok(())
     }
 
     /// The worker died with a reload in flight.

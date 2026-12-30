@@ -14,6 +14,8 @@ Press `Tab` to open or close the library. SLKTR never moves, changes or deletes 
 - **Some files:** drop them on the library, a crate or the queue.
 - **Another DJ app:** click **IMPORT**. See [Bring your crates from another app](#bring-your-crates-from-another-app).
 
+You can also open Settings and choose **Library**. It lists your folders with their track counts, and has **+ ADD FOLDER**, **REMOVE**, **ANALYZE** and **CLEAR PLAYED**.
+
 You added new music to a folder? Right-click the folder in the list on the left and choose **Rescan Folder**. Tracks that are away at that moment keep their cues, beat grid and tempo. To take a folder out of the library, choose **Remove Folder**.
 
 ## Bring your crates from another app
@@ -166,6 +168,6 @@ The style and length come from the [mix settings](decks-and-mixing.md#choose-how
 
 ## Start again with an empty library
 
-Open the menu and choose **RESET LIBRARY**, then **CONFIRM**. This removes all tracks and crates from SLKTR. Your music files stay where they are.
+Open Settings, choose **Library** and click **RESET LIBRARY**, then **CONFIRM**. This removes all tracks and crates from SLKTR. Your music files stay where they are.
 
 You cannot undo this. To keep a copy first, see [Back up your settings and library](settings-and-files.md#back-up-your-settings-and-library).

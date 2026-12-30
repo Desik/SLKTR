@@ -324,318 +324,322 @@ mod tests {
     }
 
     #[test]
-    fn fx_return_kill_and_level_control_wet_output() {
-        let params = ParamStore::new();
-        params.set(ParamId::ECHO_TIME_MS, 30.0);
-        params.set(ParamId::ECHO_FEEDBACK, 0.4);
-        params.set(ParamId::ECHO_RETURN, 1.0);
-        params.set(ParamId::REVERB_RETURN, 0.0);
-        params.set(ParamId::FX_RETURN_LEVEL, 1.0);
-        params.set_bool(ParamId::FX_RETURN_KILL, false);
+    fn fx_return_controls_shape_the_wet_signal() {
+        {
+            // Fx return kill and level control wet output.
+            let params = ParamStore::new();
+            params.set(ParamId::ECHO_TIME_MS, 30.0);
+            params.set(ParamId::ECHO_FEEDBACK, 0.4);
+            params.set(ParamId::ECHO_RETURN, 1.0);
+            params.set(ParamId::REVERB_RETURN, 0.0);
+            params.set(ParamId::FX_RETURN_LEVEL, 1.0);
+            params.set_bool(ParamId::FX_RETURN_KILL, false);
 
-        let mut rack = SoundSystemFxRack::new(SR);
-        rack.set_targets(&params, 0.03);
-        settle(&mut rack, 2_400);
+            let mut rack = SoundSystemFxRack::new(SR);
+            rack.set_targets(&params, 0.03);
+            settle(&mut rack, 2_400);
 
-        // Measure steady-state wet peak at unity return level.
-        let mut unity_peak = 0.0f32;
-        for index in 0..6_000 {
-            let x = (TAU * 500.0 * index as f32 / SR).sin() * 0.5;
-            let out = rack.process([x, x], [0.0, 0.0]);
-            if index > 3_000 {
-                unity_peak = unity_peak.max(out.wet[0].abs());
+            // Measure steady-state wet peak at unity return level.
+            let mut unity_peak = 0.0f32;
+            for index in 0..6_000 {
+                let x = (TAU * 500.0 * index as f32 / SR).sin() * 0.5;
+                let out = rack.process([x, x], [0.0, 0.0]);
+                if index > 3_000 {
+                    unity_peak = unity_peak.max(out.wet[0].abs());
+                }
             }
-        }
-        assert!(unity_peak > 0.1, "expected wet echo at unity level");
+            assert!(unity_peak > 0.1, "expected wet echo at unity level");
 
-        // Drop FX_RETURN_LEVEL to 0.5 and verify proportional attenuation.
-        params.set(ParamId::FX_RETURN_LEVEL, 0.5);
-        rack.set_targets(&params, 0.03);
-        let mut half_peak = 0.0f32;
-        for index in 6_000..12_000 {
-            let x = (TAU * 500.0 * index as f32 / SR).sin() * 0.5;
-            let out = rack.process([x, x], [0.0, 0.0]);
-            if index > 9_000 {
-                half_peak = half_peak.max(out.wet[0].abs());
+            // Drop FX_RETURN_LEVEL to 0.5 and verify proportional attenuation.
+            params.set(ParamId::FX_RETURN_LEVEL, 0.5);
+            rack.set_targets(&params, 0.03);
+            let mut half_peak = 0.0f32;
+            for index in 6_000..12_000 {
+                let x = (TAU * 500.0 * index as f32 / SR).sin() * 0.5;
+                let out = rack.process([x, x], [0.0, 0.0]);
+                if index > 9_000 {
+                    half_peak = half_peak.max(out.wet[0].abs());
+                }
             }
-        }
-        let ratio = half_peak / unity_peak;
-        assert!(
-            (ratio - 0.5).abs() < 0.08,
-            "FX_RETURN_LEVEL=0.5 should halve wet output (ratio={ratio})"
-        );
+            let ratio = half_peak / unity_peak;
+            assert!(
+                (ratio - 0.5).abs() < 0.08,
+                "FX_RETURN_LEVEL=0.5 should halve wet output (ratio={ratio})"
+            );
 
-        // Engage FX_RETURN_KILL and verify wet output drops cleanly to zero.
-        params.set_bool(ParamId::FX_RETURN_KILL, true);
-        rack.set_targets(&params, 0.03);
-        let mut killed_peak = 0.0f32;
-        for index in 12_000..16_000 {
-            let x = (TAU * 500.0 * index as f32 / SR).sin() * 0.5;
-            let out = rack.process([x, x], [0.0, 0.0]);
-            if index > 14_000 {
-                killed_peak = killed_peak.max(out.wet[0].abs().max(out.wet[1].abs()));
+            // Engage FX_RETURN_KILL and verify wet output drops cleanly to zero.
+            params.set_bool(ParamId::FX_RETURN_KILL, true);
+            rack.set_targets(&params, 0.03);
+            let mut killed_peak = 0.0f32;
+            for index in 12_000..16_000 {
+                let x = (TAU * 500.0 * index as f32 / SR).sin() * 0.5;
+                let out = rack.process([x, x], [0.0, 0.0]);
+                if index > 14_000 {
+                    killed_peak = killed_peak.max(out.wet[0].abs().max(out.wet[1].abs()));
+                }
             }
+            assert!(
+                killed_peak < 1.0e-5,
+                "FX_RETURN_KILL should silence wet return, got {killed_peak}"
+            );
         }
-        assert!(
-            killed_peak < 1.0e-5,
-            "FX_RETURN_KILL should silence wet return, got {killed_peak}"
-        );
+        {
+            // Reverb pre delay delays wet onset.
+            let params = ParamStore::new();
+            params.set(ParamId::ECHO_RETURN, 0.0);
+            params.set(ParamId::REVERB_DECAY, 0.7);
+            params.set(ParamId::REVERB_RETURN, 1.0);
+            params.set(ParamId::REVERB_PRE_DELAY_MS, 60.0);
+
+            let mut rack = SoundSystemFxRack::new(SR);
+            rack.set_targets(&params, 0.321);
+            settle(&mut rack, 4_800);
+
+            let pre_delay_frames = (0.060 * SR) as usize; // 2880 frames
+            let mut before_pre_delay = 0.0f32;
+            let mut after_pre_delay = 0.0f32;
+
+            for index in 0..(pre_delay_frames + 8_000) {
+                let x = if index < 120 {
+                    (TAU * 800.0 * index as f32 / SR).sin() * 0.8
+                } else {
+                    0.0
+                };
+                let out = rack.process([0.0, 0.0], [x, x]);
+                if index < pre_delay_frames {
+                    before_pre_delay = before_pre_delay.max(out.reverb_peak);
+                } else {
+                    after_pre_delay = after_pre_delay.max(out.reverb_peak);
+                }
+            }
+            assert!(
+                before_pre_delay < 1.0e-5,
+                "reverb should stay silent during 60 ms pre-delay, got {before_pre_delay}"
+            );
+            assert!(
+                after_pre_delay > 0.02,
+                "reverb should ring after 60 ms pre-delay, got {after_pre_delay}"
+            );
+        }
+        {
+            // Fx return hpf attenuates sub bass on wet return.
+            let params = ParamStore::new();
+            params.set(ParamId::ECHO_TIME_MS, 25.0);
+            params.set(ParamId::ECHO_FEEDBACK, 0.0);
+            params.set(ParamId::ECHO_MODULATION, 0.0);
+            params.set(ParamId::ECHO_SATURATION, 0.0);
+            params.set(ParamId::ECHO_RETURN, 1.0);
+            params.set(ParamId::REVERB_RETURN, 0.0);
+            params.set(ParamId::FX_RETURN_HPF_HZ, 400.0);
+
+            let mut rack = SoundSystemFxRack::new(SR);
+            rack.set_targets(&params, 0.025);
+            settle(&mut rack, 4_800);
+
+            let mut sub_peak = 0.0f32;
+            for index in 0..8_000 {
+                let x = (TAU * 45.0 * index as f32 / SR).sin() * 0.5;
+                let out = rack.process([x, x], [0.0, 0.0]);
+                if index > 4_000 {
+                    sub_peak = sub_peak.max(out.wet[0].abs());
+                }
+            }
+
+            rack.clear();
+            let mut high_peak = 0.0f32;
+            for index in 0..8_000 {
+                let x = (TAU * 1_500.0 * index as f32 / SR).sin() * 0.5;
+                let out = rack.process([x, x], [0.0, 0.0]);
+                if index > 4_000 {
+                    high_peak = high_peak.max(out.wet[0].abs());
+                }
+            }
+
+            assert!(
+                high_peak > sub_peak * 10.0,
+                "400 Hz wet return HPF should strongly attenuate 45 Hz vs 1.5 kHz (sub={sub_peak}, high={high_peak})"
+            );
+        }
+        {
+            // Ping pong separates centered impulse across stereo channels.
+            let params = ParamStore::new();
+            params.set(ParamId::ECHO_TIME_MS, 50.0);
+            params.set(ParamId::ECHO_FEEDBACK, 0.65);
+            params.set(ParamId::ECHO_MODULATION, 0.0);
+            params.set(ParamId::ECHO_SATURATION, 0.0);
+            params.set(ParamId::ECHO_TONE, 1.0);
+            params.set(ParamId::ECHO_RETURN, 1.0);
+            params.set(ParamId::REVERB_RETURN, 0.0);
+            params.set_bool(ParamId::ECHO_PING_PONG, true);
+
+            let mut rack = SoundSystemFxRack::new(SR);
+            rack.set_targets(&params, 0.05);
+            // `TapeEcho::time` glides smoothly (coeff 0.0004), so settle ~0.5 s before measuring taps.
+            settle(&mut rack, 24_000);
+
+            // Short centered mono burst (10 ms at 1 kHz).
+            let delay_frames = (0.05 * SR) as usize; // 2400 frames
+            let burst_len = 480;
+            let mut tap1_l = 0.0f32;
+            let mut tap1_r = 0.0f32;
+            let mut tap2_l = 0.0f32;
+            let mut tap2_r = 0.0f32;
+
+            for index in 0..(delay_frames * 3) {
+                let x = if index < burst_len {
+                    (TAU * 1_000.0 * index as f32 / SR).sin() * 0.6
+                } else {
+                    0.0
+                };
+                let out = rack.process([x, x], [0.0, 0.0]);
+                if (delay_frames..(delay_frames + burst_len + 120)).contains(&index) {
+                    tap1_l = tap1_l.max(out.wet[0].abs());
+                    tap1_r = tap1_r.max(out.wet[1].abs());
+                } else if ((delay_frames * 2)..(delay_frames * 2 + burst_len + 120))
+                    .contains(&index)
+                {
+                    tap2_l = tap2_l.max(out.wet[0].abs());
+                    tap2_r = tap2_r.max(out.wet[1].abs());
+                }
+            }
+
+            assert!(
+                tap1_l > 0.2 && tap1_l > tap1_r * 10.0,
+                "first ping-pong tap should land on Left (L={tap1_l}, R={tap1_r})"
+            );
+            assert!(
+                tap2_r > 0.1 && tap2_r > tap2_l * 10.0,
+                "second ping-pong tap should bounce to Right (L={tap2_l}, R={tap2_r})"
+            );
+        }
     }
 
     #[test]
-    fn ping_pong_separates_centered_impulse_across_stereo_channels() {
-        let params = ParamStore::new();
-        params.set(ParamId::ECHO_TIME_MS, 50.0);
-        params.set(ParamId::ECHO_FEEDBACK, 0.65);
-        params.set(ParamId::ECHO_MODULATION, 0.0);
-        params.set(ParamId::ECHO_SATURATION, 0.0);
-        params.set(ParamId::ECHO_TONE, 1.0);
-        params.set(ParamId::ECHO_RETURN, 1.0);
-        params.set(ParamId::REVERB_RETURN, 0.0);
-        params.set_bool(ParamId::ECHO_PING_PONG, true);
+    fn fx_routing_sums_sends_and_cross_feeds_one_way() {
+        {
+            // Echo to reverb cross feed is strictly one way.
+            let params = ParamStore::new();
+            params.set(ParamId::ECHO_TIME_MS, 30.0);
+            params.set(ParamId::ECHO_FEEDBACK, 0.4);
+            params.set(ParamId::ECHO_RETURN, 0.0);
+            params.set(ParamId::ECHO_TO_REVERB_SEND, 1.0);
+            params.set(ParamId::REVERB_DECAY, 0.7);
+            params.set(ParamId::REVERB_RETURN, 1.0);
+            params.set(ParamId::REVERB_PRE_DELAY_MS, 0.0);
 
-        let mut rack = SoundSystemFxRack::new(SR);
-        rack.set_targets(&params, 0.05);
-        // `TapeEcho::time` glides smoothly (coeff 0.0004), so settle ~0.5 s before measuring taps.
-        settle(&mut rack, 24_000);
+            let mut rack = SoundSystemFxRack::new(SR);
+            rack.set_targets(&params, 0.03);
+            settle(&mut rack, 2_400);
 
-        // Short centered mono burst (10 ms at 1 kHz).
-        let delay_frames = (0.05 * SR) as usize; // 2400 frames
-        let burst_len = 480;
-        let mut tap1_l = 0.0f32;
-        let mut tap1_r = 0.0f32;
-        let mut tap2_l = 0.0f32;
-        let mut tap2_r = 0.0f32;
-
-        for index in 0..(delay_frames * 3) {
-            let x = if index < burst_len {
-                (TAU * 1_000.0 * index as f32 / SR).sin() * 0.6
-            } else {
-                0.0
-            };
-            let out = rack.process([x, x], [0.0, 0.0]);
-            if (delay_frames..(delay_frames + burst_len + 120)).contains(&index) {
-                tap1_l = tap1_l.max(out.wet[0].abs());
-                tap1_r = tap1_r.max(out.wet[1].abs());
-            } else if ((delay_frames * 2)..(delay_frames * 2 + burst_len + 120)).contains(&index) {
-                tap2_l = tap2_l.max(out.wet[0].abs());
-                tap2_r = tap2_r.max(out.wet[1].abs());
+            // Feed ONLY echo_in; reverb_in is zero, yet cross-feed should excite reverb.
+            let mut reverb_peak_from_echo = 0.0f32;
+            for index in 0..12_000 {
+                let x = if index < 1_000 {
+                    (TAU * 600.0 * index as f32 / SR).sin() * 0.6
+                } else {
+                    0.0
+                };
+                let out = rack.process([x, x], [0.0, 0.0]);
+                reverb_peak_from_echo = reverb_peak_from_echo.max(out.reverb_peak);
             }
-        }
+            assert!(
+                reverb_peak_from_echo > 0.02,
+                "ECHO_TO_REVERB_SEND should excite reverb from echo wet (got {reverb_peak_from_echo})"
+            );
 
-        assert!(
-            tap1_l > 0.2 && tap1_l > tap1_r * 10.0,
-            "first ping-pong tap should land on Left (L={tap1_l}, R={tap1_r})"
-        );
-        assert!(
-            tap2_r > 0.1 && tap2_r > tap2_l * 10.0,
-            "second ping-pong tap should bounce to Right (L={tap2_l}, R={tap2_r})"
-        );
-    }
+            // Now clear, turn ECHO_RETURN back up, and feed ONLY reverb_in; echo must stay silent.
+            rack.clear();
+            params.set(ParamId::ECHO_RETURN, 1.0);
+            rack.set_targets(&params, 0.03);
+            settle(&mut rack, 2_400);
 
-    #[test]
-    fn echo_to_reverb_cross_feed_is_strictly_one_way() {
-        let params = ParamStore::new();
-        params.set(ParamId::ECHO_TIME_MS, 30.0);
-        params.set(ParamId::ECHO_FEEDBACK, 0.4);
-        params.set(ParamId::ECHO_RETURN, 0.0);
-        params.set(ParamId::ECHO_TO_REVERB_SEND, 1.0);
-        params.set(ParamId::REVERB_DECAY, 0.7);
-        params.set(ParamId::REVERB_RETURN, 1.0);
-        params.set(ParamId::REVERB_PRE_DELAY_MS, 0.0);
-
-        let mut rack = SoundSystemFxRack::new(SR);
-        rack.set_targets(&params, 0.03);
-        settle(&mut rack, 2_400);
-
-        // Feed ONLY echo_in; reverb_in is zero, yet cross-feed should excite reverb.
-        let mut reverb_peak_from_echo = 0.0f32;
-        for index in 0..12_000 {
-            let x = if index < 1_000 {
-                (TAU * 600.0 * index as f32 / SR).sin() * 0.6
-            } else {
-                0.0
-            };
-            let out = rack.process([x, x], [0.0, 0.0]);
-            reverb_peak_from_echo = reverb_peak_from_echo.max(out.reverb_peak);
-        }
-        assert!(
-            reverb_peak_from_echo > 0.02,
-            "ECHO_TO_REVERB_SEND should excite reverb from echo wet (got {reverb_peak_from_echo})"
-        );
-
-        // Now clear, turn ECHO_RETURN back up, and feed ONLY reverb_in; echo must stay silent.
-        rack.clear();
-        params.set(ParamId::ECHO_RETURN, 1.0);
-        rack.set_targets(&params, 0.03);
-        settle(&mut rack, 2_400);
-
-        let mut echo_peak_from_reverb = 0.0f32;
-        for index in 0..12_000 {
-            let x = if index < 1_000 {
-                (TAU * 600.0 * index as f32 / SR).sin() * 0.6
-            } else {
-                0.0
-            };
-            let out = rack.process([0.0, 0.0], [x, x]);
-            echo_peak_from_reverb = echo_peak_from_reverb.max(out.echo_peak);
-        }
-        assert!(
-            echo_peak_from_reverb < 1.0e-6,
-            "reverb must never feed back into echo (got {echo_peak_from_reverb})"
-        );
-    }
-
-    #[test]
-    fn reverb_pre_delay_delays_wet_onset() {
-        let params = ParamStore::new();
-        params.set(ParamId::ECHO_RETURN, 0.0);
-        params.set(ParamId::REVERB_DECAY, 0.7);
-        params.set(ParamId::REVERB_RETURN, 1.0);
-        params.set(ParamId::REVERB_PRE_DELAY_MS, 60.0);
-
-        let mut rack = SoundSystemFxRack::new(SR);
-        rack.set_targets(&params, 0.321);
-        settle(&mut rack, 4_800);
-
-        let pre_delay_frames = (0.060 * SR) as usize; // 2880 frames
-        let mut before_pre_delay = 0.0f32;
-        let mut after_pre_delay = 0.0f32;
-
-        for index in 0..(pre_delay_frames + 8_000) {
-            let x = if index < 120 {
-                (TAU * 800.0 * index as f32 / SR).sin() * 0.8
-            } else {
-                0.0
-            };
-            let out = rack.process([0.0, 0.0], [x, x]);
-            if index < pre_delay_frames {
-                before_pre_delay = before_pre_delay.max(out.reverb_peak);
-            } else {
-                after_pre_delay = after_pre_delay.max(out.reverb_peak);
+            let mut echo_peak_from_reverb = 0.0f32;
+            for index in 0..12_000 {
+                let x = if index < 1_000 {
+                    (TAU * 600.0 * index as f32 / SR).sin() * 0.6
+                } else {
+                    0.0
+                };
+                let out = rack.process([0.0, 0.0], [x, x]);
+                echo_peak_from_reverb = echo_peak_from_reverb.max(out.echo_peak);
             }
+            assert!(
+                echo_peak_from_reverb < 1.0e-6,
+                "reverb must never feed back into echo (got {echo_peak_from_reverb})"
+            );
         }
-        assert!(
-            before_pre_delay < 1.0e-5,
-            "reverb should stay silent during 60 ms pre-delay, got {before_pre_delay}"
-        );
-        assert!(
-            after_pre_delay > 0.02,
-            "reverb should ring after 60 ms pre-delay, got {after_pre_delay}"
-        );
-    }
-
-    #[test]
-    fn fx_return_hpf_attenuates_sub_bass_on_wet_return() {
-        let params = ParamStore::new();
-        params.set(ParamId::ECHO_TIME_MS, 25.0);
-        params.set(ParamId::ECHO_FEEDBACK, 0.0);
-        params.set(ParamId::ECHO_MODULATION, 0.0);
-        params.set(ParamId::ECHO_SATURATION, 0.0);
-        params.set(ParamId::ECHO_RETURN, 1.0);
-        params.set(ParamId::REVERB_RETURN, 0.0);
-        params.set(ParamId::FX_RETURN_HPF_HZ, 400.0);
-
-        let mut rack = SoundSystemFxRack::new(SR);
-        rack.set_targets(&params, 0.025);
-        settle(&mut rack, 4_800);
-
-        let mut sub_peak = 0.0f32;
-        for index in 0..8_000 {
-            let x = (TAU * 45.0 * index as f32 / SR).sin() * 0.5;
-            let out = rack.process([x, x], [0.0, 0.0]);
-            if index > 4_000 {
-                sub_peak = sub_peak.max(out.wet[0].abs());
-            }
-        }
-
-        rack.clear();
-        let mut high_peak = 0.0f32;
-        for index in 0..8_000 {
-            let x = (TAU * 1_500.0 * index as f32 / SR).sin() * 0.5;
-            let out = rack.process([x, x], [0.0, 0.0]);
-            if index > 4_000 {
-                high_peak = high_peak.max(out.wet[0].abs());
-            }
-        }
-
-        assert!(
-            high_peak > sub_peak * 10.0,
-            "400 Hz wet return HPF should strongly attenuate 45 Hz vs 1.5 kHz (sub={sub_peak}, high={high_peak})"
-        );
-    }
-
-    #[test]
-    fn send_return_summing_combines_deck_a_deck_b_mic_and_siren() {
-        let sources = [
-            FxSendSource {
-                signal: [0.4, 0.2],
-                echo_send: 0.5,
-                reverb_send: 0.25,
-            },
-            FxSendSource {
-                signal: [0.2, 0.6],
-                echo_send: 0.25,
-                reverb_send: 0.5,
-            },
-            FxSendSource {
-                signal: [0.3, 0.3],
-                echo_send: 1.0,
-                reverb_send: 0.5,
-            },
-            FxSendSource {
-                signal: [0.5, 0.5],
-                echo_send: 0.2,
-                reverb_send: 0.4,
-            },
-        ];
-        let (echo_in, reverb_in) = SoundSystemFxRack::sum_sends(&sources);
-        assert!((echo_in[0] - (0.2 + 0.05 + 0.3 + 0.1)).abs() < 1.0e-6);
-        assert!((echo_in[1] - (0.1 + 0.15 + 0.3 + 0.1)).abs() < 1.0e-6);
-        assert!((reverb_in[0] - (0.1 + 0.1 + 0.15 + 0.2)).abs() < 1.0e-6);
-        assert!((reverb_in[1] - (0.05 + 0.3 + 0.15 + 0.2)).abs() < 1.0e-6);
-
-        let params = ParamStore::new();
-        params.set(ParamId::ECHO_TIME_MS, 25.0);
-        params.set(ParamId::ECHO_RETURN, 1.0);
-        params.set(ParamId::REVERB_RETURN, 1.0);
-        let mut rack = SoundSystemFxRack::new(SR);
-        rack.set_targets(&params, 0.025);
-        settle(&mut rack, 2_400);
-
-        let mut wet_peak = 0.0f32;
-        for index in 0..6_000 {
-            let tone = (TAU * 440.0 * index as f32 / SR).sin();
-            let frame_sources = [
+        {
+            // Send return summing combines deck a deck b mic and siren.
+            let sources = [
                 FxSendSource {
-                    signal: [tone * 0.2, tone * 0.2],
+                    signal: [0.4, 0.2],
                     echo_send: 0.5,
                     reverb_send: 0.25,
                 },
                 FxSendSource {
-                    signal: [tone * 0.2, tone * 0.2],
+                    signal: [0.2, 0.6],
                     echo_send: 0.25,
                     reverb_send: 0.5,
                 },
                 FxSendSource {
-                    signal: [tone * 0.2, tone * 0.2],
-                    echo_send: 0.5,
+                    signal: [0.3, 0.3],
+                    echo_send: 1.0,
                     reverb_send: 0.5,
                 },
                 FxSendSource {
-                    signal: [tone * 0.2, tone * 0.2],
-                    echo_send: 0.5,
-                    reverb_send: 0.25,
+                    signal: [0.5, 0.5],
+                    echo_send: 0.2,
+                    reverb_send: 0.4,
                 },
             ];
-            let (e, r) = SoundSystemFxRack::sum_sends(&frame_sources);
-            let out = rack.process(e, r);
-            wet_peak = wet_peak.max(out.wet[0].abs().max(out.wet[1].abs()));
+            let (echo_in, reverb_in) = SoundSystemFxRack::sum_sends(&sources);
+            assert!((echo_in[0] - (0.2 + 0.05 + 0.3 + 0.1)).abs() < 1.0e-6);
+            assert!((echo_in[1] - (0.1 + 0.15 + 0.3 + 0.1)).abs() < 1.0e-6);
+            assert!((reverb_in[0] - (0.1 + 0.1 + 0.15 + 0.2)).abs() < 1.0e-6);
+            assert!((reverb_in[1] - (0.05 + 0.3 + 0.15 + 0.2)).abs() < 1.0e-6);
+
+            let params = ParamStore::new();
+            params.set(ParamId::ECHO_TIME_MS, 25.0);
+            params.set(ParamId::ECHO_RETURN, 1.0);
+            params.set(ParamId::REVERB_RETURN, 1.0);
+            let mut rack = SoundSystemFxRack::new(SR);
+            rack.set_targets(&params, 0.025);
+            settle(&mut rack, 2_400);
+
+            let mut wet_peak = 0.0f32;
+            for index in 0..6_000 {
+                let tone = (TAU * 440.0 * index as f32 / SR).sin();
+                let frame_sources = [
+                    FxSendSource {
+                        signal: [tone * 0.2, tone * 0.2],
+                        echo_send: 0.5,
+                        reverb_send: 0.25,
+                    },
+                    FxSendSource {
+                        signal: [tone * 0.2, tone * 0.2],
+                        echo_send: 0.25,
+                        reverb_send: 0.5,
+                    },
+                    FxSendSource {
+                        signal: [tone * 0.2, tone * 0.2],
+                        echo_send: 0.5,
+                        reverb_send: 0.5,
+                    },
+                    FxSendSource {
+                        signal: [tone * 0.2, tone * 0.2],
+                        echo_send: 0.5,
+                        reverb_send: 0.25,
+                    },
+                ];
+                let (e, r) = SoundSystemFxRack::sum_sends(&frame_sources);
+                let out = rack.process(e, r);
+                wet_peak = wet_peak.max(out.wet[0].abs().max(out.wet[1].abs()));
+            }
+            assert!(
+                wet_peak > 0.1,
+                "summed Deck A/B/Mic/Siren sends should return audible wet mix, got {wet_peak}"
+            );
         }
-        assert!(
-            wet_peak > 0.1,
-            "summed Deck A/B/Mic/Siren sends should return audible wet mix, got {wet_peak}"
-        );
     }
 
     fn assert_clean_fx_output(out: FxRackOutput, context: &str) {
@@ -649,122 +653,124 @@ mod tests {
     }
 
     #[test]
-    fn stress_max_feedback_saturation_cross_feed_across_sample_rates() {
-        const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
+    fn fx_stays_bounded_and_flushes_tails_across_rates() {
+        {
+            // Stress max feedback saturation cross feed across sample rates.
+            const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
 
-        for rate in RATES {
-            let params = ParamStore::new();
-            params.set(ParamId::ECHO_TIME_MS, 25.0);
-            params.set(ParamId::ECHO_FEEDBACK, 1.05);
-            params.set(ParamId::ECHO_SATURATION, 1.0);
-            params.set(ParamId::ECHO_TONE, 1.0);
-            params.set(ParamId::ECHO_MODULATION, 1.0);
-            params.set_bool(ParamId::ECHO_PING_PONG, true);
-            params.set(ParamId::ECHO_RETURN, 1.5);
-            params.set(ParamId::ECHO_TO_REVERB_SEND, 1.0);
-            params.set(ParamId::REVERB_DECAY, 1.0);
-            params.set(ParamId::REVERB_DAMPING, 0.0);
-            params.set(ParamId::REVERB_TONE, 1.0);
-            params.set(ParamId::REVERB_PRE_DELAY_MS, 120.0);
-            params.set(ParamId::REVERB_RETURN, 1.5);
-            params.set(ParamId::FX_RETURN_LEVEL, 1.0);
-            params.set_bool(ParamId::FX_RETURN_KILL, false);
+            for rate in RATES {
+                let params = ParamStore::new();
+                params.set(ParamId::ECHO_TIME_MS, 25.0);
+                params.set(ParamId::ECHO_FEEDBACK, 1.05);
+                params.set(ParamId::ECHO_SATURATION, 1.0);
+                params.set(ParamId::ECHO_TONE, 1.0);
+                params.set(ParamId::ECHO_MODULATION, 1.0);
+                params.set_bool(ParamId::ECHO_PING_PONG, true);
+                params.set(ParamId::ECHO_RETURN, 1.5);
+                params.set(ParamId::ECHO_TO_REVERB_SEND, 1.0);
+                params.set(ParamId::REVERB_DECAY, 1.0);
+                params.set(ParamId::REVERB_DAMPING, 0.0);
+                params.set(ParamId::REVERB_TONE, 1.0);
+                params.set(ParamId::REVERB_PRE_DELAY_MS, 120.0);
+                params.set(ParamId::REVERB_RETURN, 1.5);
+                params.set(ParamId::FX_RETURN_LEVEL, 1.0);
+                params.set_bool(ParamId::FX_RETURN_KILL, false);
 
-            let mut rack = SoundSystemFxRack::new(rate);
-            rack.set_targets(&params, 0.025);
+                let mut rack = SoundSystemFxRack::new(rate);
+                rack.set_targets(&params, 0.025);
 
-            // A long run at the engine rate catches slow growth in the feedback loops.
-            let seconds = if rate == SR { 5.0 } else { 2.0 };
-            let total_frames = (rate * seconds) as usize;
-            let burst_frames = (rate * 0.25) as usize;
-            let mut peak = 0.0f32;
+                // A long run at the engine rate catches slow growth in the feedback loops.
+                let seconds = if rate == SR { 5.0 } else { 2.0 };
+                let total_frames = (rate * seconds) as usize;
+                let burst_frames = (rate * 0.25) as usize;
+                let mut peak = 0.0f32;
 
-            for index in 0..total_frames {
-                let tone = if index < burst_frames {
-                    (TAU * 220.0 * index as f32 / rate).sin() * 0.9
-                } else if index == burst_frames + 10 {
-                    // Inject denormal and non-finite edge inputs mid-tail.
-                    1.0e-42_f32
-                } else if index == burst_frames + 20 {
-                    f32::NAN
-                } else {
-                    0.0
-                };
-                let out = rack.process([tone, tone], [tone * 0.5, tone * 0.5]);
-                assert_clean_fx_output(out, "max_feedback_stress");
-                peak = peak.max(out.wet[0].abs().max(out.wet[1].abs()));
+                for index in 0..total_frames {
+                    let tone = if index < burst_frames {
+                        (TAU * 220.0 * index as f32 / rate).sin() * 0.9
+                    } else if index == burst_frames + 10 {
+                        // Inject denormal and non-finite edge inputs mid-tail.
+                        1.0e-42_f32
+                    } else if index == burst_frames + 20 {
+                        f32::NAN
+                    } else {
+                        0.0
+                    };
+                    let out = rack.process([tone, tone], [tone * 0.5, tone * 0.5]);
+                    assert_clean_fx_output(out, "max_feedback_stress");
+                    peak = peak.max(out.wet[0].abs().max(out.wet[1].abs()));
+                }
+                assert!(
+                    peak > 0.1 && peak < 8.0,
+                    "rate={rate}: unexpected peak {peak}"
+                );
             }
-            assert!(
-                peak > 0.1 && peak < 8.0,
-                "rate={rate}: unexpected peak {peak}"
-            );
         }
-    }
+        {
+            // Kill toggles stay clean and global stop flushes ringing tails across sample rates.
+            const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
 
-    #[test]
-    fn kill_toggles_stay_clean_and_global_stop_flushes_ringing_tails_across_sample_rates() {
-        const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
+            for rate in RATES {
+                let params = ParamStore::new();
+                params.set(ParamId::ECHO_TIME_MS, 35.0);
+                params.set(ParamId::ECHO_FEEDBACK, 0.95);
+                params.set(ParamId::ECHO_SATURATION, 0.8);
+                params.set(ParamId::ECHO_TO_REVERB_SEND, 0.8);
+                params.set(ParamId::ECHO_RETURN, 1.2);
+                params.set(ParamId::REVERB_DECAY, 0.95);
+                params.set(ParamId::REVERB_PRE_DELAY_MS, 40.0);
+                params.set(ParamId::REVERB_RETURN, 1.2);
+                params.set(ParamId::FX_RETURN_LEVEL, 1.0);
 
-        for rate in RATES {
-            let params = ParamStore::new();
-            params.set(ParamId::ECHO_TIME_MS, 35.0);
-            params.set(ParamId::ECHO_FEEDBACK, 0.95);
-            params.set(ParamId::ECHO_SATURATION, 0.8);
-            params.set(ParamId::ECHO_TO_REVERB_SEND, 0.8);
-            params.set(ParamId::ECHO_RETURN, 1.2);
-            params.set(ParamId::REVERB_DECAY, 0.95);
-            params.set(ParamId::REVERB_PRE_DELAY_MS, 40.0);
-            params.set(ParamId::REVERB_RETURN, 1.2);
-            params.set(ParamId::FX_RETURN_LEVEL, 1.0);
+                let mut rack = SoundSystemFxRack::new(rate);
 
-            let mut rack = SoundSystemFxRack::new(rate);
+                // Rapidly toggle FX_RETURN_KILL every 64 frames under heavy drive.
+                for block in 0..120 {
+                    params.set_bool(ParamId::FX_RETURN_KILL, block % 2 == 1);
+                    rack.set_targets(&params, 0.035);
+                    for frame in 0..64 {
+                        let idx = block * 64 + frame;
+                        let x = (TAU * 330.0 * idx as f32 / rate).sin() * 0.7;
+                        let out = rack.process([x, -x], [x * 0.5, x * 0.5]);
+                        assert_clean_fx_output(out, "rapid_fx_return_kill");
+                    }
+                }
 
-            // Rapidly toggle FX_RETURN_KILL every 64 frames under heavy drive.
-            for block in 0..120 {
-                params.set_bool(ParamId::FX_RETURN_KILL, block % 2 == 1);
+                // Un-kill and drive signal. The tail must keep ringing once the input stops.
+                params.set_bool(ParamId::FX_RETURN_KILL, false);
                 rack.set_targets(&params, 0.035);
-                for frame in 0..64 {
-                    let idx = block * 64 + frame;
-                    let x = (TAU * 330.0 * idx as f32 / rate).sin() * 0.7;
-                    let out = rack.process([x, -x], [x * 0.5, x * 0.5]);
-                    assert_clean_fx_output(out, "rapid_fx_return_kill");
+                let drive = |rack: &mut SoundSystemFxRack| {
+                    for index in 0..2_048 {
+                        let x = (TAU * 440.0 * index as f32 / rate).sin() * 0.7;
+                        let out = rack.process([x, x], [x, x]);
+                        assert_clean_fx_output(out, "pre_mid_signal_clear");
+                    }
+                };
+                drive(&mut rack);
+                let mut tail = 0.0f32;
+                for _ in 0..9_600 {
+                    let out = rack.process([0.0, 0.0], [0.0, 0.0]);
+                    assert_clean_fx_output(out, "ringing_tail");
+                    tail = tail.max(out.wet[0].abs().max(out.wet[1].abs()));
                 }
-            }
+                assert!(tail > 0.05, "rate={rate}: no audible tail, got {tail}");
 
-            // Un-kill and drive signal. The tail must keep ringing once the input stops.
-            params.set_bool(ParamId::FX_RETURN_KILL, false);
-            rack.set_targets(&params, 0.035);
-            let drive = |rack: &mut SoundSystemFxRack| {
-                for index in 0..2_048 {
-                    let x = (TAU * 440.0 * index as f32 / rate).sin() * 0.7;
-                    let out = rack.process([x, x], [x, x]);
-                    assert_clean_fx_output(out, "pre_mid_signal_clear");
+                // Global Stop clears the rack in the middle of a signal.
+                drive(&mut rack);
+                rack.clear();
+
+                // Immediately after mid-signal clear with zero input, wet output must be exact zero.
+                let mut residual = 0.0f32;
+                for _ in 0..2_048 {
+                    let out = rack.process([0.0, 0.0], [0.0, 0.0]);
+                    assert_clean_fx_output(out, "post_mid_signal_clear");
+                    residual = residual.max(out.wet[0].abs().max(out.wet[1].abs()));
                 }
-            };
-            drive(&mut rack);
-            let mut tail = 0.0f32;
-            for _ in 0..9_600 {
-                let out = rack.process([0.0, 0.0], [0.0, 0.0]);
-                assert_clean_fx_output(out, "ringing_tail");
-                tail = tail.max(out.wet[0].abs().max(out.wet[1].abs()));
+                assert_eq!(
+                    residual, 0.0,
+                    "rate={rate}: mid-signal clear() must flush all tails to exact zero, got {residual}"
+                );
             }
-            assert!(tail > 0.05, "rate={rate}: no audible tail, got {tail}");
-
-            // Global Stop clears the rack in the middle of a signal.
-            drive(&mut rack);
-            rack.clear();
-
-            // Immediately after mid-signal clear with zero input, wet output must be exact zero.
-            let mut residual = 0.0f32;
-            for _ in 0..2_048 {
-                let out = rack.process([0.0, 0.0], [0.0, 0.0]);
-                assert_clean_fx_output(out, "post_mid_signal_clear");
-                residual = residual.max(out.wet[0].abs().max(out.wet[1].abs()));
-            }
-            assert_eq!(
-                residual, 0.0,
-                "rate={rate}: mid-signal clear() must flush all tails to exact zero, got {residual}"
-            );
         }
     }
 }

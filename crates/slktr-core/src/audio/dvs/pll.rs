@@ -358,201 +358,201 @@ mod tests {
     }
 
     #[test]
-    fn locks_to_steady_speeds_in_both_directions() {
-        for rate in [44_100, 48_000, 96_000] {
-            for carrier in [1_000.0, 2_000.0, 2_500.0] {
-                for velocity in [1.0, -1.0, 0.5, 1.5, -0.5, -1.5, 0.05, 3.0, -3.0] {
-                    let mut platter = Platter::new(rate, carrier);
-                    let mut pll = platter.pll();
-                    platter.play(&mut pll, velocity, 0.2);
-                    for _ in 0..rate / 20 {
-                        let (l, r) = platter.next(velocity);
-                        let out = pll.process_sample(l as f32, r as f32);
-                        let error = out.velocity / velocity - 1.0;
-                        assert!(error.abs() < 0.002, "{rate}/{carrier}/{velocity}: {out:?}");
-                        assert!(
-                            out.confidence > 0.95,
-                            "{rate}/{carrier}/{velocity}: {out:?}"
-                        );
-                        assert!(
-                            out.phase_error < 0.05,
-                            "{rate}/{carrier}/{velocity}: {out:?}"
-                        );
+    fn pll_tracks_steady_sweeps_and_scratches() {
+        {
+            // Locks to steady speeds in both directions.
+            for rate in [44_100, 48_000, 96_000] {
+                for carrier in [1_000.0, 2_000.0, 2_500.0] {
+                    for velocity in [1.0, -1.0, 0.5, 1.5, -0.5, -1.5, 0.05, 3.0, -3.0] {
+                        let mut platter = Platter::new(rate, carrier);
+                        let mut pll = platter.pll();
+                        platter.play(&mut pll, velocity, 0.2);
+                        for _ in 0..rate / 20 {
+                            let (l, r) = platter.next(velocity);
+                            let out = pll.process_sample(l as f32, r as f32);
+                            let error = out.velocity / velocity - 1.0;
+                            assert!(error.abs() < 0.002, "{rate}/{carrier}/{velocity}: {out:?}");
+                            assert!(
+                                out.confidence > 0.95,
+                                "{rate}/{carrier}/{velocity}: {out:?}"
+                            );
+                            assert!(
+                                out.phase_error < 0.05,
+                                "{rate}/{carrier}/{velocity}: {out:?}"
+                            );
+                        }
+                        let out = pll.output();
+                        assert!((out.amplitude - 0.5).abs() < 0.01, "{out:?}");
+                        for db in out.level_db {
+                            assert!((db + 9.03).abs() < 0.2 || velocity.abs() < 0.1, "{out:?}");
+                        }
                     }
-                    let out = pll.output();
-                    assert!((out.amplitude - 0.5).abs() < 0.01, "{out:?}");
-                    for db in out.level_db {
-                        assert!((db + 9.03).abs() < 0.2 || velocity.abs() < 0.1, "{out:?}");
-                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn follows_a_pitch_sweep() {
-        for direction in [1.0, -1.0] {
-            let mut platter = Platter::new(48_000, 1_000.0);
-            let mut pll = platter.pll();
-            platter.play(&mut pll, 0.5 * direction, 0.2);
-            for n in 0..96_000 {
-                let velocity = direction * (0.5 + f64::from(n) / 96_000.0);
-                let (l, r) = platter.next(velocity);
-                let out = pll.process_sample(l as f32, r as f32);
-                assert!(
-                    (out.velocity - velocity).abs() < 0.01,
-                    "{velocity}: {out:?}"
-                );
-            }
-            let out = platter.play(&mut pll, 1.5 * direction, 0.05);
-            assert!((out.velocity / (1.5 * direction) - 1.0).abs() < 0.002);
-        }
-    }
-
-    #[test]
-    fn instant_reversal_settles_in_milliseconds_without_overshoot() {
-        for (from, to) in [(1.0, -1.0), (-1.0, 1.0), (3.0, -3.0), (-3.0, 3.0)] {
-            let mut platter = Platter::new(48_000, 1_000.0);
-            let mut pll = platter.pll();
-            platter.play(&mut pll, from, 0.2);
-            for n in 0..4_800 {
-                let (l, r) = platter.next(to);
-                let out = pll.process_sample(l as f32, r as f32);
-                assert!(out.velocity.abs() < f64::abs(to) * 1.05, "{n}: {out:?}");
-                if n > 144 {
-                    assert!(out.velocity * to > 0.0, "{n}: wrong direction {out:?}");
-                }
-                if n > 960 {
-                    assert!((out.velocity / to - 1.0).abs() < 0.02, "{n}: {out:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn keeps_up_with_a_baby_scratch() {
-        for carrier in [1_000.0, 2_500.0] {
-            let mut platter = Platter::new(48_000, carrier);
-            let mut pll = platter.pll();
-            platter.play(&mut pll, 0.0, 0.05);
-            for n in 0..48_000 {
-                // Six strokes a second, peaking at three times normal speed.
-                let velocity = 3.0 * (TAU * 6.0 * f64::from(n) / 48_000.0).sin();
-                let (l, r) = platter.next(velocity);
-                let out = pll.process_sample(l as f32, r as f32);
-                if n > 4_800 {
-                    assert!(
-                        (out.velocity - velocity).abs() < 0.35,
-                        "{n} {velocity}: {out:?}"
-                    );
-                    assert!(out.confidence > 0.8, "{n} {velocity}: {out:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn needle_lift_falls_smoothly_to_zero() {
-        let mut platter = Platter::new(48_000, 1_000.0);
-        let mut pll = platter.pll();
-        let mut last = platter.play(&mut pll, -1.0, 0.2).velocity;
-        for _ in 0..24_000 {
-            // A -66 dBFS noise floor remains after the lift.
-            let (l, r) = (platter.hiss() * 0.0005, platter.hiss() * 0.0005);
-            let velocity = pll.process_sample(l as f32, r as f32).velocity;
-            assert!(
-                velocity <= 0.0 && velocity >= last - 1.0e-3,
-                "{last} -> {velocity}"
-            );
-            assert!((velocity - last).abs() < 0.01, "{last} -> {velocity}");
-            last = velocity;
-        }
-        let out = pll.output();
-        assert_eq!(out.velocity, 0.0);
-        assert!(out.confidence < 0.01 && out.level_db[0] < -60.0, "{out:?}");
-    }
-
-    #[test]
-    fn wiring_faults_and_noise_are_not_trusted() {
-        type Wiring = fn(f64, f64) -> (f64, f64);
-        let faults: [(&str, Wiring); 4] = [
-            ("mono", |l, _| (l, l)),
-            ("inverted mono", |l, _| (l, -l)),
-            ("dead right", |l, _| (l, 0.0)),
-            ("dead left", |_, r| (0.0, r)),
-        ];
-        for (name, wire) in faults {
-            for hiss in [0.0, 0.005] {
-                // Start from a good lock, so the fault has to be noticed rather than assumed.
+        {
+            // Follows a pitch sweep.
+            for direction in [1.0, -1.0] {
                 let mut platter = Platter::new(48_000, 1_000.0);
                 let mut pll = platter.pll();
-                platter.play(&mut pll, 1.0, 0.2);
-                for n in 0..24_000 {
-                    let (l, r) = platter.next(1.0);
-                    let (l, r) = wire(l, r);
-                    let (l, r) = (l + platter.hiss() * hiss, r + platter.hiss() * hiss);
+                platter.play(&mut pll, 0.5 * direction, 0.2);
+                for n in 0..96_000 {
+                    let velocity = direction * (0.5 + f64::from(n) / 96_000.0);
+                    let (l, r) = platter.next(velocity);
                     let out = pll.process_sample(l as f32, r as f32);
-                    if n > 12_000 {
-                        assert!(out.phase_error > 1.3, "{name}: {out:?}");
-                        assert!(out.confidence < 0.05, "{name}: {out:?}");
-                        assert!(out.velocity.abs() < 0.05, "{name}: {out:?}");
+                    assert!(
+                        (out.velocity - velocity).abs() < 0.01,
+                        "{velocity}: {out:?}"
+                    );
+                }
+                let out = platter.play(&mut pll, 1.5 * direction, 0.05);
+                assert!((out.velocity / (1.5 * direction) - 1.0).abs() < 0.002);
+            }
+        }
+        {
+            // Instant reversal settles in milliseconds without overshoot.
+            for (from, to) in [(1.0, -1.0), (-1.0, 1.0), (3.0, -3.0), (-3.0, 3.0)] {
+                let mut platter = Platter::new(48_000, 1_000.0);
+                let mut pll = platter.pll();
+                platter.play(&mut pll, from, 0.2);
+                for n in 0..4_800 {
+                    let (l, r) = platter.next(to);
+                    let out = pll.process_sample(l as f32, r as f32);
+                    assert!(out.velocity.abs() < f64::abs(to) * 1.05, "{n}: {out:?}");
+                    if n > 144 {
+                        assert!(out.velocity * to > 0.0, "{n}: wrong direction {out:?}");
+                    }
+                    if n > 960 {
+                        assert!((out.velocity / to - 1.0).abs() < 0.02, "{n}: {out:?}");
                     }
                 }
             }
         }
-
-        let mut platter = Platter::new(48_000, 1_000.0);
-        let mut pll = platter.pll();
-        for n in 0..48_000 {
-            let (l, r) = (platter.hiss() * 0.5, platter.hiss() * 0.5);
-            let out = pll.process_sample(l as f32, r as f32);
-            assert!(n < 4_800 || out.confidence < 0.3, "noise {n}: {out:?}");
-        }
-    }
-
-    #[test]
-    fn tolerates_imperfect_cartridges() {
-        // 2 dB channel imbalance, 10 degrees of skew and hiss about 30 dB down.
-        let mut platter = Platter::new(48_000, 1_000.0);
-        let mut pll = platter.pll();
-        let mut mean = 0.0;
-        for n in 0..96_000 {
-            let (l, _) = platter.next(1.0);
-            let r = 0.4 * (platter.phase + 0.175).sin();
-            let (l, r) = (l + platter.hiss() * 0.02, r + platter.hiss() * 0.02);
-            let out = pll.process_sample(l as f32, r as f32);
-            if n >= 48_000 {
-                mean += out.velocity / 48_000.0;
-                assert!((out.velocity - 1.0).abs() < 0.03, "{out:?}");
-                assert!(out.confidence > 0.9, "{out:?}");
+        {
+            // Keeps up with a baby scratch.
+            for carrier in [1_000.0, 2_500.0] {
+                let mut platter = Platter::new(48_000, carrier);
+                let mut pll = platter.pll();
+                platter.play(&mut pll, 0.0, 0.05);
+                for n in 0..48_000 {
+                    // Six strokes a second, peaking at three times normal speed.
+                    let velocity = 3.0 * (TAU * 6.0 * f64::from(n) / 48_000.0).sin();
+                    let (l, r) = platter.next(velocity);
+                    let out = pll.process_sample(l as f32, r as f32);
+                    if n > 4_800 {
+                        assert!(
+                            (out.velocity - velocity).abs() < 0.35,
+                            "{n} {velocity}: {out:?}"
+                        );
+                        assert!(out.confidence > 0.8, "{n} {velocity}: {out:?}");
+                    }
+                }
             }
         }
-        assert!((mean - 1.0).abs() < 0.0005, "biased speed {mean}");
     }
 
     #[test]
-    fn hostile_input_stays_finite_and_the_loop_recovers() {
-        let mut platter = Platter::new(48_000, 1_000.0);
-        let mut pll = platter.pll();
-        pll.set_carrier_hz(f32::NAN);
-        pll.set_threshold_db(f32::NAN);
-        let bad = [
-            f32::NAN,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::MAX,
-            f32::MIN,
-            f32::from_bits(1),
-        ];
-        for n in 0..6_000 {
-            let out = pll.process_sample(bad[n % bad.len()], bad[(n / 7) % bad.len()]);
-            assert!(out.velocity.is_finite() && out.amplitude.is_finite());
-            assert!(out.phase_radians.is_finite() && out.phase_error.is_finite());
-            assert!(out.level_db.iter().all(|db| db.is_finite()));
-            assert!((0.0..=1.0).contains(&out.confidence));
+    fn pll_handles_lift_faults_and_hostile_input() {
+        {
+            // Needle lift falls smoothly to zero.
+            let mut platter = Platter::new(48_000, 1_000.0);
+            let mut pll = platter.pll();
+            let mut last = platter.play(&mut pll, -1.0, 0.2).velocity;
+            for _ in 0..24_000 {
+                // A -66 dBFS noise floor remains after the lift.
+                let (l, r) = (platter.hiss() * 0.0005, platter.hiss() * 0.0005);
+                let velocity = pll.process_sample(l as f32, r as f32).velocity;
+                assert!(
+                    velocity <= 0.0 && velocity >= last - 1.0e-3,
+                    "{last} -> {velocity}"
+                );
+                assert!((velocity - last).abs() < 0.01, "{last} -> {velocity}");
+                last = velocity;
+            }
+            let out = pll.output();
+            assert_eq!(out.velocity, 0.0);
+            assert!(out.confidence < 0.01 && out.level_db[0] < -60.0, "{out:?}");
         }
-        let out = platter.play(&mut pll, 1.0, 0.3);
-        assert!((out.velocity - 1.0).abs() < 0.002, "{out:?}");
-        assert!(out.confidence > 0.95, "{out:?}");
+        {
+            // Wiring faults and noise are not trusted.
+            type Wiring = fn(f64, f64) -> (f64, f64);
+            let faults: [(&str, Wiring); 4] = [
+                ("mono", |l, _| (l, l)),
+                ("inverted mono", |l, _| (l, -l)),
+                ("dead right", |l, _| (l, 0.0)),
+                ("dead left", |_, r| (0.0, r)),
+            ];
+            for (name, wire) in faults {
+                for hiss in [0.0, 0.005] {
+                    // Start from a good lock, so the fault has to be noticed rather than assumed.
+                    let mut platter = Platter::new(48_000, 1_000.0);
+                    let mut pll = platter.pll();
+                    platter.play(&mut pll, 1.0, 0.2);
+                    for n in 0..24_000 {
+                        let (l, r) = platter.next(1.0);
+                        let (l, r) = wire(l, r);
+                        let (l, r) = (l + platter.hiss() * hiss, r + platter.hiss() * hiss);
+                        let out = pll.process_sample(l as f32, r as f32);
+                        if n > 12_000 {
+                            assert!(out.phase_error > 1.3, "{name}: {out:?}");
+                            assert!(out.confidence < 0.05, "{name}: {out:?}");
+                            assert!(out.velocity.abs() < 0.05, "{name}: {out:?}");
+                        }
+                    }
+                }
+            }
+
+            let mut platter = Platter::new(48_000, 1_000.0);
+            let mut pll = platter.pll();
+            for n in 0..48_000 {
+                let (l, r) = (platter.hiss() * 0.5, platter.hiss() * 0.5);
+                let out = pll.process_sample(l as f32, r as f32);
+                assert!(n < 4_800 || out.confidence < 0.3, "noise {n}: {out:?}");
+            }
+        }
+        {
+            // Tolerates imperfect cartridges.
+            // 2 dB channel imbalance, 10 degrees of skew and hiss about 30 dB down.
+            let mut platter = Platter::new(48_000, 1_000.0);
+            let mut pll = platter.pll();
+            let mut mean = 0.0;
+            for n in 0..96_000 {
+                let (l, _) = platter.next(1.0);
+                let r = 0.4 * (platter.phase + 0.175).sin();
+                let (l, r) = (l + platter.hiss() * 0.02, r + platter.hiss() * 0.02);
+                let out = pll.process_sample(l as f32, r as f32);
+                if n >= 48_000 {
+                    mean += out.velocity / 48_000.0;
+                    assert!((out.velocity - 1.0).abs() < 0.03, "{out:?}");
+                    assert!(out.confidence > 0.9, "{out:?}");
+                }
+            }
+            assert!((mean - 1.0).abs() < 0.0005, "biased speed {mean}");
+        }
+        {
+            // Hostile input stays finite and the loop recovers.
+            let mut platter = Platter::new(48_000, 1_000.0);
+            let mut pll = platter.pll();
+            pll.set_carrier_hz(f32::NAN);
+            pll.set_threshold_db(f32::NAN);
+            let bad = [
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MAX,
+                f32::MIN,
+                f32::from_bits(1),
+            ];
+            for n in 0..6_000 {
+                let out = pll.process_sample(bad[n % bad.len()], bad[(n / 7) % bad.len()]);
+                assert!(out.velocity.is_finite() && out.amplitude.is_finite());
+                assert!(out.phase_radians.is_finite() && out.phase_error.is_finite());
+                assert!(out.level_db.iter().all(|db| db.is_finite()));
+                assert!((0.0..=1.0).contains(&out.confidence));
+            }
+            let out = platter.play(&mut pll, 1.0, 0.3);
+            assert!((out.velocity - 1.0).abs() < 0.002, "{out:?}");
+            assert!(out.confidence > 0.95, "{out:?}");
+        }
     }
 }

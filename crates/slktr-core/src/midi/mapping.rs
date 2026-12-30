@@ -2069,949 +2069,612 @@ mod tests {
     }
 
     #[test]
-    fn builtin_map_drives_each_control_and_nothing_else() {
-        let table = MappingTable::builtin();
-        // Sends one message to a fresh console and checks every parameter afterwards.
-        let check = |params: &ParamStore, event, id: ParamId, expected: f32| {
-            let before = params.snapshot();
-            assert_eq!(table.dispatch(event, params), Dispatch::Handled);
-            for (other, value) in before {
-                let expected = if other == id { expected } else { value };
-                assert!(
-                    (params.get(other) - expected).abs() < 1.0e-5,
-                    "{event:?}: {} is {}, expected {expected}",
-                    other.name(),
-                    params.get(other)
-                );
-            }
-        };
-
-        for (controller, id, low, high) in [
-            (19, ParamId::BAND_GAIN[0], -60.0, 12.0),
-            (23, ParamId::BAND_GAIN[1], -60.0, 12.0),
-            (27, ParamId::BAND_GAIN[2], -60.0, 12.0),
-            (31, ParamId::BAND_GAIN[3], -60.0, 12.0),
-            (35, ParamId::BAND_GAIN_B[0], -60.0, 12.0),
-            (39, ParamId::BAND_GAIN_B[1], -60.0, 12.0),
-            (43, ParamId::BAND_GAIN_B[2], -60.0, 12.0),
-            (47, ParamId::BAND_GAIN_B[3], -60.0, 12.0),
-            (51, ParamId::MASTER_GAIN, -60.0, 12.0),
-            (2, ParamId::DECK_B_FADER, -60.0, 0.0),
-            (1, ParamId::CROSSFADER, -1.0, 1.0),
-        ] {
-            let params = ParamStore::new();
-            check(&params, cc(controller, 127), id, high);
-            check(&params, cc(controller, 0), id, low);
-        }
-
-        for (number, id, held) in [
-            (13, ParamId::BAND_KILL_MOMENTARY[0], 1.0),
-            (11, ParamId::SIREN_TRIGGER, 1.0),
-            (29, ParamId::ECHO_PUNCH, 1.0),
-            (30, ParamId::REVERB_PUNCH, 1.0),
-            (35, ParamId::DECK_A_NUDGE, 3.5),
-            (36, ParamId::DECK_B_NUDGE, 3.5),
-        ] {
-            let params = ParamStore::new();
-            check(&params, note(number, 127), id, held);
-            check(&params, note(number, 0), id, 0.0);
-        }
-
-        for (number, id) in [
-            (1, ParamId::BAND_KILL[0]),
-            (37, ParamId::DECK_A_CUE),
-            (38, ParamId::DECK_B_CUE),
-        ] {
-            let params = ParamStore::new();
-            check(&params, note(number, 127), id, 1.0);
-            check(&params, note(number, 0), id, 1.0);
-            check(&params, note(number, 127), id, 0.0);
-        }
-
-        let buttons = [
-            (3, MidiAction::TriggerPad(0)),
-            (14, MidiAction::GlobalStop),
-            (25, MidiAction::PlayPause),
-            (31, MidiAction::CratePrev),
-            (32, MidiAction::CrateNext),
-            (33, MidiAction::CrateLoadSelected),
-            (34, MidiAction::CrateToggle),
-            (39, MidiAction::DeckPlayPause(1)),
-            (40, MidiAction::DeckCue(1)),
-            (41, MidiAction::DeckARewind),
-            (42, MidiAction::DeckBRewind),
-        ];
-        let second_pad_row = (43..=50).zip((8..=15).map(MidiAction::TriggerPad));
-        let params = ParamStore::new();
-        for (number, action) in buttons.into_iter().chain(second_pad_row) {
-            assert_eq!(
-                table.dispatch(note(number, 127), &params),
-                Dispatch::Action(action),
-                "note {number}"
-            );
-            assert_eq!(
-                table.dispatch(note(number, 0), &params),
-                Dispatch::Handled,
-                "note {number} release"
-            );
-        }
-    }
-
-    #[test]
-    fn relative_encoders_move_parameters_toggles_and_the_crate_cursor() {
-        let profile = MappingProfile {
-            name: "test".to_owned(),
-            bindings: vec![cc_spec(
-                99,
-                BindingMode::Relative,
-                ParamId::MASTER_GAIN,
-                ParamLaw::Fader,
-            )],
-            ..MappingProfile::default()
-        };
-        let table = MappingTable::from_profile(&profile).unwrap();
-        let params = ParamStore::new();
-        params.set(ParamId::MASTER_GAIN, 0.0);
-        table.dispatch(cc(99, 1), &params);
-        assert!(params.get(ParamId::MASTER_GAIN) > 0.0);
-        let up = params.get(ParamId::MASTER_GAIN);
-        table.dispatch(cc(99, 127), &params);
-        assert!(params.get(ParamId::MASTER_GAIN) < up);
-
-        let bindings = PHASE5_PARAMS
-            .into_iter()
-            .enumerate()
-            .map(|(offset, id)| {
-                cc_spec(
-                    90 + offset as u8,
-                    BindingMode::Relative,
-                    id,
-                    ParamLaw::Curve,
-                )
-            })
-            .collect();
-        let profile = MappingProfile {
-            name: "phase5-encoders".to_owned(),
-            bindings,
-            ..MappingProfile::default()
-        };
-        let table = MappingTable::from_profile(&profile).unwrap();
-        let params = ParamStore::new();
-
-        for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
-            let number = 90 + offset as u8;
-            let spec = id.spec();
-            if spec.kind == ParamKind::Boolean {
-                params.set_bool(id, false);
-                table.dispatch(cc(number, 1), &params);
-                assert!(params.get_bool(id), "{} encoder up was not ON", id.name());
-                table.dispatch(cc(number, 127), &params);
-                assert!(
-                    !params.get_bool(id),
-                    "{} encoder down was not OFF",
-                    id.name()
-                );
-            } else {
-                params.set(id, spec.denormalize(0.5));
-                let before = params.get(id);
-                let up_delta = if spec.kind == ParamKind::Choice {
-                    10
-                } else {
-                    1
-                };
-                table.dispatch(cc(number, up_delta), &params);
-                let up = params.get(id);
-                assert!(up > before, "{} encoder up did not rise", id.name());
-                let down_delta = if spec.kind == ParamKind::Choice {
-                    118
-                } else {
-                    127
-                };
-                table.dispatch(cc(number, down_delta), &params);
-                assert!(
-                    params.get(id) < up,
-                    "{} encoder down did not fall",
-                    id.name()
-                );
-            }
-        }
-
-        let crate_encoder = table_of(BindingSpec {
-            action: Some(MidiAction::CrateNext),
-            ..BindingSpec::new(BindingKind::Cc, 99, BindingMode::Relative)
-        });
-        for (value, expected) in [
-            (1, Dispatch::Action(MidiAction::CrateNext)),
-            (127, Dispatch::Action(MidiAction::CratePrev)),
-            (64, Dispatch::Handled),
-        ] {
-            assert_eq!(crate_encoder.dispatch(cc(99, value), &params), expected);
-        }
-    }
-
-    #[test]
-    fn learn_bindings_dispatch_clear_and_replace_duplicate_messages() {
-        let mut table = MappingTable::builtin();
-        let params = ParamStore::new();
-        table.learn_binding(ParamId::MASTER_GAIN, cc(99, 0));
-        table.dispatch(cc(99, 127), &params);
-        assert!((params.get(ParamId::MASTER_GAIN) - 12.0).abs() < 1.0e-5);
-        table.clear_param(ParamId::MASTER_GAIN);
-        assert_eq!(table.dispatch(cc(99, 127), &params), Dispatch::Unhandled);
-
-        let mut table = MappingTable::builtin();
-        table.learn_binding(ParamId::SIREN_TRIGGER, note(40, 127));
-        table.dispatch(note(40, 127), &params);
-        assert!(params.get_bool(ParamId::SIREN_TRIGGER));
-        table.dispatch(note(40, 0), &params);
-        assert!(!params.get_bool(ParamId::SIREN_TRIGGER));
-
-        let mut table = MappingTable::builtin();
-        let params = ParamStore::new();
-        table.learn_binding(ParamId::MASTER_GAIN, cc(99, 0));
-        table.learn_binding(ParamId::ECHO_FEEDBACK, cc(99, 0));
-        table.dispatch(cc(99, 127), &params);
-        assert!(
-            (params.get(ParamId::ECHO_FEEDBACK) - 1.05).abs() < 1.0e-5,
-            "duplicate message should replace the previous target"
-        );
-        assert_eq!(params.get(ParamId::MASTER_GAIN), 0.0);
-
-        let mut learn = LearnSession::new();
-        assert!(!learn.arm(ParamId::MASTER_GAIN));
-        learn.toggle();
-        assert!(learn.arm(ParamId::MASTER_GAIN));
-        assert_eq!(
-            learn.armed(),
-            Some(LearnTarget::Param(ParamId::MASTER_GAIN))
-        );
-        assert!(learn.is_selected(ParamId::MASTER_GAIN));
-        learn.confirm(cc(21, 127), true);
-        assert_eq!(learn.armed(), None);
-        assert!(learn.is_selected(ParamId::MASTER_GAIN));
-        assert_eq!(
-            learn.confirmation(),
-            Some((
-                MidiEvent::Control {
-                    channel: 1,
-                    controller: 21,
-                    value: 127
-                },
-                true
-            ))
-        );
-        learn.clear_armed();
-        assert_eq!(learn.armed(), None);
-        assert_eq!(learn.confirmation(), None);
-        assert!(!learn.is_selected(ParamId::MASTER_GAIN));
-        learn.exit();
-        assert!(!learn.active());
-    }
-
-    #[test]
-    fn learned_parameters_cover_their_range_and_survive_a_save() {
-        let targets = || {
-            (70..).zip(
-                PHASE5_PARAMS
-                    .into_iter()
-                    .chain(MIC_AND_FX_RACK_PARAMS)
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let mut table = MappingTable::builtin();
-        let mut learn = LearnSession::new();
-        learn.toggle();
-        for (number, id) in targets() {
-            assert!(learn.arm(id), "{} must be learnable", id.name());
-            table.learn_binding(id, cc(number, 0));
-        }
-
-        for table in [&table, &reloaded(&table)] {
-            let params = ParamStore::new();
-            for (number, id) in targets() {
-                let spec = id.spec();
-                for (value, expected) in [(127, spec.max), (0, spec.min)] {
-                    assert_eq!(
-                        table.dispatch(cc(number, value), &params),
-                        Dispatch::Handled
-                    );
+    fn builtin_map_buttons_and_encoders_drive_controls() {
+        {
+            // Builtin map drives each control and nothing else.
+            let table = MappingTable::builtin();
+            // Sends one message to a fresh console and checks every parameter afterwards.
+            let check = |params: &ParamStore, event, id: ParamId, expected: f32| {
+                let before = params.snapshot();
+                assert_eq!(table.dispatch(event, params), Dispatch::Handled);
+                for (other, value) in before {
+                    let expected = if other == id { expected } else { value };
                     assert!(
-                        (params.get(id) - expected).abs() < 1.0e-4,
-                        "{} at CC value {value}: {}",
-                        id.name(),
-                        params.get(id)
+                        (params.get(other) - expected).abs() < 1.0e-5,
+                        "{event:?}: {} is {}, expected {expected}",
+                        other.name(),
+                        params.get(other)
+                    );
+                }
+            };
+
+            for (controller, id, low, high) in [
+                (19, ParamId::BAND_GAIN[0], -60.0, 12.0),
+                (23, ParamId::BAND_GAIN[1], -60.0, 12.0),
+                (27, ParamId::BAND_GAIN[2], -60.0, 12.0),
+                (31, ParamId::BAND_GAIN[3], -60.0, 12.0),
+                (35, ParamId::BAND_GAIN_B[0], -60.0, 12.0),
+                (39, ParamId::BAND_GAIN_B[1], -60.0, 12.0),
+                (43, ParamId::BAND_GAIN_B[2], -60.0, 12.0),
+                (47, ParamId::BAND_GAIN_B[3], -60.0, 12.0),
+                (51, ParamId::MASTER_GAIN, -60.0, 12.0),
+                (2, ParamId::DECK_B_FADER, -60.0, 0.0),
+                (1, ParamId::CROSSFADER, -1.0, 1.0),
+            ] {
+                let params = ParamStore::new();
+                check(&params, cc(controller, 127), id, high);
+                check(&params, cc(controller, 0), id, low);
+            }
+
+            for (number, id, held) in [
+                (13, ParamId::BAND_KILL_MOMENTARY[0], 1.0),
+                (11, ParamId::SIREN_TRIGGER, 1.0),
+                (29, ParamId::ECHO_PUNCH, 1.0),
+                (30, ParamId::REVERB_PUNCH, 1.0),
+                (35, ParamId::DECK_A_NUDGE, 3.5),
+                (36, ParamId::DECK_B_NUDGE, 3.5),
+            ] {
+                let params = ParamStore::new();
+                check(&params, note(number, 127), id, held);
+                check(&params, note(number, 0), id, 0.0);
+            }
+
+            for (number, id) in [
+                (1, ParamId::BAND_KILL[0]),
+                (37, ParamId::DECK_A_CUE),
+                (38, ParamId::DECK_B_CUE),
+            ] {
+                let params = ParamStore::new();
+                check(&params, note(number, 127), id, 1.0);
+                check(&params, note(number, 0), id, 1.0);
+                check(&params, note(number, 127), id, 0.0);
+            }
+
+            let buttons = [
+                (3, MidiAction::TriggerPad(0)),
+                (14, MidiAction::GlobalStop),
+                (25, MidiAction::PlayPause),
+                (31, MidiAction::CratePrev),
+                (32, MidiAction::CrateNext),
+                (33, MidiAction::CrateLoadSelected),
+                (34, MidiAction::CrateToggle),
+                (39, MidiAction::DeckPlayPause(1)),
+                (40, MidiAction::DeckCue(1)),
+                (41, MidiAction::DeckARewind),
+                (42, MidiAction::DeckBRewind),
+            ];
+            let second_pad_row = (43..=50).zip((8..=15).map(MidiAction::TriggerPad));
+            let params = ParamStore::new();
+            for (number, action) in buttons.into_iter().chain(second_pad_row) {
+                assert_eq!(
+                    table.dispatch(note(number, 127), &params),
+                    Dispatch::Action(action),
+                    "note {number}"
+                );
+                assert_eq!(
+                    table.dispatch(note(number, 0), &params),
+                    Dispatch::Handled,
+                    "note {number} release"
+                );
+            }
+        }
+        {
+            // Relative encoders move parameters toggles and the crate cursor.
+            let profile = MappingProfile {
+                name: "test".to_owned(),
+                bindings: vec![cc_spec(
+                    99,
+                    BindingMode::Relative,
+                    ParamId::MASTER_GAIN,
+                    ParamLaw::Fader,
+                )],
+                ..MappingProfile::default()
+            };
+            let table = MappingTable::from_profile(&profile).unwrap();
+            let params = ParamStore::new();
+            params.set(ParamId::MASTER_GAIN, 0.0);
+            table.dispatch(cc(99, 1), &params);
+            assert!(params.get(ParamId::MASTER_GAIN) > 0.0);
+            let up = params.get(ParamId::MASTER_GAIN);
+            table.dispatch(cc(99, 127), &params);
+            assert!(params.get(ParamId::MASTER_GAIN) < up);
+
+            let bindings = PHASE5_PARAMS
+                .into_iter()
+                .enumerate()
+                .map(|(offset, id)| {
+                    cc_spec(
+                        90 + offset as u8,
+                        BindingMode::Relative,
+                        id,
+                        ParamLaw::Curve,
+                    )
+                })
+                .collect();
+            let profile = MappingProfile {
+                name: "phase5-encoders".to_owned(),
+                bindings,
+                ..MappingProfile::default()
+            };
+            let table = MappingTable::from_profile(&profile).unwrap();
+            let params = ParamStore::new();
+
+            for (offset, id) in PHASE5_PARAMS.into_iter().enumerate() {
+                let number = 90 + offset as u8;
+                let spec = id.spec();
+                if spec.kind == ParamKind::Boolean {
+                    params.set_bool(id, false);
+                    table.dispatch(cc(number, 1), &params);
+                    assert!(params.get_bool(id), "{} encoder up was not ON", id.name());
+                    table.dispatch(cc(number, 127), &params);
+                    assert!(
+                        !params.get_bool(id),
+                        "{} encoder down was not OFF",
+                        id.name()
+                    );
+                } else {
+                    params.set(id, spec.denormalize(0.5));
+                    let before = params.get(id);
+                    let up_delta = if spec.kind == ParamKind::Choice {
+                        10
+                    } else {
+                        1
+                    };
+                    table.dispatch(cc(number, up_delta), &params);
+                    let up = params.get(id);
+                    assert!(up > before, "{} encoder up did not rise", id.name());
+                    let down_delta = if spec.kind == ParamKind::Choice {
+                        118
+                    } else {
+                        127
+                    };
+                    table.dispatch(cc(number, down_delta), &params);
+                    assert!(
+                        params.get(id) < up,
+                        "{} encoder down did not fall",
+                        id.name()
                     );
                 }
             }
-            // Bindings that were not learned survive the save too.
-            assert_eq!(
-                table.dispatch(note(3, 127), &params),
-                Dispatch::Action(MidiAction::TriggerPad(0))
-            );
-        }
 
-        // A file from a newer version may name a parameter that does not exist here.
-        let mut profile = table.to_profile("future");
-        profile.bindings.push(BindingSpec {
-            param: Some("future_parameter".into()),
-            ..BindingSpec::new(BindingKind::Cc, 120, BindingMode::Absolute)
-        });
-        let table = MappingTable::from_profile(&profile).unwrap();
-        assert_eq!(
-            table.dispatch(cc(120, 127), &ParamStore::new()),
-            Dispatch::Unhandled
-        );
-    }
-
-    #[test]
-    fn learned_notes_toggle_switches_and_step_choices() {
-        let mut table = MappingTable::builtin();
-        let params = ParamStore::new();
-        for (number, id) in (80..).zip(PHASE5_PARAMS) {
-            // A press steps to the next value and wraps. A release changes nothing.
-            let steps = match id.spec().kind {
-                ParamKind::Boolean => 2,
-                ParamKind::Choice => id.spec().variants.len(),
-                ParamKind::Continuous => continue,
-            };
-            table.learn_binding(id, note(number, 127));
-            params.set(id, 0.0);
-            for step in 1..=steps {
-                table.dispatch(note(number, 127), &params);
-                table.dispatch(note(number, 0), &params);
-                assert_eq!(
-                    params.get_choice(id),
-                    step % steps,
-                    "{} after press {step}",
-                    id.name()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn learned_actions_dispatch_hold_survive_a_save_and_clear() {
-        let params = ParamStore::new();
-        for (action, momentary) in [
-            (MidiAction::DeckFxHold(0), true),
-            (MidiAction::DeckFxHold(1), true),
-            (MidiAction::MicPtt, true),
-            (MidiAction::HotCue { deck: 1, slot: 3 }, false),
-            (MidiAction::HotCue { deck: 0, slot: 2 }, false),
-            (MidiAction::GlobalStop, false),
-            (MidiAction::DeckARewind, false),
-            (MidiAction::DeckBRewind, false),
-        ] {
-            let mut learn = LearnSession::new();
-            learn.toggle();
-            assert!(learn.arm_action(action));
-            assert_eq!(learn.armed(), Some(LearnTarget::Action(action)));
-
-            for message in [note as fn(u8, u8) -> MidiEvent, cc] {
-                let mut table = MappingTable::builtin();
-                table.clear_action(action);
-                table.learn_action_binding(action, message(101, 127));
-                for table in [&table, &reloaded(&table)] {
-                    let (press, release) = if momentary {
-                        (
-                            Dispatch::ActionHold(action, true),
-                            Dispatch::ActionHold(action, false),
-                        )
-                    } else {
-                        (Dispatch::Action(action), Dispatch::Handled)
-                    };
-                    assert_eq!(table.dispatch(message(101, 127), &params), press);
-                    assert_eq!(table.dispatch(message(101, 0), &params), release);
-                }
-                table.clear_action(action);
-                assert_eq!(
-                    table.dispatch(message(101, 127), &params),
-                    Dispatch::Unhandled,
-                    "{action:?}"
-                );
-            }
-        }
-
-        // Clearing also removes the built-in button, and the saved name must not change.
-        let mut table = MappingTable::builtin();
-        table.clear_action(MidiAction::DeckARewind);
-        assert_eq!(table.dispatch(note(41, 127), &params), Dispatch::Unhandled);
-        let json = serde_json::to_string(&table.to_profile("names")).unwrap();
-        assert!(json.contains("\"global_stop\""), "{json}");
-    }
-
-    #[test]
-    fn mapping_profile_load_validates_schema_and_keeps_legacy_inserts_inert() {
-        let profile = MappingProfile {
-            name: "legacy-inserts".to_owned(),
-            bindings: vec![
-                cc_spec(
-                    120,
-                    BindingMode::Absolute,
-                    ParamId::DUB_DRIVE_ENABLED,
-                    ParamLaw::Curve,
-                ),
-                cc_spec(
-                    121,
-                    BindingMode::Absolute,
-                    ParamId::TREMOLO_RATE_HZ,
-                    ParamLaw::Curve,
-                ),
-            ],
-            ..MappingProfile::default()
-        };
-        let table = MappingTable::from_profile(&profile).unwrap();
-        let params = ParamStore::new();
-        table.dispatch(cc(120, 127), &params);
-        assert!(params.get_bool(ParamId::DUB_DRIVE_ENABLED));
-        table.dispatch(cc(121, 127), &params);
-        assert!((params.get(ParamId::TREMOLO_RATE_HZ) - 18.0).abs() < 1.0e-4);
-
-        let mut learn = LearnSession::new();
-        learn.toggle();
-        assert!(!learn.arm(ParamId::DUB_DRIVE_ENABLED));
-        assert!(!learn.arm(ParamId::TREMOLO_DEPTH));
-        assert_eq!(learn.armed(), None);
-        assert!(learn.arm(ParamId::COLOR_FILTER_SWEEP));
-
-        let builtin = MappingTable::builtin();
-        assert!(
-            builtin
-                .bindings()
-                .iter()
-                .all(|binding| match &binding.target {
-                    Target::Param { id, .. } => id.is_midi_learnable(),
-                    Target::Action(_) => true,
-                })
-        );
-
-        let mut profile = akai_profile();
-        profile.schema_version = MAPPING_SCHEMA_VERSION + 1;
-        assert!(
-            MappingTable::from_profile(&profile).is_err(),
-            "future schema version should be rejected"
-        );
-        profile.schema_version = 0;
-        assert!(
-            MappingTable::from_profile(&profile).is_err(),
-            "zero schema version should be rejected"
-        );
-    }
-
-    #[test]
-    fn learning_two_decks_survives_save_and_replaces_legacy_omni() {
-        let legacy: MappingProfile = serde_json::from_str(
-            r#"{"schema_version":1,"name":"legacy",
-            "bindings":[{"kind":"note","number":1,"mode":"toggle","action":"play_pause"}]}"#,
-        )
-        .unwrap();
-        let mut table = MappingTable::from_profile(&legacy).unwrap();
-        let params = ParamStore::new();
-        let cue = |status| super::super::parse_message(&[status, 1, 127]).unwrap();
-        assert_eq!(
-            table.dispatch(cue(0x91), &params),
-            Dispatch::Action(MidiAction::PlayPause)
-        );
-        table.learn_action_binding(MidiAction::DeckCue(0), cue(0x90));
-        table.learn_action_binding(MidiAction::DeckCue(1), cue(0x91));
-        let json = serde_json::to_string(&table.to_profile("dual")).unwrap();
-        let restored = MappingTable::from_profile(&serde_json::from_str(&json).unwrap()).unwrap();
-        assert_eq!(
-            restored.dispatch(cue(0x90), &params),
-            Dispatch::Action(MidiAction::DeckCue(0))
-        );
-        assert_eq!(
-            restored.dispatch(cue(0x91), &params),
-            Dispatch::Action(MidiAction::DeckCue(1))
-        );
-        assert_eq!(restored.dispatch(cue(0x92), &params), Dispatch::Unhandled);
-    }
-
-    fn table_of(spec: BindingSpec) -> MappingTable {
-        MappingTable::from_profile(&MappingProfile {
-            bindings: vec![spec],
-            ..MappingProfile::default()
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn relative_encodings_decode_and_scale_with_sensitivity() {
-        use RelativeEncoding::{BinaryOffset, SignMagnitude, TwosComplement};
-        for (encoding, value, step) in [
-            (TwosComplement, 0, 0),
-            (TwosComplement, 1, 1),
-            (TwosComplement, 63, 63),
-            (TwosComplement, 64, 0),
-            (TwosComplement, 65, -63),
-            (TwosComplement, 127, -1),
-            (BinaryOffset, 0, -64),
-            (BinaryOffset, 63, -1),
-            (BinaryOffset, 64, 0),
-            (BinaryOffset, 65, 1),
-            (BinaryOffset, 127, 63),
-            (SignMagnitude, 0, 0),
-            (SignMagnitude, 1, 1),
-            (SignMagnitude, 63, 63),
-            (SignMagnitude, 64, 0),
-            (SignMagnitude, 65, -1),
-            (SignMagnitude, 127, -63),
-        ] {
-            assert_eq!(
-                decode_relative(encoding, value),
-                step,
-                "{encoding:?} {value}"
-            );
-        }
-
-        // The last sensitivity is out of range and clamps to 8.
-        for (sensitivity, factor) in [(None, 1.0), (Some(0.5), 0.5), (Some(99.0), 8.0)] {
-            for (encoding, down) in [
-                (TwosComplement, 126),
-                (BinaryOffset, 62),
-                (SignMagnitude, 66),
+            let crate_encoder = table_of(BindingSpec {
+                action: Some(MidiAction::CrateNext),
+                ..BindingSpec::new(BindingKind::Cc, 99, BindingMode::Relative)
+            });
+            for (value, expected) in [
+                (1, Dispatch::Action(MidiAction::CrateNext)),
+                (127, Dispatch::Action(MidiAction::CratePrev)),
+                (64, Dispatch::Handled),
             ] {
-                let table = table_of(BindingSpec {
-                    encoding: Some(encoding),
-                    sensitivity,
-                    ..cc_spec(
-                        9,
-                        BindingMode::Relative,
-                        ParamId::ECHO_SEND,
-                        ParamLaw::Curve,
-                    )
-                });
-                let params = ParamStore::new();
-                params.set(ParamId::ECHO_SEND, 0.5);
-                table.dispatch(cc(9, down), &params);
-                let expected = 0.5 - 2.0 * factor / 64.0;
-                assert!((params.get(ParamId::ECHO_SEND) - expected).abs() < 1.0e-5);
+                assert_eq!(crate_encoder.dispatch(cc(99, value), &params), expected);
             }
         }
-    }
-
-    #[test]
-    fn curves_deadzones_and_invert_shape_absolute_controls() {
-        for curve in [
-            BindingCurve::Linear,
-            BindingCurve::Logarithmic,
-            BindingCurve::Exponential,
-            BindingCurve::SCurve,
-        ] {
-            assert_eq!(curve.apply(0.0), 0.0);
-            assert_eq!(curve.apply(1.0), 1.0);
-            assert_eq!(curve.apply(f32::NAN), 0.0);
-            let mut last = 0.0;
-            for step in 1..=100 {
-                let value = curve.apply(step as f32 / 100.0);
-                assert!(value > last, "{curve:?} must rise at step {step}");
-                last = value;
+        {
+            // Relative encodings decode and scale with sensitivity.
+            use RelativeEncoding::{BinaryOffset, SignMagnitude, TwosComplement};
+            for (encoding, value, step) in [
+                (TwosComplement, 0, 0),
+                (TwosComplement, 1, 1),
+                (TwosComplement, 63, 63),
+                (TwosComplement, 64, 0),
+                (TwosComplement, 65, -63),
+                (TwosComplement, 127, -1),
+                (BinaryOffset, 0, -64),
+                (BinaryOffset, 63, -1),
+                (BinaryOffset, 64, 0),
+                (BinaryOffset, 65, 1),
+                (BinaryOffset, 127, 63),
+                (SignMagnitude, 0, 0),
+                (SignMagnitude, 1, 1),
+                (SignMagnitude, 63, 63),
+                (SignMagnitude, 64, 0),
+                (SignMagnitude, 65, -1),
+                (SignMagnitude, 127, -63),
+            ] {
+                assert_eq!(
+                    decode_relative(encoding, value),
+                    step,
+                    "{encoding:?} {value}"
+                );
             }
 
-            // The centre detent survives every curve, a deadzone and invert.
-            for invert in [false, true] {
-                let table = table_of(BindingSpec {
-                    curve,
-                    invert,
-                    deadzone: 0.02,
-                    ..cc_spec(
-                        1,
-                        BindingMode::Absolute,
-                        ParamId::CROSSFADER,
-                        ParamLaw::Curve,
-                    )
-                });
-                let params = ParamStore::new();
-                for centre in [62, 64, 66] {
-                    params.set(ParamId::CROSSFADER, 0.7);
-                    table.dispatch(cc(1, centre), &params);
-                    assert_eq!(params.get(ParamId::CROSSFADER), 0.0, "{curve:?} {centre}");
+            // The last sensitivity is out of range and clamps to 8.
+            for (sensitivity, factor) in [(None, 1.0), (Some(0.5), 0.5), (Some(99.0), 8.0)] {
+                for (encoding, down) in [
+                    (TwosComplement, 126),
+                    (BinaryOffset, 62),
+                    (SignMagnitude, 66),
+                ] {
+                    let table = table_of(BindingSpec {
+                        encoding: Some(encoding),
+                        sensitivity,
+                        ..cc_spec(
+                            9,
+                            BindingMode::Relative,
+                            ParamId::ECHO_SEND,
+                            ParamLaw::Curve,
+                        )
+                    });
+                    let params = ParamStore::new();
+                    params.set(ParamId::ECHO_SEND, 0.5);
+                    table.dispatch(cc(9, down), &params);
+                    let expected = 0.5 - 2.0 * factor / 64.0;
+                    assert!((params.get(ParamId::ECHO_SEND) - expected).abs() < 1.0e-5);
                 }
-                let sign = if invert { -1.0 } else { 1.0 };
-                table.dispatch(cc(1, 127), &params);
-                assert_eq!(params.get(ParamId::CROSSFADER), sign);
-                table.dispatch(cc(1, 0), &params);
-                assert_eq!(params.get(ParamId::CROSSFADER), -sign);
             }
         }
-        assert_eq!(BindingCurve::Linear.apply(0.5), 0.5);
-        assert_eq!(BindingCurve::SCurve.apply(0.5), 0.5);
-        assert!(BindingCurve::Logarithmic.apply(0.5) > 0.5);
-        assert!(BindingCurve::Exponential.apply(0.5) < 0.5);
-
-        // Other controls have their deadzone at the bottom, and inverted buttons swap on and off.
-        let table = table_of(BindingSpec {
-            deadzone: 0.1,
-            ..cc_spec(
-                2,
-                BindingMode::Absolute,
-                ParamId::ECHO_SEND,
-                ParamLaw::Curve,
-            )
-        });
-        let params = ParamStore::new();
-        table.dispatch(cc(2, 12), &params);
-        assert_eq!(params.get(ParamId::ECHO_SEND), 0.0);
-        table.dispatch(cc(2, 127), &params);
-        assert_eq!(params.get(ParamId::ECHO_SEND), 1.0);
-        let table = table_of(BindingSpec {
-            invert: true,
-            ..cc_spec(
-                3,
-                BindingMode::Switch,
-                ParamId::FILTER_ENABLED,
-                ParamLaw::Curve,
-            )
-        });
-        table.dispatch(cc(3, 0), &params);
-        assert!(params.get_bool(ParamId::FILTER_ENABLED));
-        table.dispatch(cc(3, 127), &params);
-        assert!(!params.get_bool(ParamId::FILTER_ENABLED));
     }
 
     #[test]
-    fn soft_takeover_waits_for_pickup_and_rearms_after_a_software_jump() {
-        let id = ParamId::ECHO_SEND;
-        let mut table = table_of(cc_spec(5, BindingMode::Absolute, id, ParamLaw::Curve));
-        let params = ParamStore::new();
-        let mut tracker = SoftTakeoverTracker::new();
-        params.set(id, 0.5);
-        let mut send = |table: &MappingTable, value: u8| {
-            table.dispatch_with_takeover(cc(5, value), &params, Some(&mut tracker), true);
-            params.get(id)
-        };
-        assert_eq!(send(&table, 0), 0.5);
-        assert_eq!(send(&table, 40), 0.5);
-        // Crosses 0.5 without landing near it.
-        assert!((send(&table, 90) - 90.0 / 127.0).abs() < 1.0e-6);
-        // A fast move after pickup is followed.
-        assert!((send(&table, 20) - 20.0 / 127.0).abs() < 1.0e-6);
+    fn learned_bindings_dispatch_persist_and_clear() {
+        {
+            // Learn bindings dispatch clear and replace duplicate messages.
+            let mut table = MappingTable::builtin();
+            let params = ParamStore::new();
+            table.learn_binding(ParamId::MASTER_GAIN, cc(99, 0));
+            table.dispatch(cc(99, 127), &params);
+            assert!((params.get(ParamId::MASTER_GAIN) - 12.0).abs() < 1.0e-5);
+            table.clear_param(ParamId::MASTER_GAIN);
+            assert_eq!(table.dispatch(cc(99, 127), &params), Dispatch::Unhandled);
 
-        params.set(id, 0.9);
-        assert_eq!(send(&table, 25), 0.9);
-        assert_eq!(send(&table, 60), 0.9);
-        // Near enough counts as reaching it.
-        assert!((send(&table, 113) - 113.0 / 127.0).abs() < 1.0e-6);
+            let mut table = MappingTable::builtin();
+            table.learn_binding(ParamId::SIREN_TRIGGER, note(40, 127));
+            table.dispatch(note(40, 127), &params);
+            assert!(params.get_bool(ParamId::SIREN_TRIGGER));
+            table.dispatch(note(40, 0), &params);
+            assert!(!params.get_bool(ParamId::SIREN_TRIGGER));
 
-        // A binding can opt out of the global setting.
-        params.set(id, 0.1);
-        table.bindings[0].soft_takeover = Some(false);
-        assert_eq!(send(&table, 127), 1.0);
-
-        tracker.reset_param(id);
-        assert_eq!(tracker.filter(table.bindings[0].key(), id, 0.2, 0.8), None);
-    }
-
-    #[test]
-    fn two_controls_on_one_parameter_pick_up_independently() {
-        let id = ParamId::ECHO_SEND;
-        let table = MappingTable::from_profile(&MappingProfile {
-            bindings: vec![
-                cc_spec(5, BindingMode::Absolute, id, ParamLaw::Curve),
-                cc_spec(6, BindingMode::Absolute, id, ParamLaw::Curve),
-            ],
-            ..MappingProfile::default()
-        })
-        .unwrap();
-        let params = ParamStore::new();
-        let mut tracker = SoftTakeoverTracker::new();
-        params.set(id, 0.5);
-        let send = |number: u8, value: u8, tracker: &mut SoftTakeoverTracker| {
-            table.dispatch_with_takeover(cc(number, value), &params, Some(tracker), true);
-            params.get(id)
-        };
-        // A moves past the value without landing near it: rejected, remembers 90/127.
-        assert_eq!(send(5, 90, &mut tracker), 0.5);
-        // B starts at 0. Shared state would read A's 90/127 as a crossing and jump.
-        assert_eq!(send(6, 0, &mut tracker), 0.5);
-        // Each control needs its own crossing.
-        assert!((send(5, 20, &mut tracker) - 20.0 / 127.0).abs() < 1.0e-6);
-        assert!((send(6, 90, &mut tracker) - 90.0 / 127.0).abs() < 1.0e-6);
-
-        tracker.reset_param(id);
-        params.set(id, 0.5);
-        assert_eq!(send(5, 20, &mut tracker), 0.5);
-        assert_eq!(send(6, 90, &mut tracker), 0.5);
-    }
-
-    #[test]
-    fn reset_param_clears_every_binding_on_only_that_parameter() {
-        let target = ParamId::ECHO_SEND;
-        let other = ParamId::REVERB_SEND;
-        let table = MappingTable::from_profile(&MappingProfile {
-            bindings: vec![
-                cc_spec(5, BindingMode::Absolute, target, ParamLaw::Curve),
-                cc_spec(6, BindingMode::Absolute, target, ParamLaw::Curve),
-                cc_spec(7, BindingMode::Absolute, other, ParamLaw::Curve),
-            ],
-            ..MappingProfile::default()
-        })
-        .unwrap();
-        let params = ParamStore::new();
-        let mut tracker = SoftTakeoverTracker::new();
-        params.set(target, 0.5);
-        params.set(other, 0.5);
-        let send = |number: u8, value: u8, tracker: &mut SoftTakeoverTracker| {
-            table.dispatch_with_takeover(cc(number, value), &params, Some(tracker), true);
-        };
-        // Pick up all three near the current value.
-        send(5, 64, &mut tracker);
-        send(6, 64, &mut tracker);
-        send(7, 64, &mut tracker);
-        assert!(params.get(target) > 0.5 && params.get(other) > 0.5);
-
-        tracker.reset_param(target);
-        let target_value = params.get(target);
-        send(5, 0, &mut tracker);
-        send(6, 0, &mut tracker);
-        assert_eq!(params.get(target), target_value);
-        // The unrelated parameter keeps its pickup and follows the far move.
-        send(7, 0, &mut tracker);
-        assert_eq!(params.get(other), 0.0);
-    }
-
-    #[test]
-    fn mapping_changes_keep_pickup_only_for_unchanged_bindings() {
-        let a = ParamId::ECHO_SEND;
-        let b = ParamId::REVERB_SEND;
-        let mut table = MappingTable::from_profile(&MappingProfile {
-            bindings: vec![
-                cc_spec(5, BindingMode::Absolute, a, ParamLaw::Curve),
-                cc_spec(6, BindingMode::Absolute, b, ParamLaw::Curve),
-            ],
-            ..MappingProfile::default()
-        })
-        .unwrap();
-        let params = ParamStore::new();
-        let mut tracker = SoftTakeoverTracker::new();
-        params.set(a, 0.5);
-        params.set(b, 0.5);
-        for number in [5, 6] {
-            table.dispatch_with_takeover(cc(number, 64), &params, Some(&mut tracker), true);
-        }
-        assert!(params.get(a) > 0.5 && params.get(b) > 0.5);
-
-        // Move b to another control; a stays on the same binding.
-        table.learn_binding(b, cc(7, 0));
-        tracker.retain_in_table(&table);
-        table.dispatch_with_takeover(cc(5, 127), &params, Some(&mut tracker), true);
-        assert_eq!(params.get(a), 1.0);
-        let b_value = params.get(b);
-        table.dispatch_with_takeover(cc(7, 0), &params, Some(&mut tracker), true);
-        assert_eq!(params.get(b), b_value);
-        assert_eq!(table.dispatch(cc(6, 127), &params), Dispatch::Unhandled);
-
-        // Forgetting one binding makes that control pick up again.
-        let key = table.binding_key_for_target(a.into()).unwrap();
-        tracker.forget(key);
-        params.set(a, 0.5);
-        table.dispatch_with_takeover(cc(5, 0), &params, Some(&mut tracker), true);
-        assert_eq!(params.get(a), 0.5);
-    }
-
-    #[test]
-    fn resolved_pickup_position_survives_a_parameter_change_before_apply() {
-        let id = ParamId::ECHO_SEND;
-        let table = table_of(cc_spec(5, BindingMode::Absolute, id, ParamLaw::Curve));
-        let params = ParamStore::new();
-        let mut tracker = SoftTakeoverTracker::new();
-        params.set(id, 0.5);
-
-        let rejected = table
-            .resolve(cc(5, 90), &params, Some(&mut tracker), true)
-            .unwrap();
-        assert!(!rejected.accepted());
-        table.apply(&rejected, &params);
-        assert_eq!(params.get(id), 0.5);
-
-        let crossing = table
-            .resolve(cc(5, 20), &params, Some(&mut tracker), true)
-            .unwrap();
-        assert!(crossing.accepted());
-        // A restore between resolve and apply must not change or reject the accepted value.
-        params.set(id, 0.95);
-        assert_eq!(table.apply(&crossing, &params), Dispatch::Handled);
-        assert!((params.get(id) - 20.0 / 127.0).abs() < 1.0e-6);
-    }
-
-    #[test]
-    fn pitch_reaches_exact_centre_and_ends_at_14_bits() {
-        let id = ParamId::DECK_A_PITCH;
-        let mut table = MappingTable::builtin();
-        let mut source = BindingSource {
-            channel: Some(1),
-            kind: BindingKind::Cc,
-            number: 0,
-            resolution: BindingResolution::FourteenBit,
-            encoding: None,
-        };
-        table.bind_explicit(id.into(), source).unwrap();
-        assert!(table.is_14bit_cc(1, 0));
-        assert!(!table.is_14bit_cc(2, 0));
-        let bend = |value| MidiEvent::PitchBend { channel: 2, value };
-        table.learn_binding(ParamId::DECK_B_PITCH, bend(0));
-
-        let params = ParamStore::new();
-        for (value, expected) in [(0, -12.0), (8_192, 0.0), (16_383, 12.0)] {
-            params.set(id, 5.0);
-            params.set(ParamId::DECK_B_PITCH, 5.0);
-            assert_eq!(
-                table.dispatch_14bit(1, 0, value, &params, None, false),
-                Dispatch::Handled
+            let mut table = MappingTable::builtin();
+            let params = ParamStore::new();
+            table.learn_binding(ParamId::MASTER_GAIN, cc(99, 0));
+            table.learn_binding(ParamId::ECHO_FEEDBACK, cc(99, 0));
+            table.dispatch(cc(99, 127), &params);
+            assert!(
+                (params.get(ParamId::ECHO_FEEDBACK) - 1.05).abs() < 1.0e-5,
+                "duplicate message should replace the previous target"
             );
-            table.dispatch(bend(value), &params);
-            assert_eq!(params.get(id), expected);
-            assert_eq!(params.get(ParamId::DECK_B_PITCH), expected);
+            assert_eq!(params.get(ParamId::MASTER_GAIN), 0.0);
+
+            let mut learn = LearnSession::new();
+            assert!(!learn.arm(ParamId::MASTER_GAIN));
+            learn.toggle();
+            assert!(learn.arm(ParamId::MASTER_GAIN));
+            assert_eq!(
+                learn.armed(),
+                Some(LearnTarget::Param(ParamId::MASTER_GAIN))
+            );
+            assert!(learn.is_selected(ParamId::MASTER_GAIN));
+            learn.confirm(cc(21, 127), true);
+            assert_eq!(learn.armed(), None);
+            assert!(learn.is_selected(ParamId::MASTER_GAIN));
+            assert_eq!(
+                learn.confirmation(),
+                Some((
+                    MidiEvent::Control {
+                        channel: 1,
+                        controller: 21,
+                        value: 127
+                    },
+                    true
+                ))
+            );
+            learn.clear_armed();
+            assert_eq!(learn.armed(), None);
+            assert_eq!(learn.confirmation(), None);
+            assert!(!learn.is_selected(ParamId::MASTER_GAIN));
+            learn.exit();
+            assert!(!learn.active());
         }
-        table.dispatch_14bit(1, 0, 8_193, &params, None, false);
-        assert!(params.get(id) > 0.0 && params.get(id) < 0.01);
-
-        // Invalid sources are refused and leave the table alone.
-        source.number = 40;
-        assert!(table.bind_explicit(id.into(), source).is_err());
-        source.number = 0;
-        source.encoding = Some(RelativeEncoding::BinaryOffset);
-        assert!(table.bind_explicit(id.into(), source).is_err());
-        assert!(table.is_14bit_cc(1, 0));
-    }
-
-    #[test]
-    fn learning_a_paired_cc_upgrades_it_to_14_bits_within_the_window() {
-        let lsb = cc(39, 5);
-        for (id, delay_ms, upgraded) in [
-            (ParamId::DECK_A_PITCH, 5, true),
-            (ParamId::DECK_A_PITCH, 31, false),
-            (ParamId::FILTER_ENABLED, 5, false),
-        ] {
+        {
+            // Learned parameters cover their range and survive a save.
+            let targets = || {
+                (70..).zip(
+                    PHASE5_PARAMS
+                        .into_iter()
+                        .chain(MIC_AND_FX_RACK_PARAMS)
+                        .collect::<Vec<_>>(),
+                )
+            };
             let mut table = MappingTable::builtin();
             let mut learn = LearnSession::new();
-            assert!(learn.arm_with_timeout(id.into(), Some(Duration::from_secs(60))));
-            assert!(learn.active() && learn.timeout_remaining_ms().is_some());
-            table.learn_binding(id, cc(7, 64));
-            learn.confirm(cc(7, 64), true);
-            let at = learn.pending_msb().unwrap().at + Duration::from_millis(delay_ms);
-            assert!(!learn.try_upgrade_14bit_at(cc(8, 1), &mut table, at));
+            learn.toggle();
+            for (number, id) in targets() {
+                assert!(learn.arm(id), "{} must be learnable", id.name());
+                table.learn_binding(id, cc(number, 0));
+            }
+
+            for table in [&table, &reloaded(&table)] {
+                let params = ParamStore::new();
+                for (number, id) in targets() {
+                    let spec = id.spec();
+                    for (value, expected) in [(127, spec.max), (0, spec.min)] {
+                        assert_eq!(
+                            table.dispatch(cc(number, value), &params),
+                            Dispatch::Handled
+                        );
+                        assert!(
+                            (params.get(id) - expected).abs() < 1.0e-4,
+                            "{} at CC value {value}: {}",
+                            id.name(),
+                            params.get(id)
+                        );
+                    }
+                }
+                // Bindings that were not learned survive the save too.
+                assert_eq!(
+                    table.dispatch(note(3, 127), &params),
+                    Dispatch::Action(MidiAction::TriggerPad(0))
+                );
+            }
+
+            // A file from a newer version may name a parameter that does not exist here.
+            let mut profile = table.to_profile("future");
+            profile.bindings.push(BindingSpec {
+                param: Some("future_parameter".into()),
+                ..BindingSpec::new(BindingKind::Cc, 120, BindingMode::Absolute)
+            });
+            let table = MappingTable::from_profile(&profile).unwrap();
             assert_eq!(
-                learn.try_upgrade_14bit_at(lsb, &mut table, at),
-                upgraded,
-                "{} after {delay_ms} ms",
-                id.name()
+                table.dispatch(cc(120, 127), &ParamStore::new()),
+                Dispatch::Unhandled
             );
-            assert_eq!(table.is_14bit_cc(1, 7), upgraded);
         }
-
-        // A control bound to the LSB number afterwards must not be swallowed.
-        let mut table = MappingTable::builtin();
-        table
-            .learn_binding_ex(
-                ParamId::DECK_A_PITCH.into(),
-                cc(7, 0),
-                BindingResolution::FourteenBit,
-                None,
-            )
-            .unwrap();
-        table.learn_binding(ParamId::ECHO_SEND, lsb);
-        assert!(!table.is_14bit_cc(1, 7));
-
-        let mut learn = LearnSession::new();
-        learn.arm_with_timeout(ParamId::ECHO_SEND.into(), Some(Duration::ZERO));
-        assert!(learn.is_expired());
-        assert_eq!(learn.armed(), None);
-        assert_eq!(learn.timeout_remaining_ms(), Some(0));
-    }
-
-    #[test]
-    fn canonical_targets_round_trip() {
-        let mut keys = [
-            "param:deck_a_pitch",
-            "param:deck_b_pitch",
-            "param:sub_gain",
-            "action:play_pause",
-            "action:deck_a_rewind",
-            "action:deck_b_rewind",
-            "action:toggle_record",
-            "action:tap_tempo",
-            "action:trigger_pad:1",
-            "action:trigger_pad:16",
-            "action:cycle_filter_mode",
-            "action:crate_prev",
-            "action:crate_next",
-            "action:crate_load_selected",
-            "action:crate_toggle",
-            "action:global_stop",
-            "action:mic_ptt",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        for deck in ["a", "b"] {
-            for name in [
-                "deck_play_pause:?",
-                "deck_cue:?",
-                "deck_fx_hold:?",
-                "hot_cue:?:1",
-                "hot_cue:?:4",
-                "dvs_mode:?:int",
-                "dvs_mode:?:abs",
-                "dvs_mode:?:rel",
-                "dvs_mode:?:thru",
-            ] {
-                keys.push(format!("action:{}", name.replace('?', deck)));
+        {
+            // Learned notes toggle switches and step choices.
+            let mut table = MappingTable::builtin();
+            let params = ParamStore::new();
+            for (number, id) in (80..).zip(PHASE5_PARAMS) {
+                // A press steps to the next value and wraps. A release changes nothing.
+                let steps = match id.spec().kind {
+                    ParamKind::Boolean => 2,
+                    ParamKind::Choice => id.spec().variants.len(),
+                    ParamKind::Continuous => continue,
+                };
+                table.learn_binding(id, note(number, 127));
+                params.set(id, 0.0);
+                for step in 1..=steps {
+                    table.dispatch(note(number, 127), &params);
+                    table.dispatch(note(number, 0), &params);
+                    assert_eq!(
+                        params.get_choice(id),
+                        step % steps,
+                        "{} after press {step}",
+                        id.name()
+                    );
+                }
             }
         }
-        for key in keys {
-            let target = LearnTarget::parse_canonical(&key).unwrap();
-            assert_eq!(target.canonical_key(), key);
+        {
+            // Learned actions dispatch hold survive a save and clear.
+            let params = ParamStore::new();
+            for (action, momentary) in [
+                (MidiAction::DeckFxHold(0), true),
+                (MidiAction::DeckFxHold(1), true),
+                (MidiAction::MicPtt, true),
+                (MidiAction::HotCue { deck: 1, slot: 3 }, false),
+                (MidiAction::HotCue { deck: 0, slot: 2 }, false),
+                (MidiAction::GlobalStop, false),
+                (MidiAction::DeckARewind, false),
+                (MidiAction::DeckBRewind, false),
+            ] {
+                let mut learn = LearnSession::new();
+                learn.toggle();
+                assert!(learn.arm_action(action));
+                assert_eq!(learn.armed(), Some(LearnTarget::Action(action)));
+
+                for message in [note as fn(u8, u8) -> MidiEvent, cc] {
+                    let mut table = MappingTable::builtin();
+                    table.clear_action(action);
+                    table.learn_action_binding(action, message(101, 127));
+                    for table in [&table, &reloaded(&table)] {
+                        let (press, release) = if momentary {
+                            (
+                                Dispatch::ActionHold(action, true),
+                                Dispatch::ActionHold(action, false),
+                            )
+                        } else {
+                            (Dispatch::Action(action), Dispatch::Handled)
+                        };
+                        assert_eq!(table.dispatch(message(101, 127), &params), press);
+                        assert_eq!(table.dispatch(message(101, 0), &params), release);
+                    }
+                    table.clear_action(action);
+                    assert_eq!(
+                        table.dispatch(message(101, 127), &params),
+                        Dispatch::Unhandled,
+                        "{action:?}"
+                    );
+                }
+            }
+
+            // Clearing also removes the built-in button, and the saved name must not change.
+            let mut table = MappingTable::builtin();
+            table.clear_action(MidiAction::DeckARewind);
+            assert_eq!(table.dispatch(note(41, 127), &params), Dispatch::Unhandled);
+            let json = serde_json::to_string(&table.to_profile("names")).unwrap();
+            assert!(json.contains("\"global_stop\""), "{json}");
         }
-        for id in ParamId::all() {
-            let target = LearnTarget::Param(id);
+        {
+            // Learning two decks survives save and replaces legacy omni.
+            let legacy: MappingProfile = serde_json::from_str(
+                r#"{"schema_version":1,"name":"legacy",
+            "bindings":[{"kind":"note","number":1,"mode":"toggle","action":"play_pause"}]}"#,
+            )
+            .unwrap();
+            let mut table = MappingTable::from_profile(&legacy).unwrap();
+            let params = ParamStore::new();
+            let cue = |status| super::super::parse_message(&[status, 1, 127]).unwrap();
             assert_eq!(
-                LearnTarget::parse_canonical(&target.canonical_key()),
-                Ok(target)
+                table.dispatch(cue(0x91), &params),
+                Dispatch::Action(MidiAction::PlayPause)
             );
-        }
-        assert_eq!(
-            LearnTarget::parse_canonical("param:deck_a_sub_gain"),
-            Ok(LearnTarget::Param(ParamId::BAND_GAIN[0]))
-        );
-        assert_eq!(
-            LearnTarget::parse_canonical("action:dvs_mode:a:rel"),
-            Ok(LearnTarget::Action(MidiAction::DeckDvsMode {
-                deck: 0,
-                mode: DvsMode::Rel
-            }))
-        );
-        for bad in [
-            "",
-            "deck_pitch",
-            "param:nope",
-            "action:nope",
-            "action:trigger_pad:0",
-            "action:trigger_pad:17",
-            "action:hot_cue:a:5",
-            "action:hot_cue:c:1",
-            "action:deck_cue",
-            "action:dvs_mode:a:vinyl",
-            "action:play_pause:a",
-        ] {
-            assert!(LearnTarget::parse_canonical(bad).is_err(), "{bad:?}");
+            table.learn_action_binding(MidiAction::DeckCue(0), cue(0x90));
+            table.learn_action_binding(MidiAction::DeckCue(1), cue(0x91));
+            let json = serde_json::to_string(&table.to_profile("dual")).unwrap();
+            let restored =
+                MappingTable::from_profile(&serde_json::from_str(&json).unwrap()).unwrap();
+            assert_eq!(
+                restored.dispatch(cue(0x90), &params),
+                Dispatch::Action(MidiAction::DeckCue(0))
+            );
+            assert_eq!(
+                restored.dispatch(cue(0x91), &params),
+                Dispatch::Action(MidiAction::DeckCue(1))
+            );
+            assert_eq!(restored.dispatch(cue(0x92), &params), Dispatch::Unhandled);
         }
     }
 
     #[test]
-    fn v2_files_load_with_defaults_and_v3_fields_survive_a_round_trip() {
-        let v2: MappingProfile = serde_json::from_str(
+    fn profiles_round_trip_and_validate_schema() {
+        {
+            // Mapping profile load validates schema and keeps legacy inserts inert.
+            let profile = MappingProfile {
+                name: "legacy-inserts".to_owned(),
+                bindings: vec![
+                    cc_spec(
+                        120,
+                        BindingMode::Absolute,
+                        ParamId::DUB_DRIVE_ENABLED,
+                        ParamLaw::Curve,
+                    ),
+                    cc_spec(
+                        121,
+                        BindingMode::Absolute,
+                        ParamId::TREMOLO_RATE_HZ,
+                        ParamLaw::Curve,
+                    ),
+                ],
+                ..MappingProfile::default()
+            };
+            let table = MappingTable::from_profile(&profile).unwrap();
+            let params = ParamStore::new();
+            table.dispatch(cc(120, 127), &params);
+            assert!(params.get_bool(ParamId::DUB_DRIVE_ENABLED));
+            table.dispatch(cc(121, 127), &params);
+            assert!((params.get(ParamId::TREMOLO_RATE_HZ) - 18.0).abs() < 1.0e-4);
+
+            let mut learn = LearnSession::new();
+            learn.toggle();
+            assert!(!learn.arm(ParamId::DUB_DRIVE_ENABLED));
+            assert!(!learn.arm(ParamId::TREMOLO_DEPTH));
+            assert_eq!(learn.armed(), None);
+            assert!(learn.arm(ParamId::COLOR_FILTER_SWEEP));
+
+            let builtin = MappingTable::builtin();
+            assert!(
+                builtin
+                    .bindings()
+                    .iter()
+                    .all(|binding| match &binding.target {
+                        Target::Param { id, .. } => id.is_midi_learnable(),
+                        Target::Action(_) => true,
+                    })
+            );
+
+            let mut profile = akai_profile();
+            profile.schema_version = MAPPING_SCHEMA_VERSION + 1;
+            assert!(
+                MappingTable::from_profile(&profile).is_err(),
+                "future schema version should be rejected"
+            );
+            profile.schema_version = 0;
+            assert!(
+                MappingTable::from_profile(&profile).is_err(),
+                "zero schema version should be rejected"
+            );
+        }
+        {
+            // Canonical targets round trip.
+            let mut keys = [
+                "param:deck_a_pitch",
+                "param:deck_b_pitch",
+                "param:sub_gain",
+                "action:play_pause",
+                "action:deck_a_rewind",
+                "action:deck_b_rewind",
+                "action:toggle_record",
+                "action:tap_tempo",
+                "action:trigger_pad:1",
+                "action:trigger_pad:16",
+                "action:cycle_filter_mode",
+                "action:crate_prev",
+                "action:crate_next",
+                "action:crate_load_selected",
+                "action:crate_toggle",
+                "action:global_stop",
+                "action:mic_ptt",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            for deck in ["a", "b"] {
+                for name in [
+                    "deck_play_pause:?",
+                    "deck_cue:?",
+                    "deck_fx_hold:?",
+                    "hot_cue:?:1",
+                    "hot_cue:?:4",
+                    "dvs_mode:?:int",
+                    "dvs_mode:?:abs",
+                    "dvs_mode:?:rel",
+                    "dvs_mode:?:thru",
+                ] {
+                    keys.push(format!("action:{}", name.replace('?', deck)));
+                }
+            }
+            for key in keys {
+                let target = LearnTarget::parse_canonical(&key).unwrap();
+                assert_eq!(target.canonical_key(), key);
+            }
+            for id in ParamId::all() {
+                let target = LearnTarget::Param(id);
+                assert_eq!(
+                    LearnTarget::parse_canonical(&target.canonical_key()),
+                    Ok(target)
+                );
+            }
+            assert_eq!(
+                LearnTarget::parse_canonical("param:deck_a_sub_gain"),
+                Ok(LearnTarget::Param(ParamId::BAND_GAIN[0]))
+            );
+            assert_eq!(
+                LearnTarget::parse_canonical("action:dvs_mode:a:rel"),
+                Ok(LearnTarget::Action(MidiAction::DeckDvsMode {
+                    deck: 0,
+                    mode: DvsMode::Rel
+                }))
+            );
+            for bad in [
+                "",
+                "deck_pitch",
+                "param:nope",
+                "action:nope",
+                "action:trigger_pad:0",
+                "action:trigger_pad:17",
+                "action:hot_cue:a:5",
+                "action:hot_cue:c:1",
+                "action:deck_cue",
+                "action:dvs_mode:a:vinyl",
+                "action:play_pause:a",
+            ] {
+                assert!(LearnTarget::parse_canonical(bad).is_err(), "{bad:?}");
+            }
+        }
+        {
+            // V2 files load with defaults and v3 fields survive a round trip.
+            let v2: MappingProfile = serde_json::from_str(
             r#"{"schema_version":2,"name":"old","bindings":[
                 {"channel":2,"kind":"cc","number":3,"mode":"absolute","param":"deck_b_pitch","law":"curve"}]}"#,
         )
         .unwrap();
-        let table = MappingTable::from_profile(&v2).unwrap();
-        let binding = &table.bindings()[0];
-        assert_eq!(binding.resolution, BindingResolution::SevenBit);
-        assert_eq!((binding.deadzone, binding.invert), (0.0, false));
-        assert_eq!(binding.soft_takeover, None);
-        assert!(table.leds().is_empty());
+            let table = MappingTable::from_profile(&v2).unwrap();
+            let binding = &table.bindings()[0];
+            assert_eq!(binding.resolution, BindingResolution::SevenBit);
+            assert_eq!((binding.deadzone, binding.invert), (0.0, false));
+            assert_eq!(binding.soft_takeover, None);
+            assert!(table.leds().is_empty());
 
-        let v3: MappingProfile = serde_json::from_str(
+            let v3: MappingProfile = serde_json::from_str(
             r#"{"schema_version":3,"name":"new","bindings":[
                 {"kind":"cc","number":3,"mode":"absolute","param":"deck_a_pitch","resolution":"14bit",
                  "curve":"s_curve","deadzone":0.9,"invert":true,"soft_takeover":true},
@@ -3024,24 +2687,363 @@ mod tests {
                  "on_value":127,"off_value":0,"invert":false}]}"#,
         )
         .unwrap();
-        let saved = MappingTable::from_profile(&v3).unwrap().to_profile("new");
-        let saved: MappingProfile =
-            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
-        let table = MappingTable::from_profile(&saved).unwrap();
-        let pitch = &table.bindings()[0];
-        assert_eq!(pitch.target(), ParamId::DECK_A_PITCH.into());
-        assert_eq!(pitch.resolution, BindingResolution::FourteenBit);
-        assert_eq!(pitch.curve, BindingCurve::SCurve);
-        assert_eq!((pitch.deadzone, pitch.invert), (0.25, true));
-        assert_eq!(pitch.soft_takeover, Some(true));
-        let encoder = &table.bindings()[1];
-        assert_eq!(encoder.encoding, Some(RelativeEncoding::SignMagnitude));
-        assert_eq!(encoder.sensitivity, Some(2.0));
-        assert_eq!(table.leds().len(), 1);
+            let saved = MappingTable::from_profile(&v3).unwrap().to_profile("new");
+            let saved: MappingProfile =
+                serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+            let table = MappingTable::from_profile(&saved).unwrap();
+            let pitch = &table.bindings()[0];
+            assert_eq!(pitch.target(), ParamId::DECK_A_PITCH.into());
+            assert_eq!(pitch.resolution, BindingResolution::FourteenBit);
+            assert_eq!(pitch.curve, BindingCurve::SCurve);
+            assert_eq!((pitch.deadzone, pitch.invert), (0.25, true));
+            assert_eq!(pitch.soft_takeover, Some(true));
+            let encoder = &table.bindings()[1];
+            assert_eq!(encoder.encoding, Some(RelativeEncoding::SignMagnitude));
+            assert_eq!(encoder.sensitivity, Some(2.0));
+            assert_eq!(table.leds().len(), 1);
 
-        let mut bad = saved;
-        bad.leds[0].channel = 17;
-        assert!(MappingTable::from_profile(&bad).is_err());
+            let mut bad = saved;
+            bad.leds[0].channel = 17;
+            assert!(MappingTable::from_profile(&bad).is_err());
+        }
+    }
+
+    fn table_of(spec: BindingSpec) -> MappingTable {
+        MappingTable::from_profile(&MappingProfile {
+            bindings: vec![spec],
+            ..MappingProfile::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn curves_and_14bit_controls_reach_exact_points() {
+        {
+            // Curves deadzones and invert shape absolute controls.
+            for curve in [
+                BindingCurve::Linear,
+                BindingCurve::Logarithmic,
+                BindingCurve::Exponential,
+                BindingCurve::SCurve,
+            ] {
+                assert_eq!(curve.apply(0.0), 0.0);
+                assert_eq!(curve.apply(1.0), 1.0);
+                assert_eq!(curve.apply(f32::NAN), 0.0);
+                let mut last = 0.0;
+                for step in 1..=100 {
+                    let value = curve.apply(step as f32 / 100.0);
+                    assert!(value > last, "{curve:?} must rise at step {step}");
+                    last = value;
+                }
+
+                // The centre detent survives every curve, a deadzone and invert.
+                for invert in [false, true] {
+                    let table = table_of(BindingSpec {
+                        curve,
+                        invert,
+                        deadzone: 0.02,
+                        ..cc_spec(
+                            1,
+                            BindingMode::Absolute,
+                            ParamId::CROSSFADER,
+                            ParamLaw::Curve,
+                        )
+                    });
+                    let params = ParamStore::new();
+                    for centre in [62, 64, 66] {
+                        params.set(ParamId::CROSSFADER, 0.7);
+                        table.dispatch(cc(1, centre), &params);
+                        assert_eq!(params.get(ParamId::CROSSFADER), 0.0, "{curve:?} {centre}");
+                    }
+                    let sign = if invert { -1.0 } else { 1.0 };
+                    table.dispatch(cc(1, 127), &params);
+                    assert_eq!(params.get(ParamId::CROSSFADER), sign);
+                    table.dispatch(cc(1, 0), &params);
+                    assert_eq!(params.get(ParamId::CROSSFADER), -sign);
+                }
+            }
+            assert_eq!(BindingCurve::Linear.apply(0.5), 0.5);
+            assert_eq!(BindingCurve::SCurve.apply(0.5), 0.5);
+            assert!(BindingCurve::Logarithmic.apply(0.5) > 0.5);
+            assert!(BindingCurve::Exponential.apply(0.5) < 0.5);
+
+            // Other controls have their deadzone at the bottom, and inverted buttons swap on and off.
+            let table = table_of(BindingSpec {
+                deadzone: 0.1,
+                ..cc_spec(
+                    2,
+                    BindingMode::Absolute,
+                    ParamId::ECHO_SEND,
+                    ParamLaw::Curve,
+                )
+            });
+            let params = ParamStore::new();
+            table.dispatch(cc(2, 12), &params);
+            assert_eq!(params.get(ParamId::ECHO_SEND), 0.0);
+            table.dispatch(cc(2, 127), &params);
+            assert_eq!(params.get(ParamId::ECHO_SEND), 1.0);
+            let table = table_of(BindingSpec {
+                invert: true,
+                ..cc_spec(
+                    3,
+                    BindingMode::Switch,
+                    ParamId::FILTER_ENABLED,
+                    ParamLaw::Curve,
+                )
+            });
+            table.dispatch(cc(3, 0), &params);
+            assert!(params.get_bool(ParamId::FILTER_ENABLED));
+            table.dispatch(cc(3, 127), &params);
+            assert!(!params.get_bool(ParamId::FILTER_ENABLED));
+        }
+        {
+            // Pitch reaches exact centre and ends at 14 bits.
+            let id = ParamId::DECK_A_PITCH;
+            let mut table = MappingTable::builtin();
+            let mut source = BindingSource {
+                channel: Some(1),
+                kind: BindingKind::Cc,
+                number: 0,
+                resolution: BindingResolution::FourteenBit,
+                encoding: None,
+            };
+            table.bind_explicit(id.into(), source).unwrap();
+            assert!(table.is_14bit_cc(1, 0));
+            assert!(!table.is_14bit_cc(2, 0));
+            let bend = |value| MidiEvent::PitchBend { channel: 2, value };
+            table.learn_binding(ParamId::DECK_B_PITCH, bend(0));
+
+            let params = ParamStore::new();
+            for (value, expected) in [(0, -12.0), (8_192, 0.0), (16_383, 12.0)] {
+                params.set(id, 5.0);
+                params.set(ParamId::DECK_B_PITCH, 5.0);
+                assert_eq!(
+                    table.dispatch_14bit(1, 0, value, &params, None, false),
+                    Dispatch::Handled
+                );
+                table.dispatch(bend(value), &params);
+                assert_eq!(params.get(id), expected);
+                assert_eq!(params.get(ParamId::DECK_B_PITCH), expected);
+            }
+            table.dispatch_14bit(1, 0, 8_193, &params, None, false);
+            assert!(params.get(id) > 0.0 && params.get(id) < 0.01);
+
+            // Invalid sources are refused and leave the table alone.
+            source.number = 40;
+            assert!(table.bind_explicit(id.into(), source).is_err());
+            source.number = 0;
+            source.encoding = Some(RelativeEncoding::BinaryOffset);
+            assert!(table.bind_explicit(id.into(), source).is_err());
+            assert!(table.is_14bit_cc(1, 0));
+        }
+        {
+            // Learning a paired cc upgrades it to 14 bits within the window.
+            let lsb = cc(39, 5);
+            for (id, delay_ms, upgraded) in [
+                (ParamId::DECK_A_PITCH, 5, true),
+                (ParamId::DECK_A_PITCH, 31, false),
+                (ParamId::FILTER_ENABLED, 5, false),
+            ] {
+                let mut table = MappingTable::builtin();
+                let mut learn = LearnSession::new();
+                assert!(learn.arm_with_timeout(id.into(), Some(Duration::from_secs(60))));
+                assert!(learn.active() && learn.timeout_remaining_ms().is_some());
+                table.learn_binding(id, cc(7, 64));
+                learn.confirm(cc(7, 64), true);
+                let at = learn.pending_msb().unwrap().at + Duration::from_millis(delay_ms);
+                assert!(!learn.try_upgrade_14bit_at(cc(8, 1), &mut table, at));
+                assert_eq!(
+                    learn.try_upgrade_14bit_at(lsb, &mut table, at),
+                    upgraded,
+                    "{} after {delay_ms} ms",
+                    id.name()
+                );
+                assert_eq!(table.is_14bit_cc(1, 7), upgraded);
+            }
+
+            // A control bound to the LSB number afterwards must not be swallowed.
+            let mut table = MappingTable::builtin();
+            table
+                .learn_binding_ex(
+                    ParamId::DECK_A_PITCH.into(),
+                    cc(7, 0),
+                    BindingResolution::FourteenBit,
+                    None,
+                )
+                .unwrap();
+            table.learn_binding(ParamId::ECHO_SEND, lsb);
+            assert!(!table.is_14bit_cc(1, 7));
+
+            let mut learn = LearnSession::new();
+            learn.arm_with_timeout(ParamId::ECHO_SEND.into(), Some(Duration::ZERO));
+            assert!(learn.is_expired());
+            assert_eq!(learn.armed(), None);
+            assert_eq!(learn.timeout_remaining_ms(), Some(0));
+        }
+    }
+
+    #[test]
+    fn soft_takeover_pickup_follows_bindings() {
+        {
+            // Soft takeover waits for pickup and rearms after a software jump.
+            let id = ParamId::ECHO_SEND;
+            let mut table = table_of(cc_spec(5, BindingMode::Absolute, id, ParamLaw::Curve));
+            let params = ParamStore::new();
+            let mut tracker = SoftTakeoverTracker::new();
+            params.set(id, 0.5);
+            let mut send = |table: &MappingTable, value: u8| {
+                table.dispatch_with_takeover(cc(5, value), &params, Some(&mut tracker), true);
+                params.get(id)
+            };
+            assert_eq!(send(&table, 0), 0.5);
+            assert_eq!(send(&table, 40), 0.5);
+            // Crosses 0.5 without landing near it.
+            assert!((send(&table, 90) - 90.0 / 127.0).abs() < 1.0e-6);
+            // A fast move after pickup is followed.
+            assert!((send(&table, 20) - 20.0 / 127.0).abs() < 1.0e-6);
+
+            params.set(id, 0.9);
+            assert_eq!(send(&table, 25), 0.9);
+            assert_eq!(send(&table, 60), 0.9);
+            // Near enough counts as reaching it.
+            assert!((send(&table, 113) - 113.0 / 127.0).abs() < 1.0e-6);
+
+            // A binding can opt out of the global setting.
+            params.set(id, 0.1);
+            table.bindings[0].soft_takeover = Some(false);
+            assert_eq!(send(&table, 127), 1.0);
+
+            tracker.reset_param(id);
+            assert_eq!(tracker.filter(table.bindings[0].key(), id, 0.2, 0.8), None);
+        }
+        {
+            // Two controls on one parameter pick up independently.
+            let id = ParamId::ECHO_SEND;
+            let table = MappingTable::from_profile(&MappingProfile {
+                bindings: vec![
+                    cc_spec(5, BindingMode::Absolute, id, ParamLaw::Curve),
+                    cc_spec(6, BindingMode::Absolute, id, ParamLaw::Curve),
+                ],
+                ..MappingProfile::default()
+            })
+            .unwrap();
+            let params = ParamStore::new();
+            let mut tracker = SoftTakeoverTracker::new();
+            params.set(id, 0.5);
+            let send = |number: u8, value: u8, tracker: &mut SoftTakeoverTracker| {
+                table.dispatch_with_takeover(cc(number, value), &params, Some(tracker), true);
+                params.get(id)
+            };
+            // A moves past the value without landing near it: rejected, remembers 90/127.
+            assert_eq!(send(5, 90, &mut tracker), 0.5);
+            // B starts at 0. Shared state would read A's 90/127 as a crossing and jump.
+            assert_eq!(send(6, 0, &mut tracker), 0.5);
+            // Each control needs its own crossing.
+            assert!((send(5, 20, &mut tracker) - 20.0 / 127.0).abs() < 1.0e-6);
+            assert!((send(6, 90, &mut tracker) - 90.0 / 127.0).abs() < 1.0e-6);
+
+            tracker.reset_param(id);
+            params.set(id, 0.5);
+            assert_eq!(send(5, 20, &mut tracker), 0.5);
+            assert_eq!(send(6, 90, &mut tracker), 0.5);
+        }
+        {
+            // Reset param clears every binding on only that parameter.
+            let target = ParamId::ECHO_SEND;
+            let other = ParamId::REVERB_SEND;
+            let table = MappingTable::from_profile(&MappingProfile {
+                bindings: vec![
+                    cc_spec(5, BindingMode::Absolute, target, ParamLaw::Curve),
+                    cc_spec(6, BindingMode::Absolute, target, ParamLaw::Curve),
+                    cc_spec(7, BindingMode::Absolute, other, ParamLaw::Curve),
+                ],
+                ..MappingProfile::default()
+            })
+            .unwrap();
+            let params = ParamStore::new();
+            let mut tracker = SoftTakeoverTracker::new();
+            params.set(target, 0.5);
+            params.set(other, 0.5);
+            let send = |number: u8, value: u8, tracker: &mut SoftTakeoverTracker| {
+                table.dispatch_with_takeover(cc(number, value), &params, Some(tracker), true);
+            };
+            // Pick up all three near the current value.
+            send(5, 64, &mut tracker);
+            send(6, 64, &mut tracker);
+            send(7, 64, &mut tracker);
+            assert!(params.get(target) > 0.5 && params.get(other) > 0.5);
+
+            tracker.reset_param(target);
+            let target_value = params.get(target);
+            send(5, 0, &mut tracker);
+            send(6, 0, &mut tracker);
+            assert_eq!(params.get(target), target_value);
+            // The unrelated parameter keeps its pickup and follows the far move.
+            send(7, 0, &mut tracker);
+            assert_eq!(params.get(other), 0.0);
+        }
+        {
+            // Mapping changes keep pickup only for unchanged bindings.
+            let a = ParamId::ECHO_SEND;
+            let b = ParamId::REVERB_SEND;
+            let mut table = MappingTable::from_profile(&MappingProfile {
+                bindings: vec![
+                    cc_spec(5, BindingMode::Absolute, a, ParamLaw::Curve),
+                    cc_spec(6, BindingMode::Absolute, b, ParamLaw::Curve),
+                ],
+                ..MappingProfile::default()
+            })
+            .unwrap();
+            let params = ParamStore::new();
+            let mut tracker = SoftTakeoverTracker::new();
+            params.set(a, 0.5);
+            params.set(b, 0.5);
+            for number in [5, 6] {
+                table.dispatch_with_takeover(cc(number, 64), &params, Some(&mut tracker), true);
+            }
+            assert!(params.get(a) > 0.5 && params.get(b) > 0.5);
+
+            // Move b to another control; a stays on the same binding.
+            table.learn_binding(b, cc(7, 0));
+            tracker.retain_in_table(&table);
+            table.dispatch_with_takeover(cc(5, 127), &params, Some(&mut tracker), true);
+            assert_eq!(params.get(a), 1.0);
+            let b_value = params.get(b);
+            table.dispatch_with_takeover(cc(7, 0), &params, Some(&mut tracker), true);
+            assert_eq!(params.get(b), b_value);
+            assert_eq!(table.dispatch(cc(6, 127), &params), Dispatch::Unhandled);
+
+            // Forgetting one binding makes that control pick up again.
+            let key = table.binding_key_for_target(a.into()).unwrap();
+            tracker.forget(key);
+            params.set(a, 0.5);
+            table.dispatch_with_takeover(cc(5, 0), &params, Some(&mut tracker), true);
+            assert_eq!(params.get(a), 0.5);
+        }
+        {
+            // Resolved pickup position survives a parameter change before apply.
+            let id = ParamId::ECHO_SEND;
+            let table = table_of(cc_spec(5, BindingMode::Absolute, id, ParamLaw::Curve));
+            let params = ParamStore::new();
+            let mut tracker = SoftTakeoverTracker::new();
+            params.set(id, 0.5);
+
+            let rejected = table
+                .resolve(cc(5, 90), &params, Some(&mut tracker), true)
+                .unwrap();
+            assert!(!rejected.accepted());
+            table.apply(&rejected, &params);
+            assert_eq!(params.get(id), 0.5);
+
+            let crossing = table
+                .resolve(cc(5, 20), &params, Some(&mut tracker), true)
+                .unwrap();
+            assert!(crossing.accepted());
+            // A restore between resolve and apply must not change or reject the accepted value.
+            params.set(id, 0.95);
+            assert_eq!(table.apply(&crossing, &params), Dispatch::Handled);
+            assert!((params.get(id) - 20.0 / 127.0).abs() < 1.0e-6);
+        }
     }
 
     fn cc_on(channel: u8, controller: u8, value: u8) -> MidiEvent {
@@ -3152,561 +3154,560 @@ mod tests {
     }
 
     #[test]
-    fn old_profiles_migrate_deck_gains_and_generic_eq_once() {
-        assert_eq!(
-            serde_json::to_value(MappingProfile::default()).unwrap()["deck_gain_role"],
-            serde_json::json!("trim")
-        );
-        let old = old_profile();
-        let old_json = serde_json::to_string(&old).unwrap();
-        assert!(!old_json.contains("deck_gain_role"));
-        let loaded: MappingProfile = serde_json::from_str(&old_json).unwrap();
-        assert!(loaded.deck_gain_role.is_none());
-
-        let first = MappingTable::from_profile(&loaded).unwrap();
-        let second = MappingTable::from_profile(&loaded).unwrap();
-        // Loading leaves the source profile alone and is repeatable.
-        assert!(loaded.deck_gain_role.is_none());
-        assert_eq!(
-            serde_json::to_string(&first.to_profile(&old.name)).unwrap(),
-            serde_json::to_string(&second.to_profile(&old.name)).unwrap()
-        );
-
-        // Absolute deck gains become channel faders with every other option kept.
-        let migrated = binding_at_event(&first, Some(1), 19);
-        assert_eq!(
-            param_target(migrated),
-            (ParamId::DECK_FADERS[0], ParamLaw::Fader)
-        );
-        assert_eq!(migrated.curve, BindingCurve::Exponential);
-        assert_eq!(migrated.deadzone, 0.03);
-        assert!(migrated.invert);
-        assert_eq!(migrated.soft_takeover, Some(true));
-
-        let migrated = binding_at_event(&first, Some(2), 20);
-        assert_eq!(
-            param_target(migrated),
-            (ParamId::DECK_FADERS[1], ParamLaw::Fader)
-        );
-        assert_eq!(migrated.resolution, BindingResolution::FourteenBit);
-        assert_eq!(migrated.soft_takeover, Some(false));
-
-        // An endless encoder stays trim on DECK_GAINS.
-        let relative = binding_at_event(&first, Some(3), 50);
-        assert_eq!(
-            param_target(relative),
-            (ParamId::DECK_GAINS[0], ParamLaw::Fader)
-        );
-        assert_eq!(relative.mode, BindingMode::Relative);
-        assert_eq!(relative.encoding, Some(RelativeEncoding::TwosComplement));
-        assert_eq!(relative.sensitivity, Some(2.0));
-
-        // The exact old Generic EQ bindings get the knob curve; other band bindings do not.
-        for (channel, number, band) in [(1, 23, 0), (1, 15, 1), (2, 7, 3)] {
-            let binding = binding_at_event(&first, Some(channel), number);
+    fn old_profiles_migrate_once() {
+        {
+            // Old profiles migrate deck gains and generic eq once.
             assert_eq!(
-                param_target(binding),
-                (
-                    ParamId::BAND_GAINS[channel as usize - 1][band],
-                    ParamLaw::Fader
-                )
+                serde_json::to_value(MappingProfile::default()).unwrap()["deck_gain_role"],
+                serde_json::json!("trim")
             );
-            assert_eq!(binding.unity, Some(BindingUnity::Centre));
+            let old = old_profile();
+            let old_json = serde_json::to_string(&old).unwrap();
+            assert!(!old_json.contains("deck_gain_role"));
+            let loaded: MappingProfile = serde_json::from_str(&old_json).unwrap();
+            assert!(loaded.deck_gain_role.is_none());
+
+            let first = MappingTable::from_profile(&loaded).unwrap();
+            let second = MappingTable::from_profile(&loaded).unwrap();
+            // Loading leaves the source profile alone and is repeatable.
+            assert!(loaded.deck_gain_role.is_none());
+            assert_eq!(
+                serde_json::to_string(&first.to_profile(&old.name)).unwrap(),
+                serde_json::to_string(&second.to_profile(&old.name)).unwrap()
+            );
+
+            // Absolute deck gains become channel faders with every other option kept.
+            let migrated = binding_at_event(&first, Some(1), 19);
+            assert_eq!(
+                param_target(migrated),
+                (ParamId::DECK_FADERS[0], ParamLaw::Fader)
+            );
+            assert_eq!(migrated.curve, BindingCurve::Exponential);
+            assert_eq!(migrated.deadzone, 0.03);
+            assert!(migrated.invert);
+            assert_eq!(migrated.soft_takeover, Some(true));
+
+            let migrated = binding_at_event(&first, Some(2), 20);
+            assert_eq!(
+                param_target(migrated),
+                (ParamId::DECK_FADERS[1], ParamLaw::Fader)
+            );
+            assert_eq!(migrated.resolution, BindingResolution::FourteenBit);
+            assert_eq!(migrated.soft_takeover, Some(false));
+
+            // An endless encoder stays trim on DECK_GAINS.
+            let relative = binding_at_event(&first, Some(3), 50);
+            assert_eq!(
+                param_target(relative),
+                (ParamId::DECK_GAINS[0], ParamLaw::Fader)
+            );
+            assert_eq!(relative.mode, BindingMode::Relative);
+            assert_eq!(relative.encoding, Some(RelativeEncoding::TwosComplement));
+            assert_eq!(relative.sensitivity, Some(2.0));
+
+            // The exact old Generic EQ bindings get the knob curve; other band bindings do not.
+            for (channel, number, band) in [(1, 23, 0), (1, 15, 1), (2, 7, 3)] {
+                let binding = binding_at_event(&first, Some(channel), number);
+                assert_eq!(
+                    param_target(binding),
+                    (
+                        ParamId::BAND_GAINS[channel as usize - 1][band],
+                        ParamLaw::Fader
+                    )
+                );
+                assert_eq!(binding.unity, Some(BindingUnity::Centre));
+            }
+            for (channel, number, id) in [
+                (3, 23, ParamId::BAND_GAIN[0]),
+                (1, 24, ParamId::BAND_GAIN[1]),
+                (2, 23, ParamId::BAND_GAIN[0]),
+            ] {
+                let binding = binding_at_event(&first, Some(channel), number);
+                assert_eq!(param_target(binding).0, id);
+                assert_eq!(binding.unity, None);
+            }
+
+            // Unrelated bindings and LEDs save byte-for-byte as before, and the role is now written.
+            let saved_json = serde_json::to_string(&first.to_profile(&old.name)).unwrap();
+            assert!(saved_json.contains("\"deck_gain_role\":\"trim\""));
+            let old_value: serde_json::Value = serde_json::from_str(&old_json).unwrap();
+            let saved_value: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
+            assert_eq!(saved_value["leds"], old_value["leds"]);
+            let old_unrelated = old_value["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|binding| binding["number"] == 8)
+                .unwrap();
+            let saved_unrelated = saved_value["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|binding| binding["number"] == 8)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(old_unrelated).unwrap(),
+                serde_json::to_string(saved_unrelated).unwrap()
+            );
         }
-        for (channel, number, id) in [
-            (3, 23, ParamId::BAND_GAIN[0]),
-            (1, 24, ParamId::BAND_GAIN[1]),
-            (2, 23, ParamId::BAND_GAIN[0]),
-        ] {
-            let binding = binding_at_event(&first, Some(channel), number);
-            assert_eq!(param_target(binding).0, id);
-            assert_eq!(binding.unity, None);
+        {
+            // Saved profiles do not migrate again and keep new trim bindings.
+            let old = old_profile();
+            let migrated = MappingTable::from_profile(&old).unwrap();
+            let saved_json = serde_json::to_string(&migrated.to_profile(&old.name)).unwrap();
+            let saved: MappingProfile = serde_json::from_str(&saved_json).unwrap();
+            assert_eq!(saved.deck_gain_role, Some(DeckGainRole::Trim));
+            let restored = MappingTable::from_profile(&saved).unwrap();
+            assert_eq!(
+                serde_json::to_string(&restored.to_profile(&old.name)).unwrap(),
+                saved_json
+            );
+
+            // A trim learned in 0.2.2 stays on DECK_GAINS across a save and reload.
+            let mut table = restored;
+            table
+                .bind_explicit(
+                    ParamId::DECK_GAINS[0].into(),
+                    BindingSource {
+                        channel: Some(4),
+                        kind: BindingKind::Cc,
+                        number: 40,
+                        resolution: BindingResolution::SevenBit,
+                        encoding: None,
+                    },
+                )
+                .unwrap();
+            let saved_json = serde_json::to_string(&table.to_profile("trim")).unwrap();
+            let reloaded =
+                MappingTable::from_profile(&serde_json::from_str(&saved_json).unwrap()).unwrap();
+            let trim = binding_at_event(&reloaded, Some(4), 40);
+            assert_eq!(
+                param_target(trim),
+                (ParamId::DECK_GAINS[0], ParamLaw::Curve)
+            );
+            assert_eq!(trim.unity, None);
+            let params = ParamStore::new();
+            reloaded.dispatch(cc_on(4, 40, 64), &params);
+            assert_eq!(params.get(ParamId::DECK_GAINS[0]), 0.0);
+            reloaded.dispatch(cc_on(4, 40, 127), &params);
+            assert_eq!(params.get(ParamId::DECK_GAINS[0]), 12.0);
         }
-
-        // Unrelated bindings and LEDs save byte-for-byte as before, and the role is now written.
-        let saved_json = serde_json::to_string(&first.to_profile(&old.name)).unwrap();
-        assert!(saved_json.contains("\"deck_gain_role\":\"trim\""));
-        let old_value: serde_json::Value = serde_json::from_str(&old_json).unwrap();
-        let saved_value: serde_json::Value = serde_json::from_str(&saved_json).unwrap();
-        assert_eq!(saved_value["leds"], old_value["leds"]);
-        let old_unrelated = old_value["bindings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|binding| binding["number"] == 8)
-            .unwrap();
-        let saved_unrelated = saved_value["bindings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|binding| binding["number"] == 8)
-            .unwrap();
-        assert_eq!(
-            serde_json::to_string(old_unrelated).unwrap(),
-            serde_json::to_string(saved_unrelated).unwrap()
-        );
-    }
-
-    #[test]
-    fn saved_profiles_do_not_migrate_again_and_keep_new_trim_bindings() {
-        let old = old_profile();
-        let migrated = MappingTable::from_profile(&old).unwrap();
-        let saved_json = serde_json::to_string(&migrated.to_profile(&old.name)).unwrap();
-        let saved: MappingProfile = serde_json::from_str(&saved_json).unwrap();
-        assert_eq!(saved.deck_gain_role, Some(DeckGainRole::Trim));
-        let restored = MappingTable::from_profile(&saved).unwrap();
-        assert_eq!(
-            serde_json::to_string(&restored.to_profile(&old.name)).unwrap(),
-            saved_json
-        );
-
-        // A trim learned in 0.2.2 stays on DECK_GAINS across a save and reload.
-        let mut table = restored;
-        table
-            .bind_explicit(
-                ParamId::DECK_GAINS[0].into(),
-                BindingSource {
-                    channel: Some(4),
-                    kind: BindingKind::Cc,
-                    number: 40,
-                    resolution: BindingResolution::SevenBit,
-                    encoding: None,
-                },
-            )
-            .unwrap();
-        let saved_json = serde_json::to_string(&table.to_profile("trim")).unwrap();
-        let reloaded =
-            MappingTable::from_profile(&serde_json::from_str(&saved_json).unwrap()).unwrap();
-        let trim = binding_at_event(&reloaded, Some(4), 40);
-        assert_eq!(
-            param_target(trim),
-            (ParamId::DECK_GAINS[0], ParamLaw::Curve)
-        );
-        assert_eq!(trim.unity, None);
-        let params = ParamStore::new();
-        reloaded.dispatch(cc_on(4, 40, 64), &params);
-        assert_eq!(params.get(ParamId::DECK_GAINS[0]), 0.0);
-        reloaded.dispatch(cc_on(4, 40, 127), &params);
-        assert_eq!(params.get(ParamId::DECK_GAINS[0]), 12.0);
-    }
-
-    #[test]
-    fn old_profiles_with_missing_law_and_unknown_unity_or_role_load() {
-        let missing_law: MappingProfile = serde_json::from_str(
-            r#"{"schema_version":3,"name":"old","bindings":[
+        {
+            // Old profiles with missing law and unknown unity or role load.
+            let missing_law: MappingProfile = serde_json::from_str(
+                r#"{"schema_version":3,"name":"old","bindings":[
                 {"channel":1,"kind":"cc","number":19,"mode":"absolute","param":"deck_gain"},
                 {"channel":2,"kind":"cc","number":19,"mode":"absolute","param":"deck_b_gain"},
                 {"channel":1,"kind":"cc","number":23,"mode":"absolute","param":"sub_gain"}]}"#,
-        )
-        .unwrap();
-        assert!(missing_law.deck_gain_role.is_none());
-        let table = MappingTable::from_profile(&missing_law).unwrap();
-        for (channel, deck) in [(1, 0), (2, 1)] {
-            assert_eq!(
-                param_target(binding_at_event(&table, Some(channel), 19)),
-                (ParamId::DECK_FADERS[deck], ParamLaw::Fader)
-            );
-        }
-        let sub = binding_at_event(&table, Some(1), 23);
-        assert_eq!(param_target(sub), (ParamId::BAND_GAIN[0], ParamLaw::Curve));
-        assert_eq!(sub.unity, Some(BindingUnity::Centre));
+            )
+            .unwrap();
+            assert!(missing_law.deck_gain_role.is_none());
+            let table = MappingTable::from_profile(&missing_law).unwrap();
+            for (channel, deck) in [(1, 0), (2, 1)] {
+                assert_eq!(
+                    param_target(binding_at_event(&table, Some(channel), 19)),
+                    (ParamId::DECK_FADERS[deck], ParamLaw::Fader)
+                );
+            }
+            let sub = binding_at_event(&table, Some(1), 23);
+            assert_eq!(param_target(sub), (ParamId::BAND_GAIN[0], ParamLaw::Curve));
+            assert_eq!(sub.unity, Some(BindingUnity::Centre));
 
-        // Values from a newer build must not refuse the file or trigger the migration again.
-        let future: MappingProfile = serde_json::from_str(
+            // Values from a newer build must not refuse the file or trigger the migration again.
+            let future: MappingProfile = serde_json::from_str(
             r#"{"schema_version":3,"name":"future","deck_gain_role":"volume","bindings":[
                 {"channel":1,"kind":"cc","number":19,"mode":"absolute","param":"deck_gain","law":"fader"},
                 {"channel":1,"kind":"cc","number":23,"mode":"absolute","param":"sub_gain",
                  "law":"fader","unity":"top"}]}"#,
         )
         .unwrap();
-        assert!(future.deck_gain_role.is_some());
-        assert!(future.bindings[1].unity.is_none());
-        let table = MappingTable::from_profile(&future).unwrap();
-        assert_eq!(
-            param_target(binding_at_event(&table, Some(1), 19)),
-            (ParamId::DECK_GAINS[0], ParamLaw::Fader)
-        );
-        let sub = binding_at_event(&table, Some(1), 23);
-        assert_eq!(sub.unity, None);
-        let params = ParamStore::new();
-        table.dispatch(cc(23, 127), &params);
-        assert_eq!(params.get(ParamId::BAND_GAIN[0]), 12.0);
-        assert!(
-            (get_normalized(ParamId::BAND_GAIN[0], ParamLaw::Fader, None, &params) - 1.0).abs()
-                < 1.0e-6
-        );
-    }
-
-    #[test]
-    fn trim_and_knob_bands_hit_exact_unity_and_cap_in_every_mode() {
-        for mode in IsolatorMode::ALL {
+            assert!(future.deck_gain_role.is_some());
+            assert!(future.bindings[1].unity.is_none());
+            let table = MappingTable::from_profile(&future).unwrap();
+            assert_eq!(
+                param_target(binding_at_event(&table, Some(1), 19)),
+                (ParamId::DECK_GAINS[0], ParamLaw::Fader)
+            );
+            let sub = binding_at_event(&table, Some(1), 23);
+            assert_eq!(sub.unity, None);
             let params = ParamStore::new();
-            params.apply_isolator_mode(mode);
-            let cap = mode.cap_db();
-            let trim = table_of(BindingSpec {
-                curve: BindingCurve::Exponential,
-                deadzone: 0.02,
-                ..cc_spec(
-                    10,
-                    BindingMode::Absolute,
-                    ParamId::DECK_GAINS[0],
-                    ParamLaw::Fader,
-                )
-            });
-            trim.dispatch(cc(10, 64), &params);
-            assert_eq!(
-                params.get(ParamId::DECK_GAINS[0]),
-                0.0,
-                "{mode:?} trim centre"
+            table.dispatch(cc(23, 127), &params);
+            assert_eq!(params.get(ParamId::BAND_GAIN[0]), 12.0);
+            assert!(
+                (get_normalized(ParamId::BAND_GAIN[0], ParamLaw::Fader, None, &params) - 1.0).abs()
+                    < 1.0e-6
             );
-            trim.dispatch(cc(10, 0), &params);
-            assert_eq!(
-                params.get(ParamId::DECK_GAINS[0]),
-                -12.0,
-                "{mode:?} trim min"
-            );
-            trim.dispatch(cc(10, 127), &params);
-            assert_eq!(
-                params.get(ParamId::DECK_GAINS[0]),
-                12.0,
-                "{mode:?} trim max"
-            );
-            trim.dispatch(cc(10, 48), &params);
-            assert!(params.get(ParamId::DECK_GAINS[0]) < 0.0);
-            trim.dispatch(cc(10, 96), &params);
-            assert!(params.get(ParamId::DECK_GAINS[0]) > 0.0);
-
-            let trim14 = table_of(BindingSpec {
-                resolution: BindingResolution::FourteenBit,
-                ..cc_spec(
-                    11,
-                    BindingMode::Absolute,
-                    ParamId::DECK_GAINS[1],
-                    ParamLaw::Curve,
-                )
-            });
-            trim14.dispatch_14bit(1, 11, 8_192, &params, None, false);
-            assert_eq!(
-                params.get(ParamId::DECK_GAINS[1]),
-                0.0,
-                "{mode:?} 14-bit trim"
-            );
-            trim14.dispatch_14bit(1, 11, 16_383, &params, None, false);
-            assert_eq!(params.get(ParamId::DECK_GAINS[1]), 12.0);
-            trim14.dispatch_14bit(1, 11, 0, &params, None, false);
-            assert_eq!(params.get(ParamId::DECK_GAINS[1]), -12.0);
-
-            // Band 1 is a real control in every mode; band 0 is ignored in Standard.
-            let band = ParamId::BAND_GAINS[0][1];
-            let knob = table_of(BindingSpec {
-                unity: Some(BindingUnity::Centre),
-                curve: BindingCurve::Logarithmic,
-                deadzone: 0.02,
-                ..cc_spec(20, BindingMode::Absolute, band, ParamLaw::Fader)
-            });
-            knob.dispatch(cc(20, 64), &params);
-            assert_eq!(params.get(band), 0.0, "{mode:?} knob centre");
-            knob.dispatch(cc(20, 0), &params);
-            assert_eq!(params.get(band), -60.0, "{mode:?} knob kill");
-            knob.dispatch(cc(20, 127), &params);
-            assert_eq!(params.get(band), cap, "{mode:?} knob cap");
-            knob.dispatch(cc(20, 48), &params);
-            assert!(params.get(band) < 0.0);
-            knob.dispatch(cc(20, 96), &params);
-            assert!(params.get(band) > 0.0);
-
-            let band14 = ParamId::BAND_GAINS[1][2];
-            let knob14 = table_of(BindingSpec {
-                unity: Some(BindingUnity::Centre),
-                resolution: BindingResolution::FourteenBit,
-                ..cc_spec(21, BindingMode::Absolute, band14, ParamLaw::Fader)
-            });
-            knob14.dispatch_14bit(1, 21, 8_192, &params, None, false);
-            assert_eq!(params.get(band14), 0.0, "{mode:?} 14-bit knob");
-            knob14.dispatch_14bit(1, 21, 16_383, &params, None, false);
-            assert_eq!(params.get(band14), cap);
-            knob14.dispatch_14bit(1, 21, 0, &params, None, false);
-            assert_eq!(params.get(band14), -60.0);
         }
     }
 
     #[test]
-    fn fader_law_bands_keep_zero_at_0_72_and_builtin_uses_no_unity() {
-        let params = ParamStore::new();
-        let id = ParamId::BAND_GAINS[0][0];
-        params.set(id, 0.0);
-        assert!((get_normalized(id, ParamLaw::Fader, None, &params) - 0.72).abs() < 1.0e-6);
-        set_normalized(id, ParamLaw::Fader, None, 0.72, &params);
-        assert!(params.get(id).abs() < 1.0e-6);
-
-        let table = table_of(BindingSpec {
-            law: Some(ParamLaw::Fader),
-            ..param_spec(BindingKind::Cc, 19, BindingMode::Absolute, id)
-        });
-        assert_eq!(table.bindings()[0].unity, None);
-        table.dispatch(cc(19, 64), &params);
-        let db = params.get(id);
-        assert!(
-            (-20.0..-15.0).contains(&db),
-            "fader CC 64 should be about -18 dB, got {db}"
-        );
-        params.apply_isolator_mode(IsolatorMode::Club);
-        table.dispatch(cc(19, 127), &params);
-        assert_eq!(params.get(id), 6.0);
-        table.dispatch(cc(19, 0), &params);
-        assert_eq!(params.get(id), -60.0);
-
-        let builtin = MappingTable::builtin();
-        for binding in builtin.bindings() {
-            if matches!(&binding.target, Target::Param { id, .. } if id.band_gain_slot().is_some())
-            {
-                assert_eq!(binding.unity, None);
-            }
-        }
-        let params = ParamStore::new();
-        builtin.dispatch(cc(19, 127), &params);
-        assert_eq!(params.get(ParamId::BAND_GAIN[0]), 12.0);
-        builtin.dispatch(cc(19, 64), &params);
-        let db = params.get(ParamId::BAND_GAIN[0]);
-        assert!(
-            (-20.0..-15.0).contains(&db),
-            "built-in fader band should stay at 0.72, got {db} dB"
-        );
-    }
-
-    #[test]
-    fn relative_encoders_stop_at_unity_on_trim_and_knob_bands() {
-        let trim = table_of(cc_spec(
-            9,
-            BindingMode::Relative,
-            ParamId::DECK_GAINS[0],
-            ParamLaw::Fader,
-        ));
-        let params = ParamStore::new();
-        params.set(ParamId::DECK_GAINS[0], -2.0);
-        trim.dispatch(cc(9, 8), &params);
-        assert_eq!(params.get(ParamId::DECK_GAINS[0]), 0.0);
-        trim.dispatch(cc(9, 8), &params);
-        let boost = params.get(ParamId::DECK_GAINS[0]);
-        assert!(boost > 0.0);
-        trim.dispatch(cc(9, 113), &params);
-        assert_eq!(params.get(ParamId::DECK_GAINS[0]), 0.0);
-
-        let band_id = ParamId::BAND_GAINS[0][1];
-        let band = table_of(BindingSpec {
-            unity: Some(BindingUnity::Centre),
-            ..cc_spec(10, BindingMode::Relative, band_id, ParamLaw::Fader)
-        });
-        let params = ParamStore::new();
-        params.apply_isolator_mode(IsolatorMode::Club);
-        params.set(band_id, band_knob_to_db(0.45, 6.0));
-        band.dispatch(cc(10, 4), &params);
-        assert_eq!(params.get(band_id), 0.0);
-        band.dispatch(cc(10, 4), &params);
-        assert!(params.get(band_id) > 0.0);
-        band.dispatch(cc(10, 121), &params);
-        assert_eq!(params.get(band_id), 0.0);
-    }
-
-    #[test]
-    fn soft_takeover_reads_effective_band_gain_above_the_mode_cap() {
-        let id = ParamId::BAND_GAINS[0][1];
-        let table = table_of(BindingSpec {
-            unity: Some(BindingUnity::Centre),
-            ..cc_spec(5, BindingMode::Absolute, id, ParamLaw::Fader)
-        });
-        let params = ParamStore::new();
-        params.apply_isolator_mode(IsolatorMode::Club);
-        params.set(id, 10.0);
-        let mut tracker = SoftTakeoverTracker::new();
-        assert_eq!(params.effective_band_db(0, 1), 6.0);
-        assert_eq!(
-            get_normalized(id, ParamLaw::Fader, Some(BindingUnity::Centre), &params),
-            band_knob_from_db(6.0, 6.0)
-        );
-        table.dispatch_with_takeover(cc(5, 120), &params, Some(&mut tracker), true);
-        assert_eq!(params.get(id), 10.0);
-        table.dispatch_with_takeover(cc(5, 127), &params, Some(&mut tracker), true);
-        assert_eq!(params.get(id), 6.0);
-
-        // A curve-law band also reads the capped value, not the stored +10 dB.
-        let curve_band = ParamId::BAND_GAINS[0][2];
-        let table = table_of(cc_spec(
-            6,
-            BindingMode::Absolute,
-            curve_band,
-            ParamLaw::Curve,
-        ));
-        let params = ParamStore::new();
-        params.apply_isolator_mode(IsolatorMode::Club);
-        params.set(curve_band, 10.0);
-        assert_eq!(
-            get_normalized(curve_band, ParamLaw::Curve, None, &params),
-            curve_band.spec().normalize(6.0)
-        );
-        let mut tracker = SoftTakeoverTracker::new();
-        table.dispatch_with_takeover(cc(6, 10), &params, Some(&mut tracker), true);
-        assert_eq!(params.get(curve_band), 10.0);
-    }
-
-    #[test]
-    fn standard_mode_ignores_sub_gain_and_sub_kill_cuts_low() {
-        let table = MappingTable::from_profile(&MappingProfile {
-            bindings: vec![
-                BindingSpec {
-                    unity: Some(BindingUnity::Centre),
+    fn band_and_trim_laws_hit_exact_marks_in_every_mode() {
+        {
+            // Trim and knob bands hit exact unity and cap in every mode.
+            for mode in IsolatorMode::ALL {
+                let params = ParamStore::new();
+                params.apply_isolator_mode(mode);
+                let cap = mode.cap_db();
+                let trim = table_of(BindingSpec {
+                    curve: BindingCurve::Exponential,
+                    deadzone: 0.02,
                     ..cc_spec(
                         10,
                         BindingMode::Absolute,
-                        ParamId::BAND_GAINS[0][0],
+                        ParamId::DECK_GAINS[0],
                         ParamLaw::Fader,
                     )
-                },
-                BindingSpec {
-                    unity: Some(BindingUnity::Centre),
+                });
+                trim.dispatch(cc(10, 64), &params);
+                assert_eq!(
+                    params.get(ParamId::DECK_GAINS[0]),
+                    0.0,
+                    "{mode:?} trim centre"
+                );
+                trim.dispatch(cc(10, 0), &params);
+                assert_eq!(
+                    params.get(ParamId::DECK_GAINS[0]),
+                    -12.0,
+                    "{mode:?} trim min"
+                );
+                trim.dispatch(cc(10, 127), &params);
+                assert_eq!(
+                    params.get(ParamId::DECK_GAINS[0]),
+                    12.0,
+                    "{mode:?} trim max"
+                );
+                trim.dispatch(cc(10, 48), &params);
+                assert!(params.get(ParamId::DECK_GAINS[0]) < 0.0);
+                trim.dispatch(cc(10, 96), &params);
+                assert!(params.get(ParamId::DECK_GAINS[0]) > 0.0);
+
+                let trim14 = table_of(BindingSpec {
+                    resolution: BindingResolution::FourteenBit,
                     ..cc_spec(
                         11,
-                        BindingMode::Relative,
-                        ParamId::BAND_GAINS[0][0],
-                        ParamLaw::Fader,
+                        BindingMode::Absolute,
+                        ParamId::DECK_GAINS[1],
+                        ParamLaw::Curve,
                     )
-                },
-                cc_spec(
-                    12,
-                    BindingMode::Absolute,
-                    ParamId::BAND_GAINS[0][1],
-                    ParamLaw::Fader,
-                ),
-                param_spec(
-                    BindingKind::Note,
-                    1,
-                    BindingMode::Toggle,
-                    ParamId::BAND_KILLS[0][0],
-                ),
-                param_spec(
-                    BindingKind::Cc,
-                    20,
-                    BindingMode::Switch,
-                    ParamId::BAND_KILLS[0][0],
-                ),
-            ],
-            ..MappingProfile::default()
-        })
-        .unwrap();
-        let params = ParamStore::new();
-        params.apply_isolator_mode(IsolatorMode::Standard);
-        params.set(ParamId::BAND_GAINS[0][0], -6.0);
-        params.set(ParamId::BAND_GAINS[0][1], -2.0);
-        let before = params.snapshot();
-        table.dispatch(cc(10, 127), &params);
-        table.dispatch(cc(11, 20), &params);
-        for (id, value) in before {
-            assert_eq!(
-                params.get(id),
-                value,
-                "Standard mode SUB binding changed {}",
-                id.name()
+                });
+                trim14.dispatch_14bit(1, 11, 8_192, &params, None, false);
+                assert_eq!(
+                    params.get(ParamId::DECK_GAINS[1]),
+                    0.0,
+                    "{mode:?} 14-bit trim"
+                );
+                trim14.dispatch_14bit(1, 11, 16_383, &params, None, false);
+                assert_eq!(params.get(ParamId::DECK_GAINS[1]), 12.0);
+                trim14.dispatch_14bit(1, 11, 0, &params, None, false);
+                assert_eq!(params.get(ParamId::DECK_GAINS[1]), -12.0);
+
+                // Band 1 is a real control in every mode; band 0 is ignored in Standard.
+                let band = ParamId::BAND_GAINS[0][1];
+                let knob = table_of(BindingSpec {
+                    unity: Some(BindingUnity::Centre),
+                    curve: BindingCurve::Logarithmic,
+                    deadzone: 0.02,
+                    ..cc_spec(20, BindingMode::Absolute, band, ParamLaw::Fader)
+                });
+                knob.dispatch(cc(20, 64), &params);
+                assert_eq!(params.get(band), 0.0, "{mode:?} knob centre");
+                knob.dispatch(cc(20, 0), &params);
+                assert_eq!(params.get(band), -60.0, "{mode:?} knob kill");
+                knob.dispatch(cc(20, 127), &params);
+                assert_eq!(params.get(band), cap, "{mode:?} knob cap");
+                knob.dispatch(cc(20, 48), &params);
+                assert!(params.get(band) < 0.0);
+                knob.dispatch(cc(20, 96), &params);
+                assert!(params.get(band) > 0.0);
+
+                let band14 = ParamId::BAND_GAINS[1][2];
+                let knob14 = table_of(BindingSpec {
+                    unity: Some(BindingUnity::Centre),
+                    resolution: BindingResolution::FourteenBit,
+                    ..cc_spec(21, BindingMode::Absolute, band14, ParamLaw::Fader)
+                });
+                knob14.dispatch_14bit(1, 21, 8_192, &params, None, false);
+                assert_eq!(params.get(band14), 0.0, "{mode:?} 14-bit knob");
+                knob14.dispatch_14bit(1, 21, 16_383, &params, None, false);
+                assert_eq!(params.get(band14), cap);
+                knob14.dispatch_14bit(1, 21, 0, &params, None, false);
+                assert_eq!(params.get(band14), -60.0);
+            }
+        }
+        {
+            // Fader law bands keep zero at 0 72 and builtin uses no unity.
+            let params = ParamStore::new();
+            let id = ParamId::BAND_GAINS[0][0];
+            params.set(id, 0.0);
+            assert!((get_normalized(id, ParamLaw::Fader, None, &params) - 0.72).abs() < 1.0e-6);
+            set_normalized(id, ParamLaw::Fader, None, 0.72, &params);
+            assert!(params.get(id).abs() < 1.0e-6);
+
+            let table = table_of(BindingSpec {
+                law: Some(ParamLaw::Fader),
+                ..param_spec(BindingKind::Cc, 19, BindingMode::Absolute, id)
+            });
+            assert_eq!(table.bindings()[0].unity, None);
+            table.dispatch(cc(19, 64), &params);
+            let db = params.get(id);
+            assert!(
+                (-20.0..-15.0).contains(&db),
+                "fader CC 64 should be about -18 dB, got {db}"
+            );
+            params.apply_isolator_mode(IsolatorMode::Club);
+            table.dispatch(cc(19, 127), &params);
+            assert_eq!(params.get(id), 6.0);
+            table.dispatch(cc(19, 0), &params);
+            assert_eq!(params.get(id), -60.0);
+
+            let builtin = MappingTable::builtin();
+            for binding in builtin.bindings() {
+                if matches!(&binding.target, Target::Param { id, .. } if id.band_gain_slot().is_some())
+                {
+                    assert_eq!(binding.unity, None);
+                }
+            }
+            let params = ParamStore::new();
+            builtin.dispatch(cc(19, 127), &params);
+            assert_eq!(params.get(ParamId::BAND_GAIN[0]), 12.0);
+            builtin.dispatch(cc(19, 64), &params);
+            let db = params.get(ParamId::BAND_GAIN[0]);
+            assert!(
+                (-20.0..-15.0).contains(&db),
+                "built-in fader band should stay at 0.72, got {db} dB"
             );
         }
+        {
+            // Relative encoders stop at unity on trim and knob bands.
+            let trim = table_of(cc_spec(
+                9,
+                BindingMode::Relative,
+                ParamId::DECK_GAINS[0],
+                ParamLaw::Fader,
+            ));
+            let params = ParamStore::new();
+            params.set(ParamId::DECK_GAINS[0], -2.0);
+            trim.dispatch(cc(9, 8), &params);
+            assert_eq!(params.get(ParamId::DECK_GAINS[0]), 0.0);
+            trim.dispatch(cc(9, 8), &params);
+            let boost = params.get(ParamId::DECK_GAINS[0]);
+            assert!(boost > 0.0);
+            trim.dispatch(cc(9, 113), &params);
+            assert_eq!(params.get(ParamId::DECK_GAINS[0]), 0.0);
 
-        // A note toggle uses toggle_band_kill: clearing one LOW latch clears both.
-        params.set_bool(ParamId::BAND_KILLS[0][1], true);
-        assert!(params.effective_band_killed(0, 1));
-        table.dispatch(note(1, 127), &params);
-        assert!(!params.get_bool(ParamId::BAND_KILLS[0][0]));
-        assert!(!params.get_bool(ParamId::BAND_KILLS[0][1]));
-        assert!(!params.effective_band_killed(0, 1));
-        table.dispatch(note(1, 127), &params);
-        assert!(params.get_bool(ParamId::BAND_KILLS[0][0]));
-        assert!(params.effective_band_killed(0, 1));
+            let band_id = ParamId::BAND_GAINS[0][1];
+            let band = table_of(BindingSpec {
+                unity: Some(BindingUnity::Centre),
+                ..cc_spec(10, BindingMode::Relative, band_id, ParamLaw::Fader)
+            });
+            let params = ParamStore::new();
+            params.apply_isolator_mode(IsolatorMode::Club);
+            params.set(band_id, band_knob_to_db(0.45, 6.0));
+            band.dispatch(cc(10, 4), &params);
+            assert_eq!(params.get(band_id), 0.0);
+            band.dispatch(cc(10, 4), &params);
+            assert!(params.get(band_id) > 0.0);
+            band.dispatch(cc(10, 121), &params);
+            assert_eq!(params.get(band_id), 0.0);
+        }
+        {
+            // Soft takeover reads effective band gain above the mode cap.
+            let id = ParamId::BAND_GAINS[0][1];
+            let table = table_of(BindingSpec {
+                unity: Some(BindingUnity::Centre),
+                ..cc_spec(5, BindingMode::Absolute, id, ParamLaw::Fader)
+            });
+            let params = ParamStore::new();
+            params.apply_isolator_mode(IsolatorMode::Club);
+            params.set(id, 10.0);
+            let mut tracker = SoftTakeoverTracker::new();
+            assert_eq!(params.effective_band_db(0, 1), 6.0);
+            assert_eq!(
+                get_normalized(id, ParamLaw::Fader, Some(BindingUnity::Centre), &params),
+                band_knob_from_db(6.0, 6.0)
+            );
+            table.dispatch_with_takeover(cc(5, 120), &params, Some(&mut tracker), true);
+            assert_eq!(params.get(id), 10.0);
+            table.dispatch_with_takeover(cc(5, 127), &params, Some(&mut tracker), true);
+            assert_eq!(params.get(id), 6.0);
 
-        // A CC switch that sets a kill off also clears a linked latch.
-        params.set_bool(ParamId::BAND_KILLS[0][0], false);
-        params.set_bool(ParamId::BAND_KILLS[0][1], true);
-        assert!(params.effective_band_killed(0, 1));
-        table.dispatch(cc(20, 0), &params);
-        assert!(!params.get_bool(ParamId::BAND_KILLS[0][0]));
-        assert!(!params.get_bool(ParamId::BAND_KILLS[0][1]));
-        assert!(!params.effective_band_killed(0, 1));
-        table.dispatch(cc(20, 127), &params);
-        assert!(params.effective_band_killed(0, 1));
-
-        // The stored SUB value stays for when Sound System returns.
-        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), -6.0);
-        params.apply_isolator_mode(IsolatorMode::SoundSystem);
-        assert_eq!(params.effective_band_db(0, 0), -6.0);
-        table.dispatch(cc(10, 127), &params);
-        assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), 12.0);
-    }
-
-    #[test]
-    fn learned_band_gains_use_knob_curve_and_survive_upgrade_and_save() {
-        let mut table = MappingTable::builtin();
-        let id = ParamId::BAND_GAINS[0][1];
-        let mut learn = LearnSession::new();
-        learn.toggle();
-        assert!(learn.arm(id));
-        table.learn_binding(id, cc(7, 64));
-        learn.confirm(cc(7, 64), true);
-        let binding = table
-            .bindings()
-            .iter()
-            .find(|binding| binding.target() == id.into())
+            // A curve-law band also reads the capped value, not the stored +10 dB.
+            let curve_band = ParamId::BAND_GAINS[0][2];
+            let table = table_of(cc_spec(
+                6,
+                BindingMode::Absolute,
+                curve_band,
+                ParamLaw::Curve,
+            ));
+            let params = ParamStore::new();
+            params.apply_isolator_mode(IsolatorMode::Club);
+            params.set(curve_band, 10.0);
+            assert_eq!(
+                get_normalized(curve_band, ParamLaw::Curve, None, &params),
+                curve_band.spec().normalize(6.0)
+            );
+            let mut tracker = SoftTakeoverTracker::new();
+            table.dispatch_with_takeover(cc(6, 10), &params, Some(&mut tracker), true);
+            assert_eq!(params.get(curve_band), 10.0);
+        }
+        {
+            // Standard mode ignores sub gain and sub kill cuts low.
+            let table = MappingTable::from_profile(&MappingProfile {
+                bindings: vec![
+                    BindingSpec {
+                        unity: Some(BindingUnity::Centre),
+                        ..cc_spec(
+                            10,
+                            BindingMode::Absolute,
+                            ParamId::BAND_GAINS[0][0],
+                            ParamLaw::Fader,
+                        )
+                    },
+                    BindingSpec {
+                        unity: Some(BindingUnity::Centre),
+                        ..cc_spec(
+                            11,
+                            BindingMode::Relative,
+                            ParamId::BAND_GAINS[0][0],
+                            ParamLaw::Fader,
+                        )
+                    },
+                    cc_spec(
+                        12,
+                        BindingMode::Absolute,
+                        ParamId::BAND_GAINS[0][1],
+                        ParamLaw::Fader,
+                    ),
+                    param_spec(
+                        BindingKind::Note,
+                        1,
+                        BindingMode::Toggle,
+                        ParamId::BAND_KILLS[0][0],
+                    ),
+                    param_spec(
+                        BindingKind::Cc,
+                        20,
+                        BindingMode::Switch,
+                        ParamId::BAND_KILLS[0][0],
+                    ),
+                ],
+                ..MappingProfile::default()
+            })
             .unwrap();
-        assert_eq!(binding.unity, Some(BindingUnity::Centre));
-        assert_eq!(param_target(binding), (id, ParamLaw::Fader));
+            let params = ParamStore::new();
+            params.apply_isolator_mode(IsolatorMode::Standard);
+            params.set(ParamId::BAND_GAINS[0][0], -6.0);
+            params.set(ParamId::BAND_GAINS[0][1], -2.0);
+            let before = params.snapshot();
+            table.dispatch(cc(10, 127), &params);
+            table.dispatch(cc(11, 20), &params);
+            for (id, value) in before {
+                assert_eq!(
+                    params.get(id),
+                    value,
+                    "Standard mode SUB binding changed {}",
+                    id.name()
+                );
+            }
 
-        let at = learn.pending_msb().unwrap().at;
-        assert!(learn.try_upgrade_14bit_at(cc(39, 1), &mut table, at));
-        let binding = table
-            .bindings()
-            .iter()
-            .find(|binding| binding.target() == id.into())
-            .unwrap();
-        assert_eq!(binding.resolution, BindingResolution::FourteenBit);
-        assert_eq!(binding.unity, Some(BindingUnity::Centre));
+            // A note toggle uses toggle_band_kill: clearing one LOW latch clears both.
+            params.set_bool(ParamId::BAND_KILLS[0][1], true);
+            assert!(params.effective_band_killed(0, 1));
+            table.dispatch(note(1, 127), &params);
+            assert!(!params.get_bool(ParamId::BAND_KILLS[0][0]));
+            assert!(!params.get_bool(ParamId::BAND_KILLS[0][1]));
+            assert!(!params.effective_band_killed(0, 1));
+            table.dispatch(note(1, 127), &params);
+            assert!(params.get_bool(ParamId::BAND_KILLS[0][0]));
+            assert!(params.effective_band_killed(0, 1));
 
-        let saved_json = serde_json::to_string(&table.to_profile("learned")).unwrap();
-        assert!(saved_json.contains("\"unity\":\"centre\""));
-        let reloaded =
-            MappingTable::from_profile(&serde_json::from_str(&saved_json).unwrap()).unwrap();
-        let binding = reloaded
-            .bindings()
-            .iter()
-            .find(|binding| binding.target() == id.into())
-            .unwrap();
-        assert_eq!(binding.unity, Some(BindingUnity::Centre));
-        assert_eq!(binding.resolution, BindingResolution::FourteenBit);
-        let params = ParamStore::new();
-        reloaded.dispatch_14bit(1, 7, 8_192, &params, None, false);
-        assert_eq!(params.get(id), 0.0);
-        reloaded.dispatch_14bit(1, 7, 16_383, &params, None, false);
-        assert_eq!(params.get(id), 12.0);
-        reloaded.dispatch_14bit(1, 7, 0, &params, None, false);
-        assert_eq!(params.get(id), -60.0);
+            // A CC switch that sets a kill off also clears a linked latch.
+            params.set_bool(ParamId::BAND_KILLS[0][0], false);
+            params.set_bool(ParamId::BAND_KILLS[0][1], true);
+            assert!(params.effective_band_killed(0, 1));
+            table.dispatch(cc(20, 0), &params);
+            assert!(!params.get_bool(ParamId::BAND_KILLS[0][0]));
+            assert!(!params.get_bool(ParamId::BAND_KILLS[0][1]));
+            assert!(!params.effective_band_killed(0, 1));
+            table.dispatch(cc(20, 127), &params);
+            assert!(params.effective_band_killed(0, 1));
 
-        // bind_explicit learns the same knob curve.
-        let mut table = MappingTable::builtin();
-        table
-            .bind_explicit(
-                id.into(),
-                BindingSource {
-                    channel: Some(4),
-                    kind: BindingKind::Cc,
-                    number: 5,
-                    resolution: BindingResolution::SevenBit,
-                    encoding: None,
-                },
-            )
-            .unwrap();
-        let binding = table
-            .bindings()
-            .iter()
-            .find(|binding| binding.target() == id.into())
-            .unwrap();
-        assert_eq!(binding.unity, Some(BindingUnity::Centre));
-        let params = ParamStore::new();
-        table.dispatch(cc_on(4, 5, 64), &params);
-        assert_eq!(params.get(id), 0.0);
+            // The stored SUB value stays for when Sound System returns.
+            assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), -6.0);
+            params.apply_isolator_mode(IsolatorMode::SoundSystem);
+            assert_eq!(params.effective_band_db(0, 0), -6.0);
+            table.dispatch(cc(10, 127), &params);
+            assert_eq!(params.get(ParamId::BAND_GAINS[0][0]), 12.0);
+        }
+        {
+            // Learned band gains use knob curve and survive upgrade and save.
+            let mut table = MappingTable::builtin();
+            let id = ParamId::BAND_GAINS[0][1];
+            let mut learn = LearnSession::new();
+            learn.toggle();
+            assert!(learn.arm(id));
+            table.learn_binding(id, cc(7, 64));
+            learn.confirm(cc(7, 64), true);
+            let binding = table
+                .bindings()
+                .iter()
+                .find(|binding| binding.target() == id.into())
+                .unwrap();
+            assert_eq!(binding.unity, Some(BindingUnity::Centre));
+            assert_eq!(param_target(binding), (id, ParamLaw::Fader));
+
+            let at = learn.pending_msb().unwrap().at;
+            assert!(learn.try_upgrade_14bit_at(cc(39, 1), &mut table, at));
+            let binding = table
+                .bindings()
+                .iter()
+                .find(|binding| binding.target() == id.into())
+                .unwrap();
+            assert_eq!(binding.resolution, BindingResolution::FourteenBit);
+            assert_eq!(binding.unity, Some(BindingUnity::Centre));
+
+            let saved_json = serde_json::to_string(&table.to_profile("learned")).unwrap();
+            assert!(saved_json.contains("\"unity\":\"centre\""));
+            let reloaded =
+                MappingTable::from_profile(&serde_json::from_str(&saved_json).unwrap()).unwrap();
+            let binding = reloaded
+                .bindings()
+                .iter()
+                .find(|binding| binding.target() == id.into())
+                .unwrap();
+            assert_eq!(binding.unity, Some(BindingUnity::Centre));
+            assert_eq!(binding.resolution, BindingResolution::FourteenBit);
+            let params = ParamStore::new();
+            reloaded.dispatch_14bit(1, 7, 8_192, &params, None, false);
+            assert_eq!(params.get(id), 0.0);
+            reloaded.dispatch_14bit(1, 7, 16_383, &params, None, false);
+            assert_eq!(params.get(id), 12.0);
+            reloaded.dispatch_14bit(1, 7, 0, &params, None, false);
+            assert_eq!(params.get(id), -60.0);
+
+            // bind_explicit learns the same knob curve.
+            let mut table = MappingTable::builtin();
+            table
+                .bind_explicit(
+                    id.into(),
+                    BindingSource {
+                        channel: Some(4),
+                        kind: BindingKind::Cc,
+                        number: 5,
+                        resolution: BindingResolution::SevenBit,
+                        encoding: None,
+                    },
+                )
+                .unwrap();
+            let binding = table
+                .bindings()
+                .iter()
+                .find(|binding| binding.target() == id.into())
+                .unwrap();
+            assert_eq!(binding.unity, Some(BindingUnity::Centre));
+            let params = ParamStore::new();
+            table.dispatch(cc_on(4, 5, 64), &params);
+            assert_eq!(params.get(id), 0.0);
+        }
     }
 }

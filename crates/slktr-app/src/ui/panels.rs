@@ -1,24 +1,27 @@
 //! Rack sections: deck isolators and the FX modules.
 
 use super::controls::{
-    WheelControl, band_fader, compact_knob, crossfader_widget, fx_preset_step_pill,
+    KnobLayout, WheelControl, band_fader, crossfader_widget, fx_preset_step_pill, knob_with_format,
     module_header_label, momentary_button, power_button, segmented_horizontal,
     stacked_compact_knob, stacked_knob, tiny_button,
 };
-use super::learn::LearnControl;
+use super::learn::{KeyModeControl, LearnControl};
 use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_KNOB, TYPE_META,
-    TYPE_PANEL_TITLE, TYPE_SECTION_TITLE, TYPE_VALUE, divider, label, mono, palette, panel_col,
+    TYPE_PANEL_TITLE, TYPE_SECTION_TITLE, TYPE_VALUE, divider, label, mono, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::State;
 use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
 use crate::params::{ParamId, channel_fader_from_db, channel_fader_to_db, format_gain_db};
-use crate::preset::{LayoutMode, ModuleKind};
+use crate::preset::{LayoutMode, ModuleKind, UnitSlotId};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
+use slktr_core::actions::ActionId;
+use slktr_core::audio::filter::lfo_division_label;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
+use slktr_ui::layout::{SlotClass, SlotGrid, slot_rows};
 use slktr_ui::pill::favorite_number_button;
 
 const ECHO_DIVISION_LABELS: [&str; 3] = ["1/4", "1/8D", "1/8"];
@@ -57,8 +60,6 @@ const SIREN_WAVE_W: f32 = 58.0;
 const SIREN_WAVE_BUTTON_W: f32 = 28.0;
 const SIREN_FIRE_H: f32 = 26.0;
 const SIREN_LATCH_H: f32 = 14.0;
-/// The far-right level well gutter.
-const SIREN_METER_W: f32 = 6.0;
 const SIREN_ROW_GAP: f32 = 4.0;
 
 /// An equal-width cell in a module's column grid, centring its control.
@@ -163,7 +164,7 @@ fn card_root(children: impl IntoIterator<Item = El>) -> El {
 }
 
 fn band_strip(state: &State, deck: usize, index: usize) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let live = state.live_controls();
     live.publish_band(&state.params, deck, index);
     let mode = state.params.isolator_mode();
@@ -244,7 +245,15 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
                         TooltipId::MixerIsoKill,
                         format!("Deck {} {}", if deck == 0 { "A" } else { "B" }, band_label),
                     )
-                    .learn_press(state, ParamId::BAND_KILLS[deck][index]),
+                    .learn_press(state, ParamId::BAND_KILLS[deck][index])
+                    .key_mode_press(
+                        state,
+                        ActionId::BandKillToggle {
+                            // 1-Deck mode binds the Deck A key, which acts on the visible deck.
+                            deck: if single { 0 } else { deck as u8 },
+                            band: index as u8,
+                        },
+                    ),
                 )
                 .child(
                     momentary_button(
@@ -266,6 +275,13 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
                     .tooltip_with_note(
                         TooltipId::MixerIsoKill,
                         "Hold to cut, release to bring it back.",
+                    )
+                    .key_mode_press(
+                        state,
+                        ActionId::BandKillHold {
+                            deck: deck as u8,
+                            band: index as u8,
+                        },
                     ),
                 ),
         )
@@ -274,7 +290,7 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
 /// One deck's four-way isolator. The per-deck sends live in the master Zone 1, so the whole
 /// lower height flows directly into the four band faders.
 pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let accent = if deck == 0 { p.deck_a } else { p.deck_b };
     let deck_caption = if deck == 0 { "DECK A" } else { "DECK B" };
@@ -472,7 +488,7 @@ pub(crate) fn center_insert_crossfader_bay(state: &State, extra_height: f32) -> 
     } else {
         dial
     };
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let color_on = state.params.get_bool(ParamId::COLOR_FILTER_ENABLED);
     let glue_on = state.params.get_bool(ParamId::BUS_GLUE_ENABLED);
 
@@ -657,14 +673,25 @@ pub(crate) fn center_insert_crossfader_bay(state: &State, extra_height: f32) -> 
     bay
 }
 
-fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, accent: Color) -> El {
+pub(super) fn module_header(
+    state: &State,
+    p: &Palette,
+    title: &str,
+    module: ModuleKind,
+    accent: Color,
+) -> El {
     let enabled = match module {
         ModuleKind::Echo => ParamId::ECHO_ENABLED,
         ModuleKind::Reverb => ParamId::REVERB_ENABLED,
         ModuleKind::Filter => ParamId::FILTER_ENABLED,
         ModuleKind::Siren => ParamId::SIREN_ENABLED,
+        ModuleKind::Mic => ParamId::MIC_ENABLED,
     };
-    let heading = module_heading(state, p, title, enabled, accent);
+    let heading = if module == ModuleKind::Mic {
+        super::mic::mic_heading(state, p)
+    } else {
+        module_heading(state, p, title, enabled, accent)
+    };
     // Echo and Reverb align the return strip with the power button. Other
     // modules reserve the same space so their preset controls and first dial rows align.
     let heading = match module {
@@ -775,13 +802,21 @@ fn module_header(state: &State, p: &Palette, title: &str, module: ModuleKind, ac
 }
 
 fn module_heading(state: &State, p: &Palette, title: &str, id: ParamId, accent: Color) -> El {
+    let action = match id {
+        ParamId::ECHO_ENABLED => ActionId::ToggleEcho,
+        ParamId::REVERB_ENABLED => ActionId::ToggleReverb,
+        ParamId::FILTER_ENABLED => ActionId::ToggleDubFilter,
+        ParamId::SIREN_ENABLED => ActionId::ToggleDubSiren,
+        _ => ActionId::ToggleAuxPunch,
+    };
     row()
         .h(CARD_TITLE_H)
         .items_center()
         .gap(3.0)
         .child(
             power_button(p, id.key(), title, id, state.params.get_bool(id), accent)
-                .learn_press(state, id),
+                .learn_press(state, id)
+                .key_mode_press(state, action),
         )
         .child(module_header_label(
             title,
@@ -818,7 +853,8 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     .dynamic_tooltip(
         "Tap tempo",
         Some("Tap in time with the music to set the tempo.".to_owned()),
-    );
+    )
+    .key_mode_press(state, ActionId::TapTempo);
     let ping_pong_button = stack_button(
         p,
         "echo-ping-pong",
@@ -835,7 +871,8 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     .dynamic_tooltip(
         "Ping-pong echo",
         Some("Bounce the repeats between left and right.".to_owned()),
-    );
+    )
+    .key_mode_press(state, ActionId::EchoPingPong);
     let sync_button = stack_button(
         p,
         "echo-sync",
@@ -851,7 +888,8 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     .dynamic_tooltip(
         "Echo sync",
         Some("Lock the echo time to the beat.".to_owned()),
-    );
+    )
+    .key_mode_press(state, ActionId::EchoSync);
     let division_button = stack_button(
         p,
         "echo-division",
@@ -1000,7 +1038,8 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
     .dynamic_tooltip(
         "Reverb type",
         Some("Switch between spring and room reverb.".to_owned()),
-    );
+    )
+    .key_mode_press(state, ActionId::CycleReverbType);
 
     let kill_button = tiny_button(
         p,
@@ -1019,7 +1058,8 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
     .dynamic_tooltip(
         "Effects kill",
         Some("Silence all effect returns.".to_owned()),
-    );
+    )
+    .key_mode_press(state, ActionId::FxReturnKill);
 
     card_root([
         module_header(state, p, "REVERB", ModuleKind::Reverb, p.violet),
@@ -1112,101 +1152,173 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
     ])
 }
 
-fn filter_mode_row(state: &State, p: &Palette, mode: usize, width: f32) -> El {
-    row().gap(3.0).items_center().children((0..3).map(|index| {
-        tiny_button(
-            p,
-            FILTER_MODE_KEYS[index],
-            FILTER_MODE_LABELS[index],
-            mode == index,
-            p.amber,
-            move |state| state.set_filter_mode(index),
-        )
-        .size(width, 24.0)
-        .px(0.0)
-        .center()
-        .learn_press(state, ParamId::FILTER_MODE)
-        .tooltip(TooltipId::FxDubFilterMode)
-    }))
-}
-
 fn filter_routing_button(state: &State, p: &Palette, master: bool, width: f32) -> El {
-    tiny_button(
+    stack_button(
         p,
         "filter-routing",
         if master { "MASTER" } else { "MUSIC" },
         master,
         p.amber,
+        width,
+        24.0,
+        TYPE_META,
         |state| state.toggle_filter_routing(),
     )
-    .size(width, 24.0)
-    .px(0.0)
-    .center()
     .learn_press(state, ParamId::DUB_FILTER_ROUTING)
     .dynamic_tooltip(
         "Filter routing",
         Some("Filter the music only, or the whole master.".to_owned()),
     )
+    .key_mode_press(state, ActionId::FilterRouting)
 }
 
-/// The centred CUT/RES pair shared by both Dub Filter layouts.
-fn filter_knobs(state: &State, accent: Color, dial: f32) -> El {
-    row()
-        .items_center()
-        .gap(16.0)
-        .child(compact_knob(
-            state,
-            "filter-cutoff",
-            "CUT",
-            ParamId::FILTER_CUTOFF_HZ,
-            accent,
-            dial,
-        ))
-        .child(compact_knob(
-            state,
-            "filter-resonance",
-            "RES",
-            ParamId::FILTER_RESONANCE,
-            accent,
-            dial,
-        ))
-}
-
-/// Centre the mode group under CUT and the route under RES, even as the dials grow.
+/// DUB FILTER: CUT/RES/DRIVE over RATE/DEPTH/MIX, with mode, routing and LFO buttons in a
+/// side stack.
 fn filter_card(state: &State, p: &Palette, dial: f32) -> El {
     let enabled = state.params.get_bool(ParamId::FILTER_ENABLED);
     let mode = state.params.get_choice(ParamId::FILTER_MODE).min(2);
     let master = state.params.get_choice(ParamId::DUB_FILTER_ROUTING) == 1;
-    let knob_accent = p.amber;
-    let filter_dial = (dial + 4.0).min(72.0);
-    let knob_spacing = super::controls::compact_knob_width(filter_dial) + 16.0;
-    let mode_width = 26.0;
-    let group_width = 3.0 * mode_width + 2.0 * 3.0;
-    let route_width = 48.0;
+    let sync = state.params.get_bool(ParamId::FILTER_LFO_SYNC);
+    let waves = ParamId::FILTER_LFO_WAVE.spec().variants;
+    let wave = state.params.get_choice(ParamId::FILTER_LFO_WAVE);
+    let compact_dial = dial.max(20.0);
+    let slot_w = (compact_dial + 24.0).max(46.0);
+    let side_w = 80.0;
+    let mode_w = (side_w - 4.0) / 3.0;
+    let pair_w = (side_w - 2.0) * 0.5;
+
+    let knob = |key: &'static str, caption: &'static str, id: ParamId, accent: Color| {
+        grid_cell([stacked_compact_knob(
+            state,
+            key,
+            caption,
+            id,
+            accent,
+            compact_dial,
+            slot_w,
+        )])
+    };
+    let rate_id = ParamId::FILTER_LFO_RATE_HZ;
+    let rate_knob = grid_cell([knob_with_format(
+        state,
+        "filter-lfo-rate",
+        "RATE",
+        rate_id,
+        p.amber,
+        compact_dial,
+        KnobLayout::StackedCompact(slot_w, compact_dial),
+        move |value| {
+            if sync {
+                lfo_division_label(rate_id.spec().normalize(value)).to_owned()
+            } else {
+                rate_id.spec().format(value)
+            }
+        },
+    )]);
+
+    let modes = row()
+        .gap(2.0)
+        .items_center()
+        .children((0..3).map(|index| {
+            stack_button(
+                p,
+                FILTER_MODE_KEYS[index],
+                FILTER_MODE_LABELS[index],
+                mode == index,
+                p.amber,
+                mode_w,
+                24.0,
+                TYPE_META,
+                move |state| state.set_filter_mode(index),
+            )
+            .learn_arm(state, ParamId::FILTER_MODE)
+            .tooltip(TooltipId::FxDubFilterMode)
+        }))
+        .learn_face(super::learn::selection(state, ParamId::FILTER_MODE))
+        .key_mode_press(state, ActionId::CycleFilterMode);
+    let sync_button = stack_button(
+        p,
+        "filter-lfo-sync",
+        "SYNC",
+        sync,
+        p.amber,
+        pair_w,
+        24.0,
+        TYPE_META,
+        |state| state.toggle_param(ParamId::FILTER_LFO_SYNC),
+    )
+    .learn_press(state, ParamId::FILTER_LFO_SYNC)
+    .tooltip(TooltipId::FxDubFilterLfoSync)
+    .key_mode_press(state, ActionId::FilterLfoSync);
+    let wave_button = stack_button(
+        p,
+        "filter-lfo-wave",
+        waves[wave.min(waves.len() - 1)],
+        false,
+        p.amber,
+        pair_w,
+        24.0,
+        TYPE_META,
+        |state| state.cycle_filter_lfo_wave(),
+    )
+    .learn_press(state, ParamId::FILTER_LFO_WAVE)
+    .tooltip(TooltipId::FxDubFilterLfoWave)
+    .key_mode_press(state, ActionId::CycleFilterLfoWave);
+    let side_stack = col()
+        .w(side_w)
+        .min_w(side_w)
+        .shrink_by(0.0)
+        .items_center()
+        .gap(6.0)
+        .child(modes)
+        .child(filter_routing_button(state, p, master, side_w))
+        .child(
+            row()
+                .items_center()
+                .gap(2.0)
+                .child(sync_button)
+                .child(wave_button),
+        );
+
+    let grid = card_body(
+        card_row(
+            dial,
+            [
+                knob("filter-cutoff", "CUT", ParamId::FILTER_CUTOFF_HZ, p.amber),
+                knob(
+                    "filter-resonance",
+                    "RES",
+                    ParamId::FILTER_RESONANCE,
+                    p.amber,
+                ),
+                knob("filter-drive", "DRIVE", ParamId::FILTER_DRIVE, p.red),
+            ],
+        ),
+        card_row(
+            dial,
+            [
+                rate_knob,
+                knob(
+                    "filter-lfo-depth",
+                    "DEPTH",
+                    ParamId::FILTER_LFO_DEPTH,
+                    p.amber,
+                ),
+                knob("filter-mix", "MIX", ParamId::FILTER_MIX, p.green),
+            ],
+        ),
+    );
     card_root([
         module_header(state, p, "DUB FILTER", ModuleKind::Filter, p.amber),
-        card_body(
-            card_row(
-                dial,
-                [row()
-                    .w_full()
-                    .items_center()
-                    .justify_center()
-                    .child(filter_knobs(state, knob_accent, filter_dial))],
-            ),
-            card_row(
-                dial,
-                [row()
-                    .w_full()
-                    .items_center()
-                    .justify_center()
-                    .pr((group_width - route_width) * 0.5)
-                    .gap(knob_spacing - (group_width + route_width) * 0.5)
-                    .child(filter_mode_row(state, p, mode, mode_width))
-                    .child(filter_routing_button(state, p, master, route_width))],
-            ),
-        )
-        .opacity(if enabled { 1.0 } else { BYPASSED_OPACITY }),
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .gap(4.0)
+            .child(col().grow(1.0).min_w(0.0).h_full().child(grid))
+            .child(side_stack)
+            .opacity(if enabled { 1.0 } else { BYPASSED_OPACITY }),
     ])
     .key("dub-filter-inserts")
 }
@@ -1239,6 +1351,7 @@ fn aux_send_row(
         .fold(0.0_f32, f32::max);
     row()
         .w_full()
+        .px(8.0)
         .items_center()
         .child(
             col()
@@ -1272,7 +1385,15 @@ fn aux_send_row(
                     },
                 )
                 .learn_press(state, punch_id)
-                .tooltip_with_note(TooltipId::FxAuxPunch, tag),
+                .tooltip_with_note(TooltipId::FxAuxPunch, tag)
+                .key_mode_press(
+                    state,
+                    if punch_id == ParamId::ECHO_PUNCH {
+                        ActionId::EchoPunchHold
+                    } else {
+                        ActionId::ReverbPunchHold
+                    },
+                ),
             ),
         )
 }
@@ -1388,7 +1509,8 @@ fn siren_trigger_stack(state: &State, p: &Palette) -> El {
             .py(0.0)
             .center()
             .learn_press(state, ParamId::SIREN_TRIGGER)
-            .tooltip(TooltipId::FxDubSirenTrigger),
+            .tooltip(TooltipId::FxDubSirenTrigger)
+            .key_mode_press(state, ActionId::SirenHold),
         )
         .child(
             stack_button(
@@ -1406,7 +1528,8 @@ fn siren_trigger_stack(state: &State, p: &Palette) -> El {
             .dynamic_tooltip(
                 "Siren latch",
                 Some("Keep the siren sounding until you click again.".to_owned()),
-            ),
+            )
+            .key_mode_press(state, ActionId::SirenLatch),
         )
 }
 
@@ -1465,7 +1588,8 @@ fn siren_wave_stack(state: &State, p: &Palette) -> El {
                         |state| state.cycle_siren_waveform(),
                     )
                     .learn_press(state, ParamId::SIREN_WAVEFORM)
-                    .tooltip(TooltipId::FxDubSirenMode),
+                    .tooltip(TooltipId::FxDubSirenMode)
+                    .key_mode_press(state, ActionId::CycleSirenOscWave),
                 )
                 .child(
                     stack_button(
@@ -1480,25 +1604,9 @@ fn siren_wave_stack(state: &State, p: &Palette) -> El {
                         |state| state.cycle_siren_lfo_shape(),
                     )
                     .learn_press(state, ParamId::SIREN_LFO_SHAPE)
-                    .tooltip_with_note(TooltipId::FxDubSirenMode, "Shape of the wobble."),
+                    .tooltip_with_note(TooltipId::FxDubSirenMode, "Shape of the wobble.")
+                    .key_mode_press(state, ActionId::CycleSirenLfoWave),
                 ),
-        )
-}
-
-/// The far-right level well: a recessed vertical strip that stretches with the card body, its
-/// bar anchored to the bottom and clipped to the well.
-fn siren_meter(state: &State, p: &Palette) -> El {
-    el().w(SIREN_METER_W)
-        .min_w(SIREN_METER_W)
-        .min_h(0.0)
-        .fill(p.well)
-        .border(1.0, p.line)
-        .radius(HARDWARE_RADIUS)
-        .clip_y()
-        .child(
-            el().pin(Some(1.0), None, Some(1.0), Some(1.0))
-                .fill(p.red.alpha(0.78))
-                .live_height(&state.live_siren),
         )
 }
 
@@ -1507,7 +1615,7 @@ fn siren_meter(state: &State, p: &Palette) -> El {
 fn siren_section(state: &State, p: &Palette, dial: f32) -> El {
     let enabled = state.params.get_bool(ParamId::SIREN_ENABLED);
     let knob_accent = p.red;
-    let meter = siren_meter(state, p);
+    let meter = super::mic::rack_meter(p, &state.live_siren, "siren-level-meter");
     card_root([
         module_header(state, p, "DUB SIREN", ModuleKind::Siren, p.red),
         row()
@@ -1563,12 +1671,68 @@ fn rack_rule(p: &Palette) -> El {
     el().w(1.0).h_full().fill(p.line)
 }
 
-/// Five equal rack columns: tape echo, reverb, dub filter, aux punch and dub siren.
-pub(crate) fn effects_rack_horizontal(state: &State, extra_width: f32, extra_height: f32) -> El {
-    let p = palette(state.settings.theme);
+/// Narrowest rack column that still holds a full card, and the gap between columns. Five columns
+/// at the smallest window are just over this.
+const RACK_GRID: SlotGrid = SlotGrid {
+    columns: 4,
+    gap: 4.0,
+    min_unit_width: 258.0,
+};
+
+/// The Mic takes a rack column only where six columns still fit; otherwise it needs a full row,
+/// which is the Mic strip. `None` when the Mic panel is closed.
+pub(crate) fn mic_slot_class(state: &State, window_width: f32) -> Option<SlotClass> {
+    if !state.mic_visible {
+        return None;
+    }
+    // `SlotGrid` caps its own column count at four, so the six rack columns are measured here.
+    // Outer margins and rack padding take 32 pt; each divider takes 1 pt plus two gaps.
+    let columns = UnitSlotId::ALL.len() as f32;
+    let dividers = (columns - 1.0) * (1.0 + 2.0 * RACK_GRID.gap);
+    let column = (window_width - 32.0 - dividers) / columns;
+    Some(if state.fx_visible && column >= RACK_GRID.min_unit_width {
+        SlotClass::Unit
+    } else {
+        SlotClass::FullRow
+    })
+}
+
+/// One row of equal rack columns in the saved unit-slot order. By default: tape echo, reverb, dub
+/// filter, aux punch and dub siren, plus the Mic when `mic_card` is set.
+pub(crate) fn effects_rack_horizontal(
+    state: &State,
+    extra_width: f32,
+    extra_height: f32,
+    mic_card: bool,
+) -> El {
+    let p = &state.active_palette;
     // Keep two rows within the added height and leave room for the Aux and Siren side controls
     // when the window is tall but narrow. Wider cards can accommodate larger dials up to a cap.
     let dial = (CARD_KNOB + (extra_height * 0.30).min(12.0 + extra_width * 0.04)).min(72.0);
+    let units: Vec<UnitSlotId> = state
+        .settings
+        .layout_config
+        .sanitized()
+        .unit_slots
+        .into_iter()
+        .filter(|unit| mic_card || *unit != UnitSlotId::Mic)
+        .collect();
+    let classes = vec![SlotClass::Unit; units.len()];
+    let mut columns = Vec::with_capacity(units.len() * 2);
+    for index in slot_rows(&classes, units.len()).into_iter().flatten() {
+        if !columns.is_empty() {
+            columns.push(rack_rule(p).key(format!("rack-rule-{:?}", units[index])));
+        }
+        let card = match units[index] {
+            UnitSlotId::TapeEcho => echo_section(state, p, dial),
+            UnitSlotId::Reverb => reverb_section(state, p, dial),
+            UnitSlotId::DubFilter => filter_card(state, p, dial),
+            UnitSlotId::AuxPunch => aux_section(state, p, dial),
+            UnitSlotId::DubSiren => siren_section(state, p, dial),
+            UnitSlotId::Mic => super::mic::mic_card(state),
+        };
+        columns.push(rack_column([card]).key(format!("rack-unit-{:?}", units[index])));
+    }
     let panel = panel_col(p)
         .w_full()
         .h(RACK_H + extra_height)
@@ -1580,16 +1744,8 @@ pub(crate) fn effects_rack_horizontal(state: &State, extra_width: f32, extra_hei
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .gap(4.0)
-                .child(rack_column([echo_section(state, p, dial)]))
-                .child(rack_rule(p))
-                .child(rack_column([reverb_section(state, p, dial)]))
-                .child(rack_rule(p))
-                .child(rack_column([filter_card(state, p, dial)]))
-                .child(rack_rule(p))
-                .child(rack_column([aux_section(state, p, dial)]))
-                .child(rack_rule(p))
-                .child(rack_column([siren_section(state, p, dial)])),
+                .gap(RACK_GRID.gap)
+                .children(columns),
         );
     super::probe(panel, "rack")
 }

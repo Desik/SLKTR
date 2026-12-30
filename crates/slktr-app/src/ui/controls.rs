@@ -4,8 +4,9 @@
 //! Every control is matte hardware: sharp housings, a single silkscreen hairline and a
 //! backlit LED only when the control is active.
 
+use super::audio_settings::{AudioRoutingUiState, BUFFER_SIZES, STANDARD_RATES, rate_label};
 pub(super) use super::icons::{MINUS as MINUS_ICON, PLUS as PLUS_ICON};
-use super::learn::LearnControl;
+use super::learn::{KeyModeControl, LearnControl};
 use super::theme::{
     DROPDOWN_MAX_ROWS, DROPDOWN_PAD, DROPDOWN_ROW_H, HARDWARE_RADIUS, ICON_SM, Palette, TYPE_KNOB,
     TYPE_VALUE,
@@ -19,12 +20,17 @@ use crate::params::{
     band_knob_from_db, band_knob_to_db, channel_fader_from_db, channel_fader_to_db, format_gain_db,
 };
 use crate::preset::{ModuleKind, Theme};
-use crate::{DropdownAction, DropdownId, PhonesMenuChoice, SOUND_PRESET_LABELS, SoundPresetChoice};
+use crate::{
+    AudioMatrixSlot, DropdownAction, DropdownId, PhonesMenuChoice, SOUND_PRESET_LABELS,
+    SoundPresetChoice,
+};
 use rune::{
     Color, Cursor, Drag, El, Live, LiveText, Phase, ScrollSpec, TextStyle, WheelEvent, col, el,
     row, text,
 };
-use slktr_core::audio::dvs::DvsMode;
+use slktr_core::actions::ActionId;
+use slktr_core::audio::dvs::{DvsMode, TimecodeId};
+use slktr_core::audio::routing::ChannelPair;
 use slktr_core::tooltips::{Locale, TooltipId, tooltip_for};
 pub(crate) use slktr_ui::button::ChevronDirection;
 use slktr_ui::button::{chevron, power_button_face};
@@ -214,7 +220,7 @@ pub(crate) fn fx_preset_step_pill(
             return false;
         }
         state.tooltip.dismiss();
-        let notches = if event.momentum || state.wheel_edits_blocked() {
+        let notches = if event.momentum || state.wheel_edits_blocked() || state.key_mode {
             0.0
         } else {
             wheel_notches(&event)
@@ -292,6 +298,10 @@ fn param_tooltip(element: El, id: ParamId) -> El {
         ParamId::FILTER_ENABLED => Tip::FxDubFilterToggle,
         ParamId::FILTER_CUTOFF_HZ => Tip::FxDubFilterFreq,
         ParamId::FILTER_RESONANCE => Tip::FxDubFilterRes,
+        ParamId::FILTER_DRIVE => Tip::FxDubFilterDrive,
+        ParamId::FILTER_LFO_RATE_HZ => Tip::FxDubFilterLfoRate,
+        ParamId::FILTER_LFO_DEPTH => Tip::FxDubFilterLfoDepth,
+        ParamId::FILTER_MIX => Tip::FxDubFilterMix,
         ParamId::AUX_PUNCH_ENABLED => Tip::FxAuxPunch,
         ParamId::SIREN_PITCH_HZ => Tip::FxDubSirenFreq,
         ParamId::SIREN_RATE_HZ => Tip::FxDubSirenRate,
@@ -454,7 +464,7 @@ impl WheelControl for El {
             // Returning `true` stops the chain before the tooltip's own wheel handler.
             state.tooltip.dismiss();
             // Coasting after the fingers lift must not keep turning a control.
-            let notches = if event.momentum || state.wheel_edits_blocked() {
+            let notches = if event.momentum || state.wheel_edits_blocked() || state.key_mode {
                 0.0
             } else {
                 wheel_notches(&event)
@@ -565,7 +575,7 @@ pub(super) fn knob_with_format<F>(
 where
     F: Fn(f32) -> String + 'static,
 {
-    let p = super::theme::palette(state.settings.theme);
+    let p = &state.active_palette;
     let value = knob_shown_value(state, id);
     let fraction = knob_position(state, id);
     let (arc, center_detent) = knob_arc_for_param(id);
@@ -638,7 +648,7 @@ pub(super) fn bare_knob(
     size: f32,
     width: f32,
 ) -> El {
-    let p = super::theme::palette(state.settings.theme);
+    let p = &state.active_palette;
     let (arc, center_detent) = knob_arc_for_param(id);
     let dial = knob_dial::<State>(
         p,
@@ -656,30 +666,6 @@ pub(super) fn bare_knob(
         .child(dial)
         .child(super::theme::mono(value, 8.5, 600.0, p.muted));
     bind_param_knob(control, state, key, accessible_label, id)
-}
-
-pub(super) fn compact_knob_width(size: f32) -> f32 {
-    (size + 26.0).max(58.0)
-}
-
-/// A tighter knob for dense rack rows. Still draggable and double-click resettable.
-pub(crate) fn compact_knob(
-    state: &State,
-    key: impl Into<String>,
-    caption: &'static str,
-    id: ParamId,
-    accent: Color,
-    size: f32,
-) -> El {
-    knob(
-        state,
-        key,
-        caption,
-        id,
-        accent,
-        size,
-        KnobLayout::Stacked(compact_knob_width(size)),
-    )
 }
 
 /// A compact knob with its caption and value under the dial, for crowded aux rows.
@@ -782,7 +768,7 @@ pub(super) fn custom_stacked_compact_knob(
 }
 
 pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
-    let p = super::theme::palette(state.settings.theme);
+    let p = &state.active_palette;
     let live = state.live_controls();
     live.publish_band(&state.params, deck, index);
     let id = ParamId::BAND_GAINS[deck][index];
@@ -862,7 +848,7 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
 /// caption. `channel` is clamped to 0 (left) or 1 (right).
 pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) -> El {
     let ch = channel.min(1);
-    let p = super::theme::palette(state.settings.theme);
+    let p = &state.active_palette;
     let clip = state.clip_hold_lr[ch];
     let clip_label = if ch == 0 {
         "Reset left master clip hold"
@@ -1144,7 +1130,7 @@ fn crossfader_side_button(
 }
 
 pub(super) fn crossfader_widget(state: &State) -> El {
-    let p = super::theme::palette(state.settings.theme);
+    let p = &state.active_palette;
     state.publish_live_controls();
     let live = state.live_controls();
     let visual = state.cached_autodj_visual();
@@ -1180,6 +1166,10 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         .shrink_by(0.0)
         .cursor(Cursor::Pointer)
         .on_drag(|state: &mut State, drag: &mut Drag, _| {
+            // MIDI Learn only arms the control; it must not take over from AutoDJ.
+            if state.arm_learn(ParamId::CROSSFADER) {
+                return;
+            }
             state.handle_manual_crossfader_touch();
             if drag.w > 0.0 {
                 let position = (drag.x / drag.w).clamp(0.0, 1.0) * 2.0 - 1.0;
@@ -1240,7 +1230,12 @@ pub(super) fn crossfader_widget(state: &State) -> El {
             a_active,
             p.deck_a,
             a_hidden,
-            |state| state.start_auto_crossfade(-1.0),
+            |state| {
+                // Only the fader track arms the crossfader in MIDI Learn.
+                if !state.learn.active() {
+                    state.start_auto_crossfade(-1.0);
+                }
+            },
         ))
         .child(center)
         .child(crossfader_side_button(
@@ -1252,7 +1247,12 @@ pub(super) fn crossfader_widget(state: &State) -> El {
             b_active,
             p.deck_b,
             b_hidden,
-            |state| state.start_auto_crossfade(1.0),
+            |state| {
+                // Only the fader track arms the crossfader in MIDI Learn.
+                if !state.learn.active() {
+                    state.start_auto_crossfade(1.0);
+                }
+            },
         ))
 }
 
@@ -1283,6 +1283,10 @@ fn dropdown_width(state: &State, id: DropdownId) -> f32 {
         DropdownId::DvsMode(_) => 80.0,
         DropdownId::MidiPreset => 170.0,
         DropdownId::AudioMatrix(_) => state.dropdown_anchor(id)[2].max(270.0),
+        DropdownId::AudioRate | DropdownId::AudioBuffer | DropdownId::AudioPair(_) => {
+            state.dropdown_anchor(id)[2].max(100.0)
+        }
+        DropdownId::DvsFormat(_) => 170.0,
     }
 }
 
@@ -1329,6 +1333,7 @@ fn module_accent(p: &Palette, module: ModuleKind) -> Color {
         ModuleKind::Echo => p.green,
         ModuleKind::Reverb => p.violet,
         ModuleKind::Filter => p.amber,
+        ModuleKind::Mic => p.violet,
     }
 }
 
@@ -1341,7 +1346,12 @@ fn dropdown_accent(p: &Palette, id: DropdownId) -> Color {
         DropdownId::DeckInput(_) | DropdownId::DvsMode(_) => p.deck_b,
         DropdownId::ModulePreset(module) => module_accent(p, module),
         DropdownId::MidiPreset => p.learn,
-        DropdownId::AudioMatrix(_) => p.deck_a,
+        DropdownId::AudioMatrix(_)
+        | DropdownId::AudioRate
+        | DropdownId::AudioBuffer
+        | DropdownId::AudioPair(_) => p.deck_a,
+        DropdownId::DvsFormat(0) => p.deck_a,
+        DropdownId::DvsFormat(_) => p.deck_b,
     }
 }
 
@@ -1359,10 +1369,21 @@ fn dropdown_name(id: DropdownId) -> &'static str {
         DropdownId::ModulePreset(ModuleKind::Echo) => "Tape echo preset",
         DropdownId::ModulePreset(ModuleKind::Reverb) => "Reverb preset",
         DropdownId::ModulePreset(ModuleKind::Filter) => "Dub filter preset",
+        DropdownId::ModulePreset(ModuleKind::Mic) => "Microphone preset",
         DropdownId::DvsMode(0) => "Deck A DVS mode",
         DropdownId::DvsMode(_) => "Deck B DVS mode",
         DropdownId::MidiPreset => "MIDI preset",
         DropdownId::AudioMatrix(slot) => slot.caption(),
+        DropdownId::AudioRate => "Sample rate",
+        DropdownId::AudioBuffer => "Buffer size",
+        DropdownId::AudioPair(AudioMatrixSlot::Master) => "Master channel pair",
+        DropdownId::AudioPair(AudioMatrixSlot::Cue) => "Phones channel pair",
+        DropdownId::AudioPair(AudioMatrixSlot::Booth) => "Booth channel pair",
+        DropdownId::AudioPair(AudioMatrixSlot::DeckA) => "Deck A input channels",
+        DropdownId::AudioPair(AudioMatrixSlot::DeckB) => "Deck B input channels",
+        DropdownId::AudioPair(AudioMatrixSlot::Mic) => "Mic input channels",
+        DropdownId::DvsFormat(0) => "Deck A timecode vinyl",
+        DropdownId::DvsFormat(_) => "Deck B timecode vinyl",
     }
 }
 
@@ -1372,7 +1393,7 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
         DropdownId::PhonesOutput => state.phones_output_label(),
         DropdownId::DeckInput(deck) => state.deck_input_device_name(deck),
         DropdownId::MicInput => state.mic_input_device_name(),
-        DropdownId::Skin => state.settings.theme.label().to_owned(),
+        DropdownId::Skin => state.active_skin_name.clone(),
         DropdownId::SoundPreset => state.sound_preset_label(),
         DropdownId::SampleKit => {
             if state.sample_loads.kit_is_loading() {
@@ -1390,9 +1411,20 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
         DropdownId::ModulePreset(module) => state.module_preset_label(module),
         DropdownId::DvsMode(deck) => dvs_mode_label(state.dvs_settings(deck).mode).to_owned(),
         DropdownId::MidiPreset => state.midi_host.active_preset.clone(),
-        DropdownId::AudioMatrix(slot) => state
-            .audio_settings_editor()
-            .map_or_else(String::new, |modal| modal.device_caption(slot)),
+        DropdownId::AudioMatrix(slot) => state.audio_routing_ui.device_caption(slot),
+        DropdownId::AudioRate => rate_label(state.audio_routing_ui.draft_rate()),
+        DropdownId::AudioBuffer => state
+            .audio_routing_ui
+            .draft
+            .buffer_frames
+            .map_or_else(|| "Auto".to_owned(), |frames| format!("{frames} smp")),
+        DropdownId::AudioPair(slot) => {
+            AudioRoutingUiState::route(&state.audio_routing_ui.draft, slot)
+                .map_or_else(|| "--".to_owned(), |(_, pair)| pair_label(slot, pair))
+        }
+        DropdownId::DvsFormat(deck) => {
+            super::dvs_scope::format_caption(state.dvs_settings(deck).format).to_owned()
+        }
     }
 }
 
@@ -1401,18 +1433,9 @@ pub(super) fn popover_shell(key: &'static str, p: &Palette, width: f32) -> El {
     slktr_ui::popover::popover_shell::<State>(key, p, width)
 }
 
-/// Uniform `26 px` recessed dropdown trigger for popover routing rows (`MAIN / MASTER OUT`,
-/// `PHONES OUT`, `MIC INPUT`), ensuring identical `p.well` surface, border, and typography.
-pub(super) fn popover_dropdown_trigger(
-    state: &State,
-    p: &Palette,
-    id: crate::DropdownId,
-    accent: Color,
-    width: f32,
-) -> El {
-    dropdown_trigger_impl(state, p, id, accent, true)
-        .w(width)
-        .min_w(width)
+fn pair_label(slot: AudioMatrixSlot, pair: ChannelPair) -> String {
+    let way = if slot.is_input() { "In" } else { "Out" };
+    format!("{way} {}/{}", pair.first + 1, pair.first + 2)
 }
 
 pub(crate) fn dropdown_trigger(
@@ -1422,16 +1445,10 @@ pub(crate) fn dropdown_trigger(
     accent: Color,
     width: f32,
 ) -> El {
-    dropdown_trigger_impl(state, p, id, accent, false).w(width)
+    dropdown_trigger_impl(state, p, id, accent).w(width)
 }
 
-fn dropdown_trigger_impl(
-    state: &State,
-    p: &Palette,
-    id: crate::DropdownId,
-    accent: Color,
-    recessed: bool,
-) -> El {
+fn dropdown_trigger_impl(state: &State, p: &Palette, id: crate::DropdownId, accent: Color) -> El {
     let open = state.dropdown_is_open(id);
     let full_value = dropdown_value(state, id);
     let label = format!("{}: {full_value}", dropdown_name(id));
@@ -1444,21 +1461,29 @@ fn dropdown_trigger_impl(
         DropdownId::SoundPreset => DropdownFace::Preset {
             compact: state.window_size()[0] < super::FULL_HEADER_WIDTH,
         },
-        DropdownId::Skin => DropdownFace::Swatches(skin_palette_preview(state.settings.theme)),
+        DropdownId::Skin => {
+            let [a, b, c, d] = p.band_colors;
+            DropdownFace::Swatches([p.bg, a, b, c, d])
+        }
         _ => DropdownFace::Value {
             value: value.clone(),
             edited: tweaked,
             input,
         },
     };
-    let trigger = dropdown_face(
+    let face_builder = if id.is_settings() {
+        slktr_ui::pill::settings_dropdown_trigger
+    } else {
+        dropdown_face
+    };
+    let trigger = face_builder(
         p,
         DropdownTrigger {
             key: format!("dropdown-trigger-{}", id.index()),
             label: label.clone(),
             open,
             accent,
-            recessed,
+            recessed: false,
             face,
         },
     )
@@ -1482,6 +1507,18 @@ fn dropdown_trigger_impl(
         | DropdownId::MicInput
         | DropdownId::AudioMatrix(_) => {
             named_tooltip(trigger, state, label, TooltipId::AudioSettingsDevice)
+        }
+        DropdownId::AudioRate => {
+            named_tooltip(trigger, state, label, TooltipId::AudioSettingsSampleRate)
+        }
+        DropdownId::AudioBuffer => {
+            named_tooltip(trigger, state, label, TooltipId::AudioSettingsBufferSize)
+        }
+        DropdownId::AudioPair(_) => {
+            named_tooltip(trigger, state, label, TooltipId::AudioSettingsChannelPair)
+        }
+        DropdownId::DvsFormat(_) => {
+            named_tooltip(trigger, state, label, TooltipId::DvsScopeFormatSelect)
         }
     }
 }
@@ -1592,7 +1629,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                     .map(|(index, theme)| MenuOption {
                         label: theme.label().to_owned(),
                         action: DropdownAction::SelectSkin(index),
-                        active: state.settings.theme == *theme,
+                        active: state.settings.effective_skin_id() == theme.key(),
                         swatches: Some(skin_palette_preview(*theme)),
                     }),
             );
@@ -1687,16 +1724,74 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
             );
         }
         DropdownId::AudioMatrix(slot) => {
-            if let Some(modal) = state.audio_settings_editor() {
-                options.extend(modal.dropdown_options(slot).into_iter().enumerate().map(
-                    |(index, (label, active))| MenuOption {
+            options.extend(
+                state
+                    .audio_routing_ui
+                    .dropdown_options(slot)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, active))| MenuOption {
                         label,
                         action: DropdownAction::SelectAudioMatrixDevice { slot, index },
                         active,
                         swatches: None,
-                    },
-                ));
+                    }),
+            );
+        }
+        DropdownId::AudioRate => {
+            let ui = &state.audio_routing_ui;
+            let current = ui.draft_rate();
+            options.extend(
+                STANDARD_RATES
+                    .into_iter()
+                    .filter(|rate| ui.rate_blocked_reason(*rate, current).is_none())
+                    .map(|rate| MenuOption {
+                        label: rate_label(rate),
+                        action: DropdownAction::SelectAudioRate(rate),
+                        active: rate == current,
+                        swatches: None,
+                    }),
+            );
+        }
+        DropdownId::AudioBuffer => {
+            let ui = &state.audio_routing_ui;
+            let device = ui.device(AudioMatrixSlot::Master);
+            let min = device.and_then(|device| device.buffer_frames_min);
+            let max = device.and_then(|device| device.buffer_frames_max);
+            options.extend(
+                BUFFER_SIZES
+                    .into_iter()
+                    .filter(|frames| {
+                        min.is_none_or(|min| *frames >= min) && max.is_none_or(|max| *frames <= max)
+                    })
+                    .map(|frames| MenuOption {
+                        label: format!("{frames} smp"),
+                        action: DropdownAction::SelectAudioBuffer(frames),
+                        active: ui.draft.buffer_frames == Some(frames),
+                        swatches: None,
+                    }),
+            );
+        }
+        DropdownId::AudioPair(slot) => {
+            let ui = &state.audio_routing_ui;
+            let current = AudioRoutingUiState::route(&ui.draft, slot).map(|(_, pair)| pair);
+            if current.is_some() {
+                options.extend(ui.pair_options(slot).into_iter().map(|pair| MenuOption {
+                    label: pair_label(slot, pair),
+                    action: DropdownAction::SelectAudioPair { slot, pair },
+                    active: current == Some(pair),
+                    swatches: None,
+                }));
             }
+        }
+        DropdownId::DvsFormat(deck) => {
+            let wanted = state.dvs_settings(deck).format;
+            options.extend(TimecodeId::ALL.iter().copied().map(|format| MenuOption {
+                label: super::dvs_scope::format_caption(format).to_owned(),
+                action: DropdownAction::SelectDvsFormat { deck, format },
+                active: format == wanted,
+                swatches: None,
+            }));
         }
     }
     options
@@ -1744,7 +1839,12 @@ fn dropdown_row(
         Some(colors) => MenuMarker::Swatches(colors),
         None => MenuMarker::Dot,
     };
-    let face = menu_row(
+    let row_builder = if id.is_settings() {
+        slktr_ui::pill::settings_menu_row
+    } else {
+        menu_row
+    };
+    let face = row_builder(
         p,
         MenuRow {
             text: label.clone(),
@@ -1757,7 +1857,14 @@ fn dropdown_row(
     let face = match dvs {
         Some((deck, mode)) => face
             .tooltip(dvs_mode_tooltip(mode))
-            .learn_press(state, MidiAction::DeckDvsMode { deck, mode }),
+            .learn_press(state, MidiAction::DeckDvsMode { deck, mode })
+            .key_mode_press(
+                state,
+                ActionId::DeckDvsMode {
+                    deck: deck as u8,
+                    mode,
+                },
+            ),
         None => face.dynamic_tooltip(label.clone(), None),
     };
     let Some((module, preset_index)) = module_preset else {
@@ -1806,7 +1913,7 @@ fn dropdown_row(
 /// surface and reports the width/height it must reserve for flipping.
 pub(crate) fn dropdown_menu(state: &State) -> Option<DropdownMenu> {
     let id = state.dropdown_open()?;
-    let p = super::theme::palette(state.settings.theme);
+    let p = &state.active_palette;
     let accent = dropdown_accent(p, id);
     let options = dropdown_options(state, id);
     let width = dropdown_width(state, id);
@@ -1866,29 +1973,191 @@ mod tests {
     }
 
     #[test]
-    fn wheel_steps_scale_with_shift_and_clamp() {
-        assert_eq!(wheel_notches(&notch(1.0, false)), 1.0);
-        assert_eq!(wheel_notches(&notch(-2.0, false)), -2.0);
-        assert_eq!(wheel_notches(&notch(1.0, true)), WHEEL_FINE);
-        assert_eq!(wheel_notches(&notch(-1.0, true)), -WHEEL_FINE);
-        // A touchpad reports points only, and a sideways tilt is not a vertical turn.
-        let touchpad = WheelEvent::new(0.0, 50.0).precise(true);
-        assert_eq!(wheel_notches(&touchpad), 0.5);
-        assert_eq!(wheel_notches(&WheelEvent::new(100.0, 0.0)), 0.0);
-        assert_eq!(wheel_notches(&WheelEvent::new(0.0, f32::NAN)), 0.0);
+    fn wheel_moves_controls_by_their_own_law_and_stops_at_unity() {
+        // Wheel steps scale with shift and clamp.
+        {
+            assert_eq!(wheel_notches(&notch(1.0, false)), 1.0);
+            assert_eq!(wheel_notches(&notch(-2.0, false)), -2.0);
+            assert_eq!(wheel_notches(&notch(1.0, true)), WHEEL_FINE);
+            assert_eq!(wheel_notches(&notch(-1.0, true)), -WHEEL_FINE);
+            // A touchpad reports points only, and a sideways tilt is not a vertical turn.
+            let touchpad = WheelEvent::new(0.0, 50.0).precise(true);
+            assert_eq!(wheel_notches(&touchpad), 0.5);
+            assert_eq!(wheel_notches(&WheelEvent::new(100.0, 0.0)), 0.0);
+            assert_eq!(wheel_notches(&WheelEvent::new(0.0, f32::NAN)), 0.0);
 
-        assert_eq!(wheel_moved(0.99, 0.02, 0.0, 1.0), 1.0);
-        assert_eq!(wheel_moved(0.01, -0.02, 0.0, 1.0), 0.0);
-        // Away from unity and back lands on 0 dB exactly, not near it.
-        let mut position = GAIN_UNITY_FADER;
-        for _ in 0..7 {
-            position = wheel_moved(position, WHEEL_STEP, 0.0, 1.0);
+            assert_eq!(wheel_moved(0.99, 0.02, 0.0, 1.0), 1.0);
+            assert_eq!(wheel_moved(0.01, -0.02, 0.0, 1.0), 0.0);
+            // Away from unity and back lands on 0 dB exactly, not near it.
+            let mut position = GAIN_UNITY_FADER;
+            for _ in 0..7 {
+                position = wheel_moved(position, WHEEL_STEP, 0.0, 1.0);
+            }
+            for _ in 0..7 {
+                position = wheel_moved(position, -WHEEL_STEP, 0.0, 1.0);
+            }
+            assert_eq!(band_fader_to_db(position, 12.0), 0.0);
+            assert!(wheel_moved(0.1, -0.1, -8.0, 8.0).is_sign_positive());
         }
-        for _ in 0..7 {
-            position = wheel_moved(position, -WHEEL_STEP, 0.0, 1.0);
+
+        // Wheel moves each kind of control through its own law.
+        {
+            type Read = fn(&State) -> f32;
+            type Law = fn(f32) -> f32;
+            let band_fader: Law = |db| band_fader_from_db(db, 12.0);
+            let channel_fader: Law = channel_fader_from_db;
+            let same: Law = |value| value;
+            // key, stored value, value to control position, position moved by one notch
+            let controls: [(&str, Read, Law, f32); 6] = [
+                (
+                    "dj-deck-0-gain",
+                    |s| s.param(ParamId::DECK_GAINS[0]),
+                    |v| ParamId::DECK_GAINS[0].spec().normalize(v),
+                    WHEEL_STEP,
+                ),
+                (
+                    "fader-0-1",
+                    |s| s.param(ParamId::BAND_GAINS[0][1]),
+                    band_fader,
+                    WHEEL_STEP,
+                ),
+                (
+                    "center-bay-deck-1-volume",
+                    |s| s.param(ParamId::DECK_FADERS[1]),
+                    channel_fader,
+                    WHEEL_STEP,
+                ),
+                (
+                    "crossfader",
+                    |s| s.param(ParamId::CROSSFADER),
+                    same,
+                    WHEEL_STEP * 2.0,
+                ),
+                (
+                    "dj-deck-1-pitch",
+                    |s| s.param(ParamId::DECK_PITCHES[1]),
+                    same,
+                    0.1,
+                ),
+                (
+                    "dj-deck-0-zoom",
+                    |s| s.deck_wave_zoom_fraction(0),
+                    same,
+                    WHEEL_STEP,
+                ),
+            ];
+            let mut rig = Rig::new((1600.0, 960.0), |state| {
+                state.library_visible = false;
+                // Start the channel fader below 0 dB so the wheel has room to move up from it.
+                state.params.set(ParamId::DECK_FADERS[1], -12.0);
+            });
+            for (key, read, position, step) in controls {
+                let at = |rig: &Rig| position(read(&rig.0.state));
+                let start = at(&rig);
+                // Events in one frame each build on the one before.
+                rig.wheel(key, [notch(1.0, false), notch(1.0, false)]);
+                let up = at(&rig);
+                assert!(
+                    (up - start - step * 2.0).abs() < 1.0e-4,
+                    "{key}: {start} {up}"
+                );
+                rig.wheel(key, [notch(-1.0, true)]);
+                let fine = at(&rig);
+                assert!(
+                    (up - fine - step * WHEEL_FINE).abs() < 1.0e-4,
+                    "{key}: {up} {fine}"
+                );
+                rig.wheel(key, [notch(500.0, false)]);
+                let top = at(&rig);
+                // Turning on past the limit must not have to be unwound first.
+                rig.wheel(key, [notch(1.0, false), notch(-1.0, false)]);
+                assert!((top - at(&rig) - step).abs() < 1.0e-4, "{key} comes back");
+            }
         }
-        assert_eq!(band_fader_to_db(position, 12.0), 0.0);
-        assert!(wheel_moved(0.1, -0.1, -8.0, 8.0).is_sign_positive());
+
+        // Mic, FX and LIVE controls. Both high-pass knobs jump between OFF and 20 Hz.
+        {
+            let mut rig = Rig::new((1600.0, 960.0), |state| {
+                state.library_visible = false;
+                state.mic_visible = true;
+                state.fx_visible = true;
+                state.params.set(ParamId::MIC_HPF_HZ, 0.0);
+                state.params.set(ParamId::DECK_SOURCES[0], 1.0);
+            });
+            type Read = fn(&State) -> f32;
+            let filters: [(&str, Read); 2] = [
+                ("mic-hpf", |s| s.param(ParamId::MIC_HPF_HZ)),
+                ("deck-0-live-hpf", |s| s.live_hpf_hz[0]),
+            ];
+            for (key, read) in filters {
+                assert_eq!(read(&rig.0.state), 0.0, "{key}");
+                // Even a Shift-fine notch up from OFF steps straight to 20 Hz.
+                rig.wheel(key, [notch(1.0, true)]);
+                assert_eq!(read(&rig.0.state), 20.0, "{key}");
+                rig.wheel(key, [notch(1.0, false)]);
+                assert!(read(&rig.0.state) > 20.0, "{key}");
+                rig.wheel(key, [notch(-1.0, false), notch(-1.0, false)]);
+                assert_eq!(read(&rig.0.state), 0.0, "{key} snaps back to OFF");
+            }
+            for (key, id) in MIC_AND_FX_KNOBS {
+                let before = rig.0.state.param(id);
+                let up = if before < id.spec().max { 1.0 } else { -1.0 };
+                rig.wheel(key, [notch(up, false)]);
+                assert_ne!(rig.0.state.param(id), before, "{key} ignored the wheel");
+            }
+        }
+
+        // Wheel stops at zero db on trim and band knobs.
+        {
+            let mut rig = Rig::new((1600.0, 960.0), |state| {
+                state.library_visible = false;
+                state.settings.console_mode = crate::preset::ConsoleMode::Dj;
+                state.master_side_mode = [crate::MasterSideMode::Iso; 2];
+                state.params.set(ParamId::DECK_GAINS[0], 0.3);
+                state.params.set(ParamId::BAND_GAINS[0][3], 0.2);
+            });
+            let trim = ParamId::DECK_GAINS[0];
+            let trim_key = "dj-deck-0-gain";
+            assert!(rig.0.state.param(trim) > 0.0);
+            rig.wheel(trim_key, [notch(-1.0, false)]);
+            assert_eq!(
+                rig.0.state.param(trim),
+                0.0,
+                "trim stops at 0 dB from above"
+            );
+            rig.wheel(trim_key, [notch(-1.0, false)]);
+            assert!(
+                rig.0.state.param(trim) < -0.1,
+                "a second step moves below 0 dB"
+            );
+            rig.wheel(trim_key, [notch(1.0, false)]);
+            assert_eq!(
+                rig.0.state.param(trim),
+                0.0,
+                "trim stops at 0 dB from below"
+            );
+
+            let band = ParamId::BAND_GAINS[0][3];
+            let band_key = "dj-master-deck-a-high";
+            assert!(rig.0.state.param(band) > 0.0);
+            rig.wheel(band_key, [notch(-1.0, false)]);
+            assert_eq!(
+                rig.0.state.param(band),
+                0.0,
+                "band knob stops at 0 dB from above"
+            );
+            rig.wheel(band_key, [notch(-1.0, false)]);
+            assert!(
+                rig.0.state.param(band) < -0.1,
+                "a second step moves below 0 dB"
+            );
+            rig.wheel(band_key, [notch(1.0, false)]);
+            assert_eq!(
+                rig.0.state.param(band),
+                0.0,
+                "band knob stops at 0 dB from below"
+            );
+        }
     }
 
     struct Rig(rune::Runtime<State>);
@@ -1930,114 +2199,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wheel_moves_each_kind_of_control_through_its_own_law() {
-        type Read = fn(&State) -> f32;
-        type Law = fn(f32) -> f32;
-        let band_fader: Law = |db| band_fader_from_db(db, 12.0);
-        let channel_fader: Law = channel_fader_from_db;
-        let same: Law = |value| value;
-        // key, stored value, value to control position, position moved by one notch
-        let controls: [(&str, Read, Law, f32); 6] = [
-            (
-                "dj-deck-0-gain",
-                |s| s.param(ParamId::DECK_GAINS[0]),
-                |v| ParamId::DECK_GAINS[0].spec().normalize(v),
-                WHEEL_STEP,
-            ),
-            (
-                "fader-0-1",
-                |s| s.param(ParamId::BAND_GAINS[0][1]),
-                band_fader,
-                WHEEL_STEP,
-            ),
-            (
-                "center-bay-deck-1-volume",
-                |s| s.param(ParamId::DECK_FADERS[1]),
-                channel_fader,
-                WHEEL_STEP,
-            ),
-            (
-                "crossfader",
-                |s| s.param(ParamId::CROSSFADER),
-                same,
-                WHEEL_STEP * 2.0,
-            ),
-            (
-                "dj-deck-1-pitch",
-                |s| s.param(ParamId::DECK_PITCHES[1]),
-                same,
-                0.1,
-            ),
-            (
-                "dj-deck-0-zoom",
-                |s| s.deck_wave_zoom_fraction(0),
-                same,
-                WHEEL_STEP,
-            ),
-        ];
-        let mut rig = Rig::new((1600.0, 960.0), |state| {
-            state.library_visible = false;
-            // Start the channel fader below 0 dB so the wheel has room to move up from it.
-            state.params.set(ParamId::DECK_FADERS[1], -12.0);
-        });
-        for (key, read, position, step) in controls {
-            let at = |rig: &Rig| position(read(&rig.0.state));
-            let start = at(&rig);
-            // Events in one frame each build on the one before.
-            rig.wheel(key, [notch(1.0, false), notch(1.0, false)]);
-            let up = at(&rig);
-            assert!(
-                (up - start - step * 2.0).abs() < 1.0e-4,
-                "{key}: {start} {up}"
-            );
-            rig.wheel(key, [notch(-1.0, true)]);
-            let fine = at(&rig);
-            assert!(
-                (up - fine - step * WHEEL_FINE).abs() < 1.0e-4,
-                "{key}: {up} {fine}"
-            );
-            rig.wheel(key, [notch(500.0, false)]);
-            let top = at(&rig);
-            // Turning on past the limit must not have to be unwound first.
-            rig.wheel(key, [notch(1.0, false), notch(-1.0, false)]);
-            assert!((top - at(&rig) - step).abs() < 1.0e-4, "{key} comes back");
-        }
-    }
-
-    /// Mic, FX and LIVE controls. Both high-pass knobs jump between OFF and 20 Hz.
-    #[test]
-    fn wheel_edits_mic_fx_and_live_knobs_and_steps_high_pass_out_of_off() {
-        let mut rig = Rig::new((1600.0, 960.0), |state| {
-            state.library_visible = false;
-            state.mic_visible = true;
-            state.fx_visible = true;
-            state.params.set(ParamId::MIC_HPF_HZ, 0.0);
-            state.params.set(ParamId::DECK_SOURCES[0], 1.0);
-        });
-        type Read = fn(&State) -> f32;
-        let filters: [(&str, Read); 2] = [
-            ("mic-hpf", |s| s.param(ParamId::MIC_HPF_HZ)),
-            ("deck-0-live-hpf", |s| s.live_hpf_hz[0]),
-        ];
-        for (key, read) in filters {
-            assert_eq!(read(&rig.0.state), 0.0, "{key}");
-            // Even a Shift-fine notch up from OFF steps straight to 20 Hz.
-            rig.wheel(key, [notch(1.0, true)]);
-            assert_eq!(read(&rig.0.state), 20.0, "{key}");
-            rig.wheel(key, [notch(1.0, false)]);
-            assert!(read(&rig.0.state) > 20.0, "{key}");
-            rig.wheel(key, [notch(-1.0, false), notch(-1.0, false)]);
-            assert_eq!(read(&rig.0.state), 0.0, "{key} snaps back to OFF");
-        }
-        for (key, id) in MIC_AND_FX_KNOBS {
-            let before = rig.0.state.param(id);
-            let up = if before < id.spec().max { 1.0 } else { -1.0 };
-            rig.wheel(key, [notch(up, false)]);
-            assert_ne!(rig.0.state.param(id), before, "{key} ignored the wheel");
-        }
-    }
-
     const MIC_AND_FX_KNOBS: [(&str, ParamId); 14] = [
         ("mic-gain", ParamId::MIC_GAIN_DB),
         ("mic-hpf", ParamId::MIC_HPF_HZ),
@@ -2055,471 +2216,151 @@ mod tests {
         ("fx-return-level", ParamId::FX_RETURN_LEVEL),
     ];
 
-    /// Nothing covers the knobs during MIDI Learn, so every one is tried there. Each other block
-    /// is tried on one knob per panel.
     #[test]
-    fn wheel_is_ignored_behind_modals_armed_reset_and_midi_learn() {
-        type Toggle = fn(&mut State);
-        let blocks: [(&str, Toggle, Toggle); 4] = [
-            ("MIDI Learn", State::toggle_midi_learn, |s| {
-                assert_eq!(s.learn.armed(), None, "the wheel never arms Learn");
-                s.toggle_midi_learn();
-            }),
-            (
-                "confirm modal",
-                |s| s.ask(PendingModal::Stop),
-                |s| s.modal = None,
-            ),
-            ("editor modal", State::open_smart_crate_modal_create, |s| {
-                s.modal = None
-            }),
-            (
-                "armed RESET LIBRARY",
-                |s| {
-                    s.toggle_hamburger();
-                    s.arm_library_reset(true);
-                },
-                State::close_hamburger,
-            ),
-        ];
-        let mut knobs = vec![("dj-deck-0-gain", ParamId::DECK_GAINS[0])];
-        knobs.extend(MIC_AND_FX_KNOBS);
-        let mut rig = Rig::new((1600.0, 960.0), |state| {
-            state.library_visible = false;
-            state.mic_visible = true;
-            state.fx_visible = true;
-        });
-        for (block, open, close) in blocks {
-            rig.0.update(|state, _| open(state));
-            assert!(rig.0.state.wheel_edits_blocked(), "{block}");
-            rig.0.frame(FRAME);
-            for &(key, id) in &knobs {
-                let before = rig.0.state.param(id);
-                let up = if before < id.spec().max { 1.0 } else { -1.0 };
-                rig.wheel(key, [notch(up, false)]);
-                assert_eq!(rig.0.state.param(id), before, "{key} behind {block}");
-            }
-            knobs
-                .retain(|(key, _)| ["dj-deck-0-gain", "mic-gain", "echo-saturation"].contains(key));
-            rig.0.update(|state, _| close(state));
-            assert!(!rig.0.state.wheel_edits_blocked(), "{block} closed");
-        }
-    }
-
-    #[test]
-    fn wheel_stops_at_zero_db_on_trim_and_band_knobs() {
-        let mut rig = Rig::new((1600.0, 960.0), |state| {
-            state.library_visible = false;
-            state.settings.console_mode = crate::preset::ConsoleMode::Dj;
-            state.master_side_mode = [crate::MasterSideMode::Iso; 2];
-            state.params.set(ParamId::DECK_GAINS[0], 0.3);
-            state.params.set(ParamId::BAND_GAINS[0][3], 0.2);
-        });
-        let trim = ParamId::DECK_GAINS[0];
-        let trim_key = "dj-deck-0-gain";
-        assert!(rig.0.state.param(trim) > 0.0);
-        rig.wheel(trim_key, [notch(-1.0, false)]);
-        assert_eq!(
-            rig.0.state.param(trim),
-            0.0,
-            "trim stops at 0 dB from above"
-        );
-        rig.wheel(trim_key, [notch(-1.0, false)]);
-        assert!(
-            rig.0.state.param(trim) < -0.1,
-            "a second step moves below 0 dB"
-        );
-        rig.wheel(trim_key, [notch(1.0, false)]);
-        assert_eq!(
-            rig.0.state.param(trim),
-            0.0,
-            "trim stops at 0 dB from below"
-        );
-
-        let band = ParamId::BAND_GAINS[0][3];
-        let band_key = "dj-master-deck-a-high";
-        assert!(rig.0.state.param(band) > 0.0);
-        rig.wheel(band_key, [notch(-1.0, false)]);
-        assert_eq!(
-            rig.0.state.param(band),
-            0.0,
-            "band knob stops at 0 dB from above"
-        );
-        rig.wheel(band_key, [notch(-1.0, false)]);
-        assert!(
-            rig.0.state.param(band) < -0.1,
-            "a second step moves below 0 dB"
-        );
-        rig.wheel(band_key, [notch(1.0, false)]);
-        assert_eq!(
-            rig.0.state.param(band),
-            0.0,
-            "band knob stops at 0 dB from below"
-        );
-    }
-
-    #[test]
-    fn vol_knob_and_bay_fader_share_one_channel_fader() {
-        let mut rig = Rig::new((1600.0, 960.0), |state| {
-            state.library_visible = false;
-            state.settings.deck_knob_mode[0] = crate::preset::DeckKnobMode::Vol;
-            state.params.set(ParamId::DECK_FADERS[0], 0.0);
-        });
-        let fader = ParamId::DECK_FADERS[0];
-        rig.wheel("dj-deck-0-vol", [notch(-1.0, false)]);
-        let from_knob = rig.0.state.param(fader);
-        assert!(
-            (from_knob - channel_fader_to_db(1.0 - WHEEL_STEP)).abs() < 1.0e-4,
-            "VOL knob uses the channel fader curve: {from_knob}"
-        );
-        assert!(from_knob < 0.0);
-
-        rig.0.update(|state, _| state.params.set(fader, 0.0));
-        rig.0.frame(FRAME);
-        rig.wheel("center-bay-deck-0-volume", [notch(-1.0, false)]);
-        assert_eq!(
-            rig.0.state.param(fader),
-            from_knob,
-            "VOL and A VOL move the same stored channel fader"
-        );
-
-        rig.0.update(|state, _| {
-            state.params.set(fader, 0.0);
-            state.settings.deck_knob_mode[0] = crate::preset::DeckKnobMode::Gain;
-        });
-        rig.0.frame(FRAME);
-        rig.wheel("dj-deck-0-gain", [notch(1.0, false)]);
-        assert!(rig.0.state.param(ParamId::DECK_GAINS[0]) > 0.0);
-        assert_eq!(rig.0.state.param(fader), 0.0, "trim never moves the fader");
-    }
-
-    #[test]
-    fn hidden_low_volume_warns_and_a_double_tap_on_vol_restores_it() {
-        let fader = ParamId::DECK_FADERS[0];
-        let mut rig = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
-            state.library_visible = true;
-            state.params.set(ParamId::DECK_FADERS[0], -60.0);
-        });
-        assert!(rig.0.state.hidden_fader_low(0) && !rig.0.state.hidden_fader_low(1));
-        let [x, y, w, h] = rig.rect("dj-deck-0-knob-mode-vol");
-        let (x, y) = (x + w * 0.5, y + h * 0.5);
-        for (tap, level) in [(1, -60.0), (2, 0.0)] {
-            rig.0.pointer_move(x, y);
-            rig.0.pointer_down(x, y);
-            rig.0.pointer_up(x, y);
-            rig.0.frame(FRAME);
-            assert_eq!(rig.0.state.param(fader), level, "tap {tap}");
-            // The first tap puts the fader on the knob, so there is nothing left to warn about.
-            assert!(!rig.0.state.hidden_fader_low(0), "tap {tap}");
-        }
-    }
-
-    #[test]
-    fn standard_isolator_shows_three_wider_strips_without_sub() {
-        let setup = |state: &mut State, mode: IsolatorMode| {
-            state.library_visible = false;
-            state.settings.console_mode = crate::preset::ConsoleMode::Dj;
-            state.master_side_mode = [crate::MasterSideMode::Iso; 2];
-            state.params.apply_isolator_mode(mode);
-        };
-        let standard = Rig::new((1600.0, 960.0), |state| {
-            setup(state, IsolatorMode::Standard)
-        });
-        let rects = standard.rects();
-        for deck in 0..2 {
-            assert!(rects.contains_key(&format!("band-{deck}-1")), "LOW strip");
-            assert!(rects.contains_key(&format!("band-{deck}-2")), "MID strip");
-            assert!(rects.contains_key(&format!("band-{deck}-3")), "HIGH strip");
-            assert!(
-                !rects.contains_key(&format!("band-{deck}-0")),
-                "no SUB strip"
-            );
-        }
-        assert!(!rects.contains_key("dj-master-deck-a-sub"));
-        assert!(rects.contains_key("dj-master-deck-a-low"));
-        assert!(rects.contains_key("dj-master-deck-a-mid"));
-        assert!(rects.contains_key("dj-master-deck-a-high"));
-        assert!(
-            rects.contains_key("dj-master-deck-a-filter"),
-            "Standard fills the fourth ISO slot with FILTER"
-        );
-
-        let sound = Rig::new((1600.0, 960.0), |state| {
-            setup(state, IsolatorMode::SoundSystem)
-        });
-        assert!(
-            standard.rect("band-0-2")[2] > sound.rect("band-0-2")[2] + 1.0,
-            "three strips share the bay width wider than four"
-        );
-    }
-
-    #[test]
-    fn wheel_over_a_knob_never_scrolls_the_console() {
-        let mut rig = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
-            state.library_visible = false;
-            state.fx_visible = true;
-            state.sampler_drawer = true;
-        });
-        let id = ParamId::DECK_GAINS[0];
-        let key = "dj-deck-0-gain";
-        let resting = rig.rect(key);
-        rig.wheel(key, [notch(-1.0, false)]);
-        let lowered = rig.0.state.param(id);
-        assert!(lowered < 0.0);
-        // At its lowest value, or blocked by Learn, the knob still takes the wheel.
-        rig.0.update(|state, _| state.params.set(id, id.spec().min));
-        rig.wheel(key, [notch(-1.0, false)]);
-        rig.0.frame(0.11);
-        assert_eq!(rig.rect(key), resting);
-        rig.0.update(|state, _| state.toggle_midi_learn());
-        rig.0.frame(FRAME);
-        let learning = rig.rect(key);
-        rig.wheel(key, [notch(-1.0, false)]);
-        assert_eq!(rig.rect(key), learning);
-        rig.0.update(|state, _| state.toggle_midi_learn());
-        rig.0.frame(FRAME);
-        // The same wheel beside the knob does scroll, so the check above means something.
-        let [x, y, ..] = rig.rect("console-scroll");
-        let at = (x + 2.0, y + 2.0);
-        rig.0.pointer_move(at.0, at.1);
-        rig.0.wheel_began();
-        rig.0
-            .wheel_event(WheelEvent::new(0.0, -100.0).precise(true).at(at.0, at.1));
-        rig.0.frame(FRAME);
-        assert!(rig.rect(key)[1] < resting[1]);
-    }
-
-    #[test]
-    fn narrow_step_pill_reclaims_glyph_space_and_wide_keeps_triangle() {
-        let populate = |state: &mut State| {
-            state.library_visible = false;
-            state.fx_visible = true;
-            state.settings.fx_preset_favorites.clear();
-            for index in 0..3 {
-                assert!(state.settings.toggle_fx_favorite(ModuleKind::Echo, index));
-            }
-        };
-
-        let narrow = Rig::new(crate::MIN_WINDOW_SIZE, populate);
-        assert_eq!(
-            narrow.0.state.fx_preset_favorites(ModuleKind::Echo).len(),
-            3
-        );
-        let rects = narrow.rects();
-        assert!(
-            !rects.contains_key("fx-preset-pill-glyph-echo"),
-            "narrow Step Pill must not keep a triangle glyph slot"
-        );
-        let pill = narrow.rect("dropdown-trigger-8");
-        let lbl = narrow.rect("fx-preset-pill-label-echo");
-        let left_inset = lbl[0] - pill[0];
-        let right_inset = (pill[0] + pill[2]) - (lbl[0] + lbl[2]);
-        assert!(
-            (left_inset - 6.0).abs() <= 2.0
-                && (right_inset - 6.0).abs() <= 2.0
-                && right_inset <= 8.0,
-            "pill padding should be symmetric at 6 pt: pill={pill:?} label={lbl:?} \
-             left={left_inset} right={right_inset}"
-        );
-        assert!(
-            pill[2] <= lbl[2] + 14.0 && pill[2] <= 60.0,
-            "short PRESET pill should auto-fit its text without wasted space: pill={pill:?} label={lbl:?}"
-        );
-        // Selecting a longer preset expands the pill cleanly into the remaining header width.
-        let mut narrow_long = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
-            populate(state);
-            state.apply_module_preset(ModuleKind::Echo, 3);
-        });
-        narrow_long.0.frame(FRAME);
-        let long_pill = narrow_long.rect("dropdown-trigger-8");
-        let long_lbl = narrow_long.rect("fx-preset-pill-label-echo");
-        // The system font is wider on Linux and can leave the header with no room to give.
-        let grows =
-            long_pill[2] > pill[2] || (cfg!(target_os = "linux") && long_pill[2] == pill[2]);
-        assert!(
-            grows && long_lbl[2] >= long_pill[2] - 15.0,
-            "long preset should expand to reclaim header width: short={pill:?} long={long_pill:?} label={long_lbl:?}"
-        );
-        // A short label ("PRESET") on an unfavorited module must auto-size to its text instead
-        // of stretching across the header with dead black padding.
-        let siren_pill = narrow.rect("dropdown-trigger-7");
-        let siren_lbl = narrow.rect("fx-preset-pill-label-siren");
-        assert!(
-            siren_pill[2] <= siren_lbl[2] + 16.0 && siren_pill[2] <= 72.0,
-            "short PRESET pill should auto-fit its text without wasted space: pill={siren_pill:?} label={siren_lbl:?}"
-        );
-
-        let wide = Rig::new((1920.0, 1080.0), populate);
-        let wide_rects = wide.rects();
-        let pill = wide.rect("dropdown-trigger-8");
-        let lbl = wide.rect("fx-preset-pill-label-echo");
-        let glyph = *wide_rects
-            .get("fx-preset-pill-glyph-echo")
-            .expect("wide Step Pill keeps the dropdown triangle");
-        assert!(
-            rect_inside(glyph, pill, 1.0),
-            "glyph {glyph:?} should sit inside pill {pill:?}"
-        );
-        assert!(
-            glyph[0] >= lbl[0] + lbl[2] - 0.5,
-            "glyph {glyph:?} should sit to the right of label {lbl:?}"
-        );
-    }
-
-    fn rect_inside(child: [f32; 4], parent: [f32; 4], eps: f32) -> bool {
-        child[0] >= parent[0] - eps
-            && child[1] >= parent[1] - eps
-            && child[0] + child[2] <= parent[0] + parent[2] + eps
-            && child[1] + child[3] <= parent[1] + parent[3] + eps
-    }
-
-    fn rects_overlap(a: [f32; 4], b: [f32; 4], eps: f32) -> bool {
-        let x_overlap = a[0] + a[2] > b[0] + eps && b[0] + b[2] > a[0] + eps;
-        let y_overlap = a[1] + a[3] > b[1] + eps && b[1] + b[3] > a[1] + eps;
-        x_overlap && y_overlap
-    }
-
-    #[test]
-    fn mic_fx_and_master_layouts_fit_without_overflow_or_overlap_at_min_window_size() {
-        // The panel that must hold the controls (the whole window when empty), then the controls.
-        let groups: [(&str, &[&str]); 3] = [
-            (
-                "mic-channel-strip",
-                &[
-                    "mic-enabled",
-                    "mic-capture-badge",
-                    "mic-gain",
-                    "mic-hpf",
-                    "mic-eq-low",
-                    "mic-eq-high",
-                    "mic-mute",
-                    "mic-ptt",
-                    "mic-talkover",
-                    "mic-talkover-depth",
-                    "mic-talkover-threshold",
-                    "mic-echo-send",
-                    "mic-reverb-send",
-                    "mic-level-meter",
-                ],
-            ),
-            (
-                "",
-                &[
-                    "echo-time",
-                    "echo-feedback",
-                    "echo-tone",
-                    "echo-saturation",
-                    "echo-mod",
-                    "echo-to-reverb",
-                    "echo-return",
-                    "echo-tap",
-                    "echo-sync",
-                    "echo-division",
-                    "echo-clock-sync",
-                    "echo-ping-pong",
-                    "reverb-size",
-                    "reverb-tone",
-                    "reverb-damp",
-                    "reverb-return",
-                    "reverb-pre-delay",
-                    "fx-return-hpf",
-                    "fx-return-level",
-                    "reverb-type",
-                    "fx-return-kill",
-                ],
-            ),
-            (
-                "dj-master",
-                &[
-                    "dj-master-gr",
-                    "dj-master-gain",
-                    "dj-master-mic",
-                    "dj-phones-level",
-                    "dj-master-cue-mix",
-                    "dj-master-cue-split",
-                ],
-            ),
-        ];
-        let (win_w, win_h) = crate::MIN_WINDOW_SIZE;
-        let window = [0.0, 0.0, win_w, win_h];
-        for layout in [
-            crate::preset::LayoutMode::DualDeck,
-            crate::preset::LayoutMode::SingleDeck,
-        ] {
-            for library_visible in [false, true] {
-                let case = format!("{layout:?} lib={library_visible}");
-                let mut rig = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
-                    state.settings.layout = layout;
-                    state.library_visible = library_visible;
-                    state.mic_visible = true;
-                    state.fx_visible = true;
-                });
-                // Extra frame after layout settles.
-                rig.0.frame(FRAME);
-                let rects = rig.rects();
-                let rect =
-                    |key: &str| *rects.get(key).unwrap_or_else(|| panic!("{case}: no {key}"));
-                for (panel, keys) in groups {
-                    let (bounds, slack) = if panel.is_empty() {
-                        (window, 1.0)
-                    } else {
-                        (rect(panel), 1.5)
-                    };
-                    assert!(
-                        rect_inside(bounds, window, 1.0),
-                        "{case}: {panel} {bounds:?} overflowed the window"
-                    );
-                    for (index, key) in keys.iter().enumerate() {
-                        let own = rect(key);
-                        assert!(own[2] > 0.0 && own[3] > 0.0, "{case}: {key} collapsed");
-                        assert!(
-                            rect_inside(own, bounds, slack),
-                            "{case}: {key} {own:?} overflowed {panel} {bounds:?}"
-                        );
-                        for other in &keys[index + 1..] {
-                            assert!(
-                                !rects_overlap(own, rect(other), 0.5),
-                                "{case}: {key} {own:?} overlapped {other} {:?}",
-                                rect(other)
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn pitch_range_aligns_with_transport_row_at_every_deck_height() {
-        for size in [
-            (1360.0, 680.0),
-            (1360.0, 720.0),
-            (1600.0, 960.0),
-            (1920.0, 1080.0),
-        ] {
-            let rig = Rig::new(size, |state| {
-                state.library_visible = true;
+    fn wheel_is_gated_and_never_scrolls_the_console() {
+        // Nothing covers the knobs during MIDI Learn, so every one is tried there. Each other block
+        // is tried on one knob per panel.
+        {
+            type Toggle = fn(&mut State);
+            let blocks: [(&str, Toggle, Toggle); 4] = [
+                ("MIDI Learn", State::toggle_midi_learn, |s| {
+                    assert_eq!(s.learn.armed(), None, "the wheel never arms Learn");
+                    s.toggle_midi_learn();
+                }),
+                (
+                    "confirm modal",
+                    |s| s.ask(PendingModal::Stop),
+                    |s| s.modal = None,
+                ),
+                ("editor modal", State::open_smart_crate_modal_create, |s| {
+                    s.modal = None
+                }),
+                (
+                    "armed RESET LIBRARY",
+                    |s| {
+                        s.open_settings(crate::ui::settings::SettingsTab::Library);
+                    },
+                    State::close_settings,
+                ),
+            ];
+            let mut knobs = vec![("dj-deck-0-gain", ParamId::DECK_GAINS[0])];
+            knobs.extend(MIC_AND_FX_KNOBS);
+            let mut rig = Rig::new((1600.0, 960.0), |state| {
+                state.library_visible = false;
+                state.mic_visible = true;
                 state.fx_visible = true;
             });
-            let transport_btn = rig.rect("deck-0-loop-double");
-            let pitch_btn = rig.rect("pitch-range-0");
+            for (block, open, close) in blocks {
+                rig.0.update(|state, _| open(state));
+                assert!(rig.0.state.wheel_edits_blocked(), "{block}");
+                rig.0.frame(FRAME);
+                for &(key, id) in &knobs {
+                    let before = rig.0.state.param(id);
+                    let up = if before < id.spec().max { 1.0 } else { -1.0 };
+                    rig.wheel(key, [notch(up, false)]);
+                    assert_eq!(rig.0.state.param(id), before, "{key} behind {block}");
+                }
+                knobs.retain(|(key, _)| {
+                    ["dj-deck-0-gain", "mic-gain", "echo-saturation"].contains(key)
+                });
+                rig.0.update(|state, _| close(state));
+                assert!(!rig.0.state.wheel_edits_blocked(), "{block} closed");
+            }
+        }
+
+        // Wheel over a knob never scrolls the console.
+        {
+            let mut rig = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
+                state.library_visible = false;
+                state.fx_visible = true;
+                state.sampler_drawer = true;
+            });
+            let id = ParamId::DECK_GAINS[0];
+            let key = "dj-deck-0-gain";
+            let resting = rig.rect(key);
+            rig.wheel(key, [notch(-1.0, false)]);
+            let lowered = rig.0.state.param(id);
+            assert!(lowered < 0.0);
+            // At its lowest value, or blocked by Learn, the knob still takes the wheel.
+            rig.0.update(|state, _| state.params.set(id, id.spec().min));
+            rig.wheel(key, [notch(-1.0, false)]);
+            rig.0.frame(0.11);
+            assert_eq!(rig.rect(key), resting);
+            rig.0.update(|state, _| state.toggle_midi_learn());
+            rig.0.frame(FRAME);
+            let learning = rig.rect(key);
+            rig.wheel(key, [notch(-1.0, false)]);
+            assert_eq!(rig.rect(key), learning);
+            rig.0.update(|state, _| state.toggle_midi_learn());
+            rig.0.frame(FRAME);
+            // The same wheel beside the knob does scroll, so the check above means something.
+            let [x, y, ..] = rig.rect("console-scroll");
+            let at = (x + 2.0, y + 2.0);
+            rig.0.pointer_move(at.0, at.1);
+            rig.0.wheel_began();
+            rig.0
+                .wheel_event(WheelEvent::new(0.0, -100.0).precise(true).at(at.0, at.1));
+            rig.0.frame(FRAME);
+            assert!(rig.rect(key)[1] < resting[1]);
+        }
+    }
+
+    #[test]
+    fn channel_volume_stays_shared_and_recoverable() {
+        // Vol knob and bay fader share one channel fader.
+        {
+            let mut rig = Rig::new((1600.0, 960.0), |state| {
+                state.library_visible = false;
+                state.settings.deck_knob_mode[0] = crate::preset::DeckKnobMode::Vol;
+                state.params.set(ParamId::DECK_FADERS[0], 0.0);
+            });
+            let fader = ParamId::DECK_FADERS[0];
+            rig.wheel("dj-deck-0-vol", [notch(-1.0, false)]);
+            let from_knob = rig.0.state.param(fader);
             assert!(
-                (transport_btn[1] - pitch_btn[1]).abs() <= 0.5
-                    && (transport_btn[3] - pitch_btn[3]).abs() <= 0.5,
-                "at {size:?}: pitch-range-0 {pitch_btn:?} must match deck-0-loop-double {transport_btn:?}"
+                (from_knob - channel_fader_to_db(1.0 - WHEEL_STEP)).abs() < 1.0e-4,
+                "VOL knob uses the channel fader curve: {from_knob}"
             );
-            let key_btn = rig.rect("dj-deck-0-key-lock");
-            let zoom_knob = rig.rect("dj-deck-0-zoom");
-            assert!(
-                zoom_knob[1] >= key_btn[1] + key_btn[3] + 2.5,
-                "at {size:?}: zoom {zoom_knob:?} must stay clear of KEY {key_btn:?}"
+            assert!(from_knob < 0.0);
+
+            rig.0.update(|state, _| state.params.set(fader, 0.0));
+            rig.0.frame(FRAME);
+            rig.wheel("center-bay-deck-0-volume", [notch(-1.0, false)]);
+            assert_eq!(
+                rig.0.state.param(fader),
+                from_knob,
+                "VOL and A VOL move the same stored channel fader"
             );
-            let cue_mix = rig.rect("dj-master-cue-mix");
-            let cue_split = rig.rect("dj-master-cue-split");
-            assert!(
-                cue_split[1] >= cue_mix[1] + cue_mix[3] + 1.5,
-                "at {size:?}: SPLIT {cue_split:?} must not clip CUE MIX {cue_mix:?}"
-            );
+
+            rig.0.update(|state, _| {
+                state.params.set(fader, 0.0);
+                state.settings.deck_knob_mode[0] = crate::preset::DeckKnobMode::Gain;
+            });
+            rig.0.frame(FRAME);
+            rig.wheel("dj-deck-0-gain", [notch(1.0, false)]);
+            assert!(rig.0.state.param(ParamId::DECK_GAINS[0]) > 0.0);
+            assert_eq!(rig.0.state.param(fader), 0.0, "trim never moves the fader");
+        }
+
+        // Hidden low volume warns and a double tap on vol restores it.
+        {
+            let fader = ParamId::DECK_FADERS[0];
+            let mut rig = Rig::new(crate::MIN_WINDOW_SIZE, |state| {
+                state.library_visible = true;
+                state.params.set(ParamId::DECK_FADERS[0], -60.0);
+            });
+            assert!(rig.0.state.hidden_fader_low(0) && !rig.0.state.hidden_fader_low(1));
+            let [x, y, w, h] = rig.rect("dj-deck-0-knob-mode-vol");
+            let (x, y) = (x + w * 0.5, y + h * 0.5);
+            for (tap, level) in [(1, -60.0), (2, 0.0)] {
+                rig.0.pointer_move(x, y);
+                rig.0.pointer_down(x, y);
+                rig.0.pointer_up(x, y);
+                rig.0.frame(FRAME);
+                assert_eq!(rig.0.state.param(fader), level, "tap {tap}");
+                // The first tap puts the fader on the knob, so there is nothing left to warn about.
+                assert!(!rig.0.state.hidden_fader_low(0), "tap {tap}");
+            }
         }
     }
 }

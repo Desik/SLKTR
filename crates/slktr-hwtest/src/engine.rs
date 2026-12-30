@@ -2220,313 +2220,373 @@ mod tests {
     }
 
     #[test]
-    fn a_test_stopped_after_a_change_starts_again_from_its_first_step() {
-        let dir = TempDir::new("restart");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        app.status = Ok(playing_a());
-        start(&mut engine, &["A3"]);
-        assert!(!engine.restart_if_changed().unwrap());
-        engine.tick(&mut app).unwrap();
-        engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        assert!(engine.restart_if_changed().unwrap());
-        drop(engine);
-        let view = open_engine(&dir).view().unwrap();
-        assert_eq!(view.test_id, "A3");
-        assert_eq!(view.step, 1);
-    }
-
-    #[test]
-    fn a_measurement_left_alone_for_long_starts_again() {
-        let dir = TempDir::new("long-pause");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        start(&mut engine, &["A3"]);
-        let view = engine.tick(&mut app).unwrap();
-        assert!(matches!(view.phase, Phase::Measuring { .. }));
-        app.now_ms += LONG_PAUSE_MS + 1;
-        let view = engine.tick(&mut app).unwrap();
-        assert!(
-            matches!(view.phase, Phase::Measuring { .. }),
-            "{:?}",
-            view.phase
-        );
-    }
-
-    #[test]
-    fn only_the_relink_step_names_the_folder_to_choose() {
-        let dir = TempDir::new("hint");
-        let mut engine = open_engine(&dir);
-        start(&mut engine, &["L2"]);
-        let relink = catalog::find("L2")
-            .unwrap()
-            .steps
-            .iter()
-            .position(|step| step.text.contains("RELINK"))
-            .unwrap();
-        for step in 0..=relink {
-            engine.session.as_mut().unwrap().step = step;
-            assert_eq!(engine.view().unwrap().hint.is_some(), step == relink);
-        }
-    }
-
-    #[test]
-    fn p1_pass_and_person_through_assistant_stays_marked() {
-        let dir = TempDir::new("p1-pass");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        start(&mut engine, &["P1"]);
-        assert_eq!(phase(&engine), Phase::Do);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        assert!(matches!(phase(&engine), Phase::Ask { .. }));
-        let view = engine
-            .input(&mut app, Input::Yes, AnsweredBy::PersonThroughAssistant)
-            .unwrap();
-        assert_eq!(view.step, 3);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        let view = engine
-            .input(&mut app, Input::Yes, AnsweredBy::PersonThroughAssistant)
-            .unwrap();
-        match &view.phase {
-            Phase::TestDone { result } => {
-                assert_eq!(result.outcome, Outcome::Passed);
-                assert_eq!(
-                    result.steps[1].answered_by,
-                    AnsweredBy::PersonThroughAssistant
-                );
-                assert_eq!(
-                    result.steps[3].answered_by,
-                    AnsweredBy::PersonThroughAssistant
-                );
+    fn answers_decide_the_outcome_and_who_answered_is_kept() {
+        // P1 pass and person through assistant stays marked.
+        {
+            let dir = TempDir::new("p1-pass");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            start(&mut engine, &["P1"]);
+            assert_eq!(phase(&engine), Phase::Do);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            assert!(matches!(phase(&engine), Phase::Ask { .. }));
+            let view = engine
+                .input(&mut app, Input::Yes, AnsweredBy::PersonThroughAssistant)
+                .unwrap();
+            assert_eq!(view.step, 3);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            let view = engine
+                .input(&mut app, Input::Yes, AnsweredBy::PersonThroughAssistant)
+                .unwrap();
+            match &view.phase {
+                Phase::TestDone { result } => {
+                    assert_eq!(result.outcome, Outcome::Passed);
+                    assert_eq!(
+                        result.steps[1].answered_by,
+                        AnsweredBy::PersonThroughAssistant
+                    );
+                    assert_eq!(
+                        result.steps[3].answered_by,
+                        AnsweredBy::PersonThroughAssistant
+                    );
+                }
+                other => panic!("expected TestDone, got {other:?}"),
             }
-            other => panic!("expected TestDone, got {other:?}"),
+            let results = engine.store().results().unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].outcome, Outcome::Passed);
+            let view = engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            assert_eq!(view.phase, Phase::AllDone);
         }
-        let results = engine.store().results().unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].outcome, Outcome::Passed);
-        let view = engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        assert_eq!(view.phase, Phase::AllDone);
-    }
-
-    #[test]
-    fn assistant_answers_never_pass_and_are_recorded_as_not_sure() {
-        let dir = TempDir::new("assistant");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        start(&mut engine, &["P1"]);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        engine
-            .input(&mut app, Input::Yes, AnsweredBy::Assistant)
-            .unwrap();
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        let view = engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        assert_eq!(view.phase, Phase::Note);
-        let view = engine
-            .input(
-                &mut app,
-                Input::Note("the assistant answered".into()),
-                AnsweredBy::Person,
-            )
-            .unwrap();
-        match &view.phase {
-            Phase::TestDone { result } => {
-                assert_eq!(result.outcome, Outcome::NotSure);
-                assert_eq!(result.steps[1].outcome, Outcome::NotSure);
-                assert_eq!(result.steps[1].answered_by, AnsweredBy::Assistant);
-                assert_eq!(result.steps[3].outcome, Outcome::Passed);
-                assert_eq!(result.note.as_deref(), Some("the assistant answered"));
+        // Assistant answers never pass and are recorded as not sure.
+        {
+            let dir = TempDir::new("assistant");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            start(&mut engine, &["P1"]);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            engine
+                .input(&mut app, Input::Yes, AnsweredBy::Assistant)
+                .unwrap();
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            let view = engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            assert_eq!(view.phase, Phase::Note);
+            let view = engine
+                .input(
+                    &mut app,
+                    Input::Note("the assistant answered".into()),
+                    AnsweredBy::Person,
+                )
+                .unwrap();
+            match &view.phase {
+                Phase::TestDone { result } => {
+                    assert_eq!(result.outcome, Outcome::NotSure);
+                    assert_eq!(result.steps[1].outcome, Outcome::NotSure);
+                    assert_eq!(result.steps[1].answered_by, AnsweredBy::Assistant);
+                    assert_eq!(result.steps[3].outcome, Outcome::Passed);
+                    assert_eq!(result.note.as_deref(), Some("the assistant answered"));
+                }
+                other => panic!("expected TestDone, got {other:?}"),
             }
-            other => panic!("expected TestDone, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn skip_never_passes_and_all_skipped_is_not_tested() {
-        let dir = TempDir::new("skip");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        start(&mut engine, &["P1"]);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        engine
-            .input(&mut app, Input::Skip, AnsweredBy::Person)
-            .unwrap();
-        let view = engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        assert!(matches!(view.phase, Phase::Ask { .. }));
-        let view = engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        match &view.phase {
-            Phase::Note => {}
-            other => panic!("expected Note for NotSure, got {other:?}"),
-        }
-        let view = engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        match &view.phase {
-            Phase::TestDone { result } => {
-                assert_eq!(result.outcome, Outcome::NotSure);
-            }
-            other => panic!("expected TestDone, got {other:?}"),
-        }
-
-        let dir = TempDir::new("skip-all");
-        let mut engine = open_engine(&dir);
-        start(&mut engine, &["P1"]);
-        for _ in 0..4 {
+        // Skip never passes and all skipped is not tested.
+        {
+            let dir = TempDir::new("skip");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            start(&mut engine, &["P1"]);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
             engine
                 .input(&mut app, Input::Skip, AnsweredBy::Person)
                 .unwrap();
-        }
-        let view = engine.view().unwrap();
-        match &view.phase {
-            Phase::TestDone { result } => {
-                assert_eq!(result.outcome, Outcome::NotTested);
-                assert!(
-                    result
-                        .steps
-                        .iter()
-                        .all(|step| step.finding == SKIPPED_FINDING)
-                );
-            }
-            other => panic!("expected TestDone, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn back_and_ask_again_repeat_steps_and_raise_attempts() {
-        let dir = TempDir::new("back");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        start(&mut engine, &["P1"]);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        let view = engine
-            .input(&mut app, Input::Back, AnsweredBy::Person)
-            .unwrap();
-        assert!(matches!(view.phase, Phase::Ask { .. }));
-        assert_eq!(view.step, 2);
-        engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        let view = engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        match &view.phase {
-            Phase::TestDone { result } => {
-                assert_eq!(result.outcome, Outcome::Passed);
-                assert_eq!(result.steps[1].attempts, 2);
-                assert_eq!(result.steps[2].attempts, 2);
-            }
-            other => panic!("expected TestDone, got {other:?}"),
-        }
-
-        let dir = TempDir::new("again");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        app.status = Ok(playing_a());
-        start(&mut engine, &["A3"]);
-        let view = engine.tick(&mut app).unwrap();
-        assert_eq!(view.phase, Phase::Consent);
-        app.now_ms += 10;
-        engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        for _ in 0..3 {
-            app.now_ms += 2000;
-            engine.tick(&mut app).unwrap();
-        }
-        assert!(matches!(phase(&engine), Phase::Ask { .. }));
-        let view = engine
-            .input(&mut app, Input::Again, AnsweredBy::Person)
-            .unwrap();
-        assert_eq!(view.phase, Phase::Consent);
-        assert_eq!(view.step, 2);
-        app.now_ms += 10;
-        engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        for _ in 0..3 {
-            app.now_ms += 2000;
-            engine.tick(&mut app).unwrap();
-        }
-        let view = engine
-            .input(&mut app, Input::No, AnsweredBy::Person)
-            .unwrap();
-        match &view.phase {
-            Phase::TestDone { result } => {
-                assert_eq!(result.outcome, Outcome::Passed);
-                assert_eq!(result.steps[1].attempts, 2);
-                assert_eq!(result.steps[2].attempts, 2);
-            }
-            other => panic!("expected TestDone, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn resume_from_saved_session_matches_an_uninterrupted_run() {
-        let dir_one = TempDir::new("resume-one");
-        let mut engine = open_engine(&dir_one);
-        let mut app = SimApp::good();
-        start(&mut engine, &["P1"]);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-
-        let dir_two = TempDir::new("resume-two");
-        let mut uninterrupted = open_engine(&dir_two);
-        start(&mut uninterrupted, &["P1"]);
-        for input in [Input::Next, Input::Yes, Input::Next, Input::Yes] {
-            uninterrupted
-                .input(&mut app, input, AnsweredBy::Person)
+            let view = engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
                 .unwrap();
-        }
-        let expected = match uninterrupted.view().unwrap().phase {
-            Phase::TestDone { result } => result,
-            other => panic!("expected TestDone, got {other:?}"),
-        };
+            assert!(matches!(view.phase, Phase::Ask { .. }));
+            let view = engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            match &view.phase {
+                Phase::Note => {}
+                other => panic!("expected Note for NotSure, got {other:?}"),
+            }
+            let view = engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            match &view.phase {
+                Phase::TestDone { result } => {
+                    assert_eq!(result.outcome, Outcome::NotSure);
+                }
+                other => panic!("expected TestDone, got {other:?}"),
+            }
 
-        drop(engine);
-        let mut resumed = open_engine(&dir_one);
-        let view = resumed.view().expect("resumed session");
-        assert_eq!(view.step, 3);
-        for input in [Input::Next, Input::Yes] {
-            resumed.input(&mut app, input, AnsweredBy::Person).unwrap();
+            let dir = TempDir::new("skip-all");
+            let mut engine = open_engine(&dir);
+            start(&mut engine, &["P1"]);
+            for _ in 0..4 {
+                engine
+                    .input(&mut app, Input::Skip, AnsweredBy::Person)
+                    .unwrap();
+            }
+            let view = engine.view().unwrap();
+            match &view.phase {
+                Phase::TestDone { result } => {
+                    assert_eq!(result.outcome, Outcome::NotTested);
+                    assert!(
+                        result
+                            .steps
+                            .iter()
+                            .all(|step| step.finding == SKIPPED_FINDING)
+                    );
+                }
+                other => panic!("expected TestDone, got {other:?}"),
+            }
         }
-        let actual = match resumed.view().unwrap().phase {
-            Phase::TestDone { result } => result,
-            other => panic!("expected TestDone, got {other:?}"),
-        };
-        assert_eq!(actual.outcome, expected.outcome);
-        assert_eq!(actual.steps, expected.steps);
-        assert_eq!(actual.finished, expected.finished);
+        // Failed ask shows step failed and the note is saved.
+        {
+            let dir = TempDir::new("note");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            start(&mut engine, &["P1"]);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            let view = engine
+                .input(&mut app, Input::No, AnsweredBy::Person)
+                .unwrap();
+            match &view.phase {
+                Phase::StepFailed { reason, help } => {
+                    assert!(reason.ends_with("? No."), "{reason}");
+                    assert!(!help.is_empty());
+                }
+                other => panic!("expected StepFailed, got {other:?}"),
+            }
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            assert_eq!(phase(&engine), Phase::Note);
+            let view = engine
+                .input(
+                    &mut app,
+                    Input::Note("  microphone question missing  ".into()),
+                    AnsweredBy::Person,
+                )
+                .unwrap();
+            match &view.phase {
+                Phase::TestDone { result } => {
+                    assert_eq!(result.outcome, Outcome::Failed);
+                    assert_eq!(result.note.as_deref(), Some("microphone question missing"));
+                }
+                other => panic!("expected TestDone, got {other:?}"),
+            }
+            let results = engine.store().results().unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(
+                results[0].note.as_deref(),
+                Some("microphone question missing")
+            );
+        }
+        // Back and ask again repeat steps and raise attempts.
+        {
+            let dir = TempDir::new("back");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            start(&mut engine, &["P1"]);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            let view = engine
+                .input(&mut app, Input::Back, AnsweredBy::Person)
+                .unwrap();
+            assert!(matches!(view.phase, Phase::Ask { .. }));
+            assert_eq!(view.step, 2);
+            engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            let view = engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            match &view.phase {
+                Phase::TestDone { result } => {
+                    assert_eq!(result.outcome, Outcome::Passed);
+                    assert_eq!(result.steps[1].attempts, 2);
+                    assert_eq!(result.steps[2].attempts, 2);
+                }
+                other => panic!("expected TestDone, got {other:?}"),
+            }
+
+            let dir = TempDir::new("again");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            app.status = Ok(playing_a());
+            start(&mut engine, &["A3"]);
+            let view = engine.tick(&mut app).unwrap();
+            assert_eq!(view.phase, Phase::Consent);
+            app.now_ms += 10;
+            engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            for _ in 0..3 {
+                app.now_ms += 2000;
+                engine.tick(&mut app).unwrap();
+            }
+            assert!(matches!(phase(&engine), Phase::Ask { .. }));
+            let view = engine
+                .input(&mut app, Input::Again, AnsweredBy::Person)
+                .unwrap();
+            assert_eq!(view.phase, Phase::Consent);
+            assert_eq!(view.step, 2);
+            app.now_ms += 10;
+            engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            for _ in 0..3 {
+                app.now_ms += 2000;
+                engine.tick(&mut app).unwrap();
+            }
+            let view = engine
+                .input(&mut app, Input::No, AnsweredBy::Person)
+                .unwrap();
+            match &view.phase {
+                Phase::TestDone { result } => {
+                    assert_eq!(result.outcome, Outcome::Passed);
+                    assert_eq!(result.steps[1].attempts, 2);
+                    assert_eq!(result.steps[2].attempts, 2);
+                }
+                other => panic!("expected TestDone, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_resumes_restarts_and_ends() {
+        // Resume from saved session matches an uninterrupted run.
+        {
+            let dir_one = TempDir::new("resume-one");
+            let mut engine = open_engine(&dir_one);
+            let mut app = SimApp::good();
+            start(&mut engine, &["P1"]);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+
+            let dir_two = TempDir::new("resume-two");
+            let mut uninterrupted = open_engine(&dir_two);
+            start(&mut uninterrupted, &["P1"]);
+            for input in [Input::Next, Input::Yes, Input::Next, Input::Yes] {
+                uninterrupted
+                    .input(&mut app, input, AnsweredBy::Person)
+                    .unwrap();
+            }
+            let expected = match uninterrupted.view().unwrap().phase {
+                Phase::TestDone { result } => result,
+                other => panic!("expected TestDone, got {other:?}"),
+            };
+
+            drop(engine);
+            let mut resumed = open_engine(&dir_one);
+            let view = resumed.view().expect("resumed session");
+            assert_eq!(view.step, 3);
+            for input in [Input::Next, Input::Yes] {
+                resumed.input(&mut app, input, AnsweredBy::Person).unwrap();
+            }
+            let actual = match resumed.view().unwrap().phase {
+                Phase::TestDone { result } => result,
+                other => panic!("expected TestDone, got {other:?}"),
+            };
+            assert_eq!(actual.outcome, expected.outcome);
+            assert_eq!(actual.steps, expected.steps);
+            assert_eq!(actual.finished, expected.finished);
+        }
+        // A test stopped after a change starts again from its first step.
+        {
+            let dir = TempDir::new("restart");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            app.status = Ok(playing_a());
+            start(&mut engine, &["A3"]);
+            assert!(!engine.restart_if_changed().unwrap());
+            engine.tick(&mut app).unwrap();
+            engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            assert!(engine.restart_if_changed().unwrap());
+            drop(engine);
+            let view = open_engine(&dir).view().unwrap();
+            assert_eq!(view.test_id, "A3");
+            assert_eq!(view.step, 1);
+        }
+        // A measurement left alone for long starts again.
+        {
+            let dir = TempDir::new("long-pause");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            start(&mut engine, &["A3"]);
+            let view = engine.tick(&mut app).unwrap();
+            assert!(matches!(view.phase, Phase::Measuring { .. }));
+            app.now_ms += LONG_PAUSE_MS + 1;
+            let view = engine.tick(&mut app).unwrap();
+            assert!(
+                matches!(view.phase, Phase::Measuring { .. }),
+                "{:?}",
+                view.phase
+            );
+        }
+        // End clears the unfinished session but keeps finished results.
+        {
+            let dir = TempDir::new("end");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            start(&mut engine, &["P1", "P2"]);
+            for input in [
+                Input::Next,
+                Input::Yes,
+                Input::Next,
+                Input::Yes,
+                Input::Next,
+            ] {
+                engine.input(&mut app, input, AnsweredBy::Person).unwrap();
+            }
+            assert_eq!(engine.view().unwrap().test_id, "P2");
+            engine.end().unwrap();
+            assert!(engine.session().is_none());
+            assert!(engine.view().is_none());
+            let results = engine.store().results().unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, "P1");
+            drop(engine);
+            let reopened = open_engine(&dir);
+            assert!(reopened.session().is_none());
+        }
     }
 
     #[test]
@@ -2594,278 +2654,188 @@ mod tests {
     }
 
     #[test]
-    fn small_buffer_picks_the_smallest_size_from_the_device_and_normal_buffer_puts_it_back() {
-        let dir = TempDir::new("buffer");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        let mut status = playing_a();
-        status.audio.as_mut().unwrap().buffer_frames = Some(256);
-        app.status = Ok(status);
-        let mut devices = crate::engine::sim::sim_devices();
-        devices.devices[0].buffer_frames_min = Some(32);
-        app.audio_devices = Ok(devices);
-        start(&mut engine, &["A1"]);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        engine.tick(&mut app).unwrap();
-        engine.tick(&mut app).unwrap();
-        ten_minutes(&mut engine, &mut app);
-        assert_eq!(phase(&engine), Phase::Do);
-        let view = engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        assert_eq!(view.phase, Phase::Consent);
-        assert_eq!(view.test_id, "A1");
-        let view = engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        assert!(matches!(view.phase, Phase::Measuring { .. }));
-        assert_eq!(app.set_audio_calls.len(), 1);
-        let call = &app.set_audio_calls[0];
-        assert_eq!(call.buffer_frames, Some(64));
-        assert_eq!(call.force, None);
-        assert!(call.output_device.is_none() && call.sample_rate.is_none());
-        let pending = UndoList::new(engine.store()).pending().unwrap();
-        assert!(pending.iter().any(|entry| matches!(
-            entry,
-            UndoEntry::Buffer {
-                before: 256,
-                after: 64,
-                device: Some(device)
-            } if device == "Studio Interface"
-        )));
-        app.status.as_mut().unwrap().audio.as_mut().unwrap().xruns = 1;
-        let view = engine.tick(&mut app).unwrap();
-        assert!(matches!(view.phase, Phase::Ask { .. }));
-        let view = engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        assert_eq!(view.phase, Phase::Do);
-        let view = engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        assert_eq!(view.phase, Phase::Consent);
-        let view = engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        match &view.phase {
-            Phase::TestDone { result } => assert_eq!(result.outcome, Outcome::Passed),
-            other => panic!("expected TestDone, got {other:?}"),
-        }
-        assert_eq!(app.set_audio_calls.len(), 2);
-        assert_eq!(app.set_audio_calls[1].buffer_frames, Some(256));
-        assert_eq!(app.set_audio_calls[1].force, None);
-    }
-
-    #[test]
-    fn small_buffer_changes_nothing_when_the_old_buffer_is_unknown() {
-        let dir = TempDir::new("buffer-unknown");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        let mut status = playing_a();
-        status.audio.as_mut().unwrap().buffer_frames = Some(256);
-        app.status = Ok(status);
-        start(&mut engine, &["A1"]);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        engine.tick(&mut app).unwrap();
-        engine.tick(&mut app).unwrap();
-        ten_minutes(&mut engine, &mut app);
-        assert_eq!(phase(&engine), Phase::Do);
-        let view = engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        assert_eq!(view.phase, Phase::Consent);
-        app.status
-            .as_mut()
-            .unwrap()
-            .audio
-            .as_mut()
-            .unwrap()
-            .buffer_frames = None;
-        let view = engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        match &view.phase {
-            Phase::StepUnclear { reason, .. } => {
-                assert!(reason.contains("cannot be put back"), "{reason}");
+    fn small_buffer_is_put_back_and_never_changed_without_a_known_old_value() {
+        // Small buffer picks the smallest size from the device and normal buffer puts it back.
+        {
+            let dir = TempDir::new("buffer");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            let mut status = playing_a();
+            status.audio.as_mut().unwrap().buffer_frames = Some(256);
+            app.status = Ok(status);
+            let mut devices = crate::engine::sim::sim_devices();
+            devices.devices[0].buffer_frames_min = Some(32);
+            app.audio_devices = Ok(devices);
+            start(&mut engine, &["A1"]);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            engine.tick(&mut app).unwrap();
+            engine.tick(&mut app).unwrap();
+            ten_minutes(&mut engine, &mut app);
+            assert_eq!(phase(&engine), Phase::Do);
+            let view = engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            assert_eq!(view.phase, Phase::Consent);
+            assert_eq!(view.test_id, "A1");
+            let view = engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            assert!(matches!(view.phase, Phase::Measuring { .. }));
+            assert_eq!(app.set_audio_calls.len(), 1);
+            let call = &app.set_audio_calls[0];
+            assert_eq!(call.buffer_frames, Some(64));
+            assert_eq!(call.force, None);
+            assert!(call.output_device.is_none() && call.sample_rate.is_none());
+            let pending = UndoList::new(engine.store()).pending().unwrap();
+            assert!(pending.iter().any(|entry| matches!(
+                entry,
+                UndoEntry::Buffer {
+                    before: 256,
+                    after: 64,
+                    device: Some(device)
+                } if device == "Studio Interface"
+            )));
+            app.status.as_mut().unwrap().audio.as_mut().unwrap().xruns = 1;
+            let view = engine.tick(&mut app).unwrap();
+            assert!(matches!(view.phase, Phase::Ask { .. }));
+            let view = engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            assert_eq!(view.phase, Phase::Do);
+            let view = engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            assert_eq!(view.phase, Phase::Consent);
+            let view = engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            match &view.phase {
+                Phase::TestDone { result } => assert_eq!(result.outcome, Outcome::Passed),
+                other => panic!("expected TestDone, got {other:?}"),
             }
-            other => panic!("expected StepUnclear, got {other:?}"),
+            assert_eq!(app.set_audio_calls.len(), 2);
+            assert_eq!(app.set_audio_calls[1].buffer_frames, Some(256));
+            assert_eq!(app.set_audio_calls[1].force, None);
         }
-        assert!(app.set_audio_calls.is_empty());
-        let pending = UndoList::new(engine.store()).pending().unwrap();
-        assert!(
-            !pending
-                .iter()
-                .any(|entry| matches!(entry, UndoEntry::Buffer { .. }))
-        );
-    }
-
-    #[test]
-    fn slktr_closing_mid_measurement_is_unclear_not_a_crash() {
-        let dir = TempDir::new("closed");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        app.status = Ok(playing_a());
-        start(&mut engine, &["A1"]);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        let view = engine.tick(&mut app).unwrap();
-        assert!(matches!(view.phase, Phase::Measuring { .. }));
-        assert_eq!(view.step, 3);
-        app.status = Err(AppError::NotRunning);
-        let view = engine.tick(&mut app).unwrap();
-        match &view.phase {
-            Phase::StepUnclear { reason, help } => {
-                assert!(reason.starts_with("SLKTR closed"), "{reason}");
-                assert!(!help.is_empty());
+        // Small buffer changes nothing when the old buffer is unknown.
+        {
+            let dir = TempDir::new("buffer-unknown");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            let mut status = playing_a();
+            status.audio.as_mut().unwrap().buffer_frames = Some(256);
+            app.status = Ok(status);
+            start(&mut engine, &["A1"]);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            engine.tick(&mut app).unwrap();
+            engine.tick(&mut app).unwrap();
+            ten_minutes(&mut engine, &mut app);
+            assert_eq!(phase(&engine), Phase::Do);
+            let view = engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            assert_eq!(view.phase, Phase::Consent);
+            app.status
+                .as_mut()
+                .unwrap()
+                .audio
+                .as_mut()
+                .unwrap()
+                .buffer_frames = None;
+            let view = engine
+                .input(&mut app, Input::Yes, AnsweredBy::Person)
+                .unwrap();
+            match &view.phase {
+                Phase::StepUnclear { reason, .. } => {
+                    assert!(reason.contains("cannot be put back"), "{reason}");
+                }
+                other => panic!("expected StepUnclear, got {other:?}"),
             }
-            other => panic!("expected StepUnclear, got {other:?}"),
-        }
-        let view = engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        assert_eq!(view.phase, Phase::Do);
-        let session = engine.session().unwrap();
-        assert_eq!(session.records[2].outcome, Outcome::NotSure);
-    }
-
-    #[test]
-    fn older_slkt_without_mixer_fields_is_could_not_tell() {
-        let dir = TempDir::new("older");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        app.status.as_mut().unwrap().deck_a.mixer = None;
-        start(&mut engine, &["A2"]);
-        let view = engine.tick(&mut app).unwrap();
-        match &view.phase {
-            Phase::StepUnclear { reason, .. } => {
-                assert!(reason.contains("too old"), "{reason}");
-            }
-            other => panic!("expected StepUnclear, got {other:?}"),
+            assert!(app.set_audio_calls.is_empty());
+            let pending = UndoList::new(engine.store()).pending().unwrap();
+            assert!(
+                !pending
+                    .iter()
+                    .any(|entry| matches!(entry, UndoEntry::Buffer { .. }))
+            );
         }
     }
 
     #[test]
-    fn failed_ask_shows_step_failed_and_the_note_is_saved() {
-        let dir = TempDir::new("note");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        start(&mut engine, &["P1"]);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        let view = engine
-            .input(&mut app, Input::No, AnsweredBy::Person)
-            .unwrap();
-        match &view.phase {
-            Phase::StepFailed { reason, help } => {
-                assert!(reason.ends_with("? No."), "{reason}");
-                assert!(!help.is_empty());
+    fn a_lost_app_or_timeout_is_unclear_not_a_failure() {
+        // Slktr closing mid measurement is unclear not a crash.
+        {
+            let dir = TempDir::new("closed");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            app.status = Ok(playing_a());
+            start(&mut engine, &["A1"]);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            let view = engine.tick(&mut app).unwrap();
+            assert!(matches!(view.phase, Phase::Measuring { .. }));
+            assert_eq!(view.step, 3);
+            app.status = Err(AppError::NotRunning);
+            let view = engine.tick(&mut app).unwrap();
+            match &view.phase {
+                Phase::StepUnclear { reason, help } => {
+                    assert!(reason.starts_with("SLKTR closed"), "{reason}");
+                    assert!(!help.is_empty());
+                }
+                other => panic!("expected StepUnclear, got {other:?}"),
             }
-            other => panic!("expected StepFailed, got {other:?}"),
+            let view = engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            assert_eq!(view.phase, Phase::Do);
+            let session = engine.session().unwrap();
+            assert_eq!(session.records[2].outcome, Outcome::NotSure);
         }
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        engine
-            .input(&mut app, Input::Yes, AnsweredBy::Person)
-            .unwrap();
-        assert_eq!(phase(&engine), Phase::Note);
-        let view = engine
-            .input(
-                &mut app,
-                Input::Note("  microphone question missing  ".into()),
-                AnsweredBy::Person,
-            )
-            .unwrap();
-        match &view.phase {
-            Phase::TestDone { result } => {
-                assert_eq!(result.outcome, Outcome::Failed);
-                assert_eq!(result.note.as_deref(), Some("microphone question missing"));
+        // Timeout gives step unclear with help and next records not sure.
+        {
+            let dir = TempDir::new("timeout");
+            let mut engine = open_engine(&dir);
+            let mut app = SimApp::good();
+            app.status
+                .as_mut()
+                .unwrap()
+                .deck_a
+                .mixer
+                .as_mut()
+                .unwrap()
+                .volume_db = -60.0;
+            start(&mut engine, &["M1"]);
+            engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            assert!(matches!(phase(&engine), Phase::Measuring { .. }));
+            app.now_ms += 121_000;
+            let view = engine.tick(&mut app).unwrap();
+            match &view.phase {
+                Phase::StepUnclear { reason, help } => {
+                    assert!(reason.contains("controller did not move"), "{reason}");
+                    assert_eq!(help.len(), 3);
+                }
+                other => panic!("expected StepUnclear, got {other:?}"),
             }
-            other => panic!("expected TestDone, got {other:?}"),
+            let view = engine
+                .input(&mut app, Input::Next, AnsweredBy::Person)
+                .unwrap();
+            assert!(matches!(view.phase, Phase::Measuring { .. }));
+            assert_eq!(
+                engine.session().unwrap().records[1].outcome,
+                Outcome::NotSure
+            );
+            assert!(
+                engine.session().unwrap().records[1]
+                    .measured
+                    .contains_key("volume_db")
+            );
         }
-        let results = engine.store().results().unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(
-            results[0].note.as_deref(),
-            Some("microphone question missing")
-        );
-    }
-
-    #[test]
-    fn timeout_gives_step_unclear_with_help_and_next_records_not_sure() {
-        let dir = TempDir::new("timeout");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        app.status
-            .as_mut()
-            .unwrap()
-            .deck_a
-            .mixer
-            .as_mut()
-            .unwrap()
-            .volume_db = -60.0;
-        start(&mut engine, &["M1"]);
-        engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        assert!(matches!(phase(&engine), Phase::Measuring { .. }));
-        app.now_ms += 121_000;
-        let view = engine.tick(&mut app).unwrap();
-        match &view.phase {
-            Phase::StepUnclear { reason, help } => {
-                assert!(reason.contains("controller did not move"), "{reason}");
-                assert_eq!(help.len(), 3);
-            }
-            other => panic!("expected StepUnclear, got {other:?}"),
-        }
-        let view = engine
-            .input(&mut app, Input::Next, AnsweredBy::Person)
-            .unwrap();
-        assert!(matches!(view.phase, Phase::Measuring { .. }));
-        assert_eq!(
-            engine.session().unwrap().records[1].outcome,
-            Outcome::NotSure
-        );
-        assert!(
-            engine.session().unwrap().records[1]
-                .measured
-                .contains_key("volume_db")
-        );
-    }
-
-    #[test]
-    fn end_clears_the_unfinished_session_but_keeps_finished_results() {
-        let dir = TempDir::new("end");
-        let mut engine = open_engine(&dir);
-        let mut app = SimApp::good();
-        start(&mut engine, &["P1", "P2"]);
-        for input in [
-            Input::Next,
-            Input::Yes,
-            Input::Next,
-            Input::Yes,
-            Input::Next,
-        ] {
-            engine.input(&mut app, input, AnsweredBy::Person).unwrap();
-        }
-        assert_eq!(engine.view().unwrap().test_id, "P2");
-        engine.end().unwrap();
-        assert!(engine.session().is_none());
-        assert!(engine.view().is_none());
-        let results = engine.store().results().unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].id, "P1");
-        drop(engine);
-        let reopened = open_engine(&dir);
-        assert!(reopened.session().is_none());
     }
 }

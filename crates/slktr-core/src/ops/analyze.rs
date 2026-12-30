@@ -302,72 +302,75 @@ mod tests {
     use crate::crate_list::{CrateEntry, MediaKind};
 
     #[test]
-    fn analysis_stores_the_length_and_a_later_save_keeps_it() {
-        let dir = std::env::temp_dir().join(format!("slktr-ops-duration-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Two seconds of silence: mono 16-bit at 8 kHz.
-        let mut wav = Vec::new();
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&32_036u32.to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        for field in [16u32, 0x0001_0001, 8_000, 16_000, 0x0010_0002] {
-            wav.extend_from_slice(&field.to_le_bytes());
+    fn saved_analysis_is_kept_and_only_redone_for_changed_files() {
+        {
+            // Analysis stores the length and a later save keeps it.
+            let dir =
+                std::env::temp_dir().join(format!("slktr-ops-duration-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            // Two seconds of silence: mono 16-bit at 8 kHz.
+            let mut wav = Vec::new();
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&32_036u32.to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            for field in [16u32, 0x0001_0001, 8_000, 16_000, 0x0010_0002] {
+                wav.extend_from_slice(&field.to_le_bytes());
+            }
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&32_000u32.to_le_bytes());
+            wav.resize(wav.len() + 32_000, 0);
+            let path = dir.join("silence.wav");
+            std::fs::write(&path, wav).unwrap();
+
+            let mut db = LibraryDb::open(&dir.join("library.db")).unwrap();
+            db.upsert_track(&CrateEntry {
+                path: path.clone(),
+                title: "Silence".into(),
+                artist: None,
+                format: "WAV".into(),
+                duration: None,
+                media_kind: MediaKind::Audio,
+                thumb_hash: None,
+            })
+            .unwrap();
+            // What a running app last loaded, without the length.
+            let before = db.load().unwrap();
+            let report = run(&mut db, &before, &AnalyzeArgs::default(), &mut |_| {}).unwrap();
+            assert_eq!(report.analyzed[0].duration_seconds, Some(2.0));
+
+            let mut renamed = before.clone();
+            renamed.library.entries[0].title = "Renamed".into();
+            db.sync(&before, &renamed).unwrap();
+            let after = db.load().unwrap().library.entries.remove(0);
+            assert_eq!(
+                (after.title.as_str(), after.duration),
+                ("Renamed", Some(2.0))
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&32_000u32.to_le_bytes());
-        wav.resize(wav.len() + 32_000, 0);
-        let path = dir.join("silence.wav");
-        std::fs::write(&path, wav).unwrap();
-
-        let mut db = LibraryDb::open(&dir.join("library.db")).unwrap();
-        db.upsert_track(&CrateEntry {
-            path: path.clone(),
-            title: "Silence".into(),
-            artist: None,
-            format: "WAV".into(),
-            duration: None,
-            media_kind: MediaKind::Audio,
-            thumb_hash: None,
-        })
-        .unwrap();
-        // What a running app last loaded, without the length.
-        let before = db.load().unwrap();
-        let report = run(&mut db, &before, &AnalyzeArgs::default(), &mut |_| {}).unwrap();
-        assert_eq!(report.analyzed[0].duration_seconds, Some(2.0));
-
-        let mut renamed = before.clone();
-        renamed.library.entries[0].title = "Renamed".into();
-        db.sync(&before, &renamed).unwrap();
-        let after = db.load().unwrap().library.entries.remove(0);
-        assert_eq!(
-            (after.title.as_str(), after.duration),
-            ("Renamed", Some(2.0))
-        );
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn finished_audio_results_are_not_redone_until_the_file_changes() {
-        let now = FileFingerprint {
-            size: 10,
-            modified_unix_ms: Some(1),
-        };
-        let cached = |source| CachedTrackAnalysis {
-            path: "silence.wav".into(),
-            fingerprint: now,
-            analysis: TrackAnalysis {
-                source,
-                ..TrackAnalysis::default()
-            },
-        };
-        assert!(is_due(None, now));
-        assert!(!is_due(Some(&cached(AnalysisSource::Unknown)), now));
-        assert!(!is_due(Some(&cached(AnalysisSource::Audio)), now));
-        assert!(is_due(Some(&cached(AnalysisSource::Import)), now));
-        assert!(is_due(
-            Some(&cached(AnalysisSource::Audio)),
-            FileFingerprint { size: 11, ..now }
-        ));
+        {
+            // Finished audio results are not redone until the file changes.
+            let now = FileFingerprint {
+                size: 10,
+                modified_unix_ms: Some(1),
+            };
+            let cached = |source| CachedTrackAnalysis {
+                path: "silence.wav".into(),
+                fingerprint: now,
+                analysis: TrackAnalysis {
+                    source,
+                    ..TrackAnalysis::default()
+                },
+            };
+            assert!(is_due(None, now));
+            assert!(!is_due(Some(&cached(AnalysisSource::Unknown)), now));
+            assert!(!is_due(Some(&cached(AnalysisSource::Audio)), now));
+            assert!(is_due(Some(&cached(AnalysisSource::Import)), now));
+            assert!(is_due(
+                Some(&cached(AnalysisSource::Audio)),
+                FileFingerprint { size: 11, ..now }
+            ));
+        }
     }
 }

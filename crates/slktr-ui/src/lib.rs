@@ -16,6 +16,8 @@ pub mod meter;
 pub mod pill;
 pub mod popover;
 pub mod scrollbar;
+pub mod settings;
+pub mod skin;
 pub mod theme;
 pub mod toggle;
 pub mod waveform;

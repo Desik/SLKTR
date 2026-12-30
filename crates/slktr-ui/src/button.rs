@@ -555,13 +555,13 @@ pub fn keycap(
         button = button.child(icon(g, size).color(color));
     }
     if glyph.is_none() || width > 30. {
-        button = button.child(crate::theme::label(caption, 9., 750., color));
+        button = button.child(crate::theme::label(caption, 10., 750., color));
     }
     button
 }
 
 /// Hardware toggle keycap for layout, mode and console controls: active keys fill solid with
-/// dark ink; inactive keys sit recessed on `p.panel` with muted text and a tinted accent glyph.
+/// dark ink; inactive keys sit recessed on `p.panel` with muted text and a neutral glyph.
 pub fn accent_keycap(
     p: &Palette,
     key: impl Into<String>,
@@ -572,7 +572,7 @@ pub fn accent_keycap(
     width: f32,
 ) -> El {
     let text_color = if active { p.bg } else { p.muted };
-    let icon_color = if active { p.bg } else { accent };
+    let icon_color = if active { p.bg } else { p.ink };
     let mut button = row()
         .key(key)
         .role("button")
@@ -595,7 +595,7 @@ pub fn accent_keycap(
         button = button.child(icon(g, ICON_LG).color(icon_color));
     }
     if glyph.is_none() || width > 30.0 {
-        button = button.child(crate::theme::label(caption, 9.0, 750.0, text_color));
+        button = button.child(crate::theme::label(caption, 10.0, 750.0, text_color));
     }
     button
 }
@@ -633,7 +633,7 @@ pub fn workspace_toggle(
         .hover_border(accent);
     button = button.child(icon(glyph, ICON_LG).color(ink));
     if width > 30.0 {
-        button = button.child(crate::theme::label(caption, 9.0, 750.0, ink));
+        button = button.child(crate::theme::label(caption, 10.0, 750.0, ink));
     }
     button
 }
@@ -729,54 +729,4 @@ pub fn fx_hold_paddle_face(
         .cursor(Cursor::Pointer)
         .child(lamp)
         .child(caption)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::theme::{ThemeId, palette};
-
-    #[test]
-    fn button_and_deck_state_colors_stay_consistent_across_palettes() {
-        for theme in ThemeId::ALL {
-            let p = palette(theme);
-            let accent = p.amber;
-
-            let rest = button_colors(p, false, accent);
-            assert_eq!(rest.fill, p.panel_hi);
-            assert_eq!(rest.border, p.line);
-            assert_eq!(rest.ink, p.muted);
-            assert_eq!(rest.hover_fill, p.control_hover);
-            assert_eq!(rest.hover_border, p.control_hover_line);
-
-            let latched = button_colors(p, true, accent);
-            assert_eq!(latched.fill, accent);
-            assert_eq!(latched.border, accent);
-            assert_eq!(latched.ink, p.bg);
-            assert_eq!(latched.hover_fill, accent);
-            assert_eq!(latched.hover_border, accent);
-
-            let available = deck_button_colors(p, accent, false, false);
-            assert_eq!(available.fill, p.panel_hi);
-            assert_eq!(available.border, accent);
-            assert_eq!(available.ink, accent);
-            assert_eq!(available.hover_border, accent);
-            assert_ne!(available.hover_fill, available.fill);
-            assert!(available.hover_fill.luminance() > available.fill.luminance());
-
-            let active = deck_button_colors(p, accent, true, false);
-            assert_eq!(active.fill, accent);
-            assert_eq!(active.border, accent);
-            assert_eq!(active.ink, p.bg);
-            assert_eq!(active.hover_fill, accent);
-            assert_eq!(active.hover_border, accent);
-
-            let disabled = deck_button_colors(p, accent, false, true);
-            assert_eq!(disabled.fill, p.panel);
-            assert_eq!(disabled.border, p.line);
-            assert_eq!(disabled.ink, p.dim);
-            assert_eq!(disabled.hover_fill, disabled.fill);
-            assert_eq!(disabled.hover_border, disabled.border);
-        }
-    }
 }

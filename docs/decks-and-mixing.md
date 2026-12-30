@@ -42,9 +42,9 @@ On a Mac, use `Cmd` instead of `Ctrl`.
 
 ### Change the waveform view
 
-Open the menu (`☰`). In the **GENERAL** section, the **WAVEFORM** row switches between **MONO** (one color) and **3-BAND** (low, mid and high colors), and between **CONT** (a smooth outline) and **BARS**. The **WAVE COLORS** row chooses the colors for **3-BAND**: **RGB**, **RBX**, **DUB**, **COOL** or **IR**.
+Open Settings and choose [Appearance](settings-and-files.md#change-how-it-looks). There you choose **Mono** (one color) or **3-Band** (low, mid and high colors), **Smooth** or **Bars**, and the **Waveform colors**.
 
-The first time, SLKTR shows **MONO** and **BARS**. After that, it remembers your choices. In **3-BAND**, a band you cut with **KILL** or **HOLD** dims in the waveform.
+The first time, SLKTR shows **Mono** and **Bars**. After that, it remembers your choices. In **3-Band**, a band you cut with **KILL** or **HOLD** dims in the waveform.
 
 ## Match the speed
 
@@ -68,7 +68,7 @@ Other ways to change the pitch:
 - Click **+** or **−** for a step of 0.1%. Hold the button to keep going.
 - Hold `Shift` and press **+** or **−** to nudge.
 - Click **0%** for normal speed.
-- Click **PITCH ±8%** to change the range to ±12%.
+- Click **PITCH ±8%** to change the range to ±12%. To start every session with one range, set **Default Pitch Range** in [Decks & Mixer](#set-how-the-decks-and-mixer-feel).
 
 Turn on **KEY** to keep the musical key the same when the speed changes.
 
@@ -132,19 +132,38 @@ A **LIVE** deck has no **GAIN | VOL** switch. When its volume is down and its fa
 
 > **Try it:** hold `X` to take the bass out of Deck A. Release it on the first beat of the next bar.
 
-## Choose the isolator mode
+## Set how the decks and mixer feel
 
-Open the menu (`☰`) and choose a mode in the **ISOLATOR** row in the **GENERAL** section. It changes both decks, and SLKTR remembers it.
+Open Settings and choose **Decks & Mixer**.
+
+![The Decks & Mixer page with eight numbered controls](images/settings-mixer.webp)
+
+The top card holds the isolator settings. Its preview shows the frequency range of each band, with a fader and a knob marked in dB.
+
+1. **Isolator Mode.** See [Choose the isolator mode](#choose-the-isolator-mode).
+2. **Crossovers · Hz.** The frequencies where one sound band hands over to the next. Drag a number up or down, or turn the wheel over it. **Reset** goes back to the normal splits of the mode.
+3. **Default Pitch Range.** **±8%** or **±12%**, used each time SLKTR starts.
+4. **Crossfader Curve.** **Blend**, **Cut** or **Linear**. SLKTR remembers the curve you choose here.
+5. **Cut-in Lag.** How far you move the crossfader from one end before you hear the other deck, from 0 to 25%. Normal is 1%.
+6. **Curve graph.** Shows the level of each deck across the crossfader.
+7. **Vinyl Start.** How long a deck takes to reach full speed after **PLAY**, from 0 to 2000 ms. Normal is 10 ms.
+8. **Vinyl Brake.** How long it takes to stop after pause, from 20 to 2000 ms. Normal is 80 ms.
+
+The **ISOLATOR PREVIEW** shows the bands of the mode, from **-∞** (silent) through **0** (normal) to the most boost. It does not change the sound. **Reset to Default** puts this page back. Cue jumps stay instant, whatever the ramps are.
+
+### Choose the isolator mode
+
+Choose **Sound System**, **Club** or **Standard** under **Isolator Mode**. It changes both decks, and SLKTR remembers it.
 
 | Mode | Bands | Splits | Most boost |
 | --- | --- | --- | --- |
-| **SYSTEM** (Sound System) | **SUB**, **BASS**, **MIDS**, **TOPS** | 90, 300 and 3000 Hz | +12 dB |
-| **CLUB** | **LOW**, **LO-MID**, **HI-MID**, **HIGH** | 250, 1000 and 3500 Hz | +6 dB |
-| **STANDARD** | **LOW**, **MID**, **HIGH** | 300 and 3000 Hz | +6 dB |
+| **Sound System** | **SUB**, **BASS**, **MIDS**, **TOPS** | 90, 300 and 3000 Hz | +12 dB |
+| **Club** | **LOW**, **LO-MID**, **HI-MID**, **HIGH** | 250, 1000 and 3500 Hz | +6 dB |
+| **Standard** | **LOW**, **MID**, **HIGH** | 300 and 3000 Hz | +6 dB |
 
-In **STANDARD**, **LOW** covers both **SUB** and **BASS**, so the first two band keys do the same thing. The fourth knob in the mixer becomes **FILTER**. A controller knob or fader assigned to **SUB** does nothing in **STANDARD**; use the one assigned to **BASS** for **LOW**.
+In **Standard**, **LOW** covers both **SUB** and **BASS**, so the first two band keys do the same thing. The fourth knob in the mixer becomes **FILTER**. A controller knob or fader assigned to **SUB** does nothing in **Standard**; use the one assigned to **BASS** for **LOW**.
 
-Your settings for each band stay stored when you change mode. A band above +6 dB plays at +6 dB in **CLUB** and **STANDARD**, and goes back to its own level in **SYSTEM**.
+Your settings for each band stay stored when you change mode. A band above +6 dB plays at +6 dB in **Club** and **Standard**, and goes back to its own level in **Sound System**. Your own crossovers stay when you change mode.
 
 ## Mix from one deck to the other
 
@@ -152,13 +171,13 @@ Your settings for each band stay stored when you change mode. A band above +6 dB
 
 Drag the crossfader towards the deck you want to hear, or click **A** or **B** beside it for a smooth fade. Double-click it to return to the middle.
 
-Click **BLEND** in the top bar to change how it behaves:
+Click **BLEND** in the top bar to change how it behaves. To keep your choice after a restart, choose it in [Decks & Mixer](#set-how-the-decks-and-mixer-feel).
 
 | Setting | Good for |
 | --- | --- |
 | **BLEND** | Smooth, even mixes |
 | **CUT** | Fast cuts and scratching |
-| **LIN** | A straight fade, a little quieter in the middle |
+| **LINEAR** | A straight fade, a little quieter in the middle |
 
 ### With one button
 
@@ -226,9 +245,9 @@ Click **LIVE** on a deck to play sound from an input on your audio interface. Th
 9. **WIDTH.** Makes the sound narrower or wider. **0%** is mono.
 10. **BUF.** Turn it down for less delay, or up to stop crackles.
 
-**RIAA** works without **ENABLE DVS**. It corrects the tone, not the level. **GAIN** adds at most 12 dB, so a turntable on a line input needs more gain from your interface. See [Turntables need a phono preamp](audio-setup.md#turntables-need-a-phono-preamp).
+**RIAA** works without DVS. It corrects the tone, not the level. **GAIN** adds at most 12 dB, so a turntable on a line input needs more gain from your interface. See [Turntables need a phono preamp](audio-setup.md#turntables-need-a-phono-preamp).
 
-If the input device of a **LIVE** deck is unplugged, the deck switches to **FILE**. Plug it in and click **LIVE** again.
+If the input device of a **LIVE** deck is unplugged, the deck stays on **LIVE**, silent. When you plug it in again, the sound comes back by itself.
 
 To control your digital tracks with special records, see [Timecode Vinyl](timecode-vinyl.md).
 

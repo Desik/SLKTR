@@ -28,6 +28,12 @@ use slktr_ui::pill::{
     favorite_number_button, favorite_toggle, menu_row, preset_pill,
 };
 use slktr_ui::popover::{palette_swatches, skin_palette_preview, theme_palette_swatches};
+use slktr_ui::settings::{
+    KeybindCaptureSpec, SelectOption, SelectSpec, SettingRowSpec, SlotKind, SlotReorderSpec,
+    TabBadgeTone, TabItem, TabOrientation, TabStripSpec, ToggleSwitchSpec, keybind_capture_row,
+    nav_section_header, segmented_control, select_control, select_trigger, setting_row,
+    settings_card, slot_reorder_row, tab_strip, toggle_switch,
+};
 use slktr_ui::theme::{self, HARDWARE_RADIUS, ICON_SM, Palette};
 use slktr_ui::toggle::{
     IconTileSpec, SegmentSpec, SegmentTone, SwitchSpec, ToggleSpec, WarningPillSpec, action_chip,
@@ -1305,6 +1311,7 @@ fn platter_panel(state: &Gallery, p: &Palette) -> El {
         slide_platter(
             56.0,
             vec![classic_platter_face(
+                p,
                 format!("{key}-face"),
                 &rev,
                 &angle,
@@ -1320,6 +1327,7 @@ fn platter_panel(state: &Gallery, p: &Palette) -> El {
             56.0,
             vec![
                 dvs_platter_face(
+                    p,
                     format!("{key}-face"),
                     &rev,
                     &angle,
@@ -1341,7 +1349,7 @@ fn platter_panel(state: &Gallery, p: &Palette) -> El {
             p,
             32.0,
             20.0,
-            signal_meter(key, lit, &quality_live, p.deck_a),
+            signal_meter(p, key, lit, &quality_live, p.deck_a),
         )
     };
     let phase_locked = Live::new(0.42);
@@ -1389,14 +1397,14 @@ fn platter_panel(state: &Gallery, p: &Palette) -> El {
         (
             slide_platter(
                 56.0,
-                sonar_face("show-sonar-accent", p.deck_a, &state.play_pulse),
+                sonar_face(p, "show-sonar-accent", p.deck_a, &state.play_pulse),
             ),
             "SONAR · ACCENT",
         ),
         (
             slide_platter(
                 56.0,
-                sonar_face("show-sonar-amber", p.amber, &state.play_pulse),
+                sonar_face(p, "show-sonar-amber", p.amber, &state.play_pulse),
             ),
             "SONAR · AMBER",
         ),
@@ -1464,6 +1472,7 @@ fn live_panel(p: &Palette) -> El {
             360.0,
             30.0,
             wave_alert_strip(
+                p,
                 key.to_owned(),
                 accessible.to_owned(),
                 caption_text,
@@ -1696,4 +1705,499 @@ pub(crate) fn controls_extra(state: &Gallery, p: &Palette) -> El {
         .child(platter_panel(state, p))
         .child(live_panel(p))
         .child(extra_panel(state, p))
+}
+
+fn token_chip(p: &Palette, name: &'static str, color: Color) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(
+            el().size(14.0, 14.0)
+                .shrink_by(0.0)
+                .radius(HARDWARE_RADIUS)
+                .fill(color)
+                .border(1.0, p.line),
+        )
+        .child(
+            theme::mono(name.to_owned(), 9.0, 600.0, p.muted)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+/// Dedicated SETTINGS tab showcasing every Phase 2 pure-presentation primitive and semantic token
+/// inside the 1360x720 gallery viewport.
+pub(crate) fn settings_body(state: &Gallery, p: &Palette) -> El {
+    let demo = &state.settings_demo;
+
+    // ── Column 1: Navigation Rail, Horizontal TabStrip, Semantic Tokens ──────
+    let engine_strip = tab_strip::<Gallery, _>(
+        p,
+        TabStripSpec {
+            key: "demo-nav-engine".into(),
+            items: vec![
+                TabItem::new("Audio Routing"),
+                TabItem::new("Decks & Mixer"),
+                TabItem::new("DVS Timecode").badge("CAL", TabBadgeTone::Warning),
+                TabItem::new("Recording"),
+            ],
+            active: (demo.sidebar_section == 0).then_some(demo.sidebar_index),
+            orientation: TabOrientation::Vertical,
+        },
+        |s, idx| {
+            s.settings_demo.sidebar_section = 0;
+            s.settings_demo.sidebar_index = idx;
+        },
+    );
+    let control_strip = tab_strip::<Gallery, _>(
+        p,
+        TabStripSpec {
+            key: "demo-nav-control".into(),
+            items: vec![
+                TabItem::new("MIDI Devices"),
+                TabItem::new("Keybinds").badge(
+                    if demo.conflict_resolved { "0" } else { "1" },
+                    TabBadgeTone::Conflict,
+                ),
+                TabItem::new("Layout"),
+            ],
+            active: (demo.sidebar_section == 1).then_some(demo.sidebar_index),
+            orientation: TabOrientation::Vertical,
+        },
+        |s, idx| {
+            s.settings_demo.sidebar_section = 1;
+            s.settings_demo.sidebar_index = idx;
+        },
+    );
+    let sidebar_card = settings_card(p, "demo-card-sidebar", "SIDEBAR RAIL", None)
+        .child(nav_section_header(p, "ENGINE"))
+        .child(engine_strip)
+        .child(nav_section_header(p, "CONTROL"))
+        .child(control_strip);
+
+    let horizontal_card =
+        settings_card(p, "demo-card-htabs", "HORIZONTAL TAB STRIP", None).child(tab_strip::<
+            Gallery,
+            _,
+        >(
+            p,
+            TabStripSpec {
+                key: "demo-htabs".into(),
+                items: vec![
+                    TabItem::new("Audio"),
+                    TabItem::new("DVS"),
+                    TabItem::new("Keys").badge("1", TabBadgeTone::Conflict),
+                ],
+                active: Some(demo.horizontal_tab.min(2)),
+                orientation: TabOrientation::Horizontal,
+            },
+            |s, idx| s.settings_demo.horizontal_tab = idx,
+        ));
+
+    let tokens_card = settings_card(
+        p,
+        "demo-card-tokens",
+        "SEMANTIC TOKENS (JSON)",
+        Some(theme::mono(
+            state.theme.name().to_uppercase(),
+            9.0,
+            700.0,
+            p.dim,
+        )),
+    )
+    .child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .child(token_chip(p, "status_ok", p.status_ok))
+                    .child(token_chip(p, "status_warn", p.status_warn))
+                    .child(token_chip(p, "status_error", p.status_error))
+                    .child(token_chip(p, "status_conflict", p.status_conflict))
+                    .child(token_chip(p, "focus_ring", p.focus_ring)),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .child(token_chip(p, "surface_menu", p.surface_menu))
+                    .child(token_chip(p, "surface_tooltip", p.surface_tooltip))
+                    .child(token_chip(p, "border_tooltip", p.border_tooltip))
+                    .child(token_chip(p, "dvs_meter_well", p.dvs_meter_well))
+                    .child(token_chip(p, "dvs_meter_unlit", p.dvs_meter_unlit)),
+            ),
+    );
+
+    let left_col = col()
+        .key("demo-settings-col-left")
+        .w(248.0)
+        .min_w(248.0)
+        .shrink_by(0.0)
+        .gap(10.0)
+        .child(sidebar_card)
+        .child(horizontal_card)
+        .child(tokens_card);
+
+    // ── Column 2: SettingRow, ToggleSwitch, SegmentedControl, Select/Dropdown ─
+    let toggles_card = settings_card(
+        p,
+        "demo-card-toggles",
+        "SETTING ROWS · TOGGLES · SEGMENTED",
+        None,
+    )
+    .child(setting_row(
+        p,
+        SettingRowSpec {
+            key: "demo-row-split-mono".into(),
+            label: "Split-Mono Cueing".into(),
+            description: Some("Cue on left ear, Master sum on right ear.".into()),
+            divider: false,
+        },
+        toggle_switch::<Gallery, _>(
+            p,
+            ToggleSwitchSpec {
+                key: "demo-toggle-split-mono".into(),
+                label: "Split-Mono Cueing".into(),
+                on: demo.toggle_split_mono,
+                on_label: "ON".into(),
+                off_label: "OFF".into(),
+                disabled: false,
+                accent: None,
+            },
+            |s| s.settings_demo.toggle_split_mono = !s.settings_demo.toggle_split_mono,
+        ),
+    ))
+    .child(setting_row(
+        p,
+        SettingRowSpec {
+            key: "demo-row-auto-analyze".into(),
+            label: "Auto-Analyze New Tracks".into(),
+            description: Some("Compute BPM, key and waveform peaks on folder scan.".into()),
+            divider: true,
+        },
+        toggle_switch::<Gallery, _>(
+            p,
+            ToggleSwitchSpec {
+                key: "demo-toggle-auto-analyze".into(),
+                label: "Auto-Analyze New Tracks".into(),
+                on: demo.toggle_auto_analyze,
+                on_label: "ON".into(),
+                off_label: "OFF".into(),
+                disabled: false,
+                accent: None,
+            },
+            |s| s.settings_demo.toggle_auto_analyze = !s.settings_demo.toggle_auto_analyze,
+        ),
+    ))
+    .child(setting_row(
+        p,
+        SettingRowSpec {
+            key: "demo-row-disabled-toggle".into(),
+            label: "Hardware RIAA Preamp".into(),
+            description: Some("Disabled when no phono input is routed.".into()),
+            divider: true,
+        },
+        toggle_switch::<Gallery, _>(
+            p,
+            ToggleSwitchSpec {
+                key: "demo-toggle-disabled".into(),
+                label: "Hardware RIAA Preamp".into(),
+                on: false,
+                on_label: "ON".into(),
+                off_label: "OFF".into(),
+                disabled: true,
+                accent: None,
+            },
+            |_| {},
+        ),
+    ))
+    .child(setting_row(
+        p,
+        SettingRowSpec {
+            key: "demo-row-isolator".into(),
+            label: "Isolator Crossover Mode".into(),
+            description: Some("4-band LR4 split points for Master EQ.".into()),
+            divider: true,
+        },
+        segmented_control::<Gallery, _>(
+            p,
+            "demo-seg-isolator",
+            &["SOUND SYSTEM", "CLUB", "STANDARD"],
+            demo.isolator_mode,
+            |s, idx| s.settings_demo.isolator_mode = idx,
+        ),
+    ));
+
+    let rate_spec = SelectSpec {
+        key: "demo-select-rate".into(),
+        label: "Sample Rate".into(),
+        options: vec![
+            SelectOption::new("44.1 kHz"),
+            SelectOption::new("48.0 kHz"),
+            SelectOption::new("96.0 kHz"),
+        ],
+        selected_index: demo.rate_selected,
+        open: demo.rate_open,
+        width: 148.0,
+        accent: p.status_ok,
+        max_visible_rows: 4,
+    };
+
+    let device_spec = SelectSpec {
+        key: "demo-select-device".into(),
+        label: "Master Output Device".into(),
+        options: vec![
+            SelectOption {
+                label: "System Default (WASAPI)".into(),
+                detail: Some("48 kHz".into()),
+            },
+            SelectOption {
+                label: "Focusrite USB ASIO".into(),
+                detail: Some("128 smp".into()),
+            },
+            SelectOption {
+                label: "RME Babyface Pro FS".into(),
+                detail: Some("64 smp".into()),
+            },
+            SelectOption {
+                label: "MOTU M4 Out 1-2".into(),
+                detail: Some("48 kHz".into()),
+            },
+            SelectOption {
+                label: "Pioneer DJM-S11 ASIO".into(),
+                detail: Some("48 kHz".into()),
+            },
+            SelectOption {
+                label: "Allen & Heath Xone:96".into(),
+                detail: Some("96 kHz".into()),
+            },
+            SelectOption {
+                label: "Realtek HD Audio (Shared)".into(),
+                detail: Some("48 kHz".into()),
+            },
+        ],
+        selected_index: demo.device_selected,
+        open: demo.device_open,
+        width: 240.0,
+        accent: p.status_ok,
+        max_visible_rows: 4,
+    };
+
+    let dropdown_card = settings_card(
+        p,
+        "demo-card-dropdowns",
+        "DROPDOWN / SELECT (CLOSED & SCROLLABLE OPEN)",
+        None,
+    )
+    .child(setting_row(
+        p,
+        SettingRowSpec {
+            key: "demo-row-rate".into(),
+            label: "Sample Rate".into(),
+            description: Some("Closed recessed select trigger.".into()),
+            divider: false,
+        },
+        select_trigger::<Gallery, _>(p, &rate_spec, |s| {
+            s.settings_demo.rate_open = !s.settings_demo.rate_open;
+        }),
+    ))
+    .child(setting_row(
+        p,
+        SettingRowSpec {
+            key: "demo-row-device".into(),
+            label: "Master Output".into(),
+            description: Some("Open flat surface_menu list with scrollbar.".into()),
+            divider: true,
+        },
+        select_control::<Gallery, _, _>(
+            p,
+            &device_spec,
+            &demo.device_scroll,
+            |s| s.settings_demo.device_open = !s.settings_demo.device_open,
+            |s, idx| {
+                s.settings_demo.device_selected = idx;
+                s.settings_demo.device_open = false;
+            },
+        ),
+    ));
+
+    let middle_col = col()
+        .key("demo-settings-col-mid")
+        .w(500.0)
+        .min_w(500.0)
+        .shrink_by(0.0)
+        .gap(10.0)
+        .child(toggles_card)
+        .child(dropdown_card);
+
+    // ── Column 3: KeybindCaptureRow & SlotReorderRow / SlotChip ──────────────
+    let keybinds_card = settings_card(
+        p,
+        "demo-card-keybinds",
+        "KEYBIND CAPTURE ROWS (DEFAULT · MODIFIED · ARMED · CONFLICT)",
+        None,
+    )
+    .child(keybind_capture_row::<Gallery, _, _, _>(
+        p,
+        KeybindCaptureSpec {
+            key: "demo-kb-play".into(),
+            action_label: "Deck A Play / Pause".into(),
+            description: Some("Default chord (reset disabled).".into()),
+            chord: "Space".into(),
+            armed: demo.armed_row == Some(0),
+            modified: false,
+            conflict_action: None,
+        },
+        |s| s.settings_demo.armed_row = Some(0),
+        |_| {},
+        |_| {},
+    ))
+    .child(theme::divider(p))
+    .child(keybind_capture_row::<Gallery, _, _, _>(
+        p,
+        KeybindCaptureSpec {
+            key: "demo-kb-tap".into(),
+            action_label: "Tap Tempo".into(),
+            description: Some("User override (reset enabled).".into()),
+            chord: "Shift+T".into(),
+            armed: demo.armed_row == Some(1),
+            modified: true,
+            conflict_action: None,
+        },
+        |s| s.settings_demo.armed_row = Some(1),
+        |_| {},
+        |s| s.settings_demo.armed_row = None,
+    ))
+    .child(theme::divider(p))
+    .child(keybind_capture_row::<Gallery, _, _, _>(
+        p,
+        KeybindCaptureSpec {
+            key: "demo-kb-cue".into(),
+            action_label: "Deck A Cue".into(),
+            description: Some("Armed capture waiting for key input.".into()),
+            chord: "Q".into(),
+            armed: demo.armed_row == Some(2),
+            modified: false,
+            conflict_action: None,
+        },
+        |s| {
+            s.settings_demo.armed_row = if s.settings_demo.armed_row == Some(2) {
+                None
+            } else {
+                Some(2)
+            };
+        },
+        |_| {},
+        |_| {},
+    ))
+    .child(theme::divider(p))
+    .child(keybind_capture_row::<Gallery, _, _, _>(
+        p,
+        KeybindCaptureSpec {
+            key: "demo-kb-sync".into(),
+            action_label: "Deck B Sync".into(),
+            description: Some("Collision highlights status_conflict + swap.".into()),
+            chord: if demo.conflict_resolved {
+                "Shift+S".into()
+            } else {
+                "S".into()
+            },
+            armed: demo.armed_row == Some(3),
+            modified: true,
+            conflict_action: (!demo.conflict_resolved).then(|| "Deck A Sync".into()),
+        },
+        |s| s.settings_demo.armed_row = Some(3),
+        |s| s.settings_demo.conflict_resolved = !s.settings_demo.conflict_resolved,
+        |s| s.settings_demo.conflict_resolved = true,
+    ));
+
+    let unit_accents = [p.green, p.violet, p.amber];
+    let unit_len = demo.unit_slots.len();
+    let mut slots_card = settings_card(
+        p,
+        "demo-card-slots",
+        "SLOT REORDER ROWS & CHIPS (UNIT & FULL ROW)",
+        None,
+    );
+    for (idx, (title, subtitle, visible)) in demo.unit_slots.iter().enumerate() {
+        let accent = unit_accents[idx % unit_accents.len()];
+        slots_card = slots_card.child(slot_reorder_row::<Gallery, _, _, _>(
+            p,
+            SlotReorderSpec {
+                key: format!("demo-slot-unit-{idx}"),
+                title: (*title).into(),
+                subtitle: Some((*subtitle).into()),
+                kind: SlotKind::Unit,
+                visible: *visible,
+                accent,
+                can_move_up: idx > 0,
+                can_move_down: idx + 1 < unit_len,
+            },
+            move |s| s.settings_demo.unit_slots[idx].2 = !s.settings_demo.unit_slots[idx].2,
+            move |s| {
+                if idx > 0 {
+                    s.settings_demo.unit_slots.swap(idx - 1, idx);
+                }
+            },
+            move |s| {
+                if idx + 1 < s.settings_demo.unit_slots.len() {
+                    s.settings_demo.unit_slots.swap(idx, idx + 1);
+                }
+            },
+        ));
+    }
+    slots_card = slots_card.child(theme::divider(p));
+    let full_len = demo.full_rows.len();
+    for (idx, (title, subtitle, visible)) in demo.full_rows.iter().enumerate() {
+        slots_card = slots_card.child(slot_reorder_row::<Gallery, _, _, _>(
+            p,
+            SlotReorderSpec {
+                key: format!("demo-slot-full-{idx}"),
+                title: (*title).into(),
+                subtitle: Some((*subtitle).into()),
+                kind: SlotKind::FullRow,
+                visible: *visible,
+                accent: p.blue,
+                can_move_up: idx > 0,
+                can_move_down: idx + 1 < full_len,
+            },
+            move |s| s.settings_demo.full_rows[idx].2 = !s.settings_demo.full_rows[idx].2,
+            move |s| {
+                if idx > 0 {
+                    s.settings_demo.full_rows.swap(idx - 1, idx);
+                }
+            },
+            move |s| {
+                if idx + 1 < s.settings_demo.full_rows.len() {
+                    s.settings_demo.full_rows.swap(idx, idx + 1);
+                }
+            },
+        ));
+    }
+
+    let right_col = col()
+        .key("demo-settings-col-right")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .child(keybinds_card)
+        .child(slots_card);
+
+    row()
+        .key("gallery-settings")
+        .w_full()
+        .h(super::BODY_H)
+        .shrink_by(0.0)
+        .gap(12.0)
+        .items_start()
+        .child(left_col)
+        .child(middle_col)
+        .child(right_col)
 }

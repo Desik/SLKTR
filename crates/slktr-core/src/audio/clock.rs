@@ -779,718 +779,724 @@ mod tests {
     }
 
     #[test]
-    fn beat_phase_maps_constant_and_variable_grids() {
-        // 120 BPM, first beat at 0.1 s: one beat every 0.5 s. The downbeat sits on the first beat.
-        let mut analysis = analyzed(120.0, 0.1);
-        analysis.downbeat_offset = 0.1;
-        let phase = beat_phase(&analysis, 0.35).unwrap();
-        assert!(
-            (phase.absolute_beats - 0.5).abs() < 1.0e-9,
-            "constant grid absolute beats"
-        );
-        assert!(
-            (phase.beat_fraction - 0.5).abs() < 1.0e-6,
-            "constant grid beat fraction"
-        );
-        assert!(
-            (phase.beats_per_bar - 4.0).abs() < 1.0e-9,
-            "constant grid defaults to 4/4"
-        );
-
-        // A half beat before the anchor is still inside the previous beat.
-        let before = beat_phase(&analysis, 0.0).unwrap();
-        assert!(
-            before.absolute_beats < 0.0,
-            "before anchor should be negative beats"
-        );
-        assert!(
-            (before.beat_fraction - 0.8).abs() < 1.0e-6,
-            "before anchor beat fraction"
-        );
-
-        let second = beat_phase(&analysis, 1.35).unwrap();
-        assert!(
-            (second.absolute_beats - 2.5).abs() < 1.0e-9,
-            "second anchor absolute beats"
-        );
-        assert!(
-            (second.beat_fraction - 0.5).abs() < 1.0e-6,
-            "second anchor beat fraction"
-        );
-        assert!(
-            (second.bar_fraction - 0.625).abs() < 1.0e-6,
-            "second anchor bar fraction"
-        );
-
-        let mut analysis = analyzed(60.0, 0.0);
-        let normal = beat_phase(&analysis, 0.75).unwrap();
-        assert!(
-            (normal.absolute_beats - 0.75).abs() < 1.0e-9,
-            "normal multiplier absolute beats"
-        );
-        assert!(
-            (normal.beat_fraction - 0.75).abs() < 1.0e-6,
-            "normal multiplier beat fraction"
-        );
-
-        analysis.bpm_multiplier = BpmMultiplier::Double;
-        let doubled = beat_phase(&analysis, 0.75).unwrap();
-        assert!(
-            (doubled.absolute_beats - 1.5).abs() < 1.0e-9,
-            "double-time multiplier absolute beats"
-        );
-        assert!(
-            (doubled.beat_fraction - 0.5).abs() < 1.0e-6,
-            "double-time multiplier beat fraction"
-        );
-
-        analysis.bpm_multiplier = BpmMultiplier::Half;
-        let halved = beat_phase(&analysis, 0.75).unwrap();
-        assert!(
-            (halved.absolute_beats - 0.375).abs() < 1.0e-9,
-            "half-time multiplier absolute beats"
-        );
-
-        let mut analysis = analyzed(120.0, 0.0);
-        // Two beats in, a bar anchored 0.25 s (half a beat) after the first beat.
-        analysis.downbeat_offset = 0.25;
-        let phase = beat_phase(&analysis, 1.0).unwrap();
-        assert!(
-            (phase.absolute_beats - 2.0).abs() < 1.0e-9,
-            "downbeat offset should not shift beats"
-        );
-        assert!(
-            (phase.bar_fraction - 0.375).abs() < 1.0e-6,
-            "downbeat offset should shift bar phase"
-        );
-
-        // No downbeat offset means the first beat is the bar anchor.
-        analysis.downbeat_offset = f64::NAN;
-        let anchored = beat_phase(&analysis, 1.0).unwrap();
-        assert!(
-            (anchored.bar_fraction - 0.5).abs() < 1.0e-6,
-            "NaN downbeat offset should fall back to first beat"
-        );
-
-        let mut analysis = TrackAnalysis::default();
-        analysis.set_bpm(120.0, 0.9);
-        analysis.beat_grid = Some(BeatGrid::variable(
-            120.0,
-            0.0,
-            vec![0.0, 0.51, 1.02, 1.55],
-            vec![0.0, 2.04],
-            vec![0.0],
-        ));
-
-        let on_beat = beat_phase(&analysis, 0.51).unwrap();
-        assert!(
-            (on_beat.absolute_beats - 1.0).abs() < 1.0e-9,
-            "variable grid on-beat absolute beats"
-        );
-        assert!(
-            on_beat.beat_fraction.abs() < 1.0e-6,
-            "variable grid on-beat fraction"
-        );
-        assert!(
-            (on_beat.beats_per_bar - 4.0).abs() < 1.0e-9,
-            "variable grid meter"
-        );
-
-        let between = beat_phase(&analysis, 0.765).unwrap();
-        assert!(
-            (between.absolute_beats - 1.5).abs() < 1.0e-9,
-            "variable grid between-beat absolute beats"
-        );
-        assert!(
-            (between.beat_fraction - 0.5).abs() < 1.0e-6,
-            "variable grid between-beat fraction"
-        );
-        assert!(
-            (between.bar_fraction - 0.375).abs() < 1.0e-6,
-            "variable grid between-beat bar fraction"
-        );
-
-        // Extrapolation past the end of the grid stays finite.
-        let after = beat_phase(&analysis, 2.5).unwrap();
-        assert!(
-            after.absolute_beats.is_finite(),
-            "extrapolated beats must stay finite"
-        );
-        assert!(
-            (0.0..=1.0).contains(&after.beat_fraction),
-            "extrapolated beat fraction out of range: {}",
-            after.beat_fraction
-        );
-        assert!(
-            (0.0..=1.0).contains(&after.bar_fraction),
-            "extrapolated bar fraction out of range: {}",
-            after.bar_fraction
-        );
-
-        // A single downbeat cannot imply a meter, so four beats per bar is used.
-        let mut sparse = analysis.clone();
-        sparse.beat_grid = Some(BeatGrid::variable(120.0, 0.0, vec![0.0], vec![0.0], vec![]));
-        let meter = beat_phase(&sparse, 0.25).unwrap();
-        assert!(
-            (meter.beats_per_bar - 4.0).abs() < 1.0e-9,
-            "sparse grid should default to four beats per bar"
-        );
-        assert!(
-            (0.0..=1.0).contains(&meter.beat_fraction),
-            "sparse grid beat fraction out of range: {}",
-            meter.beat_fraction
-        );
-    }
-
-    #[test]
-    fn beat_phase_rejects_missing_tempo_grid_and_position() {
-        assert!(beat_phase(&TrackAnalysis::default(), 1.0).is_none());
-
-        let mut no_grid = tempo_only(120.0);
-        no_grid.beat_grid = None;
-        assert!(beat_phase(&no_grid, 1.0).is_none());
-
-        let grid = analyzed(120.0, 0.0);
-        assert!(beat_phase(&grid, f64::NAN).is_none());
-        assert!(beat_phase(&grid, f64::INFINITY).is_none());
-
-        let mut zero = analyzed(120.0, 0.0);
-        zero.bpm = Some(0.0);
-        assert!(beat_phase(&zero, 1.0).is_none());
-
-        // A blank grid still has no usable anchor interval.
-        let mut empty = TrackAnalysis::default();
-        empty.set_bpm(120.0, 0.9);
-        empty.beat_grid = Some(BeatGrid::default());
-        assert!(beat_phase(&empty, 1.0).is_none());
-    }
-
-    #[test]
-    fn sync_rate_locks_half_time_double_time_and_nearest_octave() {
-        let deck = analyzed(70.0, 0.0);
-        let master = analyzed(140.0, 0.0);
-        let mut clock = MasterClock::new();
-        // Both started together: 3 s is 7 master beats and 3.5 deck beats, i.e. one deck beat
-        // every second master beat.
-        let output = clock.update(sync_pair(&deck, 3.0, &master, 3.0, true), 120.0, false);
-
-        assert_eq!(output.frame.active_master, 1);
-        assert!(
-            (output.frame.master_bpm - 140.0).abs() < 1.0e-6,
-            "half-time master BPM"
-        );
-        assert!(
-            (output.deck[0].sync_rate - 1.0).abs() < 1.0e-9,
-            "half-time deck should lock at native speed"
-        );
-        assert!(
-            (output.deck[0].effective_bpm - 70.0).abs() < 1.0e-6,
-            "half-time effective BPM"
-        );
-        assert!(output.deck[0].synced, "half-time deck should be synced");
-        assert_eq!(output.deck[0].seek_seconds, None);
-        assert!(
-            (output.deck[0].phase_error_beats).abs() < 1.0e-6,
-            "half-time phase error"
-        );
-        // The beat ratio of 2 is the every-other-master-beat target.
-        let beat_ratio = output.frame.master_bpm / output.deck[0].effective_bpm;
-        assert!((beat_ratio - 2.0).abs() < 1.0e-6, "half-time beat ratio");
-        assert!(output.deck[0].phase_locked, "half-time phase lock");
-
-        let deck = analyzed(174.0, 0.0);
-        let master = analyzed(87.0, 0.0);
-        let mut clock = MasterClock::new();
-        // 4 s is 5.8 master beats and 11.6 deck beats: half a master beat per deck beat.
-        let output = clock.update(sync_pair(&deck, 4.0, &master, 4.0, true), 120.0, false);
-
-        assert!(
-            (output.deck[0].sync_rate - 1.0).abs() < 1.0e-9,
-            "double-time deck should lock at native speed"
-        );
-        assert!(
-            (output.deck[0].effective_bpm - 174.0).abs() < 1.0e-6,
-            "double-time effective BPM"
-        );
-        let beat_ratio = output.frame.master_bpm / output.deck[0].effective_bpm;
-        assert!((beat_ratio - 0.5).abs() < 1.0e-6, "double-time beat ratio");
-        assert!(
-            (output.deck[0].phase_error_beats).abs() < 1.0e-6,
-            "double-time phase error"
-        );
-        // The target is fract(master_beats / 0.5) = fract(11.6) = 0.6, matching the deck.
-        assert!(
-            (output.frame.master_beat_phase - 0.8).abs() < 1.0e-6,
-            "double-time master beat phase"
-        );
-        assert!(output.deck[0].phase_locked, "double-time phase lock");
-
-        let mut clock = MasterClock::new();
-        let deck = analyzed(175.0, 0.0);
-        let master = analyzed(140.0, 0.0);
-        let output = clock.update(sync_pair(&deck, 0.0, &master, 0.0, true), 120.0, false);
-        assert!(
-            (output.deck[0].sync_rate - 0.8).abs() < 1.0e-6,
-            "nearest octave rate for 175 vs 140"
-        );
-        assert!(
-            (output.deck[0].effective_bpm - 140.0).abs() < 1.0e-4,
-            "effective BPM for 175 vs 140"
-        );
-
-        clock.reset();
-        let deck = analyzed(60.0, 0.0);
-        let master = analyzed(120.0, 0.0);
-        let output = clock.update(sync_pair(&deck, 0.0, &master, 0.0, true), 120.0, false);
-        assert!(
-            (output.deck[0].sync_rate - 1.0).abs() < 1.0e-9,
-            "nearest octave rate for 60 vs 120"
-        );
-        assert!(
-            (output.deck[0].effective_bpm - 60.0).abs() < 1.0e-6,
-            "effective BPM for 60 vs 120"
-        );
-
-        // 105 against 140 is exactly 0.75; 140 against 105 is 4/3, still inside the range.
-        clock.reset();
-        let deck = analyzed(105.0, 0.0);
-        let master = analyzed(140.0, 0.0);
-        let output = clock.update(sync_pair(&deck, 0.0, &master, 0.0, true), 120.0, false);
-        assert!(
-            (output.deck[0].sync_rate - 4.0 / 3.0).abs() < 1.0e-6,
-            "nearest octave rate for 105 vs 140"
-        );
-    }
-
-    #[test]
-    fn master_election_handles_flags_playback_handoff_and_fallback() {
-        let a = analyzed(140.0, 0.0);
-        let b = analyzed(128.0, 0.0);
-        let mut clock = MasterClock::new();
-
-        // Both explicit: the playing deck wins when only one is playing.
-        let output = clock.update(
-            [
-                DeckClockInput {
-                    playing: false,
-                    master: true,
-                    ..input(Some(&a), 0.0, true, false)
-                },
-                input(Some(&b), 0.0, true, false),
-            ],
-            120.0,
-            false,
-        );
-        assert_eq!(output.frame.active_master, 1, "playing deck should win");
-
-        // Both explicit and only Deck A playing: Deck A.
-        let output = clock.update(
-            [
-                input(Some(&a), 0.0, true, false),
-                DeckClockInput {
-                    playing: false,
-                    ..input(Some(&b), 0.0, true, false)
-                },
-            ],
-            120.0,
-            false,
-        );
-        assert_eq!(
-            output.frame.active_master, 0,
-            "only playing explicit deck should win"
-        );
-
-        // Both explicit and both playing: Deck A.
-        let output = clock.update(
-            [
-                input(Some(&a), 0.0, true, false),
-                input(Some(&b), 0.0, true, false),
-            ],
-            120.0,
-            false,
-        );
-        assert_eq!(
-            output.frame.active_master, 0,
-            "both explicit playing falls back to deck A"
-        );
-
-        // A single explicit flag wins over a playing peer.
-        let output = clock.update(
-            [
-                input(Some(&a), 0.0, true, false),
-                input(Some(&b), 0.0, false, false),
-            ],
-            120.0,
-            false,
-        );
-        assert_eq!(
-            output.frame.active_master, 0,
-            "single explicit flag should win over playing peer"
-        );
-
-        // No flags: a playing deck with a tempo wins even when it is Deck B.
-        let output = clock.update(
-            [
-                DeckClockInput {
-                    playing: false,
-                    ..input(Some(&a), 0.0, false, false)
-                },
-                input(Some(&b), 0.0, false, false),
-            ],
-            120.0,
-            false,
-        );
-        assert_eq!(
-            output.frame.active_master, 1,
-            "playing deck B should win when unmarked"
-        );
-        assert!(
-            (output.frame.master_bpm - 128.0).abs() < 1.0e-6,
-            "playing deck B should supply master tempo"
-        );
-
-        // No flags and nothing playing: Deck A when it has analysis.
-        let output = clock.update(
-            [
-                DeckClockInput {
-                    playing: false,
-                    ..input(Some(&a), 0.0, false, false)
-                },
-                DeckClockInput {
-                    playing: false,
-                    ..input(Some(&b), 0.0, false, false)
-                },
-            ],
-            120.0,
-            false,
-        );
-        assert_eq!(
-            output.frame.active_master, 0,
-            "idle decks should default to deck A"
-        );
-
-        // Nothing loaded at all: no master.
-        let output = clock.update(
-            [
-                DeckClockInput {
-                    playing: false,
-                    ..input(None, 0.0, false, false)
-                },
-                DeckClockInput {
-                    playing: false,
-                    ..input(None, 0.0, false, false)
-                },
-            ],
-            120.0,
-            false,
-        );
-        assert_eq!(
-            output.frame.active_master, MASTER_NONE,
-            "no loaded deck means no master"
-        );
-        assert_eq!(output.frame.master_bpm, 0.0, "no master means zero BPM");
-        assert!(!output.frame.available, "no master should be unavailable");
-        assert_eq!(clock.echo_bpm(), 0.0, "no master means zero echo BPM");
-
-        // Deck A is explicitly master but has no analysis; Deck B carries the tempo.
-        let b = analyzed(140.0, 0.0);
-        let mut clock = MasterClock::new();
-        let output = clock.update(
-            [
-                input(None, 0.0, true, false),
-                input(Some(&b), 0.0, false, false),
-            ],
-            120.0,
-            false,
-        );
-        assert_eq!(
-            output.frame.active_master, 1,
-            "election should hand off when elected deck has no tempo"
-        );
-        assert!(
-            (output.frame.master_bpm - 140.0).abs() < 1.0e-6,
-            "handoff master BPM"
-        );
-        assert!(output.frame.available, "handoff clock should be available");
-        assert_eq!(clock.active_master(), 1, "handoff active master");
-        assert!(
-            (clock.master_bpm() - 140.0).abs() < 1.0e-6,
-            "handoff clock master BPM"
-        );
-        assert!(
-            (clock.echo_bpm() - 140.0).abs() < 1.0e-6,
-            "handoff echo BPM"
-        );
-
-        // Both decks are loaded but neither has a measured tempo.
-        let a = TrackAnalysis::default();
-        let b = TrackAnalysis::default();
-        let mut clock = MasterClock::new();
-        let output = clock.update(
-            [
-                input(Some(&a), 0.0, false, false),
-                input(Some(&b), 0.0, false, false),
-            ],
-            126.0,
-            true,
-        );
-        assert_eq!(
-            output.frame.active_master, 0,
-            "fallback tempo without measured BPM picks deck A"
-        );
-        assert!(
-            (output.frame.master_bpm - 126.0).abs() < 1.0e-6,
-            "fallback master BPM"
-        );
-        assert!(output.frame.available, "fallback clock should be available");
-        assert!(
-            output.frame.echo_clock_sync,
-            "fallback should keep echo clock sync"
-        );
-        assert!(
-            (clock.echo_bpm() - 126.0).abs() < 1.0e-6,
-            "fallback echo BPM"
-        );
-        assert_eq!(
-            output.deck[0].effective_bpm, 0.0,
-            "deck without tempo has no effective BPM"
-        );
-        assert!(
-            !output.deck[0].synced,
-            "deck without tempo cannot sync to fallback"
-        );
-
-        // A nonsensical fallback leaves the clock unavailable.
-        let output = clock.update(
-            [
-                input(Some(&a), 0.0, false, false),
-                input(Some(&b), 0.0, false, false),
-            ],
-            0.0,
-            false,
-        );
-        assert_eq!(
-            output.frame.master_bpm, 0.0,
-            "zero fallback leaves master BPM at zero"
-        );
-        assert!(
-            !output.frame.available,
-            "invalid fallback leaves clock unavailable"
-        );
-
-        clock.reset();
-        assert_eq!(clock.active_master(), MASTER_NONE, "reset active master");
-        assert_eq!(clock.master_bpm(), 0.0, "reset master BPM");
-        assert_eq!(clock.echo_bpm(), 0.0, "reset echo BPM");
-    }
-
-    #[test]
-    fn phase_trim_sign_follows_the_beat_error() {
-        let deck = analyzed(120.0, 0.0);
-        let master = analyzed(120.0, 0.0);
-        let mut clock = MasterClock::new();
-
-        // 2.05 s is 4.1 beats against a 4.0-beat master target: the deck is ahead.
-        clock.update(sync_pair(&deck, 2.05, &master, 2.0, false), 120.0, false);
-        let ahead = clock.update(sync_pair(&deck, 2.05, &master, 2.0, true), 120.0, false);
-        assert!(ahead.deck[0].phase_error_beats > 0.0);
-        assert!(ahead.deck[0].phase_trim < 0.0, "{:?}", ahead.deck[0]);
-        assert!(!ahead.deck[0].phase_locked);
-        assert_eq!(ahead.deck[0].seek_seconds, None);
-
-        // 1.95 s is 3.9 beats: the deck is behind and must speed up.
-        clock.reset();
-        clock.update(sync_pair(&deck, 1.95, &master, 2.0, false), 120.0, false);
-        let behind = clock.update(sync_pair(&deck, 1.95, &master, 2.0, true), 120.0, false);
-        assert!(behind.deck[0].phase_error_beats < 0.0);
-        assert!(behind.deck[0].phase_trim > 0.0, "{:?}", behind.deck[0]);
-
-        // Manual bending owns the speed: tempo sync stays, trim and lock are suspended.
-        clock.reset();
-        clock.update(sync_pair(&deck, 2.05, &master, 2.0, false), 120.0, false);
-        let nudging = clock.update(
-            [
-                DeckClockInput {
-                    nudge_active: true,
-                    ..input(Some(&deck), 2.05, false, true)
-                },
-                input(Some(&master), 2.0, true, false),
-            ],
-            120.0,
-            false,
-        );
-        assert_eq!(nudging.deck[0].phase_trim, 0.0);
-        assert!(!nudging.deck[0].phase_locked);
-        assert!(nudging.deck[0].synced);
-        assert!((nudging.deck[0].sync_rate - 1.0).abs() < 1.0e-9);
-        assert_eq!(nudging.deck[0].seek_seconds, None);
-    }
-
-    #[test]
-    fn phase_sync_seeks_once_on_a_large_initial_error() {
-        let deck = analyzed(120.0, 0.0);
-        let master = analyzed(120.0, 0.0);
-        let mut clock = MasterClock::new();
-
-        // 2.2 s is 4.4 beats: 0.4 beat ahead, well above the 0.125-beat seek threshold.
-        clock.update(sync_pair(&deck, 2.2, &master, 2.0, false), 120.0, false);
-        let first = clock.update(sync_pair(&deck, 2.2, &master, 2.0, true), 120.0, false);
-        let seek = first.deck[0].seek_seconds.expect("sync enable seeks");
-        // The phase fraction is f32, so the seek lands within well under a microsecond.
-        assert!((seek - 2.0).abs() < 1.0e-6, "{seek}");
-        assert_eq!(first.deck[0].phase_trim, 0.0);
-        assert!(!first.deck[0].phase_locked);
-
-        // The edge is consumed: the next block only trims.
-        let second = clock.update(sync_pair(&deck, 2.2, &master, 2.0, true), 120.0, false);
-        assert_eq!(second.deck[0].seek_seconds, None);
-        assert!(second.deck[0].phase_trim < 0.0);
-
-        // A small initial error never seeks; it trims from the first synced block.
-        clock.reset();
-        clock.update(sync_pair(&deck, 2.02, &master, 2.0, false), 120.0, false);
-        let small = clock.update(sync_pair(&deck, 2.02, &master, 2.0, true), 120.0, false);
-        assert_eq!(small.deck[0].seek_seconds, None);
-        assert!((small.deck[0].phase_trim + 0.01).abs() < 1.0e-6);
-    }
-
-    #[test]
-    fn stopping_or_scratching_the_master_record_holds_the_synced_tempo() {
-        let slave = analyzed(120.0, 0.0);
-        let master = analyzed(120.0, 0.0);
-        let mut clock = MasterClock::new();
-        clock.set_timecode_driven([false, true]);
-        let mut step = |rate: f32| {
-            let mut inputs = sync_pair(&slave, 2.05, &master, 2.0, true);
-            inputs[1].playback_rate = rate;
-            clock.update(inputs, 90.0, false)
-        };
-        for _ in 0..40 {
-            step(1.05);
-        }
-        let output = step(1.05);
-        assert!((output.deck[0].sync_rate - 1.05).abs() < 1.0e-5);
-        assert!(output.deck[0].phase_trim < 0.0);
-
-        // Brake over 20 blocks, rest, pull back, then scratch.
-        let brake = (0..20).map(|block| 1.05 * (1.0 - block as f32 / 20.0));
-        for rate in brake.chain([0.0, 0.04, -0.04, -1.0, -8.0, 6.0, 0.6, f32::NAN]) {
-            let output = step(rate);
+    fn beat_phase_maps_grids_and_rejects_missing_data() {
+        {
+            // Beat phase maps constant and variable grids.
+            // 120 BPM, first beat at 0.1 s: one beat every 0.5 s. The downbeat sits on the first beat.
+            let mut analysis = analyzed(120.0, 0.1);
+            analysis.downbeat_offset = 0.1;
+            let phase = beat_phase(&analysis, 0.35).unwrap();
             assert!(
-                (output.frame.master_bpm - 126.0).abs() < 0.01,
-                "rate {rate}"
+                (phase.absolute_beats - 0.5).abs() < 1.0e-9,
+                "constant grid absolute beats"
             );
             assert!(
-                (output.deck[0].sync_rate - 1.05).abs() < 1.0e-4,
-                "rate {rate}"
+                (phase.beat_fraction - 0.5).abs() < 1.0e-6,
+                "constant grid beat fraction"
             );
-            assert_eq!(output.deck[0].seek_seconds, None, "rate {rate}");
+            assert!(
+                (phase.beats_per_bar - 4.0).abs() < 1.0e-9,
+                "constant grid defaults to 4/4"
+            );
+
+            // A half beat before the anchor is still inside the previous beat.
+            let before = beat_phase(&analysis, 0.0).unwrap();
+            assert!(
+                before.absolute_beats < 0.0,
+                "before anchor should be negative beats"
+            );
+            assert!(
+                (before.beat_fraction - 0.8).abs() < 1.0e-6,
+                "before anchor beat fraction"
+            );
+
+            let second = beat_phase(&analysis, 1.35).unwrap();
+            assert!(
+                (second.absolute_beats - 2.5).abs() < 1.0e-9,
+                "second anchor absolute beats"
+            );
+            assert!(
+                (second.beat_fraction - 0.5).abs() < 1.0e-6,
+                "second anchor beat fraction"
+            );
+            assert!(
+                (second.bar_fraction - 0.625).abs() < 1.0e-6,
+                "second anchor bar fraction"
+            );
+
+            let mut analysis = analyzed(60.0, 0.0);
+            let normal = beat_phase(&analysis, 0.75).unwrap();
+            assert!(
+                (normal.absolute_beats - 0.75).abs() < 1.0e-9,
+                "normal multiplier absolute beats"
+            );
+            assert!(
+                (normal.beat_fraction - 0.75).abs() < 1.0e-6,
+                "normal multiplier beat fraction"
+            );
+
+            analysis.bpm_multiplier = BpmMultiplier::Double;
+            let doubled = beat_phase(&analysis, 0.75).unwrap();
+            assert!(
+                (doubled.absolute_beats - 1.5).abs() < 1.0e-9,
+                "double-time multiplier absolute beats"
+            );
+            assert!(
+                (doubled.beat_fraction - 0.5).abs() < 1.0e-6,
+                "double-time multiplier beat fraction"
+            );
+
+            analysis.bpm_multiplier = BpmMultiplier::Half;
+            let halved = beat_phase(&analysis, 0.75).unwrap();
+            assert!(
+                (halved.absolute_beats - 0.375).abs() < 1.0e-9,
+                "half-time multiplier absolute beats"
+            );
+
+            let mut analysis = analyzed(120.0, 0.0);
+            // Two beats in, a bar anchored 0.25 s (half a beat) after the first beat.
+            analysis.downbeat_offset = 0.25;
+            let phase = beat_phase(&analysis, 1.0).unwrap();
+            assert!(
+                (phase.absolute_beats - 2.0).abs() < 1.0e-9,
+                "downbeat offset should not shift beats"
+            );
+            assert!(
+                (phase.bar_fraction - 0.375).abs() < 1.0e-6,
+                "downbeat offset should shift bar phase"
+            );
+
+            // No downbeat offset means the first beat is the bar anchor.
+            analysis.downbeat_offset = f64::NAN;
+            let anchored = beat_phase(&analysis, 1.0).unwrap();
+            assert!(
+                (anchored.bar_fraction - 0.5).abs() < 1.0e-6,
+                "NaN downbeat offset should fall back to first beat"
+            );
+
+            let mut analysis = TrackAnalysis::default();
+            analysis.set_bpm(120.0, 0.9);
+            analysis.beat_grid = Some(BeatGrid::variable(
+                120.0,
+                0.0,
+                vec![0.0, 0.51, 1.02, 1.55],
+                vec![0.0, 2.04],
+                vec![0.0],
+            ));
+
+            let on_beat = beat_phase(&analysis, 0.51).unwrap();
+            assert!(
+                (on_beat.absolute_beats - 1.0).abs() < 1.0e-9,
+                "variable grid on-beat absolute beats"
+            );
+            assert!(
+                on_beat.beat_fraction.abs() < 1.0e-6,
+                "variable grid on-beat fraction"
+            );
+            assert!(
+                (on_beat.beats_per_bar - 4.0).abs() < 1.0e-9,
+                "variable grid meter"
+            );
+
+            let between = beat_phase(&analysis, 0.765).unwrap();
+            assert!(
+                (between.absolute_beats - 1.5).abs() < 1.0e-9,
+                "variable grid between-beat absolute beats"
+            );
+            assert!(
+                (between.beat_fraction - 0.5).abs() < 1.0e-6,
+                "variable grid between-beat fraction"
+            );
+            assert!(
+                (between.bar_fraction - 0.375).abs() < 1.0e-6,
+                "variable grid between-beat bar fraction"
+            );
+
+            // Extrapolation past the end of the grid stays finite.
+            let after = beat_phase(&analysis, 2.5).unwrap();
+            assert!(
+                after.absolute_beats.is_finite(),
+                "extrapolated beats must stay finite"
+            );
+            assert!(
+                (0.0..=1.0).contains(&after.beat_fraction),
+                "extrapolated beat fraction out of range: {}",
+                after.beat_fraction
+            );
+            assert!(
+                (0.0..=1.0).contains(&after.bar_fraction),
+                "extrapolated bar fraction out of range: {}",
+                after.bar_fraction
+            );
+
+            // A single downbeat cannot imply a meter, so four beats per bar is used.
+            let mut sparse = analysis.clone();
+            sparse.beat_grid = Some(BeatGrid::variable(120.0, 0.0, vec![0.0], vec![0.0], vec![]));
+            let meter = beat_phase(&sparse, 0.25).unwrap();
+            assert!(
+                (meter.beats_per_bar - 4.0).abs() < 1.0e-9,
+                "sparse grid should default to four beats per bar"
+            );
+            assert!(
+                (0.0..=1.0).contains(&meter.beat_fraction),
+                "sparse grid beat fraction out of range: {}",
+                meter.beat_fraction
+            );
         }
-        assert_eq!(step(0.0).deck[0].phase_trim, 0.0);
+        {
+            // Beat phase rejects missing tempo grid and position.
+            assert!(beat_phase(&TrackAnalysis::default(), 1.0).is_none());
 
-        for _ in 0..40 {
-            step(0.98);
+            let mut no_grid = tempo_only(120.0);
+            no_grid.beat_grid = None;
+            assert!(beat_phase(&no_grid, 1.0).is_none());
+
+            let grid = analyzed(120.0, 0.0);
+            assert!(beat_phase(&grid, f64::NAN).is_none());
+            assert!(beat_phase(&grid, f64::INFINITY).is_none());
+
+            let mut zero = analyzed(120.0, 0.0);
+            zero.bpm = Some(0.0);
+            assert!(beat_phase(&zero, 1.0).is_none());
+
+            // A blank grid still has no usable anchor interval.
+            let mut empty = TrackAnalysis::default();
+            empty.set_bpm(120.0, 0.9);
+            empty.beat_grid = Some(BeatGrid::default());
+            assert!(beat_phase(&empty, 1.0).is_none());
         }
-        assert!((step(0.98).deck[0].sync_rate - 0.98).abs() < 1.0e-5);
-
-        // A stopped internal deck also keeps its tempo instead of jumping to normal speed.
-        clock.reset();
-        let mut inputs = sync_pair(&slave, 2.0, &master, 2.0, true);
-        inputs[1].playback_rate = 1.1;
-        clock.update(inputs, 90.0, false);
-        inputs[1].playback_rate = 0.0;
-        let stopped = clock.update(inputs, 90.0, false);
-        assert!((stopped.frame.master_bpm - 132.0).abs() < 0.01);
     }
 
     #[test]
-    fn timecode_deck_is_never_a_sync_slave() {
-        let deck = analyzed(100.0, 0.0);
-        let master = analyzed(120.0, 0.0);
-        let mut clock = MasterClock::new();
-        clock.set_timecode_driven([true, false]);
-        let output = clock.update(sync_pair(&deck, 2.2, &master, 2.0, true), 120.0, false);
-        assert!(!output.deck[0].synced);
-        assert_eq!(output.deck[0].seek_seconds, None);
-        assert!((output.deck[0].effective_bpm - 100.0).abs() < 1.0e-4);
+    fn sync_rate_and_master_election() {
+        {
+            // Sync rate locks half time double time and nearest octave.
+            let deck = analyzed(70.0, 0.0);
+            let master = analyzed(140.0, 0.0);
+            let mut clock = MasterClock::new();
+            // Both started together: 3 s is 7 master beats and 3.5 deck beats, i.e. one deck beat
+            // every second master beat.
+            let output = clock.update(sync_pair(&deck, 3.0, &master, 3.0, true), 120.0, false);
+
+            assert_eq!(output.frame.active_master, 1);
+            assert!(
+                (output.frame.master_bpm - 140.0).abs() < 1.0e-6,
+                "half-time master BPM"
+            );
+            assert!(
+                (output.deck[0].sync_rate - 1.0).abs() < 1.0e-9,
+                "half-time deck should lock at native speed"
+            );
+            assert!(
+                (output.deck[0].effective_bpm - 70.0).abs() < 1.0e-6,
+                "half-time effective BPM"
+            );
+            assert!(output.deck[0].synced, "half-time deck should be synced");
+            assert_eq!(output.deck[0].seek_seconds, None);
+            assert!(
+                (output.deck[0].phase_error_beats).abs() < 1.0e-6,
+                "half-time phase error"
+            );
+            // The beat ratio of 2 is the every-other-master-beat target.
+            let beat_ratio = output.frame.master_bpm / output.deck[0].effective_bpm;
+            assert!((beat_ratio - 2.0).abs() < 1.0e-6, "half-time beat ratio");
+            assert!(output.deck[0].phase_locked, "half-time phase lock");
+
+            let deck = analyzed(174.0, 0.0);
+            let master = analyzed(87.0, 0.0);
+            let mut clock = MasterClock::new();
+            // 4 s is 5.8 master beats and 11.6 deck beats: half a master beat per deck beat.
+            let output = clock.update(sync_pair(&deck, 4.0, &master, 4.0, true), 120.0, false);
+
+            assert!(
+                (output.deck[0].sync_rate - 1.0).abs() < 1.0e-9,
+                "double-time deck should lock at native speed"
+            );
+            assert!(
+                (output.deck[0].effective_bpm - 174.0).abs() < 1.0e-6,
+                "double-time effective BPM"
+            );
+            let beat_ratio = output.frame.master_bpm / output.deck[0].effective_bpm;
+            assert!((beat_ratio - 0.5).abs() < 1.0e-6, "double-time beat ratio");
+            assert!(
+                (output.deck[0].phase_error_beats).abs() < 1.0e-6,
+                "double-time phase error"
+            );
+            // The target is fract(master_beats / 0.5) = fract(11.6) = 0.6, matching the deck.
+            assert!(
+                (output.frame.master_beat_phase - 0.8).abs() < 1.0e-6,
+                "double-time master beat phase"
+            );
+            assert!(output.deck[0].phase_locked, "double-time phase lock");
+
+            let mut clock = MasterClock::new();
+            let deck = analyzed(175.0, 0.0);
+            let master = analyzed(140.0, 0.0);
+            let output = clock.update(sync_pair(&deck, 0.0, &master, 0.0, true), 120.0, false);
+            assert!(
+                (output.deck[0].sync_rate - 0.8).abs() < 1.0e-6,
+                "nearest octave rate for 175 vs 140"
+            );
+            assert!(
+                (output.deck[0].effective_bpm - 140.0).abs() < 1.0e-4,
+                "effective BPM for 175 vs 140"
+            );
+
+            clock.reset();
+            let deck = analyzed(60.0, 0.0);
+            let master = analyzed(120.0, 0.0);
+            let output = clock.update(sync_pair(&deck, 0.0, &master, 0.0, true), 120.0, false);
+            assert!(
+                (output.deck[0].sync_rate - 1.0).abs() < 1.0e-9,
+                "nearest octave rate for 60 vs 120"
+            );
+            assert!(
+                (output.deck[0].effective_bpm - 60.0).abs() < 1.0e-6,
+                "effective BPM for 60 vs 120"
+            );
+
+            // 105 against 140 is exactly 0.75; 140 against 105 is 4/3, still inside the range.
+            clock.reset();
+            let deck = analyzed(105.0, 0.0);
+            let master = analyzed(140.0, 0.0);
+            let output = clock.update(sync_pair(&deck, 0.0, &master, 0.0, true), 120.0, false);
+            assert!(
+                (output.deck[0].sync_rate - 4.0 / 3.0).abs() < 1.0e-6,
+                "nearest octave rate for 105 vs 140"
+            );
+        }
+        {
+            // Master election handles flags playback handoff and fallback.
+            let a = analyzed(140.0, 0.0);
+            let b = analyzed(128.0, 0.0);
+            let mut clock = MasterClock::new();
+
+            // Both explicit: the playing deck wins when only one is playing.
+            let output = clock.update(
+                [
+                    DeckClockInput {
+                        playing: false,
+                        master: true,
+                        ..input(Some(&a), 0.0, true, false)
+                    },
+                    input(Some(&b), 0.0, true, false),
+                ],
+                120.0,
+                false,
+            );
+            assert_eq!(output.frame.active_master, 1, "playing deck should win");
+
+            // Both explicit and only Deck A playing: Deck A.
+            let output = clock.update(
+                [
+                    input(Some(&a), 0.0, true, false),
+                    DeckClockInput {
+                        playing: false,
+                        ..input(Some(&b), 0.0, true, false)
+                    },
+                ],
+                120.0,
+                false,
+            );
+            assert_eq!(
+                output.frame.active_master, 0,
+                "only playing explicit deck should win"
+            );
+
+            // Both explicit and both playing: Deck A.
+            let output = clock.update(
+                [
+                    input(Some(&a), 0.0, true, false),
+                    input(Some(&b), 0.0, true, false),
+                ],
+                120.0,
+                false,
+            );
+            assert_eq!(
+                output.frame.active_master, 0,
+                "both explicit playing falls back to deck A"
+            );
+
+            // A single explicit flag wins over a playing peer.
+            let output = clock.update(
+                [
+                    input(Some(&a), 0.0, true, false),
+                    input(Some(&b), 0.0, false, false),
+                ],
+                120.0,
+                false,
+            );
+            assert_eq!(
+                output.frame.active_master, 0,
+                "single explicit flag should win over playing peer"
+            );
+
+            // No flags: a playing deck with a tempo wins even when it is Deck B.
+            let output = clock.update(
+                [
+                    DeckClockInput {
+                        playing: false,
+                        ..input(Some(&a), 0.0, false, false)
+                    },
+                    input(Some(&b), 0.0, false, false),
+                ],
+                120.0,
+                false,
+            );
+            assert_eq!(
+                output.frame.active_master, 1,
+                "playing deck B should win when unmarked"
+            );
+            assert!(
+                (output.frame.master_bpm - 128.0).abs() < 1.0e-6,
+                "playing deck B should supply master tempo"
+            );
+
+            // No flags and nothing playing: Deck A when it has analysis.
+            let output = clock.update(
+                [
+                    DeckClockInput {
+                        playing: false,
+                        ..input(Some(&a), 0.0, false, false)
+                    },
+                    DeckClockInput {
+                        playing: false,
+                        ..input(Some(&b), 0.0, false, false)
+                    },
+                ],
+                120.0,
+                false,
+            );
+            assert_eq!(
+                output.frame.active_master, 0,
+                "idle decks should default to deck A"
+            );
+
+            // Nothing loaded at all: no master.
+            let output = clock.update(
+                [
+                    DeckClockInput {
+                        playing: false,
+                        ..input(None, 0.0, false, false)
+                    },
+                    DeckClockInput {
+                        playing: false,
+                        ..input(None, 0.0, false, false)
+                    },
+                ],
+                120.0,
+                false,
+            );
+            assert_eq!(
+                output.frame.active_master, MASTER_NONE,
+                "no loaded deck means no master"
+            );
+            assert_eq!(output.frame.master_bpm, 0.0, "no master means zero BPM");
+            assert!(!output.frame.available, "no master should be unavailable");
+            assert_eq!(clock.echo_bpm(), 0.0, "no master means zero echo BPM");
+
+            // Deck A is explicitly master but has no analysis; Deck B carries the tempo.
+            let b = analyzed(140.0, 0.0);
+            let mut clock = MasterClock::new();
+            let output = clock.update(
+                [
+                    input(None, 0.0, true, false),
+                    input(Some(&b), 0.0, false, false),
+                ],
+                120.0,
+                false,
+            );
+            assert_eq!(
+                output.frame.active_master, 1,
+                "election should hand off when elected deck has no tempo"
+            );
+            assert!(
+                (output.frame.master_bpm - 140.0).abs() < 1.0e-6,
+                "handoff master BPM"
+            );
+            assert!(output.frame.available, "handoff clock should be available");
+            assert_eq!(clock.active_master(), 1, "handoff active master");
+            assert!(
+                (clock.master_bpm() - 140.0).abs() < 1.0e-6,
+                "handoff clock master BPM"
+            );
+            assert!(
+                (clock.echo_bpm() - 140.0).abs() < 1.0e-6,
+                "handoff echo BPM"
+            );
+
+            // Both decks are loaded but neither has a measured tempo.
+            let a = TrackAnalysis::default();
+            let b = TrackAnalysis::default();
+            let mut clock = MasterClock::new();
+            let output = clock.update(
+                [
+                    input(Some(&a), 0.0, false, false),
+                    input(Some(&b), 0.0, false, false),
+                ],
+                126.0,
+                true,
+            );
+            assert_eq!(
+                output.frame.active_master, 0,
+                "fallback tempo without measured BPM picks deck A"
+            );
+            assert!(
+                (output.frame.master_bpm - 126.0).abs() < 1.0e-6,
+                "fallback master BPM"
+            );
+            assert!(output.frame.available, "fallback clock should be available");
+            assert!(
+                output.frame.echo_clock_sync,
+                "fallback should keep echo clock sync"
+            );
+            assert!(
+                (clock.echo_bpm() - 126.0).abs() < 1.0e-6,
+                "fallback echo BPM"
+            );
+            assert_eq!(
+                output.deck[0].effective_bpm, 0.0,
+                "deck without tempo has no effective BPM"
+            );
+            assert!(
+                !output.deck[0].synced,
+                "deck without tempo cannot sync to fallback"
+            );
+
+            // A nonsensical fallback leaves the clock unavailable.
+            let output = clock.update(
+                [
+                    input(Some(&a), 0.0, false, false),
+                    input(Some(&b), 0.0, false, false),
+                ],
+                0.0,
+                false,
+            );
+            assert_eq!(
+                output.frame.master_bpm, 0.0,
+                "zero fallback leaves master BPM at zero"
+            );
+            assert!(
+                !output.frame.available,
+                "invalid fallback leaves clock unavailable"
+            );
+
+            clock.reset();
+            assert_eq!(clock.active_master(), MASTER_NONE, "reset active master");
+            assert_eq!(clock.master_bpm(), 0.0, "reset master BPM");
+            assert_eq!(clock.echo_bpm(), 0.0, "reset echo BPM");
+        }
     }
 
     #[test]
-    fn phase_lock_needs_alignment_a_grid_and_no_nudge() {
-        let deck = analyzed(120.0, 0.0);
-        let master = analyzed(120.0, 0.0);
-        let mut clock = MasterClock::new();
+    fn phase_sync_corrects_only_when_it_is_safe() {
+        {
+            // Phase trim sign follows the beat error.
+            let deck = analyzed(120.0, 0.0);
+            let master = analyzed(120.0, 0.0);
+            let mut clock = MasterClock::new();
 
-        let aligned = clock.update(sync_pair(&deck, 2.0, &master, 2.0, true), 120.0, false);
-        assert!(aligned.deck[0].phase_locked);
-        assert_eq!(aligned.frame.phase_locked, [true, false]);
-        assert!(aligned.deck[0].phase_error_beats.abs() < 1.0e-6);
+            // 2.05 s is 4.1 beats against a 4.0-beat master target: the deck is ahead.
+            clock.update(sync_pair(&deck, 2.05, &master, 2.0, false), 120.0, false);
+            let ahead = clock.update(sync_pair(&deck, 2.05, &master, 2.0, true), 120.0, false);
+            assert!(ahead.deck[0].phase_error_beats > 0.0);
+            assert!(ahead.deck[0].phase_trim < 0.0, "{:?}", ahead.deck[0]);
+            assert!(!ahead.deck[0].phase_locked);
+            assert_eq!(ahead.deck[0].seek_seconds, None);
 
-        clock.reset();
-        let nudging = clock.update(
-            [
-                DeckClockInput {
-                    nudge_active: true,
-                    ..input(Some(&deck), 2.0, false, true)
-                },
-                input(Some(&master), 2.0, true, false),
-            ],
-            120.0,
-            false,
-        );
-        assert!(!nudging.deck[0].phase_locked);
+            // 1.95 s is 3.9 beats: the deck is behind and must speed up.
+            clock.reset();
+            clock.update(sync_pair(&deck, 1.95, &master, 2.0, false), 120.0, false);
+            let behind = clock.update(sync_pair(&deck, 1.95, &master, 2.0, true), 120.0, false);
+            assert!(behind.deck[0].phase_error_beats < 0.0);
+            assert!(behind.deck[0].phase_trim > 0.0, "{:?}", behind.deck[0]);
 
-        // Tempo sync still applies without a grid, but phase sync does not.
-        let no_grid_deck = tempo_only(120.0);
-        let no_grid_master = tempo_only(120.0);
-        clock.reset();
-        let gridless = clock.update(
-            sync_pair(&no_grid_deck, 2.0, &no_grid_master, 2.0, true),
-            120.0,
-            false,
-        );
-        assert!(gridless.deck[0].synced);
-        assert!((gridless.deck[0].sync_rate - 1.0).abs() < 1.0e-9);
-        assert!(!gridless.deck[0].phase_locked);
-        assert_eq!(gridless.deck[0].phase_error_beats, 0.0);
-        assert_eq!(gridless.deck[0].phase_trim, 0.0);
-        assert_eq!(gridless.deck[0].seek_seconds, None);
-        assert_eq!(gridless.frame.master_beat_phase, 0.0);
+            // Manual bending owns the speed: tempo sync stays, trim and lock are suspended.
+            clock.reset();
+            clock.update(sync_pair(&deck, 2.05, &master, 2.0, false), 120.0, false);
+            let nudging = clock.update(
+                [
+                    DeckClockInput {
+                        nudge_active: true,
+                        ..input(Some(&deck), 2.05, false, true)
+                    },
+                    input(Some(&master), 2.0, true, false),
+                ],
+                120.0,
+                false,
+            );
+            assert_eq!(nudging.deck[0].phase_trim, 0.0);
+            assert!(!nudging.deck[0].phase_locked);
+            assert!(nudging.deck[0].synced);
+            assert!((nudging.deck[0].sync_rate - 1.0).abs() < 1.0e-9);
+            assert_eq!(nudging.deck[0].seek_seconds, None);
+        }
+        {
+            // Phase sync seeks once on a large initial error.
+            let deck = analyzed(120.0, 0.0);
+            let master = analyzed(120.0, 0.0);
+            let mut clock = MasterClock::new();
+
+            // 2.2 s is 4.4 beats: 0.4 beat ahead, well above the 0.125-beat seek threshold.
+            clock.update(sync_pair(&deck, 2.2, &master, 2.0, false), 120.0, false);
+            let first = clock.update(sync_pair(&deck, 2.2, &master, 2.0, true), 120.0, false);
+            let seek = first.deck[0].seek_seconds.expect("sync enable seeks");
+            // The phase fraction is f32, so the seek lands within well under a microsecond.
+            assert!((seek - 2.0).abs() < 1.0e-6, "{seek}");
+            assert_eq!(first.deck[0].phase_trim, 0.0);
+            assert!(!first.deck[0].phase_locked);
+
+            // The edge is consumed: the next block only trims.
+            let second = clock.update(sync_pair(&deck, 2.2, &master, 2.0, true), 120.0, false);
+            assert_eq!(second.deck[0].seek_seconds, None);
+            assert!(second.deck[0].phase_trim < 0.0);
+
+            // A small initial error never seeks; it trims from the first synced block.
+            clock.reset();
+            clock.update(sync_pair(&deck, 2.02, &master, 2.0, false), 120.0, false);
+            let small = clock.update(sync_pair(&deck, 2.02, &master, 2.0, true), 120.0, false);
+            assert_eq!(small.deck[0].seek_seconds, None);
+            assert!((small.deck[0].phase_trim + 0.01).abs() < 1.0e-6);
+        }
+        {
+            // Phase lock needs alignment a grid and no nudge.
+            let deck = analyzed(120.0, 0.0);
+            let master = analyzed(120.0, 0.0);
+            let mut clock = MasterClock::new();
+
+            let aligned = clock.update(sync_pair(&deck, 2.0, &master, 2.0, true), 120.0, false);
+            assert!(aligned.deck[0].phase_locked);
+            assert_eq!(aligned.frame.phase_locked, [true, false]);
+            assert!(aligned.deck[0].phase_error_beats.abs() < 1.0e-6);
+
+            clock.reset();
+            let nudging = clock.update(
+                [
+                    DeckClockInput {
+                        nudge_active: true,
+                        ..input(Some(&deck), 2.0, false, true)
+                    },
+                    input(Some(&master), 2.0, true, false),
+                ],
+                120.0,
+                false,
+            );
+            assert!(!nudging.deck[0].phase_locked);
+
+            // Tempo sync still applies without a grid, but phase sync does not.
+            let no_grid_deck = tempo_only(120.0);
+            let no_grid_master = tempo_only(120.0);
+            clock.reset();
+            let gridless = clock.update(
+                sync_pair(&no_grid_deck, 2.0, &no_grid_master, 2.0, true),
+                120.0,
+                false,
+            );
+            assert!(gridless.deck[0].synced);
+            assert!((gridless.deck[0].sync_rate - 1.0).abs() < 1.0e-9);
+            assert!(!gridless.deck[0].phase_locked);
+            assert_eq!(gridless.deck[0].phase_error_beats, 0.0);
+            assert_eq!(gridless.deck[0].phase_trim, 0.0);
+            assert_eq!(gridless.deck[0].seek_seconds, None);
+            assert_eq!(gridless.frame.master_beat_phase, 0.0);
+        }
+        {
+            // Phase sync requires finite tempo and positions.
+            let deck = analyzed(120.0, 0.0);
+            let mut broken = analyzed(120.0, 0.0);
+            broken.bpm = Some(f64::NAN);
+            let mut clock = MasterClock::new();
+
+            // The explicit master has no usable tempo; Deck A carries one, so the clock hands off.
+            let output = clock.update(sync_pair(&deck, 2.0, &broken, 2.0, true), 120.0, false);
+            assert_eq!(output.frame.active_master, 0);
+            assert!((output.frame.master_bpm - 120.0).abs() < 1.0e-6);
+            assert!(!output.deck[0].synced);
+            assert!(!output.deck[1].synced);
+            assert!(output.deck[0].phase_error_beats.is_finite());
+            assert!(output.deck[1].phase_error_beats.is_finite());
+
+            // A non-finite playhead keeps tempo sync but cannot produce a phase target.
+            clock.reset();
+            let master = analyzed(120.0, 0.0);
+            let output = clock.update(
+                [
+                    input(Some(&deck), f64::NAN, false, true),
+                    input(Some(&master), 2.0, true, false),
+                ],
+                120.0,
+                false,
+            );
+            assert!(output.deck[0].synced);
+            assert!((output.deck[0].sync_rate - 1.0).abs() < 1.0e-9);
+            assert!(!output.deck[0].phase_locked);
+            assert_eq!(output.deck[0].phase_error_beats, 0.0);
+            assert_eq!(output.deck[0].seek_seconds, None);
+            assert_eq!(output.frame.master_beat_phase, 0.0);
+        }
     }
 
     #[test]
-    fn phase_sync_requires_finite_tempo_and_positions() {
-        let deck = analyzed(120.0, 0.0);
-        let mut broken = analyzed(120.0, 0.0);
-        broken.bpm = Some(f64::NAN);
-        let mut clock = MasterClock::new();
+    fn held_record_and_timecode_decks_are_left_alone() {
+        {
+            // Stopping or scratching the master record holds the synced tempo.
+            let slave = analyzed(120.0, 0.0);
+            let master = analyzed(120.0, 0.0);
+            let mut clock = MasterClock::new();
+            clock.set_timecode_driven([false, true]);
+            let mut step = |rate: f32| {
+                let mut inputs = sync_pair(&slave, 2.05, &master, 2.0, true);
+                inputs[1].playback_rate = rate;
+                clock.update(inputs, 90.0, false)
+            };
+            for _ in 0..40 {
+                step(1.05);
+            }
+            let output = step(1.05);
+            assert!((output.deck[0].sync_rate - 1.05).abs() < 1.0e-5);
+            assert!(output.deck[0].phase_trim < 0.0);
 
-        // The explicit master has no usable tempo; Deck A carries one, so the clock hands off.
-        let output = clock.update(sync_pair(&deck, 2.0, &broken, 2.0, true), 120.0, false);
-        assert_eq!(output.frame.active_master, 0);
-        assert!((output.frame.master_bpm - 120.0).abs() < 1.0e-6);
-        assert!(!output.deck[0].synced);
-        assert!(!output.deck[1].synced);
-        assert!(output.deck[0].phase_error_beats.is_finite());
-        assert!(output.deck[1].phase_error_beats.is_finite());
+            // Brake over 20 blocks, rest, pull back, then scratch.
+            let brake = (0..20).map(|block| 1.05 * (1.0 - block as f32 / 20.0));
+            for rate in brake.chain([0.0, 0.04, -0.04, -1.0, -8.0, 6.0, 0.6, f32::NAN]) {
+                let output = step(rate);
+                assert!(
+                    (output.frame.master_bpm - 126.0).abs() < 0.01,
+                    "rate {rate}"
+                );
+                assert!(
+                    (output.deck[0].sync_rate - 1.05).abs() < 1.0e-4,
+                    "rate {rate}"
+                );
+                assert_eq!(output.deck[0].seek_seconds, None, "rate {rate}");
+            }
+            assert_eq!(step(0.0).deck[0].phase_trim, 0.0);
 
-        // A non-finite playhead keeps tempo sync but cannot produce a phase target.
-        clock.reset();
-        let master = analyzed(120.0, 0.0);
-        let output = clock.update(
-            [
-                input(Some(&deck), f64::NAN, false, true),
-                input(Some(&master), 2.0, true, false),
-            ],
-            120.0,
-            false,
-        );
-        assert!(output.deck[0].synced);
-        assert!((output.deck[0].sync_rate - 1.0).abs() < 1.0e-9);
-        assert!(!output.deck[0].phase_locked);
-        assert_eq!(output.deck[0].phase_error_beats, 0.0);
-        assert_eq!(output.deck[0].seek_seconds, None);
-        assert_eq!(output.frame.master_beat_phase, 0.0);
+            for _ in 0..40 {
+                step(0.98);
+            }
+            assert!((step(0.98).deck[0].sync_rate - 0.98).abs() < 1.0e-5);
+
+            // A stopped internal deck also keeps its tempo instead of jumping to normal speed.
+            clock.reset();
+            let mut inputs = sync_pair(&slave, 2.0, &master, 2.0, true);
+            inputs[1].playback_rate = 1.1;
+            clock.update(inputs, 90.0, false);
+            inputs[1].playback_rate = 0.0;
+            let stopped = clock.update(inputs, 90.0, false);
+            assert!((stopped.frame.master_bpm - 132.0).abs() < 0.01);
+        }
+        {
+            // Timecode deck is never a sync slave.
+            let deck = analyzed(100.0, 0.0);
+            let master = analyzed(120.0, 0.0);
+            let mut clock = MasterClock::new();
+            clock.set_timecode_driven([true, false]);
+            let output = clock.update(sync_pair(&deck, 2.2, &master, 2.0, true), 120.0, false);
+            assert!(!output.deck[0].synced);
+            assert_eq!(output.deck[0].seek_seconds, None);
+            assert!((output.deck[0].effective_bpm - 100.0).abs() < 1.0e-4);
+        }
     }
 
     #[test]

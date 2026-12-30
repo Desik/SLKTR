@@ -792,292 +792,297 @@ mod tests {
     }
 
     #[test]
-    fn add_moves_relinks_and_removes_only_the_suite_files() {
-        let temp = TempDir::new("flow");
-        let (config, store_dir, library, dj_file) = dj_setup(&temp);
-        // A file with a test track name outside the store folder must never be touched.
-        let outside = config.join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        let outside_track = outside.join(TRACK_NAMES[0]);
-        std::fs::write(&outside_track, b"not the suite's file").unwrap();
-
-        let store = Store::open_with_library(&store_dir, &library).unwrap();
-        let mut app = FakeApp::new();
-        add(&store, &mut app).unwrap();
-        assert_eq!(app.reloads, 1);
-
-        let old_folder = store_dir.join(FOLDER);
-        let moved_folder = store_dir.join(MOVED_FOLDER);
-        for (index, name) in TRACK_NAMES.iter().enumerate() {
-            let path = old_folder.join(name);
-            assert!(path.is_file(), "{name}");
-            let (spec, frames, peak) = read_wav(&path);
-            assert_eq!(spec.channels, 1, "{name}");
-            assert_eq!(spec.sample_rate, 48_000, "{name}");
-            assert_eq!(frames, 48_000 * 20, "{name}");
-            // -20 dBFS of a signed 16-bit sample.
-            assert!(peak <= 3_276, "{name}: peak {peak}");
-            assert!(peak > 0, "{name}");
-            let _ = index;
-        }
-        let pending = UndoList::new(&store).pending().unwrap();
-        assert!(matches!(
-            pending.as_slice(),
-            [UndoEntry::TestTracks { folder }] if folder.ends_with(FOLDER)
-        ));
-
-        // The DJ loads a test track and places a hot cue. SLKTR saves it in the library.
-        let cued = old_folder.join(TRACK_NAMES[1]);
+    fn test_tracks_are_added_relinked_and_cleaned_up() {
+        // Add moves relinks and removes only the suite files.
         {
-            let mut db = LibraryDb::open(&library).unwrap();
-            let fingerprint = FileFingerprint::from_path(&cued).unwrap();
-            let mut analysis = TrackAnalysis::new(fingerprint);
-            analysis.hot_cues = vec![HotCue {
-                index: 0,
-                position_seconds: 1.5,
-                label: None,
-                color: None,
-            }];
-            db.merge_analysis(&cued, fingerprint, &analysis).unwrap();
+            let temp = TempDir::new("flow");
+            let (config, store_dir, library, dj_file) = dj_setup(&temp);
+            // A file with a test track name outside the store folder must never be touched.
+            let outside = config.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let outside_track = outside.join(TRACK_NAMES[0]);
+            std::fs::write(&outside_track, b"not the suite's file").unwrap();
+
+            let store = Store::open_with_library(&store_dir, &library).unwrap();
+            let mut app = FakeApp::new();
+            add(&store, &mut app).unwrap();
+            assert_eq!(app.reloads, 1);
+
+            let old_folder = store_dir.join(FOLDER);
+            let moved_folder = store_dir.join(MOVED_FOLDER);
+            for (index, name) in TRACK_NAMES.iter().enumerate() {
+                let path = old_folder.join(name);
+                assert!(path.is_file(), "{name}");
+                let (spec, frames, peak) = read_wav(&path);
+                assert_eq!(spec.channels, 1, "{name}");
+                assert_eq!(spec.sample_rate, 48_000, "{name}");
+                assert_eq!(frames, 48_000 * 20, "{name}");
+                // -20 dBFS of a signed 16-bit sample.
+                assert!(peak <= 3_276, "{name}: peak {peak}");
+                assert!(peak > 0, "{name}");
+                let _ = index;
+            }
+            let pending = UndoList::new(&store).pending().unwrap();
+            assert!(matches!(
+                pending.as_slice(),
+                [UndoEntry::TestTracks { folder }] if folder.ends_with(FOLDER)
+            ));
+
+            // The DJ loads a test track and places a hot cue. SLKTR saves it in the library.
+            let cued = old_folder.join(TRACK_NAMES[1]);
+            {
+                let mut db = LibraryDb::open(&library).unwrap();
+                let fingerprint = FileFingerprint::from_path(&cued).unwrap();
+                let mut analysis = TrackAnalysis::new(fingerprint);
+                analysis.hot_cues = vec![HotCue {
+                    index: 0,
+                    position_seconds: 1.5,
+                    label: None,
+                    color: None,
+                }];
+                db.merge_analysis(&cued, fingerprint, &analysis).unwrap();
+            }
+
+            move_folder(&store, &mut app).unwrap();
+            assert_eq!(app.reloads, 2);
+            assert!(!old_folder.exists());
+            assert!(moved_folder.is_dir());
+            assert!(missing(&store).unwrap());
+            assert!(!relinked(&store).unwrap());
+
+            // SLKTR's RELINK moves the three rows to the new folder.
+            {
+                let mut db = LibraryDb::open(&library).unwrap();
+                let moves: Vec<TrackMove> = TRACK_NAMES
+                    .iter()
+                    .map(|name| {
+                        let new = moved_folder.join(name);
+                        TrackMove {
+                            old: old_folder.join(name),
+                            new: new.clone(),
+                            fingerprint: FileFingerprint::from_path(&new).unwrap(),
+                        }
+                    })
+                    .collect();
+                assert_eq!(db.move_tracks(&moves).unwrap(), 3);
+            }
+            assert!(!missing(&store).unwrap());
+            assert!(relinked(&store).unwrap());
+            let (paths, dj_analysis) = dj_snapshot(&library, &dj_file);
+            assert!(paths.iter().any(|path| path == &dj_file), "{paths:?}");
+            let analysis = dj_analysis.unwrap();
+            assert_eq!(analysis.tags, ["dub"]);
+            assert_eq!(analysis.hot_cues[0].label.as_deref(), Some("Drop"));
+            assert!(
+                std::fs::read_dir(&moved_folder).unwrap().count() == 3,
+                "only the three test tracks are in the moved folder"
+            );
+
+            remove(&store, &mut app).unwrap();
+            assert!(!old_folder.exists());
+            assert!(!moved_folder.exists());
+            assert!(!store_dir.exists() || !store_dir.join(FOLDER).exists());
+            assert!(outside_track.is_file());
+            assert_eq!(
+                std::fs::read(&outside_track).unwrap(),
+                b"not the suite's file"
+            );
+            assert_eq!(
+                std::fs::read(&dj_file).unwrap(),
+                b"pretend this is the DJ's music"
+            );
+            let db = LibraryDb::open(&library).unwrap();
+            let snapshot = db.load().unwrap();
+            assert!(
+                snapshot
+                    .library
+                    .entries
+                    .iter()
+                    .all(|entry| !TRACK_NAMES.contains(
+                        &entry
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                    )),
+                "no test track row is left"
+            );
+            assert!(
+                snapshot
+                    .library
+                    .folders
+                    .iter()
+                    .all(|folder| !folder.ends_with(FOLDER) && !folder.ends_with(MOVED_FOLDER)),
+                "{:?}",
+                snapshot.library.folders
+            );
+            let dj = snapshot.analysis.get(&dj_file).unwrap();
+            assert_eq!(dj.tags, ["dub"]);
+            assert_eq!(dj.hot_cues[0].position_seconds, 12.5);
+            assert!(
+                snapshot
+                    .library
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path == dj_file)
+            );
+            drop(db);
+            drop(store);
+            // The store folder itself may stay; its lock file is ours and harmless.
+            assert!(!store_dir.join("test-music").exists());
         }
-
-        move_folder(&store, &mut app).unwrap();
-        assert_eq!(app.reloads, 2);
-        assert!(!old_folder.exists());
-        assert!(moved_folder.is_dir());
-        assert!(missing(&store).unwrap());
-        assert!(!relinked(&store).unwrap());
-
-        // SLKTR's RELINK moves the three rows to the new folder.
+        // Relinked is false without the dj cue.
         {
-            let mut db = LibraryDb::open(&library).unwrap();
-            let moves: Vec<TrackMove> = TRACK_NAMES
-                .iter()
-                .map(|name| {
-                    let new = moved_folder.join(name);
-                    TrackMove {
-                        old: old_folder.join(name),
-                        new: new.clone(),
-                        fingerprint: FileFingerprint::from_path(&new).unwrap(),
-                    }
-                })
-                .collect();
-            assert_eq!(db.move_tracks(&moves).unwrap(), 3);
-        }
-        assert!(!missing(&store).unwrap());
-        assert!(relinked(&store).unwrap());
-        let (paths, dj_analysis) = dj_snapshot(&library, &dj_file);
-        assert!(paths.iter().any(|path| path == &dj_file), "{paths:?}");
-        let analysis = dj_analysis.unwrap();
-        assert_eq!(analysis.tags, ["dub"]);
-        assert_eq!(analysis.hot_cues[0].label.as_deref(), Some("Drop"));
-        assert!(
-            std::fs::read_dir(&moved_folder).unwrap().count() == 3,
-            "only the three test tracks are in the moved folder"
-        );
+            let temp = TempDir::new("nocue");
+            let (_config, store_dir, library, _dj_file) = dj_setup(&temp);
+            let store = Store::open_with_library(&store_dir, &library).unwrap();
+            let mut app = FakeApp::new();
+            add(&store, &mut app).unwrap();
+            let old_folder = store_dir.join(FOLDER);
+            let moved_folder = store_dir.join(MOVED_FOLDER);
+            move_folder(&store, &mut app).unwrap();
+            {
+                let mut db = LibraryDb::open(&library).unwrap();
+                let moves: Vec<TrackMove> = TRACK_NAMES
+                    .iter()
+                    .map(|name| {
+                        let new = moved_folder.join(name);
+                        TrackMove {
+                            old: old_folder.join(name),
+                            new: new.clone(),
+                            fingerprint: FileFingerprint::from_path(&new).unwrap(),
+                        }
+                    })
+                    .collect();
+                db.move_tracks(&moves).unwrap();
+            }
+            // The rows are at the new place, but nobody set a cue.
+            assert!(!relinked(&store).unwrap());
 
-        remove(&store, &mut app).unwrap();
-        assert!(!old_folder.exists());
-        assert!(!moved_folder.exists());
-        assert!(!store_dir.exists() || !store_dir.join(FOLDER).exists());
-        assert!(outside_track.is_file());
-        assert_eq!(
-            std::fs::read(&outside_track).unwrap(),
-            b"not the suite's file"
-        );
-        assert_eq!(
-            std::fs::read(&dj_file).unwrap(),
-            b"pretend this is the DJ's music"
-        );
-        let db = LibraryDb::open(&library).unwrap();
-        let snapshot = db.load().unwrap();
-        assert!(
-            snapshot
+            // One cue on one moved track is enough.
+            let first = moved_folder.join(TRACK_NAMES[0]);
+            {
+                let mut db = LibraryDb::open(&library).unwrap();
+                let fingerprint = FileFingerprint::from_path(&first).unwrap();
+                let mut analysis = TrackAnalysis::new(fingerprint);
+                analysis.hot_cues = vec![HotCue {
+                    index: 0,
+                    position_seconds: 0.5,
+                    label: None,
+                    color: None,
+                }];
+                db.merge_analysis(&first, fingerprint, &analysis).unwrap();
+            }
+            assert!(relinked(&store).unwrap());
+            remove(&store, &mut app).unwrap();
+            assert!(UndoList::new(&store).pending().unwrap().is_empty());
+        }
+        // Undo restore cleans up the test tracks.
+        {
+            let temp = TempDir::new("undo");
+            let (config, store_dir, library, _dj_file) = dj_setup(&temp);
+            let store = Store::open_with_library(&store_dir, &library).unwrap();
+            let mut app = FakeApp::new();
+            add(&store, &mut app).unwrap();
+            assert!(store_dir.join(FOLDER).is_dir());
+            let restored = UndoList::new(&store).restore(&mut app, false).unwrap();
+            assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
+            assert!(!store_dir.join(FOLDER).exists());
+            assert!(UndoList::new(&store).pending().unwrap().is_empty());
+            let db = LibraryDb::open(&library).unwrap();
+            let snapshot = db.load().unwrap();
+            assert!(
+                snapshot.library.entries.len() == 1,
+                "only the DJ track stays"
+            );
+            assert!(snapshot.library.folders.is_empty());
+            assert!(config.join("library.db").is_file());
+        }
+    }
+
+    #[test]
+    fn cleanup_keeps_loaded_tracks_and_refuses_outside_folders() {
+        // Remove keeps a loaded or playing test track.
+        {
+            let temp = TempDir::new("loaded");
+            let (_config, store_dir, library, dj_file) = dj_setup(&temp);
+            let store = Store::open_with_library(&store_dir, &library).unwrap();
+            let mut app = FakeApp::new();
+            add(&store, &mut app).unwrap();
+            let folder = store_dir.join(FOLDER);
+            let loaded = folder.join(TRACK_NAMES[0]);
+            app.loaded = Some((DeckId::A, path_cache_key(&loaded), true));
+            remove(&store, &mut app).unwrap();
+
+            // The playing track and its row are still there; the other two are gone.
+            assert!(loaded.is_file());
+            assert!(!folder.join(TRACK_NAMES[1]).exists());
+            assert!(!folder.join(TRACK_NAMES[2]).exists());
+            let db = LibraryDb::open(&library).unwrap();
+            let snapshot = db.load().unwrap();
+            let keys: Vec<String> = snapshot
                 .library
                 .entries
                 .iter()
-                .all(|entry| !TRACK_NAMES.contains(
-                    &entry
-                        .path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                )),
-            "no test track row is left"
-        );
-        assert!(
-            snapshot
-                .library
-                .folders
-                .iter()
-                .all(|folder| !folder.ends_with(FOLDER) && !folder.ends_with(MOVED_FOLDER)),
-            "{:?}",
-            snapshot.library.folders
-        );
-        let dj = snapshot.analysis.get(&dj_file).unwrap();
-        assert_eq!(dj.tags, ["dub"]);
-        assert_eq!(dj.hot_cues[0].position_seconds, 12.5);
-        assert!(
-            snapshot
-                .library
-                .entries
-                .iter()
-                .any(|entry| entry.path == dj_file)
-        );
-        drop(db);
-        drop(store);
-        // The store folder itself may stay; its lock file is ours and harmless.
-        assert!(!store_dir.join("test-music").exists());
-    }
-
-    #[test]
-    fn relinked_is_false_without_the_dj_cue() {
-        let temp = TempDir::new("nocue");
-        let (_config, store_dir, library, _dj_file) = dj_setup(&temp);
-        let store = Store::open_with_library(&store_dir, &library).unwrap();
-        let mut app = FakeApp::new();
-        add(&store, &mut app).unwrap();
-        let old_folder = store_dir.join(FOLDER);
-        let moved_folder = store_dir.join(MOVED_FOLDER);
-        move_folder(&store, &mut app).unwrap();
-        {
-            let mut db = LibraryDb::open(&library).unwrap();
-            let moves: Vec<TrackMove> = TRACK_NAMES
-                .iter()
-                .map(|name| {
-                    let new = moved_folder.join(name);
-                    TrackMove {
-                        old: old_folder.join(name),
-                        new: new.clone(),
-                        fingerprint: FileFingerprint::from_path(&new).unwrap(),
-                    }
-                })
+                .map(|entry| path_cache_key(&entry.path))
                 .collect();
-            db.move_tracks(&moves).unwrap();
-        }
-        // The rows are at the new place, but nobody set a cue.
-        assert!(!relinked(&store).unwrap());
+            assert!(keys.contains(&path_cache_key(&loaded)));
+            assert!(!keys.contains(&path_cache_key(&folder.join(TRACK_NAMES[1]))));
+            assert!(snapshot.library.folders.iter().any(|f| f.ends_with(FOLDER)));
+            drop(snapshot);
+            drop(db);
+            let pending = UndoList::new(&store).pending().unwrap();
+            assert!(matches!(
+                pending.as_slice(),
+                [UndoEntry::TestTracks { folder }] if folder.ends_with(FOLDER)
+            ));
+            assert_eq!(
+                std::fs::read(&dj_file).unwrap(),
+                b"pretend this is the DJ's music"
+            );
 
-        // One cue on one moved track is enough.
-        let first = moved_folder.join(TRACK_NAMES[0]);
+            // Once the deck lets go, a second cleanup removes the rest.
+            app.loaded = None;
+            remove(&store, &mut app).unwrap();
+            assert!(!folder.exists());
+            assert!(UndoList::new(&store).pending().unwrap().is_empty());
+        }
+        // Refuses a folder outside the store folder.
         {
-            let mut db = LibraryDb::open(&library).unwrap();
-            let fingerprint = FileFingerprint::from_path(&first).unwrap();
-            let mut analysis = TrackAnalysis::new(fingerprint);
-            analysis.hot_cues = vec![HotCue {
-                index: 0,
-                position_seconds: 0.5,
-                label: None,
-                color: None,
-            }];
-            db.merge_analysis(&first, fingerprint, &analysis).unwrap();
+            let temp = TempDir::new("refuse");
+            let store_dir = temp.path().join("config").join("equipment-tests");
+            let library = temp.path().join("config").join("library.db");
+            let store = Store::open_with_library(&store_dir, &library).unwrap();
+            let outside = temp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let file = outside.join(TRACK_NAMES[0]);
+            std::fs::write(&file, b"keep me").unwrap();
+            let mut app = FakeApp::new();
+
+            let error = restore_cleanup(&store, &mut app, &outside.to_string_lossy()).unwrap_err();
+            assert!(error.contains("not inside"), "{error}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+
+            let tricky = store_dir.join("..").join("outside");
+            let error = restore_cleanup(&store, &mut app, &tricky.to_string_lossy()).unwrap_err();
+            assert!(error.contains("not inside"), "{error}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+
+            // The same refusal holds when the undo entry was tampered with.
+            UndoList::new(&store)
+                .record(UndoEntry::TestTracks {
+                    folder: outside.to_string_lossy().into_owned(),
+                })
+                .unwrap();
+            let restored = UndoList::new(&store).restore(&mut app, false).unwrap();
+            match restored.as_slice() {
+                [Restored::Failed { reason, .. }] => {
+                    assert!(reason.contains("not inside"), "{reason}")
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+            assert_eq!(UndoList::new(&store).pending().unwrap().len(), 1);
         }
-        assert!(relinked(&store).unwrap());
-        remove(&store, &mut app).unwrap();
-        assert!(UndoList::new(&store).pending().unwrap().is_empty());
-    }
-
-    #[test]
-    fn remove_keeps_a_loaded_or_playing_test_track() {
-        let temp = TempDir::new("loaded");
-        let (_config, store_dir, library, dj_file) = dj_setup(&temp);
-        let store = Store::open_with_library(&store_dir, &library).unwrap();
-        let mut app = FakeApp::new();
-        add(&store, &mut app).unwrap();
-        let folder = store_dir.join(FOLDER);
-        let loaded = folder.join(TRACK_NAMES[0]);
-        app.loaded = Some((DeckId::A, path_cache_key(&loaded), true));
-        remove(&store, &mut app).unwrap();
-
-        // The playing track and its row are still there; the other two are gone.
-        assert!(loaded.is_file());
-        assert!(!folder.join(TRACK_NAMES[1]).exists());
-        assert!(!folder.join(TRACK_NAMES[2]).exists());
-        let db = LibraryDb::open(&library).unwrap();
-        let snapshot = db.load().unwrap();
-        let keys: Vec<String> = snapshot
-            .library
-            .entries
-            .iter()
-            .map(|entry| path_cache_key(&entry.path))
-            .collect();
-        assert!(keys.contains(&path_cache_key(&loaded)));
-        assert!(!keys.contains(&path_cache_key(&folder.join(TRACK_NAMES[1]))));
-        assert!(snapshot.library.folders.iter().any(|f| f.ends_with(FOLDER)));
-        drop(snapshot);
-        drop(db);
-        let pending = UndoList::new(&store).pending().unwrap();
-        assert!(matches!(
-            pending.as_slice(),
-            [UndoEntry::TestTracks { folder }] if folder.ends_with(FOLDER)
-        ));
-        assert_eq!(
-            std::fs::read(&dj_file).unwrap(),
-            b"pretend this is the DJ's music"
-        );
-
-        // Once the deck lets go, a second cleanup removes the rest.
-        app.loaded = None;
-        remove(&store, &mut app).unwrap();
-        assert!(!folder.exists());
-        assert!(UndoList::new(&store).pending().unwrap().is_empty());
-    }
-
-    #[test]
-    fn refuses_a_folder_outside_the_store_folder() {
-        let temp = TempDir::new("refuse");
-        let store_dir = temp.path().join("config").join("equipment-tests");
-        let library = temp.path().join("config").join("library.db");
-        let store = Store::open_with_library(&store_dir, &library).unwrap();
-        let outside = temp.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        let file = outside.join(TRACK_NAMES[0]);
-        std::fs::write(&file, b"keep me").unwrap();
-        let mut app = FakeApp::new();
-
-        let error = restore_cleanup(&store, &mut app, &outside.to_string_lossy()).unwrap_err();
-        assert!(error.contains("not inside"), "{error}");
-        assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
-
-        let tricky = store_dir.join("..").join("outside");
-        let error = restore_cleanup(&store, &mut app, &tricky.to_string_lossy()).unwrap_err();
-        assert!(error.contains("not inside"), "{error}");
-        assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
-
-        // The same refusal holds when the undo entry was tampered with.
-        UndoList::new(&store)
-            .record(UndoEntry::TestTracks {
-                folder: outside.to_string_lossy().into_owned(),
-            })
-            .unwrap();
-        let restored = UndoList::new(&store).restore(&mut app, false).unwrap();
-        match restored.as_slice() {
-            [Restored::Failed { reason, .. }] => assert!(reason.contains("not inside"), "{reason}"),
-            other => panic!("expected Failed, got {other:?}"),
-        }
-        assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
-        assert_eq!(UndoList::new(&store).pending().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn undo_restore_cleans_up_the_test_tracks() {
-        let temp = TempDir::new("undo");
-        let (config, store_dir, library, _dj_file) = dj_setup(&temp);
-        let store = Store::open_with_library(&store_dir, &library).unwrap();
-        let mut app = FakeApp::new();
-        add(&store, &mut app).unwrap();
-        assert!(store_dir.join(FOLDER).is_dir());
-        let restored = UndoList::new(&store).restore(&mut app, false).unwrap();
-        assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
-        assert!(!store_dir.join(FOLDER).exists());
-        assert!(UndoList::new(&store).pending().unwrap().is_empty());
-        let db = LibraryDb::open(&library).unwrap();
-        let snapshot = db.load().unwrap();
-        assert!(
-            snapshot.library.entries.len() == 1,
-            "only the DJ track stays"
-        );
-        assert!(snapshot.library.folders.is_empty());
-        assert!(config.join("library.db").is_file());
     }
 }

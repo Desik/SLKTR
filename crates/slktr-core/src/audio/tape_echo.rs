@@ -217,76 +217,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delay_line_reads_stay_exact_across_the_wrap() {
-        let mut line = DelayLine::new(0.01, 48_000.0);
-        // Nearly twice the 512-sample buffer, so the write head has wrapped.
-        for i in 0..1_000 {
-            line.write(i as f32);
-        }
-        for delay in [1.0, 10.0, 10.5, 500.0, 500.5] {
-            assert_eq!(line.read(delay), 1_000.0 - delay, "delay {delay}");
-        }
-    }
-
-    #[test]
-    fn first_repeat_lands_at_the_set_time_at_both_rates() {
-        for rate in [44_100.0f32, 48_000.0] {
-            let mut echo = TapeEcho::new(rate);
-            echo.set_time(0.321);
-            echo.set_feedback(0.0);
-            echo.set_tone(0.5);
-            echo.set_modulation(0.0);
-            echo.set_saturation(0.0);
-            echo.set_ping_pong(false);
-            let settle = (rate as usize) * 2;
-            for _ in 0..settle {
-                let _ = echo.process([0.0, 0.0]);
+    fn echo_times_repeats_and_stays_bounded() {
+        {
+            // Delay line reads stay exact across the wrap.
+            let mut line = DelayLine::new(0.01, 48_000.0);
+            // Nearly twice the 512-sample buffer, so the write head has wrapped.
+            for i in 0..1_000 {
+                line.write(i as f32);
             }
-            let impulse = 100usize;
-            let total = impulse + (rate * 0.4) as usize;
+            for delay in [1.0, 10.0, 10.5, 500.0, 500.5] {
+                assert_eq!(line.read(delay), 1_000.0 - delay, "delay {delay}");
+            }
+        }
+        {
+            // First repeat lands at the set time at both rates.
+            for rate in [44_100.0f32, 48_000.0] {
+                let mut echo = TapeEcho::new(rate);
+                echo.set_time(0.321);
+                echo.set_feedback(0.0);
+                echo.set_tone(0.5);
+                echo.set_modulation(0.0);
+                echo.set_saturation(0.0);
+                echo.set_ping_pong(false);
+                let settle = (rate as usize) * 2;
+                for _ in 0..settle {
+                    let _ = echo.process([0.0, 0.0]);
+                }
+                let impulse = 100usize;
+                let total = impulse + (rate * 0.4) as usize;
+                let mut peak = 0.0f32;
+                let mut peak_at = 0usize;
+                for index in 0..total {
+                    let x = if index == impulse { 0.5 } else { 0.0 };
+                    let out = echo.process([x, x]);
+                    if index > impulse && out[0].abs() > peak {
+                        peak = out[0].abs();
+                        peak_at = index;
+                    }
+                }
+                assert!(peak > 0.1, "rate={rate}: no first repeat found ({peak})");
+                let seconds = (peak_at - impulse) as f64 / f64::from(rate);
+                assert!(
+                    (seconds - 0.321).abs() < 0.001,
+                    "rate={rate}: first repeat at {seconds:.6} s instead of 0.321 s"
+                );
+            }
+        }
+        {
+            // Maximum feedback self oscillates without blowing up.
+            let mut echo = TapeEcho::new(48_000.0);
+            echo.set_time(0.013);
+            echo.set_feedback(1.05);
+            echo.set_tone(1.0);
+            echo.set_modulation(1.0);
             let mut peak = 0.0f32;
-            let mut peak_at = 0usize;
-            for index in 0..total {
-                let x = if index == impulse { 0.5 } else { 0.0 };
-                let out = echo.process([x, x]);
-                if index > impulse && out[0].abs() > peak {
-                    peak = out[0].abs();
-                    peak_at = index;
+            let mut late_peak = 0.0f32;
+            for index in 0..48_000 * 6 {
+                let input = if index < 2_400 {
+                    (TAU * 220.0 * index as f32 / 48_000.0).sin() * 0.4
+                } else {
+                    0.0
+                };
+                let output = echo.process([input, input]);
+                assert!(output[0].is_finite() && output[1].is_finite());
+                let level = output[0].abs().max(output[1].abs());
+                peak = peak.max(level);
+                if index >= 48_000 * 5 {
+                    late_peak = late_peak.max(level);
                 }
             }
-            assert!(peak > 0.1, "rate={rate}: no first repeat found ({peak})");
-            let seconds = (peak_at - impulse) as f64 / f64::from(rate);
-            assert!(
-                (seconds - 0.321).abs() < 0.001,
-                "rate={rate}: first repeat at {seconds:.6} s instead of 0.321 s"
-            );
+            assert!(peak < 2.0, "maximum feedback ran away to {peak}");
+            assert!(late_peak > 0.05, "the echo died away to {late_peak}");
         }
-    }
-
-    #[test]
-    fn maximum_feedback_self_oscillates_without_blowing_up() {
-        let mut echo = TapeEcho::new(48_000.0);
-        echo.set_time(0.013);
-        echo.set_feedback(1.05);
-        echo.set_tone(1.0);
-        echo.set_modulation(1.0);
-        let mut peak = 0.0f32;
-        let mut late_peak = 0.0f32;
-        for index in 0..48_000 * 6 {
-            let input = if index < 2_400 {
-                (TAU * 220.0 * index as f32 / 48_000.0).sin() * 0.4
-            } else {
-                0.0
-            };
-            let output = echo.process([input, input]);
-            assert!(output[0].is_finite() && output[1].is_finite());
-            let level = output[0].abs().max(output[1].abs());
-            peak = peak.max(level);
-            if index >= 48_000 * 5 {
-                late_peak = late_peak.max(level);
-            }
-        }
-        assert!(peak < 2.0, "maximum feedback ran away to {peak}");
-        assert!(late_peak > 0.05, "the echo died away to {late_peak}");
     }
 }

@@ -21,56 +21,142 @@ fn dual_deck_state() -> State {
 }
 
 #[test]
-fn p05_live_standby_survives_preset_resync() {
-    let mut state = dual_deck_state();
-    state.set_deck_source(0, true);
-    assert!(state.deck_live_is_on(0) && !state.engine.deck_input_muted(0));
-    state.toggle_live_enabled(0);
-    state.sync_live_input_mutes();
-    assert!(!state.deck_live_is_on(0));
-    assert!(state.engine.deck_input_muted(0));
+fn source_and_dvs_modes_open_inputs_without_starting_playback() {
+    // P05 live standby survives preset resync.
+    {
+        let mut state = dual_deck_state();
+        state.set_deck_source(0, true);
+        assert!(state.deck_live_is_on(0) && !state.engine.deck_input_muted(0));
+        state.toggle_live_enabled(0);
+        state.sync_live_input_mutes();
+        assert!(!state.deck_live_is_on(0));
+        assert!(state.engine.deck_input_muted(0));
 
-    state.apply_factory_preset(1);
-    assert!(!state.deck_live_is_on(0));
-    assert!(state.engine.deck_input_muted(0), "recalling a sound preset");
+        state.apply_factory_preset(1);
+        assert!(!state.deck_live_is_on(0));
+        assert!(state.engine.deck_input_muted(0), "recalling a sound preset");
 
-    // MUTE pressed before OFF is still there after ON, and a fresh LIVE starts audible.
-    state.toggle_live_enabled(0);
-    state.toggle_live_mute(0);
-    state.toggle_live_enabled(0);
-    state.toggle_live_enabled(0);
-    assert!(state.deck_live_is_on(0) && state.engine.deck_input_muted(0));
-    state.set_deck_source(0, false);
-    assert!(!state.engine.deck_input_muted(0));
-    state.set_deck_source(0, true);
-    assert!(state.deck_live_is_on(0) && !state.engine.deck_input_muted(0));
-}
+        // MUTE pressed before OFF is still there after ON, and a fresh LIVE starts audible.
+        state.toggle_live_enabled(0);
+        state.toggle_live_mute(0);
+        state.toggle_live_enabled(0);
+        state.toggle_live_enabled(0);
+        assert!(state.deck_live_is_on(0) && state.engine.deck_input_muted(0));
+        state.set_deck_source(0, false);
+        assert!(!state.engine.deck_input_muted(0));
+        state.set_deck_source(0, true);
+        assert!(state.deck_live_is_on(0) && !state.engine.deck_input_muted(0));
+    }
 
-#[test]
-fn a_playing_deck_stays_paused_after_live() {
-    let mut state = dual_deck_state();
-    state.engine.load_demo_deck(0).unwrap();
+    // A playing deck stays paused after live.
+    {
+        let mut state = dual_deck_state();
+        state.engine.load_demo_deck(0).unwrap();
 
-    // From the UI, then as a preset or MIDI does it: by writing the parameter.
-    for direct in [false, true] {
-        state.engine.play_deck(0);
-        assert!(state.engine.is_playing_deck(0));
-        for live in [true, false] {
-            if direct {
-                state.params.set_bool(ParamId::DECK_SOURCES[0], live);
-                state.last_poll = -1.0;
-                state.poll(1.0, &mut Tx::default());
-            } else {
-                state.set_deck_source(0, live);
+        // From the UI, then as a preset or MIDI does it: by writing the parameter.
+        for direct in [false, true] {
+            state.engine.play_deck(0);
+            assert!(state.engine.is_playing_deck(0));
+            for live in [true, false] {
+                if direct {
+                    state.params.set_bool(ParamId::DECK_SOURCES[0], live);
+                    state.last_poll = -1.0;
+                    state.poll(1.0, &mut Tx::default());
+                } else {
+                    state.set_deck_source(0, live);
+                }
+                assert_eq!(state.deck_source_live(0), live, "{}", state.status);
+                assert_eq!(state.deck_input_status[0].device().is_some(), live);
+                if live {
+                    // The play key must not start the hidden file either.
+                    state.toggle_play(0);
+                }
+                assert!(!state.engine.is_playing_deck(0), "live: {live}");
             }
-            assert_eq!(state.deck_source_live(0), live, "{}", state.status);
-            assert_eq!(state.deck_input_status[0].device().is_some(), live);
-            if live {
-                // The play key must not start the hidden file either.
-                state.toggle_play(0);
-            }
-            assert!(!state.engine.is_playing_deck(0), "live: {live}");
         }
+    }
+
+    // DVS modes used to leave a FILE deck without any capture stream, and THRU without audio.
+    {
+        let mut state = dual_deck_state();
+        state.engine.load_demo_deck(0).unwrap();
+        let (host, callback) = CaptureHost::driven_by_test();
+        state.engine.use_capture_host(host);
+        let input = InputAssignment::default();
+        state.engine.set_input_assignment(0, input).unwrap();
+        state.apply_dvs_settings(0, DvsDeckSettings::default());
+        let mut turntable = Turntable {
+            callback,
+            word: DvsDeckSettings::default().format.format().seed,
+            phase: 0.0,
+            rate: ENGINE_RATE,
+            capture_frames: 0.0,
+        };
+        state.engine.play_deck(0);
+        let status = state.engine.dvs_read_handles().status[0].clone();
+
+        for mode in [DvsMode::Abs, DvsMode::Rel] {
+            state.apply_dvs_settings(
+                0,
+                DvsDeckSettings {
+                    mode,
+                    ..DvsDeckSettings::default()
+                },
+            );
+            // The UI tick follows the source parameters. It must not take the deck to LIVE.
+            state.engine.poll_live_inputs();
+            assert!(state.engine.deck_input_state(0).device().is_some());
+            assert!(!state.deck_source_live(0));
+            assert!(state.engine.is_playing_deck(0), "{mode:?} paused the deck");
+
+            let before = state.engine.position_deck_seconds(0);
+            turntable.play(&state, 200, true);
+            assert_eq!(status.machine_state(), DvsMachineState::Locked, "{mode:?}");
+            let telemetry = state.engine.dvs_telemetry_snapshot(0);
+            assert_eq!(telemetry.lock, LockState::Locked, "{mode:?}");
+            assert!(state.engine.position_deck_seconds(0) > before);
+        }
+
+        let thru = DvsDeckSettings {
+            mode: DvsMode::Thru,
+            ..DvsDeckSettings::default()
+        };
+        state.apply_dvs_settings(0, thru);
+        state.engine.poll_live_inputs();
+        assert!(!state.deck_source_live(0));
+        turntable.play(&state, 100, true);
+        let parked = state.engine.position_deck_seconds(0);
+        let heard = turntable.play(&state, 100, true);
+        assert!(heard > 0.05, "THRU is silent: {heard}");
+        assert_eq!(state.engine.position_deck_seconds(0), parked);
+        turntable.play(&state, 400, false);
+        let lifted = turntable.play(&state, 50, false);
+        assert!(lifted < heard * 0.1, "that was not the record: {lifted}");
+
+        state.apply_dvs_settings(0, DvsDeckSettings::default());
+        assert_eq!(state.engine.deck_input_state(0), CaptureState::Off);
+    }
+
+    // Launching ignored the saved mode, so a deck saved in THRU stayed silent.
+    {
+        let (engine, _) =
+            Engine::new_with_output(Arc::new(ParamStore::new()), Default::default(), true);
+        let mut settings = AppSettings::default();
+        settings.dvs[1].mode = DvsMode::Thru;
+        settings.audio_routing.decks[1].pair = ChannelPair::CH_1_2;
+        // A mode left behind by an older session must not open Deck A.
+        settings.audio_routing.decks[0].mode = InputMode::Dvs;
+        dvs::restore_inputs(&engine, &mut settings);
+
+        assert_eq!(engine.deck_input_state(0), CaptureState::Off);
+        assert!(
+            engine.deck_input_state(1).device().is_some(),
+            "{:?}",
+            engine.deck_input_state(1)
+        );
+        assert!(!engine.deck_source_live(1));
+        let modes = [0, 1].map(|deck| settings.audio_routing.decks[deck].mode);
+        assert_eq!(modes, [InputMode::Live, InputMode::Thru]);
     }
 }
 
@@ -229,315 +315,228 @@ fn wait_for_loss(state: &mut State, host: &TestCaptureDevices) {
     assert!(state.engine.deck_input_waiting(0));
 }
 
-/// DVS modes used to leave a FILE deck without any capture stream, and THRU without audio.
 #[test]
-fn a_file_deck_opens_its_turntable_for_timecode_and_thru() {
-    let mut state = dual_deck_state();
-    state.engine.load_demo_deck(0).unwrap();
-    let (host, callback) = CaptureHost::driven_by_test();
-    state.engine.use_capture_host(host);
-    let input = InputAssignment::default();
-    state.engine.set_input_assignment(0, input).unwrap();
-    state.apply_dvs_settings(0, DvsDeckSettings::default());
-    let mut turntable = Turntable {
-        callback,
-        word: DvsDeckSettings::default().format.format().seed,
-        phase: 0.0,
-        rate: ENGINE_RATE,
-        capture_frames: 0.0,
-    };
-    state.engine.play_deck(0);
-    let status = state.engine.dvs_read_handles().status[0].clone();
+fn reconnected_devices_return_and_relock_only_as_allowed() {
+    // Nothing called the restore step, so a reconnected interface stayed unused.
+    {
+        static SCANS: AtomicU64 = AtomicU64::new(0);
+        let mut state = dual_deck_state();
+        state
+            .engine
+            .switch_output_device(Some("SLKTR test interface".into()));
+        assert_ne!(state.engine.audio_hotplug_state(), HotplugState::Ready);
+        state.output_status.clear();
+        state.engine.list_outputs_with(|| {
+            SCANS.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        });
 
-    for mode in [DvsMode::Abs, DvsMode::Rel] {
+        let tick = |state: &mut State| {
+            state.last_poll = -1.0;
+            state.poll(1.0, &mut Tx::default());
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let started = Instant::now();
+        while SCANS.load(Ordering::Relaxed) == 0 {
+            tick(&mut state);
+            assert!(started.elapsed() < Duration::from_secs(5), "never scanned");
+        }
+        for _ in 0..20 {
+            tick(&mut state);
+        }
+        assert!(state.output_status.is_empty(), "there is nothing to reopen");
+        assert_eq!(SCANS.load(Ordering::Relaxed), 1, "scans are spaced out");
+
+        state.engine.list_outputs_with(|| {
+            vec![DeviceCapabilities {
+                id: "slktr-test-interface".into(),
+                name: "SLKTR test interface".into(),
+                host: "test".into(),
+                input_channels: 0,
+                output_channels: 2,
+                default_input: false,
+                default_output: false,
+                sample_rates: vec![ENGINE_RATE],
+                buffer_frames_min: None,
+                buffer_frames_max: None,
+            }]
+        });
+        // No such hardware exists, so the attempt falls back again. The new note proves it was made.
+        while state.output_status.is_empty() {
+            tick(&mut state);
+            assert!(started.elapsed() < Duration::from_secs(10), "never tried");
+        }
+        assert!(state.output_status.contains("SLKTR test interface"));
+        assert!(state.status.contains("SLKTR test interface"));
+    }
+
+    // Unplugging and replugging the turntable left an ABS deck in fallback forever.
+    {
+        let host = TestCaptureDevices::new(turntable_devices(ENGINE_RATE));
+        let settings = DvsDeckSettings {
+            mode: DvsMode::Abs,
+            ..DvsDeckSettings::default()
+        };
+        let (mut state, mut turntable, status) = locked_turntable(&host, settings);
+        let locked_pos = state.engine.position_deck_seconds(0);
+        assert!(locked_pos > 0.0);
+
+        wait_for_loss(&mut state, &host);
+        turntable.play(&state, 250, true);
+        let fallback_pos = state.engine.position_deck_seconds(0);
+        assert_eq!(status.machine_state(), DvsMachineState::FallbackInt);
+        assert!(fallback_pos > locked_pos);
+
+        wait_for_reconnect(&mut state, &host, 44_100);
+        assert_eq!(host.opens(), 2, "the returned interface opened once");
+        assert!(
+            state.status.contains("is back: Turntable"),
+            "{}",
+            state.status
+        );
+        turntable.rate = 44_100;
+        turntable.capture_frames = 0.0;
+        turntable.play(&state, 300, true);
+
+        assert_eq!(status.machine_state(), DvsMachineState::Locked);
+        assert_eq!(
+            state.engine.dvs_telemetry_snapshot(0).lock,
+            LockState::Locked
+        );
+        let relocked_pos = state.engine.position_deck_seconds(0);
+        assert!(
+            relocked_pos > fallback_pos,
+            "deck jumped back to {relocked_pos} from {fallback_pos}"
+        );
+        assert!(
+            state.engine.is_playing_deck(0),
+            "the deck stopped by itself"
+        );
+    }
+
+    // AUTO RE-LOCK off: the input comes back, but the deck stays in fallback.
+    {
+        let host = TestCaptureDevices::new(turntable_devices(ENGINE_RATE));
+        let settings = DvsDeckSettings {
+            mode: DvsMode::Abs,
+            auto_relock: false,
+            ..DvsDeckSettings::default()
+        };
+        let (mut state, mut turntable, status) = locked_turntable(&host, settings);
+        let locked_pos = state.engine.position_deck_seconds(0);
+
+        wait_for_loss(&mut state, &host);
+        turntable.play(&state, 250, true);
+        let fallback_pos = state.engine.position_deck_seconds(0);
+        assert_eq!(status.machine_state(), DvsMachineState::FallbackInt);
+        assert!(fallback_pos > locked_pos);
+
+        wait_for_reconnect(&mut state, &host, 44_100);
+        turntable.rate = 44_100;
+        turntable.capture_frames = 0.0;
+        turntable.play(&state, 300, true);
+
+        // The decoder reads the record again, but the deck waits for RE-LOCK.
+        assert_eq!(status.machine_state(), DvsMachineState::FallbackInt);
+        assert_eq!(
+            state.engine.dvs_telemetry_snapshot(0).lock,
+            LockState::Locked
+        );
+        assert!(
+            state.engine.position_deck_seconds(0) > fallback_pos,
+            "fallback transport stopped when the input returned"
+        );
+    }
+
+    // Stop policy: the deck pauses on loss and does not start by itself when the input returns.
+    {
+        let host = TestCaptureDevices::new(turntable_devices(ENGINE_RATE));
+        let settings = DvsDeckSettings {
+            mode: DvsMode::Abs,
+            on_signal_loss: SignalLossPolicy::Stop,
+            auto_relock: false,
+            ..DvsDeckSettings::default()
+        };
+        let (mut state, mut turntable, status) = locked_turntable(&host, settings);
+        let locked_pos = state.engine.position_deck_seconds(0);
+
+        wait_for_loss(&mut state, &host);
+        turntable.play(&state, 250, true);
+        let paused_pos = state.engine.position_deck_seconds(0);
+        assert_eq!(status.machine_state(), DvsMachineState::Stopped);
+        assert!(!state.engine.is_playing_deck(0));
+        assert!(paused_pos > locked_pos);
+
+        wait_for_reconnect(&mut state, &host, 44_100);
+        turntable.rate = 44_100;
+        turntable.capture_frames = 0.0;
+        turntable.play(&state, 300, true);
+
+        assert_eq!(status.machine_state(), DvsMachineState::Stopped);
+        assert!(
+            !state.engine.is_playing_deck(0),
+            "the deck started by itself"
+        );
+        let stopped_pos = state.engine.position_deck_seconds(0);
+        assert!(
+            (stopped_pos - paused_pos).abs() < 0.001,
+            "the stopped deck moved from {paused_pos} to {stopped_pos}"
+        );
+    }
+
+    // An automatic input scan must run while a turntable waits and stop once it is back.
+    {
+        let host = TestCaptureDevices::new(vec![host_device(
+            "Built-in Mic",
+            "builtin",
+            true,
+            2,
+            ENGINE_RATE,
+        )]);
+        let mut state = dual_deck_state();
+        state.engine.use_capture_host(host.host());
+        let _ = state.engine.set_input_assignment(0, turntable_assignment());
         state.apply_dvs_settings(
             0,
             DvsDeckSettings {
-                mode,
+                mode: DvsMode::Abs,
                 ..DvsDeckSettings::default()
             },
         );
-        // The UI tick follows the source parameters. It must not take the deck to LIVE.
-        state.engine.poll_live_inputs();
-        assert!(state.engine.deck_input_state(0).device().is_some());
-        assert!(!state.deck_source_live(0));
-        assert!(state.engine.is_playing_deck(0), "{mode:?} paused the deck");
+        assert!(state.engine.deck_input_waiting(0));
 
-        let before = state.engine.position_deck_seconds(0);
-        turntable.play(&state, 200, true);
-        assert_eq!(status.machine_state(), DvsMachineState::Locked, "{mode:?}");
-        let telemetry = state.engine.dvs_telemetry_snapshot(0);
-        assert_eq!(telemetry.lock, LockState::Locked, "{mode:?}");
-        assert!(state.engine.position_deck_seconds(0) > before);
+        let scans = Arc::new(AtomicU64::new(0));
+        let scan_count = scans.clone();
+        state.engine.set_device_scan_for_test(Arc::new(move || {
+            scan_count.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        }));
+        let started = Instant::now();
+        while scans.load(Ordering::Relaxed) == 0 {
+            tick(&mut state);
+            assert!(started.elapsed() < Duration::from_secs(5), "never scanned");
+        }
+        for _ in 0..20 {
+            tick(&mut state);
+        }
+        assert_eq!(scans.load(Ordering::Relaxed), 1, "scans are spaced out");
+
+        host.set_devices(turntable_devices(ENGINE_RATE));
+        state.engine.request_device_scan();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.engine.deck_input_state(0).device().is_none() {
+            tick(&mut state);
+            assert!(Instant::now() < deadline, "turntable did not reconnect");
+        }
+        let scans_after_reconnect = scans.load(Ordering::Relaxed);
+        assert!(!state.engine.deck_input_waiting(0));
+        for _ in 0..20 {
+            tick(&mut state);
+        }
+        assert_eq!(
+            scans.load(Ordering::Relaxed),
+            scans_after_reconnect,
+            "no scans when nothing waits"
+        );
     }
-
-    let thru = DvsDeckSettings {
-        mode: DvsMode::Thru,
-        ..DvsDeckSettings::default()
-    };
-    state.apply_dvs_settings(0, thru);
-    state.engine.poll_live_inputs();
-    assert!(!state.deck_source_live(0));
-    turntable.play(&state, 100, true);
-    let parked = state.engine.position_deck_seconds(0);
-    let heard = turntable.play(&state, 100, true);
-    assert!(heard > 0.05, "THRU is silent: {heard}");
-    assert_eq!(state.engine.position_deck_seconds(0), parked);
-    turntable.play(&state, 400, false);
-    let lifted = turntable.play(&state, 50, false);
-    assert!(lifted < heard * 0.1, "that was not the record: {lifted}");
-
-    state.apply_dvs_settings(0, DvsDeckSettings::default());
-    assert_eq!(state.engine.deck_input_state(0), CaptureState::Off);
-}
-
-/// Launching ignored the saved mode, so a deck saved in THRU stayed silent.
-#[test]
-fn saved_dvs_modes_open_their_inputs_at_launch() {
-    let (engine, _) =
-        Engine::new_with_output(Arc::new(ParamStore::new()), Default::default(), true);
-    let mut settings = AppSettings::default();
-    settings.dvs[1].mode = DvsMode::Thru;
-    settings.audio_routing.decks[1].pair = ChannelPair::CH_1_2;
-    // A mode left behind by an older session must not open Deck A.
-    settings.audio_routing.decks[0].mode = InputMode::Dvs;
-    dvs::restore_inputs(&engine, &mut settings);
-
-    assert_eq!(engine.deck_input_state(0), CaptureState::Off);
-    assert!(
-        engine.deck_input_state(1).device().is_some(),
-        "{:?}",
-        engine.deck_input_state(1)
-    );
-    assert!(!engine.deck_source_live(1));
-    let modes = [0, 1].map(|deck| settings.audio_routing.decks[deck].mode);
-    assert_eq!(modes, [InputMode::Live, InputMode::Thru]);
-}
-
-/// Nothing called the restore step, so a reconnected interface stayed unused.
-#[test]
-fn the_tick_returns_to_a_reconnected_output() {
-    static SCANS: AtomicU64 = AtomicU64::new(0);
-    let mut state = dual_deck_state();
-    state
-        .engine
-        .switch_output_device(Some("SLKTR test interface".into()));
-    assert_ne!(state.engine.audio_hotplug_state(), HotplugState::Ready);
-    state.output_status.clear();
-    state.engine.list_outputs_with(|| {
-        SCANS.fetch_add(1, Ordering::Relaxed);
-        Vec::new()
-    });
-
-    let tick = |state: &mut State| {
-        state.last_poll = -1.0;
-        state.poll(1.0, &mut Tx::default());
-        std::thread::sleep(Duration::from_millis(2));
-    };
-    let started = Instant::now();
-    while SCANS.load(Ordering::Relaxed) == 0 {
-        tick(&mut state);
-        assert!(started.elapsed() < Duration::from_secs(5), "never scanned");
-    }
-    for _ in 0..20 {
-        tick(&mut state);
-    }
-    assert!(state.output_status.is_empty(), "there is nothing to reopen");
-    assert_eq!(SCANS.load(Ordering::Relaxed), 1, "scans are spaced out");
-
-    state.engine.list_outputs_with(|| {
-        vec![DeviceCapabilities {
-            id: "slktr-test-interface".into(),
-            name: "SLKTR test interface".into(),
-            host: "test".into(),
-            input_channels: 0,
-            output_channels: 2,
-            default_input: false,
-            default_output: false,
-            sample_rates: vec![ENGINE_RATE],
-            buffer_frames_min: None,
-            buffer_frames_max: None,
-        }]
-    });
-    // No such hardware exists, so the attempt falls back again. The new note proves it was made.
-    while state.output_status.is_empty() {
-        tick(&mut state);
-        assert!(started.elapsed() < Duration::from_secs(10), "never tried");
-    }
-    assert!(state.output_status.contains("SLKTR test interface"));
-    assert!(state.status.contains("SLKTR test interface"));
-}
-
-/// Unplugging and replugging the turntable left an ABS deck in fallback forever.
-#[test]
-fn a_reconnected_turntable_relocks_an_abs_deck_at_a_new_rate() {
-    let host = TestCaptureDevices::new(turntable_devices(ENGINE_RATE));
-    let settings = DvsDeckSettings {
-        mode: DvsMode::Abs,
-        ..DvsDeckSettings::default()
-    };
-    let (mut state, mut turntable, status) = locked_turntable(&host, settings);
-    let locked_pos = state.engine.position_deck_seconds(0);
-    assert!(locked_pos > 0.0);
-
-    wait_for_loss(&mut state, &host);
-    turntable.play(&state, 250, true);
-    let fallback_pos = state.engine.position_deck_seconds(0);
-    assert_eq!(status.machine_state(), DvsMachineState::FallbackInt);
-    assert!(fallback_pos > locked_pos);
-
-    wait_for_reconnect(&mut state, &host, 44_100);
-    assert_eq!(host.opens(), 2, "the returned interface opened once");
-    assert!(
-        state.status.contains("is back: Turntable"),
-        "{}",
-        state.status
-    );
-    turntable.rate = 44_100;
-    turntable.capture_frames = 0.0;
-    turntable.play(&state, 300, true);
-
-    assert_eq!(status.machine_state(), DvsMachineState::Locked);
-    assert_eq!(
-        state.engine.dvs_telemetry_snapshot(0).lock,
-        LockState::Locked
-    );
-    let relocked_pos = state.engine.position_deck_seconds(0);
-    assert!(
-        relocked_pos > fallback_pos,
-        "deck jumped back to {relocked_pos} from {fallback_pos}"
-    );
-    assert!(
-        state.engine.is_playing_deck(0),
-        "the deck stopped by itself"
-    );
-}
-
-/// AUTO RE-LOCK off: the input comes back, but the deck stays in fallback.
-#[test]
-fn a_reconnected_turntable_does_not_relock_with_auto_relock_off() {
-    let host = TestCaptureDevices::new(turntable_devices(ENGINE_RATE));
-    let settings = DvsDeckSettings {
-        mode: DvsMode::Abs,
-        auto_relock: false,
-        ..DvsDeckSettings::default()
-    };
-    let (mut state, mut turntable, status) = locked_turntable(&host, settings);
-    let locked_pos = state.engine.position_deck_seconds(0);
-
-    wait_for_loss(&mut state, &host);
-    turntable.play(&state, 250, true);
-    let fallback_pos = state.engine.position_deck_seconds(0);
-    assert_eq!(status.machine_state(), DvsMachineState::FallbackInt);
-    assert!(fallback_pos > locked_pos);
-
-    wait_for_reconnect(&mut state, &host, 44_100);
-    turntable.rate = 44_100;
-    turntable.capture_frames = 0.0;
-    turntable.play(&state, 300, true);
-
-    // The decoder reads the record again, but the deck waits for RE-LOCK.
-    assert_eq!(status.machine_state(), DvsMachineState::FallbackInt);
-    assert_eq!(
-        state.engine.dvs_telemetry_snapshot(0).lock,
-        LockState::Locked
-    );
-    assert!(
-        state.engine.position_deck_seconds(0) > fallback_pos,
-        "fallback transport stopped when the input returned"
-    );
-}
-
-/// Stop policy: the deck pauses on loss and does not start by itself when the input returns.
-#[test]
-fn a_stopped_abs_deck_stays_stopped_when_its_turntable_returns() {
-    let host = TestCaptureDevices::new(turntable_devices(ENGINE_RATE));
-    let settings = DvsDeckSettings {
-        mode: DvsMode::Abs,
-        on_signal_loss: SignalLossPolicy::Stop,
-        auto_relock: false,
-        ..DvsDeckSettings::default()
-    };
-    let (mut state, mut turntable, status) = locked_turntable(&host, settings);
-    let locked_pos = state.engine.position_deck_seconds(0);
-
-    wait_for_loss(&mut state, &host);
-    turntable.play(&state, 250, true);
-    let paused_pos = state.engine.position_deck_seconds(0);
-    assert_eq!(status.machine_state(), DvsMachineState::Stopped);
-    assert!(!state.engine.is_playing_deck(0));
-    assert!(paused_pos > locked_pos);
-
-    wait_for_reconnect(&mut state, &host, 44_100);
-    turntable.rate = 44_100;
-    turntable.capture_frames = 0.0;
-    turntable.play(&state, 300, true);
-
-    assert_eq!(status.machine_state(), DvsMachineState::Stopped);
-    assert!(
-        !state.engine.is_playing_deck(0),
-        "the deck started by itself"
-    );
-    let stopped_pos = state.engine.position_deck_seconds(0);
-    assert!(
-        (stopped_pos - paused_pos).abs() < 0.001,
-        "the stopped deck moved from {paused_pos} to {stopped_pos}"
-    );
-}
-
-/// An automatic input scan must run while a turntable waits and stop once it is back.
-#[test]
-fn a_waiting_turntable_scans_are_spaced_out_and_stop_after_reconnect() {
-    let host = TestCaptureDevices::new(vec![host_device(
-        "Built-in Mic",
-        "builtin",
-        true,
-        2,
-        ENGINE_RATE,
-    )]);
-    let mut state = dual_deck_state();
-    state.engine.use_capture_host(host.host());
-    let _ = state.engine.set_input_assignment(0, turntable_assignment());
-    state.apply_dvs_settings(
-        0,
-        DvsDeckSettings {
-            mode: DvsMode::Abs,
-            ..DvsDeckSettings::default()
-        },
-    );
-    assert!(state.engine.deck_input_waiting(0));
-
-    let scans = Arc::new(AtomicU64::new(0));
-    let scan_count = scans.clone();
-    state.engine.set_device_scan_for_test(Arc::new(move || {
-        scan_count.fetch_add(1, Ordering::Relaxed);
-        Vec::new()
-    }));
-    let started = Instant::now();
-    while scans.load(Ordering::Relaxed) == 0 {
-        tick(&mut state);
-        assert!(started.elapsed() < Duration::from_secs(5), "never scanned");
-    }
-    for _ in 0..20 {
-        tick(&mut state);
-    }
-    assert_eq!(scans.load(Ordering::Relaxed), 1, "scans are spaced out");
-
-    host.set_devices(turntable_devices(ENGINE_RATE));
-    state.engine.request_device_scan();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while state.engine.deck_input_state(0).device().is_none() {
-        tick(&mut state);
-        assert!(Instant::now() < deadline, "turntable did not reconnect");
-    }
-    let scans_after_reconnect = scans.load(Ordering::Relaxed);
-    assert!(!state.engine.deck_input_waiting(0));
-    for _ in 0..20 {
-        tick(&mut state);
-    }
-    assert_eq!(
-        scans.load(Ordering::Relaxed),
-        scans_after_reconnect,
-        "no scans when nothing waits"
-    );
 }

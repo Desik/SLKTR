@@ -366,166 +366,167 @@ mod tests {
     }
 
     #[test]
-    fn mic_is_silent_when_disabled_or_muted_and_ptt_overrides_mute() {
-        let params = ParamStore::new();
-        let mut mic = MicChannel::new(RATE);
-        params.set(ParamId::MIC_HPF_HZ, 0.0);
-        params.set(ParamId::MIC_ECHO_SEND, 0.5);
-        params.set(ParamId::MIC_REVERB_SEND, 0.5);
+    fn mic_gating_eq_and_talkover() {
+        {
+            // Mic is silent when disabled or muted and ptt overrides mute.
+            let params = ParamStore::new();
+            let mut mic = MicChannel::new(RATE);
+            params.set(ParamId::MIC_HPF_HZ, 0.0);
+            params.set(ParamId::MIC_ECHO_SEND, 0.5);
+            params.set(ParamId::MIC_REVERB_SEND, 0.5);
 
-        // Disabled (even with PTT held): dry and FX sends stay silent.
-        params.set_bool(ParamId::MIC_ENABLED, false);
-        mic.set_targets(&params, true);
-        for _ in 0..1024 {
-            let out = mic.process([0.5, 0.5]);
-            assert_eq!(out.dry, [0.0, 0.0]);
-            assert_eq!(out.echo_send, [0.0, 0.0]);
-            assert_eq!(out.reverb_send, [0.0, 0.0]);
+            // Disabled (even with PTT held): dry and FX sends stay silent.
+            params.set_bool(ParamId::MIC_ENABLED, false);
+            mic.set_targets(&params, true);
+            for _ in 0..1024 {
+                let out = mic.process([0.5, 0.5]);
+                assert_eq!(out.dry, [0.0, 0.0]);
+                assert_eq!(out.echo_send, [0.0, 0.0]);
+                assert_eq!(out.reverb_send, [0.0, 0.0]);
+            }
+
+            // Enabled and unmuted: passes audio and FX sends.
+            params.set_bool(ParamId::MIC_ENABLED, true);
+            params.set_bool(ParamId::MIC_MUTE, false);
+            mic.set_targets(&params, false);
+            let mut last = MicOutput::default();
+            for _ in 0..1024 {
+                last = mic.process([0.4, 0.4]);
+            }
+            assert!((last.dry[0] - 0.4).abs() < 0.01, "dry={}", last.dry[0]);
+            assert!(
+                (last.echo_send[0] - 0.2).abs() < 0.02,
+                "echo={}",
+                last.echo_send[0]
+            );
+            assert!(
+                (last.reverb_send[0] - 0.2).abs() < 0.02,
+                "verb={}",
+                last.reverb_send[0]
+            );
+
+            // Muted without PTT: ramps click-free to zero and gates FX sends.
+            params.set_bool(ParamId::MIC_MUTE, true);
+            mic.set_targets(&params, false);
+            let mut max_step = 0.0f32;
+            let mut prev = last.dry[0];
+            for _ in 0..1024 {
+                last = mic.process([0.4, 0.4]);
+                max_step = max_step.max((last.dry[0] - prev).abs());
+                prev = last.dry[0];
+            }
+            assert!(
+                max_step < 0.01,
+                "mute ramp must be click-free, max_step={max_step}"
+            );
+            assert_eq!(last.dry, [0.0, 0.0]);
+            assert_eq!(last.echo_send, [0.0, 0.0]);
+            assert_eq!(last.reverb_send, [0.0, 0.0]);
+
+            // Muted WITH PTT held: opens click-free and passes audio + sends.
+            mic.set_targets(&params, true);
+            for _ in 0..1024 {
+                last = mic.process([0.4, 0.4]);
+            }
+            assert!((last.dry[0] - 0.4).abs() < 0.01, "ptt dry={}", last.dry[0]);
+            assert!((last.echo_send[0] - 0.2).abs() < 0.02);
         }
+        {
+            // Mic hpf and two band eq shape frequency response.
+            let params = ParamStore::new();
+            params.set_bool(ParamId::MIC_ENABLED, true);
+            params.set(ParamId::MIC_HPF_HZ, 0.0);
 
-        // Enabled and unmuted: passes audio and FX sends.
-        params.set_bool(ParamId::MIC_ENABLED, true);
-        params.set_bool(ParamId::MIC_MUTE, false);
-        mic.set_targets(&params, false);
-        let mut last = MicOutput::default();
-        for _ in 0..1024 {
-            last = mic.process([0.4, 0.4]);
+            // Flat baseline at 40 Hz and 8 kHz.
+            let mut flat = MicChannel::new(RATE);
+            flat.set_targets(&params, false);
+            let base_40 = sine_rms(&mut flat, 40.0, 0.5, 16_000);
+            let base_8k = sine_rms(&mut flat, 8_000.0, 0.5, 16_000);
+
+            // HPF at 250 Hz strongly attenuates 40 Hz while preserving 8 kHz.
+            params.set(ParamId::MIC_HPF_HZ, 250.0);
+            let mut hpf = MicChannel::new(RATE);
+            hpf.set_targets(&params, false);
+            let cut_40 = sine_rms(&mut hpf, 40.0, 0.5, 16_000);
+            let pass_8k = sine_rms(&mut hpf, 8_000.0, 0.5, 16_000);
+            assert!(
+                cut_40 < base_40 * 0.1,
+                "250 Hz HPF should cut 40 Hz: base={base_40}, cut={cut_40}"
+            );
+            assert!(
+                (pass_8k - base_8k).abs() < 0.02,
+                "250 Hz HPF should pass 8 kHz: base={base_8k}, pass={pass_8k}"
+            );
+
+            // 2-band EQ: low shelf cut (-12 dB) cuts 60 Hz, high shelf boost (+6 dB) boosts 8 kHz.
+            params.set(ParamId::MIC_HPF_HZ, 0.0);
+            params.set(ParamId::MIC_EQ_LOW_DB, -12.0);
+            params.set(ParamId::MIC_EQ_HIGH_DB, 6.0);
+            let mut eq = MicChannel::new(RATE);
+            eq.set_targets(&params, false);
+            let eq_60 = sine_rms(&mut eq, 60.0, 0.25, 16_000);
+            let eq_8k = sine_rms(&mut eq, 8_000.0, 0.25, 16_000);
+            let ref_rms = 0.25 / std::f32::consts::SQRT_2;
+            assert!(
+                eq_60 < ref_rms * 0.35,
+                "low shelf -12 dB should cut 60 Hz: ref={ref_rms}, got={eq_60}"
+            );
+            assert!(
+                eq_8k > ref_rms * 1.7,
+                "high shelf +6 dB should boost 8 kHz: ref={ref_rms}, got={eq_8k}"
+            );
         }
-        assert!((last.dry[0] - 0.4).abs() < 0.01, "dry={}", last.dry[0]);
-        assert!(
-            (last.echo_send[0] - 0.2).abs() < 0.02,
-            "echo={}",
-            last.echo_send[0]
-        );
-        assert!(
-            (last.reverb_send[0] - 0.2).abs() < 0.02,
-            "verb={}",
-            last.reverb_send[0]
-        );
+        {
+            // Talkover ducks above threshold and recovers smoothly.
+            let params = ParamStore::new();
+            params.set_bool(ParamId::MIC_ENABLED, true);
+            params.set(ParamId::MIC_HPF_HZ, 0.0);
+            params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
+            params.set(ParamId::MIC_TALKOVER_DEPTH_DB, -12.0);
+            params.set(ParamId::MIC_TALKOVER_THRESHOLD_DB, -24.0);
 
-        // Muted without PTT: ramps click-free to zero and gates FX sends.
-        params.set_bool(ParamId::MIC_MUTE, true);
-        mic.set_targets(&params, false);
-        let mut max_step = 0.0f32;
-        let mut prev = last.dry[0];
-        for _ in 0..1024 {
-            last = mic.process([0.4, 0.4]);
-            max_step = max_step.max((last.dry[0] - prev).abs());
-            prev = last.dry[0];
+            let mut mic = MicChannel::new(RATE);
+            mic.set_targets(&params, false);
+
+            // Quiet signal below -24 dB (~0.063) must not duck.
+            let mut out = MicOutput::default();
+            for _ in 0..8_000 {
+                out = mic.process([0.01, 0.01]);
+            }
+            assert!(
+                (out.talkover_gain - 1.0).abs() < 1.0e-3,
+                "quiet mic should not duck, gain={}",
+                out.talkover_gain
+            );
+            assert!(out.duck_db < 0.05);
+
+            // Loud speech above threshold ducks toward -12 dB (~0.251).
+            for _ in 0..12_000 {
+                out = mic.process([0.4, 0.4]);
+            }
+            let expected_gain = 10.0f32.powf(-12.0 / 20.0);
+            assert!(
+                (out.talkover_gain - expected_gain).abs() < 0.02,
+                "expected talkover gain ~{expected_gain:.3}, got {:.3}",
+                out.talkover_gain
+            );
+            assert!(
+                (out.duck_db - 12.0).abs() < 0.5,
+                "expected ~12 dB ducking, got {:.2}",
+                out.duck_db
+            );
+
+            // Silence after speech recovers smoothly back to 1.0.
+            for _ in 0..144_000 {
+                out = mic.process([0.0, 0.0]);
+            }
+            assert!(
+                (out.talkover_gain - 1.0).abs() < 1.0e-3,
+                "talkover should recover to unity, got {}",
+                out.talkover_gain
+            );
+            assert!(out.duck_db < 0.05);
         }
-        assert!(
-            max_step < 0.01,
-            "mute ramp must be click-free, max_step={max_step}"
-        );
-        assert_eq!(last.dry, [0.0, 0.0]);
-        assert_eq!(last.echo_send, [0.0, 0.0]);
-        assert_eq!(last.reverb_send, [0.0, 0.0]);
-
-        // Muted WITH PTT held: opens click-free and passes audio + sends.
-        mic.set_targets(&params, true);
-        for _ in 0..1024 {
-            last = mic.process([0.4, 0.4]);
-        }
-        assert!((last.dry[0] - 0.4).abs() < 0.01, "ptt dry={}", last.dry[0]);
-        assert!((last.echo_send[0] - 0.2).abs() < 0.02);
-    }
-
-    #[test]
-    fn mic_hpf_and_two_band_eq_shape_frequency_response() {
-        let params = ParamStore::new();
-        params.set_bool(ParamId::MIC_ENABLED, true);
-        params.set(ParamId::MIC_HPF_HZ, 0.0);
-
-        // Flat baseline at 40 Hz and 8 kHz.
-        let mut flat = MicChannel::new(RATE);
-        flat.set_targets(&params, false);
-        let base_40 = sine_rms(&mut flat, 40.0, 0.5, 16_000);
-        let base_8k = sine_rms(&mut flat, 8_000.0, 0.5, 16_000);
-
-        // HPF at 250 Hz strongly attenuates 40 Hz while preserving 8 kHz.
-        params.set(ParamId::MIC_HPF_HZ, 250.0);
-        let mut hpf = MicChannel::new(RATE);
-        hpf.set_targets(&params, false);
-        let cut_40 = sine_rms(&mut hpf, 40.0, 0.5, 16_000);
-        let pass_8k = sine_rms(&mut hpf, 8_000.0, 0.5, 16_000);
-        assert!(
-            cut_40 < base_40 * 0.1,
-            "250 Hz HPF should cut 40 Hz: base={base_40}, cut={cut_40}"
-        );
-        assert!(
-            (pass_8k - base_8k).abs() < 0.02,
-            "250 Hz HPF should pass 8 kHz: base={base_8k}, pass={pass_8k}"
-        );
-
-        // 2-band EQ: low shelf cut (-12 dB) cuts 60 Hz, high shelf boost (+6 dB) boosts 8 kHz.
-        params.set(ParamId::MIC_HPF_HZ, 0.0);
-        params.set(ParamId::MIC_EQ_LOW_DB, -12.0);
-        params.set(ParamId::MIC_EQ_HIGH_DB, 6.0);
-        let mut eq = MicChannel::new(RATE);
-        eq.set_targets(&params, false);
-        let eq_60 = sine_rms(&mut eq, 60.0, 0.25, 16_000);
-        let eq_8k = sine_rms(&mut eq, 8_000.0, 0.25, 16_000);
-        let ref_rms = 0.25 / std::f32::consts::SQRT_2;
-        assert!(
-            eq_60 < ref_rms * 0.35,
-            "low shelf -12 dB should cut 60 Hz: ref={ref_rms}, got={eq_60}"
-        );
-        assert!(
-            eq_8k > ref_rms * 1.7,
-            "high shelf +6 dB should boost 8 kHz: ref={ref_rms}, got={eq_8k}"
-        );
-    }
-
-    #[test]
-    fn talkover_ducks_above_threshold_and_recovers_smoothly() {
-        let params = ParamStore::new();
-        params.set_bool(ParamId::MIC_ENABLED, true);
-        params.set(ParamId::MIC_HPF_HZ, 0.0);
-        params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
-        params.set(ParamId::MIC_TALKOVER_DEPTH_DB, -12.0);
-        params.set(ParamId::MIC_TALKOVER_THRESHOLD_DB, -24.0);
-
-        let mut mic = MicChannel::new(RATE);
-        mic.set_targets(&params, false);
-
-        // Quiet signal below -24 dB (~0.063) must not duck.
-        let mut out = MicOutput::default();
-        for _ in 0..8_000 {
-            out = mic.process([0.01, 0.01]);
-        }
-        assert!(
-            (out.talkover_gain - 1.0).abs() < 1.0e-3,
-            "quiet mic should not duck, gain={}",
-            out.talkover_gain
-        );
-        assert!(out.duck_db < 0.05);
-
-        // Loud speech above threshold ducks toward -12 dB (~0.251).
-        for _ in 0..12_000 {
-            out = mic.process([0.4, 0.4]);
-        }
-        let expected_gain = 10.0f32.powf(-12.0 / 20.0);
-        assert!(
-            (out.talkover_gain - expected_gain).abs() < 0.02,
-            "expected talkover gain ~{expected_gain:.3}, got {:.3}",
-            out.talkover_gain
-        );
-        assert!(
-            (out.duck_db - 12.0).abs() < 0.5,
-            "expected ~12 dB ducking, got {:.2}",
-            out.duck_db
-        );
-
-        // Silence after speech recovers smoothly back to 1.0.
-        for _ in 0..144_000 {
-            out = mic.process([0.0, 0.0]);
-        }
-        assert!(
-            (out.talkover_gain - 1.0).abs() < 1.0e-3,
-            "talkover should recover to unity, got {}",
-            out.talkover_gain
-        );
-        assert!(out.duck_db < 0.05);
     }
 
     fn assert_clean_sample(sample: f32, context: &str) {
@@ -559,217 +560,218 @@ mod tests {
     }
 
     #[test]
-    fn rapid_hpf_toggles_and_denormal_inputs_stay_clean_across_sample_rates() {
-        const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
-        const HPF_SEQUENCE: [f32; 7] = [0.0, 20.0, 300.0, 0.0, 80.0, 250.0, 0.0];
+    fn mic_stays_clean_and_keeps_timing_across_rates() {
+        {
+            // Rapid hpf toggles and denormal inputs stay clean across sample rates.
+            const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
+            const HPF_SEQUENCE: [f32; 7] = [0.0, 20.0, 300.0, 0.0, 80.0, 250.0, 0.0];
 
-        for rate in RATES {
-            let params = ParamStore::new();
-            params.set_bool(ParamId::MIC_ENABLED, true);
-            params.set_bool(ParamId::MIC_MUTE, false);
-            params.set(ParamId::MIC_GAIN_DB, 6.0);
-            params.set(ParamId::MIC_EQ_LOW_DB, -6.0);
-            params.set(ParamId::MIC_EQ_HIGH_DB, 6.0);
-            params.set(ParamId::MIC_ECHO_SEND, 0.75);
-            params.set(ParamId::MIC_REVERB_SEND, 0.5);
-            params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
+            for rate in RATES {
+                let params = ParamStore::new();
+                params.set_bool(ParamId::MIC_ENABLED, true);
+                params.set_bool(ParamId::MIC_MUTE, false);
+                params.set(ParamId::MIC_GAIN_DB, 6.0);
+                params.set(ParamId::MIC_EQ_LOW_DB, -6.0);
+                params.set(ParamId::MIC_EQ_HIGH_DB, 6.0);
+                params.set(ParamId::MIC_ECHO_SEND, 0.75);
+                params.set(ParamId::MIC_REVERB_SEND, 0.5);
+                params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
 
-            let mut mic = MicChannel::new(rate);
-            let mut max_peak = 0.0f32;
+                let mut mic = MicChannel::new(rate);
+                let mut max_peak = 0.0f32;
 
-            // Toggle HPF rapidly every 64 frames across signal, denormals, NaN/Inf, and silence.
-            for block in 0..140 {
-                let hz = HPF_SEQUENCE[block % HPF_SEQUENCE.len()];
-                params.set(ParamId::MIC_HPF_HZ, hz);
-                mic.set_targets(&params, block % 3 == 0);
+                // Toggle HPF rapidly every 64 frames across signal, denormals, NaN/Inf, and silence.
+                for block in 0..140 {
+                    let hz = HPF_SEQUENCE[block % HPF_SEQUENCE.len()];
+                    params.set(ParamId::MIC_HPF_HZ, hz);
+                    mic.set_targets(&params, block % 3 == 0);
 
-                for frame in 0..64 {
-                    let idx = block * 64 + frame;
-                    let input = match block {
-                        0..=69 => {
-                            let s = (TAU * 150.0 * idx as f32 / rate).sin() * 0.6;
-                            [s, -s]
-                        }
-                        70..=89 => [1.0e-40_f32, -1.0e-42_f32],
-                        90..=99 => [f32::NAN, f32::INFINITY],
-                        _ => [0.0, 0.0],
-                    };
-                    let out = mic.process(input);
-                    assert_clean_mic_output(out, "rapid_hpf_toggles");
-                    max_peak = max_peak.max(out.peak);
+                    for frame in 0..64 {
+                        let idx = block * 64 + frame;
+                        let input = match block {
+                            0..=69 => {
+                                let s = (TAU * 150.0 * idx as f32 / rate).sin() * 0.6;
+                                [s, -s]
+                            }
+                            70..=89 => [1.0e-40_f32, -1.0e-42_f32],
+                            90..=99 => [f32::NAN, f32::INFINITY],
+                            _ => [0.0, 0.0],
+                        };
+                        let out = mic.process(input);
+                        assert_clean_mic_output(out, "rapid_hpf_toggles");
+                        max_peak = max_peak.max(out.peak);
+                    }
                 }
-            }
 
+                assert!(
+                    max_peak > 0.1 && max_peak < 16.0,
+                    "rate={rate}: unexpected peak {max_peak}"
+                );
+            }
+        }
+        {
+            // Gate ducker and channel filter times match across rates.
+            let mut gate_ms = [0.0f64; 2];
+            let mut release_ms = [0.0f64; 2];
+            let mut filter_gain = [0.0f32; 2];
+            for (slot, rate) in [44_100.0f32, 48_000.0].into_iter().enumerate() {
+                let params = ParamStore::new();
+                params.set_bool(ParamId::MIC_ENABLED, true);
+                params.set_bool(ParamId::MIC_MUTE, true);
+                params.set(ParamId::MIC_HPF_HZ, 0.0);
+                params.set(ParamId::MIC_GAIN_DB, 0.0);
+                params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
+                params.set(ParamId::MIC_TALKOVER_DEPTH_DB, -12.0);
+                params.set(ParamId::MIC_TALKOVER_THRESHOLD_DB, -24.0);
+                let mut mic = MicChannel::new(rate);
+                mic.set_targets(&params, false);
+                for _ in 0..((rate * 0.02) as usize) {
+                    let _ = mic.process([0.0, 0.0]);
+                }
+                params.set_bool(ParamId::MIC_MUTE, false);
+                mic.set_targets(&params, false);
+                let mut gate_frames = None;
+                for frame in 0..(rate as usize) {
+                    let out = mic.process([0.4, 0.4]);
+                    if out.dry[0] >= 0.3999 {
+                        gate_frames = Some(frame + 1);
+                        break;
+                    }
+                }
+                gate_ms[slot] =
+                    gate_frames.expect("mic gate never opened") as f64 * 1_000.0 / f64::from(rate);
+
+                for _ in 0..((rate * 0.5) as usize) {
+                    let _ = mic.process([0.4, 0.4]);
+                }
+                let mut released = None;
+                for frame in 0..((rate * 3.0) as usize) {
+                    let out = mic.process([0.0, 0.0]);
+                    if out.talkover_gain >= 0.5 {
+                        released = Some(frame + 1);
+                        break;
+                    }
+                }
+                release_ms[slot] =
+                    released.expect("talkover never recovered") as f64 * 1_000.0 / f64::from(rate);
+
+                let hp = ParamStore::new();
+                hp.set_bool(ParamId::MIC_ENABLED, true);
+                hp.set_bool(ParamId::MIC_MUTE, false);
+                hp.set(ParamId::MIC_HPF_HZ, 250.0);
+                hp.set(ParamId::MIC_GAIN_DB, 0.0);
+                hp.set(ParamId::MIC_EQ_LOW_DB, 0.0);
+                hp.set(ParamId::MIC_EQ_HIGH_DB, 0.0);
+                let mut channel = MicChannel::new(rate);
+                channel.set_targets(&hp, false);
+                let frames = (rate * 0.5) as usize;
+                let mut energy = 0.0f64;
+                for index in 0..frames {
+                    let x = (TAU * 250.0 * index as f32 / rate).sin() * 0.5;
+                    let out = channel.process([x, x]);
+                    if index >= frames / 2 {
+                        energy += f64::from(out.dry[0]) * f64::from(out.dry[0]);
+                    }
+                }
+                let rms = (energy / (frames / 2) as f64).sqrt();
+                filter_gain[slot] = (rms / f64::from(0.5 / std::f32::consts::SQRT_2)) as f32;
+            }
+            let gate_diff = (gate_ms[0] - gate_ms[1]).abs() / gate_ms[1];
             assert!(
-                max_peak > 0.1 && max_peak < 16.0,
-                "rate={rate}: unexpected peak {max_peak}"
+                gate_diff < 0.03,
+                "gate ramp differed by {:.2}%: {gate_ms:?} ms",
+                gate_diff * 100.0
+            );
+            let release_diff = (release_ms[0] - release_ms[1]).abs() / release_ms[1];
+            assert!(
+                release_diff < 0.03,
+                "ducker release differed by {:.2}%: {release_ms:?} ms",
+                release_diff * 100.0
+            );
+            let target = std::f32::consts::FRAC_1_SQRT_2;
+            assert!(
+                (filter_gain[0] - target).abs() < 0.03 && (filter_gain[1] - target).abs() < 0.03,
+                "250 Hz channel HPF should be -3 dB at cutoff: {filter_gain:?}"
+            );
+            let filter_diff = (filter_gain[0] - filter_gain[1]).abs() / filter_gain[1];
+            assert!(
+                filter_diff < 0.02,
+                "channel filter -3 dB point differed by {:.2}%: {filter_gain:?}",
+                filter_diff * 100.0
             );
         }
-    }
+        {
+            // Talkover attack hold release stable under impulse spikes and silence across sample rates.
+            const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
 
-    #[test]
-    fn gate_ducker_and_channel_filter_times_match_across_rates() {
-        let mut gate_ms = [0.0f64; 2];
-        let mut release_ms = [0.0f64; 2];
-        let mut filter_gain = [0.0f32; 2];
-        for (slot, rate) in [44_100.0f32, 48_000.0].into_iter().enumerate() {
-            let params = ParamStore::new();
-            params.set_bool(ParamId::MIC_ENABLED, true);
-            params.set_bool(ParamId::MIC_MUTE, true);
-            params.set(ParamId::MIC_HPF_HZ, 0.0);
-            params.set(ParamId::MIC_GAIN_DB, 0.0);
-            params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
-            params.set(ParamId::MIC_TALKOVER_DEPTH_DB, -12.0);
-            params.set(ParamId::MIC_TALKOVER_THRESHOLD_DB, -24.0);
-            let mut mic = MicChannel::new(rate);
-            mic.set_targets(&params, false);
-            for _ in 0..((rate * 0.02) as usize) {
-                let _ = mic.process([0.0, 0.0]);
-            }
-            params.set_bool(ParamId::MIC_MUTE, false);
-            mic.set_targets(&params, false);
-            let mut gate_frames = None;
-            for frame in 0..(rate as usize) {
-                let out = mic.process([0.4, 0.4]);
-                if out.dry[0] >= 0.3999 {
-                    gate_frames = Some(frame + 1);
-                    break;
+            for rate in RATES {
+                let params = ParamStore::new();
+                params.set_bool(ParamId::MIC_ENABLED, true);
+                params.set_bool(ParamId::MIC_MUTE, false);
+                params.set(ParamId::MIC_HPF_HZ, 0.0);
+                params.set(ParamId::MIC_GAIN_DB, 0.0);
+                params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
+                params.set(ParamId::MIC_TALKOVER_DEPTH_DB, -18.0);
+                params.set(ParamId::MIC_TALKOVER_THRESHOLD_DB, -24.0);
+
+                let mut mic = MicChannel::new(rate);
+                mic.set_targets(&params, false);
+
+                // Let gate ramp open cleanly on silence first.
+                let gate_frames = (0.02 * rate) as usize;
+                for _ in 0..gate_frames {
+                    let out = mic.process([0.0, 0.0]);
+                    assert_clean_mic_output(out, "talkover_warmup");
+                    assert!((out.talkover_gain - 1.0).abs() < 1.0e-5);
                 }
-            }
-            gate_ms[slot] =
-                gate_frames.expect("mic gate never opened") as f64 * 1_000.0 / f64::from(rate);
 
-            for _ in 0..((rate * 0.5) as usize) {
-                let _ = mic.process([0.4, 0.4]);
-            }
-            let mut released = None;
-            for frame in 0..((rate * 3.0) as usize) {
-                let out = mic.process([0.0, 0.0]);
-                if out.talkover_gain >= 0.5 {
-                    released = Some(frame + 1);
-                    break;
+                // Sudden impulse burst (25 ms of high-amplitude spikes) must engage ducking smoothly.
+                let burst_frames = (0.025 * rate) as usize;
+                let mut min_gain_during_burst = 1.0f32;
+                let mut prev_gain = 1.0f32;
+                let mut max_step = 0.0f32;
+                for i in 0..burst_frames {
+                    let spike = if i % 4 == 0 { 1.0 } else { 0.85 };
+                    let out = mic.process([spike, spike]);
+                    assert_clean_mic_output(out, "talkover_impulse_burst");
+                    min_gain_during_burst = min_gain_during_burst.min(out.talkover_gain);
+                    max_step = max_step.max((out.talkover_gain - prev_gain).abs());
+                    prev_gain = out.talkover_gain;
                 }
-            }
-            release_ms[slot] =
-                released.expect("talkover never recovered") as f64 * 1_000.0 / f64::from(rate);
+                assert!(
+                    min_gain_during_burst < 0.45,
+                    "rate={rate}: impulse burst should duck significantly, min_gain={min_gain_during_burst}"
+                );
+                assert!(
+                    max_step < 0.01,
+                    "rate={rate}: talkover attack must be smooth, max_step={max_step}"
+                );
 
-            let hp = ParamStore::new();
-            hp.set_bool(ParamId::MIC_ENABLED, true);
-            hp.set_bool(ParamId::MIC_MUTE, false);
-            hp.set(ParamId::MIC_HPF_HZ, 250.0);
-            hp.set(ParamId::MIC_GAIN_DB, 0.0);
-            hp.set(ParamId::MIC_EQ_LOW_DB, 0.0);
-            hp.set(ParamId::MIC_EQ_HIGH_DB, 0.0);
-            let mut channel = MicChannel::new(rate);
-            channel.set_targets(&hp, false);
-            let frames = (rate * 0.5) as usize;
-            let mut energy = 0.0f64;
-            for index in 0..frames {
-                let x = (TAU * 250.0 * index as f32 / rate).sin() * 0.5;
-                let out = channel.process([x, x]);
-                if index >= frames / 2 {
-                    energy += f64::from(out.dry[0]) * f64::from(out.dry[0]);
+                // During the 120 ms hold window immediately following the burst, gain stays ducked.
+                let hold_check_frames = (0.08 * rate) as usize;
+                let mut out = MicOutput::default();
+                for _ in 0..hold_check_frames {
+                    out = mic.process([0.0, 0.0]);
+                    assert_clean_mic_output(out, "talkover_hold_window");
                 }
+                assert!(
+                    out.talkover_gain < 0.45,
+                    "rate={rate}: talkover should stay ducked during hold window, gain={}",
+                    out.talkover_gain
+                );
+
+                // After sufficient silence (~4.5 s), talkover must recover to exact unity without denormals.
+                let release_frames = (4.5 * rate) as usize;
+                for _ in 0..release_frames {
+                    out = mic.process([0.0, 0.0]);
+                    assert_clean_mic_output(out, "talkover_release");
+                }
+                assert_eq!(
+                    out.talkover_gain, 1.0,
+                    "rate={rate}: talkover should snap cleanly back to 1.0"
+                );
+                assert_eq!(out.duck_db, 0.0);
             }
-            let rms = (energy / (frames / 2) as f64).sqrt();
-            filter_gain[slot] = (rms / f64::from(0.5 / std::f32::consts::SQRT_2)) as f32;
-        }
-        let gate_diff = (gate_ms[0] - gate_ms[1]).abs() / gate_ms[1];
-        assert!(
-            gate_diff < 0.03,
-            "gate ramp differed by {:.2}%: {gate_ms:?} ms",
-            gate_diff * 100.0
-        );
-        let release_diff = (release_ms[0] - release_ms[1]).abs() / release_ms[1];
-        assert!(
-            release_diff < 0.03,
-            "ducker release differed by {:.2}%: {release_ms:?} ms",
-            release_diff * 100.0
-        );
-        let target = std::f32::consts::FRAC_1_SQRT_2;
-        assert!(
-            (filter_gain[0] - target).abs() < 0.03 && (filter_gain[1] - target).abs() < 0.03,
-            "250 Hz channel HPF should be -3 dB at cutoff: {filter_gain:?}"
-        );
-        let filter_diff = (filter_gain[0] - filter_gain[1]).abs() / filter_gain[1];
-        assert!(
-            filter_diff < 0.02,
-            "channel filter -3 dB point differed by {:.2}%: {filter_gain:?}",
-            filter_diff * 100.0
-        );
-    }
-
-    #[test]
-    fn talkover_attack_hold_release_stable_under_impulse_spikes_and_silence_across_sample_rates() {
-        const RATES: [f32; 3] = [44_100.0, 48_000.0, 96_000.0];
-
-        for rate in RATES {
-            let params = ParamStore::new();
-            params.set_bool(ParamId::MIC_ENABLED, true);
-            params.set_bool(ParamId::MIC_MUTE, false);
-            params.set(ParamId::MIC_HPF_HZ, 0.0);
-            params.set(ParamId::MIC_GAIN_DB, 0.0);
-            params.set_bool(ParamId::MIC_TALKOVER_ENABLED, true);
-            params.set(ParamId::MIC_TALKOVER_DEPTH_DB, -18.0);
-            params.set(ParamId::MIC_TALKOVER_THRESHOLD_DB, -24.0);
-
-            let mut mic = MicChannel::new(rate);
-            mic.set_targets(&params, false);
-
-            // Let gate ramp open cleanly on silence first.
-            let gate_frames = (0.02 * rate) as usize;
-            for _ in 0..gate_frames {
-                let out = mic.process([0.0, 0.0]);
-                assert_clean_mic_output(out, "talkover_warmup");
-                assert!((out.talkover_gain - 1.0).abs() < 1.0e-5);
-            }
-
-            // Sudden impulse burst (25 ms of high-amplitude spikes) must engage ducking smoothly.
-            let burst_frames = (0.025 * rate) as usize;
-            let mut min_gain_during_burst = 1.0f32;
-            let mut prev_gain = 1.0f32;
-            let mut max_step = 0.0f32;
-            for i in 0..burst_frames {
-                let spike = if i % 4 == 0 { 1.0 } else { 0.85 };
-                let out = mic.process([spike, spike]);
-                assert_clean_mic_output(out, "talkover_impulse_burst");
-                min_gain_during_burst = min_gain_during_burst.min(out.talkover_gain);
-                max_step = max_step.max((out.talkover_gain - prev_gain).abs());
-                prev_gain = out.talkover_gain;
-            }
-            assert!(
-                min_gain_during_burst < 0.45,
-                "rate={rate}: impulse burst should duck significantly, min_gain={min_gain_during_burst}"
-            );
-            assert!(
-                max_step < 0.01,
-                "rate={rate}: talkover attack must be smooth, max_step={max_step}"
-            );
-
-            // During the 120 ms hold window immediately following the burst, gain stays ducked.
-            let hold_check_frames = (0.08 * rate) as usize;
-            let mut out = MicOutput::default();
-            for _ in 0..hold_check_frames {
-                out = mic.process([0.0, 0.0]);
-                assert_clean_mic_output(out, "talkover_hold_window");
-            }
-            assert!(
-                out.talkover_gain < 0.45,
-                "rate={rate}: talkover should stay ducked during hold window, gain={}",
-                out.talkover_gain
-            );
-
-            // After sufficient silence (~4.5 s), talkover must recover to exact unity without denormals.
-            let release_frames = (4.5 * rate) as usize;
-            for _ in 0..release_frames {
-                out = mic.process([0.0, 0.0]);
-                assert_clean_mic_output(out, "talkover_release");
-            }
-            assert_eq!(
-                out.talkover_gain, 1.0,
-                "rate={rate}: talkover should snap cleanly back to 1.0"
-            );
-            assert_eq!(out.duck_db, 0.0);
         }
     }
 }

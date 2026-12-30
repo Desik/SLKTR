@@ -3,7 +3,7 @@
 use super::icons::SMART_CRATE;
 use super::theme::{
     HARDWARE_RADIUS, ICON_MD, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE,
-    label, mono, palette,
+    label, mono,
 };
 use super::tooltip::TooltipExt;
 use crate::smart_crate::{MatchMode, TextMatchOp, evaluate_smart_crate};
@@ -420,7 +420,7 @@ fn editor_overlay(key: &'static str, title: &'static str, card: El, window_contr
 }
 
 pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El> {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let modal = state.smart_crate_editor()?;
     let preview_crate = modal.to_smart_crate();
     let match_count =
@@ -710,7 +710,7 @@ fn tag_field_row(p: &Palette, caption: &'static str, input: El) -> El {
 }
 
 pub(crate) fn track_tag_modal(state: &State, window_controls: El) -> Option<El> {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let modal = state.track_tag_editor()?;
     let title = "EDIT TAGS / RIDDIM";
 

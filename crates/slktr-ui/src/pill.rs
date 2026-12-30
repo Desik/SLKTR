@@ -1,7 +1,7 @@
 //! Preset pills, dropdown triggers and menu rows.
 
 use crate::button::{TextButton, TextButtonColors, down_chevron, text_button};
-use crate::icons::{CHEVRON_DOWN, MENU_DOWN, MODIFIED_MARKER, PRESET};
+use crate::icons::{CHEVRON_DOWN, MENU_DOWN, MODIFIED_MARKER, PRESET_MENU};
 use crate::popover::palette_swatches;
 use crate::theme::{
     CONTROL_H, DROPDOWN_ROW_H, HARDWARE_RADIUS, ICON_LG, ICON_SM, ICON_XS, Palette, TYPE_BUTTON,
@@ -9,15 +9,10 @@ use crate::theme::{
 };
 use rune::{Color, Cursor, El, Icon, el, icon, row};
 
-/// Recessed chip surface derived from the active skin's module panel so preset pills and
-/// inactive favorite squares stay darker than the card while keeping the skin's exact hue.
+/// Recessed chip surface of the active skin, so preset pills and inactive favorite squares stay
+/// darker than the module card.
 pub const fn module_chip_fill(p: &Palette) -> Color {
-    Color {
-        r: p.panel.r * 0.62,
-        g: p.panel.g * 0.62,
-        b: p.panel.b * 0.62,
-        a: 1.0,
-    }
+    p.dvs_meter_well
 }
 
 /// Visual description of one compact FX preset pill.
@@ -174,6 +169,15 @@ impl DropdownTrigger {
 
 /// Dropdown trigger face. The caller adds its press, layout, tooltip and MIDI Learn handlers.
 pub fn dropdown_trigger(p: &Palette, spec: DropdownTrigger) -> El {
+    dropdown_trigger_impl(p, spec, false)
+}
+
+/// Settings uses the sidebar's text weight and contrast for unselected options.
+pub fn settings_dropdown_trigger(p: &Palette, spec: DropdownTrigger) -> El {
+    dropdown_trigger_impl(p, spec, true)
+}
+
+fn dropdown_trigger_impl(p: &Palette, spec: DropdownTrigger, settings: bool) -> El {
     let height = if spec.recessed {
         crate::popover::POPOVER_DROPDOWN_H
     } else if matches!(spec.face, DropdownFace::Swatches(_)) {
@@ -211,10 +215,10 @@ pub fn dropdown_trigger(p: &Palette, spec: DropdownTrigger) -> El {
         DropdownFace::Preset { compact } => {
             let trigger = trigger.justify_center();
             if compact {
-                return trigger.child(icon(&PRESET, ICON_LG).color(p.muted));
+                return trigger.child(icon(&PRESET_MENU, ICON_LG).color(p.muted));
             }
             trigger
-                .child(crate::theme::label("PRESET", 9., 750., p.ink))
+                .child(crate::theme::label("PRESET", 10., 750., p.ink))
                 .child(down_chevron(ICON_XS, p.muted))
         }
         DropdownFace::Swatches(colors) => trigger
@@ -228,9 +232,25 @@ pub fn dropdown_trigger(p: &Palette, spec: DropdownTrigger) -> El {
             let mut trigger = trigger.justify_between().child(
                 crate::theme::label(
                     &value,
-                    if input { 11. } else { TYPE_BUTTON },
-                    if input { 500. } else { 650. },
-                    if input { p.muted } else { p.ink },
+                    if input || settings {
+                        TYPE_BUTTON_SMALL
+                    } else {
+                        TYPE_BUTTON
+                    },
+                    if settings && spec.open {
+                        700.0
+                    } else if input || settings {
+                        500.
+                    } else {
+                        650.
+                    },
+                    if settings && spec.open {
+                        spec.accent
+                    } else if input || settings {
+                        p.muted
+                    } else {
+                        p.ink
+                    },
                 )
                 .truncate()
                 .grow(1.0)
@@ -259,7 +279,13 @@ pub struct DeviceButton {
 /// Recessed device field with the device name on the left and a down chevron on the right.
 /// The caller adds tooltip, press and layout handlers.
 pub fn device_button(p: &Palette, spec: DeviceButton) -> El {
-    let ink = if spec.off { p.dim } else { p.ink };
+    let ink = if spec.off {
+        p.dim
+    } else if spec.open {
+        spec.accent
+    } else {
+        p.muted
+    };
     row()
         .key(spec.key)
         .role("button")
@@ -284,9 +310,14 @@ pub fn device_button(p: &Palette, spec: DeviceButton) -> El {
         .press_fill(p.well)
         .cursor(Cursor::Pointer)
         .child(
-            crate::theme::label(&spec.value, TYPE_BUTTON_SMALL, 650.0, ink)
-                .truncate()
-                .min_w(0.0),
+            crate::theme::label(
+                &spec.value,
+                TYPE_BUTTON_SMALL,
+                if spec.open { 700.0 } else { 500.0 },
+                ink,
+            )
+            .truncate()
+            .min_w(0.0),
         )
         .child(
             icon(&CHEVRON_DOWN, ICON_SM)
@@ -426,6 +457,15 @@ impl MenuRow {
 /// Dropdown row face with its marker and truncated caption. The caller adds the press handler,
 /// tooltip, MIDI Learn target and any surrounding width or favorite wrapper.
 pub fn menu_row(p: &Palette, spec: MenuRow) -> El {
+    menu_row_impl(p, spec, false)
+}
+
+/// Settings uses the sidebar's text weight and contrast for unselected options.
+pub fn settings_menu_row(p: &Palette, spec: MenuRow) -> El {
+    menu_row_impl(p, spec, true)
+}
+
+fn menu_row_impl(p: &Palette, spec: MenuRow, settings: bool) -> El {
     let (row_px, row_gap) = if spec.compact { (6.0, 5.0) } else { (8.0, 7.0) };
     let mut built = row()
         .key(spec.key)
@@ -459,8 +499,17 @@ pub fn menu_row(p: &Palette, spec: MenuRow) -> El {
         }
         None => {}
     }
+    let (size, weight, ink) = if settings {
+        if spec.active {
+            (TYPE_BUTTON_SMALL, 700.0, spec.accent)
+        } else {
+            (TYPE_BUTTON_SMALL, 500.0, p.muted)
+        }
+    } else {
+        (TYPE_BUTTON, 650.0, p.ink)
+    };
     built.child(
-        crate::theme::label(&spec.text, TYPE_BUTTON, 650.0, p.ink)
+        crate::theme::label(&spec.text, size, weight, ink)
             .truncate()
             .grow(1.0)
             .min_w(0.0),

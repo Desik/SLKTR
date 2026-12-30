@@ -2921,79 +2921,60 @@ mod tests {
     }
 
     #[test]
-    fn search_harmonic_and_bpm_window_filters_narrow_rows_and_keep_scope_total() {
-        let mut library = LibraryState::new();
-        library.entries = vec![
-            local_entry(
+    fn filters_and_sorts_narrow_rows() {
+        {
+            // Search harmonic and bpm window filters narrow rows and keep scope total.
+            let mut library = LibraryState::new();
+            library.entries = vec![
+                local_entry(
+                    "Library/Jungle/Alpha.flac",
+                    "Alpha Dub",
+                    "King Tubby",
+                    "FLAC",
+                    Some(240.0),
+                ),
+                local_entry(
+                    "Library/Dub/Beta.wav",
+                    "Beta Stepper",
+                    "Scientist",
+                    "WAV",
+                    Some(300.0),
+                ),
+                local_entry(
+                    "Library/Dub/Gamma.flac",
+                    "Gamma Echo",
+                    "Mad Professor",
+                    "FLAC",
+                    None,
+                ),
+            ];
+            let mut cache = TrackAnalysisCache::new();
+            insert_analysis(
+                &mut cache,
                 "Library/Jungle/Alpha.flac",
-                "Alpha Dub",
-                "King Tubby",
-                "FLAC",
-                Some(240.0),
-            ),
-            local_entry(
+                Some(170.0),
+                Some(MusicalKey::minor(9)),
+            );
+            insert_analysis(
+                &mut cache,
                 "Library/Dub/Beta.wav",
-                "Beta Stepper",
-                "Scientist",
-                "WAV",
-                Some(300.0),
-            ),
-            local_entry(
+                Some(70.0),
+                Some(MusicalKey::major(0)),
+            );
+            insert_analysis(
+                &mut cache,
                 "Library/Dub/Gamma.flac",
-                "Gamma Echo",
-                "Mad Professor",
-                "FLAC",
-                None,
-            ),
-        ];
-        let mut cache = TrackAnalysisCache::new();
-        insert_analysis(
-            &mut cache,
-            "Library/Jungle/Alpha.flac",
-            Some(170.0),
-            Some(MusicalKey::minor(9)),
-        );
-        insert_analysis(
-            &mut cache,
-            "Library/Dub/Beta.wav",
-            Some(70.0),
-            Some(MusicalKey::major(0)),
-        );
-        insert_analysis(
-            &mut cache,
-            "Library/Dub/Gamma.flac",
-            Some(128.0),
-            Some(MusicalKey::minor(6)),
-        );
-        let reference = CrateReference {
-            key: Some(MusicalKey::minor(9)),
-            bpm: Some(140.0),
-        };
-        let no_deck = None::<PathBuf>;
-        let deck_paths = [&no_deck, &no_deck];
-        let mut view = LibraryViewCache::default();
+                Some(128.0),
+                Some(MusicalKey::minor(6)),
+            );
+            let reference = CrateReference {
+                key: Some(MusicalKey::minor(9)),
+                bpm: Some(140.0),
+            };
+            let no_deck = None::<PathBuf>;
+            let deck_paths = [&no_deck, &no_deck];
+            let mut view = LibraryViewCache::default();
 
-        library.rebuild_view_cache(
-            &cache,
-            reference,
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(view.rows.len(), 3);
-        assert_eq!(view.total_tracks, 3);
-        assert_eq!(view.version, 1);
-
-        library.create_custom_crate("Late Night");
-        library.add_to_custom_crate("Late Night", "Library/Dub/Beta.wav".into());
-        for (needle, expected_path) in [
-            ("late NIGHT", "Library/Dub/Beta.wav"),
-            ("alpha DUB", "Library/Jungle/Alpha.flac"),
-            ("SCIENTIST", "Library/Dub/Beta.wav"),
-            ("jungle", "Library/Jungle/Alpha.flac"),
-            ("wAv", "Library/Dub/Beta.wav"),
-        ] {
-            library.search_text = needle.to_owned();
             library.rebuild_view_cache(
                 &cache,
                 reference,
@@ -3001,193 +2982,566 @@ mod tests {
                 KeyNotation::Standard,
                 &mut view,
             );
-            assert_eq!(view.rows.len(), 1, "search {needle}");
-            assert_eq!(view.total_tracks, 3, "filters keep the scope total");
-            let path = match &view.rows[0] {
-                LibraryRowId::Local(index) => &library.entries[*index].path,
-                _ => panic!("expected local row"),
-            };
-            assert_eq!(path, &PathBuf::from(expected_path), "search {needle}");
+            assert_eq!(view.rows.len(), 3);
+            assert_eq!(view.total_tracks, 3);
+            assert_eq!(view.version, 1);
+
+            library.create_custom_crate("Late Night");
+            library.add_to_custom_crate("Late Night", "Library/Dub/Beta.wav".into());
+            for (needle, expected_path) in [
+                ("late NIGHT", "Library/Dub/Beta.wav"),
+                ("alpha DUB", "Library/Jungle/Alpha.flac"),
+                ("SCIENTIST", "Library/Dub/Beta.wav"),
+                ("jungle", "Library/Jungle/Alpha.flac"),
+                ("wAv", "Library/Dub/Beta.wav"),
+            ] {
+                library.search_text = needle.to_owned();
+                library.rebuild_view_cache(
+                    &cache,
+                    reference,
+                    deck_paths,
+                    KeyNotation::Standard,
+                    &mut view,
+                );
+                assert_eq!(view.rows.len(), 1, "search {needle}");
+                assert_eq!(view.total_tracks, 3, "filters keep the scope total");
+                let path = match &view.rows[0] {
+                    LibraryRowId::Local(index) => &library.entries[*index].path,
+                    _ => panic!("expected local row"),
+                };
+                assert_eq!(path, &PathBuf::from(expected_path), "search {needle}");
+            }
+
+            library.search_text.clear();
+            library.key_match_only = true;
+            library.rebuild_view_cache(
+                &cache,
+                reference,
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert_eq!(
+                view.rows,
+                vec![LibraryRowId::Local(0), LibraryRowId::Local(1)],
+                "Am keeps exact Am and relative C major, dropping F#m"
+            );
+
+            library.key_match_only = false;
+            library.bpm_window_pct = Some(6.0);
+            library.rebuild_view_cache(
+                &cache,
+                reference,
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert_eq!(
+                view.rows,
+                vec![LibraryRowId::Local(1)],
+                "±6% around 140 includes half-time 70"
+            );
+
+            library.key_match_only = true;
+            library.search_text = "Scientist".to_owned();
+            library.rebuild_view_cache(
+                &cache,
+                reference,
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert_eq!(view.rows, vec![LibraryRowId::Local(1)]);
+            assert_eq!(view.total_tracks, 3);
+
+            let empty_reference = CrateReference::default();
+            library.search_text.clear();
+            library.bpm_window_pct = None;
+            library.rebuild_view_cache(
+                &cache,
+                empty_reference,
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert!(
+                view.rows.is_empty(),
+                "missing reference key matches nothing"
+            );
+            library.key_match_only = false;
+            library.bpm_window_pct = Some(6.0);
+            library.rebuild_view_cache(
+                &cache,
+                empty_reference,
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert!(
+                view.rows.is_empty(),
+                "missing reference BPM matches nothing"
+            );
+            assert_eq!(view.total_tracks, 3);
+            let _ = library;
         }
+        {
+            // Multi column sort places missing values last in both directions.
+            let mut library = LibraryState::new();
+            library.entries = vec![
+                local_entry("sort/a.wav", "Zebra Dub", "King Tubby", "WAV", Some(300.0)),
+                local_entry("sort/b.wav", "alpha Stepper", "", "FLAC", None),
+                local_entry(
+                    "sort/c.wav",
+                    "Beta Echo",
+                    "Augustus Pablo",
+                    "MP3",
+                    Some(180.0),
+                ),
+                local_entry("sort/d.wav", "Delta Version", "", "WAV", Some(240.0)),
+            ];
+            let mut cache = TrackAnalysisCache::new();
+            insert_analysis(
+                &mut cache,
+                "sort/a.wav",
+                Some(174.0),
+                Some(MusicalKey::minor(9)),
+            );
+            insert_analysis(
+                &mut cache,
+                "sort/b.wav",
+                Some(70.0),
+                Some(MusicalKey::major(0)),
+            );
+            insert_analysis(&mut cache, "sort/c.wav", None, Some(MusicalKey::minor(6)));
+            insert_analysis(&mut cache, "sort/d.wav", Some(90.0), None);
 
-        library.search_text.clear();
-        library.key_match_only = true;
-        library.rebuild_view_cache(
-            &cache,
-            reference,
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(
-            view.rows,
-            vec![LibraryRowId::Local(0), LibraryRowId::Local(1)],
-            "Am keeps exact Am and relative C major, dropping F#m"
-        );
+            let played_path = library.entries[1].path.clone();
+            library.mark_played(&played_path);
+            let deck_a = Some(library.entries[0].path.clone());
+            let deck_b = Some(library.entries[3].path.clone());
+            let deck_paths = [&deck_a, &deck_b];
+            let mut view = LibraryViewCache::default();
 
-        library.key_match_only = false;
-        library.bpm_window_pct = Some(6.0);
-        library.rebuild_view_cache(
-            &cache,
-            reference,
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(
-            view.rows,
-            vec![LibraryRowId::Local(1)],
-            "±6% around 140 includes half-time 70"
-        );
-
-        library.key_match_only = true;
-        library.search_text = "Scientist".to_owned();
-        library.rebuild_view_cache(
-            &cache,
-            reference,
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(view.rows, vec![LibraryRowId::Local(1)]);
-        assert_eq!(view.total_tracks, 3);
-
-        let empty_reference = CrateReference::default();
-        library.search_text.clear();
-        library.bpm_window_pct = None;
-        library.rebuild_view_cache(
-            &cache,
-            empty_reference,
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert!(
-            view.rows.is_empty(),
-            "missing reference key matches nothing"
-        );
-        library.key_match_only = false;
-        library.bpm_window_pct = Some(6.0);
-        library.rebuild_view_cache(
-            &cache,
-            empty_reference,
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert!(
-            view.rows.is_empty(),
-            "missing reference BPM matches nothing"
-        );
-        assert_eq!(view.total_tracks, 3);
-        let _ = library;
+            let cases = [
+                (
+                    LibrarySortColumn::Default,
+                    SortDirection::Asc,
+                    vec![0, 1, 2, 3],
+                ),
+                (
+                    LibrarySortColumn::Default,
+                    SortDirection::Desc,
+                    vec![3, 2, 1, 0],
+                ),
+                (
+                    LibrarySortColumn::Status,
+                    SortDirection::Asc,
+                    vec![0, 3, 1, 2],
+                ),
+                (
+                    LibrarySortColumn::Status,
+                    SortDirection::Desc,
+                    vec![1, 3, 0, 2],
+                ),
+                (
+                    LibrarySortColumn::Title,
+                    SortDirection::Asc,
+                    vec![1, 2, 3, 0],
+                ),
+                (
+                    LibrarySortColumn::Title,
+                    SortDirection::Desc,
+                    vec![0, 3, 2, 1],
+                ),
+                (
+                    LibrarySortColumn::Artist,
+                    SortDirection::Asc,
+                    vec![2, 0, 1, 3],
+                ),
+                (
+                    LibrarySortColumn::Artist,
+                    SortDirection::Desc,
+                    vec![0, 2, 1, 3],
+                ),
+                (LibrarySortColumn::Bpm, SortDirection::Asc, vec![1, 3, 0, 2]),
+                (
+                    LibrarySortColumn::Bpm,
+                    SortDirection::Desc,
+                    vec![0, 3, 1, 2],
+                ),
+                (LibrarySortColumn::Key, SortDirection::Asc, vec![0, 1, 2, 3]),
+                (
+                    LibrarySortColumn::Key,
+                    SortDirection::Desc,
+                    vec![2, 1, 0, 3],
+                ),
+                (
+                    LibrarySortColumn::Time,
+                    SortDirection::Asc,
+                    vec![2, 3, 0, 1],
+                ),
+                (
+                    LibrarySortColumn::Time,
+                    SortDirection::Desc,
+                    vec![0, 3, 2, 1],
+                ),
+            ];
+            for (column, direction, expected) in cases {
+                library.sort_column = column;
+                library.sort_direction = direction;
+                library.rebuild_view_cache(
+                    &cache,
+                    CrateReference::default(),
+                    deck_paths,
+                    KeyNotation::Standard,
+                    &mut view,
+                );
+                let actual = view
+                    .rows
+                    .iter()
+                    .map(|row| match row {
+                        LibraryRowId::Local(index) => *index,
+                        _ => panic!("expected local row"),
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "sort {column:?} {direction:?}");
+            }
+        }
     }
 
     #[test]
-    fn multi_column_sort_places_missing_values_last_in_both_directions() {
-        let mut library = LibraryState::new();
-        library.entries = vec![
-            local_entry("sort/a.wav", "Zebra Dub", "King Tubby", "WAV", Some(300.0)),
-            local_entry("sort/b.wav", "alpha Stepper", "", "FLAC", None),
-            local_entry(
-                "sort/c.wav",
-                "Beta Echo",
-                "Augustus Pablo",
-                "MP3",
-                Some(180.0),
-            ),
-            local_entry("sort/d.wav", "Delta Version", "", "WAV", Some(240.0)),
-        ];
-        let mut cache = TrackAnalysisCache::new();
-        insert_analysis(
-            &mut cache,
-            "sort/a.wav",
-            Some(174.0),
-            Some(MusicalKey::minor(9)),
-        );
-        insert_analysis(
-            &mut cache,
-            "sort/b.wav",
-            Some(70.0),
-            Some(MusicalKey::major(0)),
-        );
-        insert_analysis(&mut cache, "sort/c.wav", None, Some(MusicalKey::minor(6)));
-        insert_analysis(&mut cache, "sort/d.wav", Some(90.0), None);
+    fn in_place_row_updates_match_a_full_rebuild() {
+        {
+            // Duration change moves time sorted row in place like a full rebuild.
+            const COUNT: usize = 50_000;
+            let mut library = LibraryState::new();
+            library.entries = (0..COUNT)
+                .map(|index| {
+                    let path = if index >= 333 && index % 1000 == 333 {
+                        format!("Library/Set/Artist - Track {}.flac", index - 333)
+                    } else {
+                        format!("Library/Set/Artist - Track {index}.flac")
+                    };
+                    let title = if index % 3 == 0 {
+                        format!("Dub Stepper {index}")
+                    } else {
+                        format!("Jungle Roller {index}")
+                    };
+                    let duration = if index % 13 == 0 {
+                        None
+                    } else if index % 3 == 0 {
+                        Some(120.0 + (index % 5) as f64)
+                    } else {
+                        Some(60.0 + (index % 97) as f64 * 0.5)
+                    };
+                    local_entry(&path, &title, "Artist", "FLAC", duration)
+                })
+                .collect();
+            let cache = TrackAnalysisCache::new();
+            let reference = CrateReference::default();
+            let no_deck = None::<PathBuf>;
+            let deck_paths = [&no_deck, &no_deck];
+            let mut view = LibraryViewCache::default();
 
-        let played_path = library.entries[1].path.clone();
-        library.mark_played(&played_path);
-        let deck_a = Some(library.entries[0].path.clone());
-        let deck_b = Some(library.entries[3].path.clone());
-        let deck_paths = [&deck_a, &deck_b];
-        let mut view = LibraryViewCache::default();
+            fn check_move(
+                library: &mut LibraryState,
+                cache: &TrackAnalysisCache,
+                view: &mut LibraryViewCache,
+                target: usize,
+                seconds: f64,
+                context: &str,
+            ) {
+                let reference = CrateReference::default();
+                let deck_paths = [&None, &None];
+                let path = library.entries[target].path.clone();
+                // A load marks the track as played before its new length arrives.
+                library.mark_played(&path);
+                assert!(
+                    library.set_duration(&path, seconds),
+                    "{context}: duration must change"
+                );
+                assert_eq!(
+                    library.apply_duration_changes_to_view_cache(reference, deck_paths, view),
+                    DurationViewUpdate::Updated,
+                    "{context}: must not take the full rebuild path"
+                );
+                let incremental_rows = view.rows.clone();
+                library.view_memo.get_mut().take();
+                library.rebuild_view_cache(
+                    cache,
+                    reference,
+                    deck_paths,
+                    KeyNotation::Standard,
+                    view,
+                );
+                assert_eq!(
+                    incremental_rows, view.rows,
+                    "{context}: row order must match a full rebuild"
+                );
+            }
 
-        let cases = [
-            (
-                LibrarySortColumn::Default,
-                SortDirection::Asc,
-                vec![0, 1, 2, 3],
-            ),
-            (
-                LibrarySortColumn::Default,
-                SortDirection::Desc,
-                vec![3, 2, 1, 0],
-            ),
-            (
-                LibrarySortColumn::Status,
-                SortDirection::Asc,
-                vec![0, 3, 1, 2],
-            ),
-            (
-                LibrarySortColumn::Status,
-                SortDirection::Desc,
-                vec![1, 3, 0, 2],
-            ),
-            (
-                LibrarySortColumn::Title,
-                SortDirection::Asc,
-                vec![1, 2, 3, 0],
-            ),
-            (
-                LibrarySortColumn::Title,
-                SortDirection::Desc,
-                vec![0, 3, 2, 1],
-            ),
-            (
-                LibrarySortColumn::Artist,
-                SortDirection::Asc,
-                vec![2, 0, 1, 3],
-            ),
-            (
-                LibrarySortColumn::Artist,
-                SortDirection::Desc,
-                vec![0, 2, 1, 3],
-            ),
-            (LibrarySortColumn::Bpm, SortDirection::Asc, vec![1, 3, 0, 2]),
-            (
-                LibrarySortColumn::Bpm,
-                SortDirection::Desc,
-                vec![0, 3, 1, 2],
-            ),
-            (LibrarySortColumn::Key, SortDirection::Asc, vec![0, 1, 2, 3]),
-            (
-                LibrarySortColumn::Key,
-                SortDirection::Desc,
-                vec![2, 1, 0, 3],
-            ),
-            (
-                LibrarySortColumn::Time,
-                SortDirection::Asc,
-                vec![2, 3, 0, 1],
-            ),
-            (
-                LibrarySortColumn::Time,
-                SortDirection::Desc,
-                vec![0, 3, 2, 1],
-            ),
-        ];
-        for (column, direction, expected) in cases {
-            library.sort_column = column;
-            library.sort_direction = direction;
+            library.sort_column = LibrarySortColumn::Time;
+            library.sort_direction = SortDirection::Asc;
+            library.search_text = "dub stepper".to_owned();
+            library.rebuild_view_cache(
+                &cache,
+                reference,
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            // An unknown duration on a path shared by several rows moves into a tied value.
+            check_move(
+                &mut library,
+                &cache,
+                &mut view,
+                0,
+                120.0,
+                "asc unknown duplicate",
+            );
+            // A known duration moves into another tied value, keeping order tie-breaks.
+            check_move(&mut library, &cache, &mut view, 24_000, 121.0, "asc tie");
+
+            library.sort_direction = SortDirection::Desc;
+            library.view_memo.get_mut().take();
+            library.rebuild_view_cache(
+                &cache,
+                reference,
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            check_move(&mut library, &cache, &mut view, 3, 121.0, "desc tie");
+            check_move(&mut library, &cache, &mut view, 48_000, 123.0, "desc tie");
+        }
+        {
+            // Duration change moves every duplicate imported row in place.
+            let mut library = LibraryState::new();
+            let mut playlist = ImportedPlaylist::new("Set");
+            for index in 0..300 {
+                let path = if index < 60 {
+                    PathBuf::from("Imported/Dup A.flac")
+                } else if index < 120 {
+                    PathBuf::from("Imported/Dup B.flac")
+                } else {
+                    PathBuf::from(format!("Imported/Unique {index}.wav"))
+                };
+                let mut track = crate::track_meta::ImportedTrack::new(path);
+                track.title = format!("Track {index}");
+                track.duration = if index < 120 || index % 7 == 0 {
+                    None
+                } else {
+                    Some(120.0 + (index % 5) as f64)
+                };
+                playlist.tracks.push(track);
+            }
+            library.virtual_crates = vec![VirtualCrate {
+                id: "m3u:dup".to_owned(),
+                name: "Imported".to_owned(),
+                source: crate::track_meta::ImportSource::M3u,
+                origin: None,
+                playlists: vec![playlist],
+            }];
+            library.selection = LibrarySidebarSelection::ImportedCrate {
+                crate_id: "m3u:dup".to_owned(),
+                playlist: Vec::new(),
+            };
+            library.sort_column = LibrarySortColumn::Time;
+            let cache = TrackAnalysisCache::new();
+            let reference = CrateReference::default();
+            let no_deck = None::<PathBuf>;
+            let deck_paths = [&no_deck, &no_deck];
+            let mut view = LibraryViewCache::default();
+            let cases = [
+                (SortDirection::Asc, "Imported/Dup A.flac", 210.5),
+                (SortDirection::Desc, "Imported/Dup B.flac", 330.25),
+            ];
+            for (direction, path, seconds) in cases {
+                library.sort_direction = direction;
+                library.view_memo.get_mut().take();
+                library.rebuild_view_cache(
+                    &cache,
+                    reference,
+                    deck_paths,
+                    KeyNotation::Standard,
+                    &mut view,
+                );
+                assert!(library.set_duration(Path::new(path), seconds));
+                assert_eq!(
+                    library.apply_duration_changes_to_view_cache(reference, deck_paths, &mut view),
+                    DurationViewUpdate::Updated,
+                    "direction {direction:?}"
+                );
+                let incremental_rows = view.rows.clone();
+                library.view_memo.get_mut().take();
+                library.rebuild_view_cache(
+                    &cache,
+                    reference,
+                    deck_paths,
+                    KeyNotation::Standard,
+                    &mut view,
+                );
+                assert_eq!(incremental_rows, view.rows, "direction {direction:?}");
+            }
+        }
+        {
+            // Thumb hashes update for video and audio entries.
+            let missing = PathBuf::from("Library/missing.wav");
+            let video = CrateEntry {
+                media_kind: MediaKind::Video,
+                thumb_hash: Some("0123abcd".to_owned()),
+                ..local_entry(
+                    "Library/Clips/intro.mp4",
+                    "Intro Clip",
+                    "",
+                    "MP4",
+                    Some(15.0),
+                )
+            };
+            let audio_path = PathBuf::from("Library/Dub/alpha.wav");
+            let audio = local_entry(
+                "Library/Dub/alpha.wav",
+                "Alpha",
+                "King Tubby",
+                "WAV",
+                Some(200.0),
+            );
+            let mut library = LibraryState::new();
+            library.entries = vec![video, audio];
+            let video_path = PathBuf::from("Library/Clips/intro.mp4");
+            assert_eq!(library.thumb_hash_for_path(&video_path), Some("0123abcd"));
+            assert_eq!(library.thumb_hash_for_path(&audio_path), None);
+            assert!(!library.set_thumb_hash(&video_path, Some("0123abcd".to_owned())));
+            assert!(library.set_thumb_hash(&video_path, Some("ffff0000".to_owned())));
+            assert_eq!(library.thumb_hash_for_path(&video_path), Some("ffff0000"));
+            assert!(library.set_thumb_hash(&video_path, None));
+            assert_eq!(library.thumb_hash_for_path(&video_path), None);
+            assert!(library.set_thumb_hash(&audio_path, Some("feedbeef".to_owned())));
+            assert_eq!(library.thumb_hash_for_path(&audio_path), Some("feedbeef"));
+            assert!(!library.set_thumb_hash(&missing, Some("x".to_owned())));
+            assert_eq!(library.thumb_hash_for_path(&missing), None);
+        }
+    }
+
+    #[test]
+    fn indexes_refresh_after_library_and_analysis_changes() {
+        {
+            // Indexed sidebar prepare search caches refresh after mutations.
+            let mut library = LibraryState::new();
+            library.entries = vec![
+                local_entry(
+                    "Library/Dub/Alpha.flac",
+                    "Alpha Dub",
+                    "King Tubby",
+                    "FLAC",
+                    Some(200.0),
+                ),
+                local_entry(
+                    "Library/Dub/Beta.wav",
+                    "Beta Stepper",
+                    "Scientist",
+                    "WAV",
+                    Some(300.0),
+                ),
+                local_entry("Library/Jungle/Gamma.flac", "Gamma Echo", "", "", None),
+            ];
+            library.folders = vec![PathBuf::from("Library")];
+            let mut delta =
+                crate::track_meta::ImportedTrack::new(PathBuf::from("Imported/Delta.wav"));
+            delta.title = "Delta Dub".to_owned();
+            delta.artist = "Augustus Pablo".to_owned();
+            let mut nested = ImportedPlaylist::new("Nested");
+            nested.tracks.push(delta.clone());
+            let mut warmup = ImportedPlaylist::new("Warmup");
+            warmup.tracks.push(delta);
+            warmup.children.push(nested);
+            library.virtual_crates = vec![VirtualCrate {
+                id: "m3u:imported".to_owned(),
+                name: "Imported Set".to_owned(),
+                source: crate::track_meta::ImportSource::M3u,
+                origin: None,
+                playlists: vec![warmup],
+            }];
+            let mut cache = TrackAnalysisCache::new();
+            insert_analysis(
+                &mut cache,
+                "Library/Jungle/Gamma.flac",
+                Some(128.0),
+                Some(MusicalKey::minor(6)),
+            );
+            if let Some(analysis) = cache.get_mut(Path::new("Library/Jungle/Gamma.flac")) {
+                analysis.artist = Some("Mad Professor".to_owned());
+            }
+
+            assert!(library.create_custom_crate("Dub Weapons"));
+            assert!(library.add_to_custom_crate("Dub Weapons", "Library/Dub/Alpha.flac".into()));
+            assert!(library.add_to_custom_crate("Dub Weapons", "Imported/Delta.wav".into()));
+            assert!(library.toggle_prepare(Path::new("Library/Dub/Alpha.flac")));
+            assert!(library.toggle_prepare(Path::new("Imported/Delta.wav")));
+            assert!(library.is_in_prepare(Path::new("Imported/Delta.wav")));
+            assert!(!library.is_in_prepare(Path::new("Library/Dub/Beta.wav")));
+
+            let custom = library.sidebar_custom_crates();
+            assert_eq!(custom.len(), 1);
+            assert_eq!(custom[0].label, "Dub Weapons");
+            assert_eq!(custom[0].count, 2);
+
+            let folders = library.sidebar_folder_items();
+            assert_eq!(folders.len(), 1);
+            assert_eq!(
+                (folders[0].label.as_str(), folders[0].count),
+                ("Library", 3)
+            );
+            assert!(folders[0].expandable && !folders[0].expanded);
+            library
+                .expanded_nodes
+                .insert(LibrarySidebarSelection::Folder(PathBuf::from("Library")));
+            let folders = library.sidebar_folder_items();
+            assert_eq!(
+                folders
+                    .iter()
+                    .map(|item| (item.label.as_str(), item.count, item.depth))
+                    .collect::<Vec<_>>(),
+                vec![("Library", 3, 0), ("Dub", 2, 1), ("Jungle", 1, 1)]
+            );
+
+            let imported = library.sidebar_imported_items();
+            assert_eq!(imported.len(), 1);
+            assert_eq!(
+                (
+                    imported[0].label.as_str(),
+                    imported[0].count,
+                    imported[0].expandable
+                ),
+                ("Imported Set", 2, true)
+            );
+            let root_selection = LibrarySidebarSelection::ImportedCrate {
+                crate_id: "m3u:imported".to_owned(),
+                playlist: Vec::new(),
+            };
+            library.expanded_nodes.insert(root_selection);
+            let imported = library.sidebar_imported_items();
+            assert_eq!(
+                imported
+                    .iter()
+                    .map(|item| (item.label.as_str(), item.count, item.depth))
+                    .collect::<Vec<_>>(),
+                vec![("Imported Set", 2, 0), ("Warmup", 2, 1)]
+            );
+            library
+                .expanded_nodes
+                .insert(LibrarySidebarSelection::ImportedCrate {
+                    crate_id: "m3u:imported".to_owned(),
+                    playlist: vec![0],
+                });
+            assert_eq!(library.sidebar_imported_items().len(), 3);
+
+            let no_deck = None::<PathBuf>;
+            let deck_paths = [&no_deck, &no_deck];
+            let mut view = LibraryViewCache::default();
+            library.sort_column = LibrarySortColumn::Title;
+            library.sort_direction = SortDirection::Asc;
+            library.search_text = "mad professor".to_owned();
             library.rebuild_view_cache(
                 &cache,
                 CrateReference::default(),
@@ -3195,695 +3549,354 @@ mod tests {
                 KeyNotation::Standard,
                 &mut view,
             );
-            let actual = view
-                .rows
-                .iter()
-                .map(|row| match row {
-                    LibraryRowId::Local(index) => *index,
-                    _ => panic!("expected local row"),
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(actual, expected, "sort {column:?} {direction:?}");
-        }
-    }
+            assert_eq!(
+                view.rows,
+                vec![LibraryRowId::Local(2)],
+                "analysis artist fallback participates in search"
+            );
 
-    #[test]
-    fn duration_change_moves_time_sorted_row_in_place_like_a_full_rebuild() {
-        const COUNT: usize = 50_000;
-        let mut library = LibraryState::new();
-        library.entries = (0..COUNT)
-            .map(|index| {
-                let path = if index >= 333 && index % 1000 == 333 {
-                    format!("Library/Set/Artist - Track {}.flac", index - 333)
-                } else {
-                    format!("Library/Set/Artist - Track {index}.flac")
-                };
-                let title = if index % 3 == 0 {
-                    format!("Dub Stepper {index}")
-                } else {
-                    format!("Jungle Roller {index}")
-                };
-                let duration = if index % 13 == 0 {
-                    None
-                } else if index % 3 == 0 {
-                    Some(120.0 + (index % 5) as f64)
-                } else {
-                    Some(60.0 + (index % 97) as f64 * 0.5)
-                };
-                local_entry(&path, &title, "Artist", "FLAC", duration)
-            })
-            .collect();
-        let cache = TrackAnalysisCache::new();
-        let reference = CrateReference::default();
-        let no_deck = None::<PathBuf>;
-        let deck_paths = [&no_deck, &no_deck];
-        let mut view = LibraryViewCache::default();
+            library.selection = LibrarySidebarSelection::CustomCrate("Dub Weapons".to_owned());
+            library.search_text = "dub weapons".to_owned();
+            library.rebuild_view_cache(
+                &cache,
+                CrateReference::default(),
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert_eq!(
+                view.rows,
+                vec![
+                    LibraryRowId::Local(0),
+                    LibraryRowId::Virtual {
+                        crate_id: "m3u:imported".to_owned(),
+                        playlist: vec![0],
+                        track: 0,
+                    }
+                ]
+            );
 
-        fn check_move(
-            library: &mut LibraryState,
-            cache: &TrackAnalysisCache,
-            view: &mut LibraryViewCache,
-            target: usize,
-            seconds: f64,
-            context: &str,
-        ) {
-            let reference = CrateReference::default();
-            let deck_paths = [&None, &None];
-            let path = library.entries[target].path.clone();
-            // A load marks the track as played before its new length arrives.
-            library.mark_played(&path);
+            library.search_text.clear();
+            library.selection = LibrarySidebarSelection::Prepare;
+            library.rebuild_view_cache(
+                &cache,
+                CrateReference::default(),
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert_eq!(
+                view.rows,
+                vec![
+                    LibraryRowId::Local(0),
+                    LibraryRowId::Virtual {
+                        crate_id: "m3u:imported".to_owned(),
+                        playlist: vec![0],
+                        track: 0,
+                    }
+                ]
+            );
+            assert!(!library.toggle_prepare(Path::new("Library/Dub/Alpha.flac")));
             assert!(
-                library.set_duration(&path, seconds),
-                "{context}: duration must change"
+                library.indexes.borrow().built,
+                "prepare toggle keeps indexes"
             );
-            assert_eq!(
-                library.apply_duration_changes_to_view_cache(reference, deck_paths, view),
-                DurationViewUpdate::Updated,
-                "{context}: must not take the full rebuild path"
-            );
-            let incremental_rows = view.rows.clone();
-            library.view_memo.get_mut().take();
-            library.rebuild_view_cache(cache, reference, deck_paths, KeyNotation::Standard, view);
-            assert_eq!(
-                incremental_rows, view.rows,
-                "{context}: row order must match a full rebuild"
-            );
-        }
+            assert!(!library.is_in_prepare(Path::new("Library/Dub/Alpha.flac")));
+            assert_eq!(library.indexes.borrow().prepare_rows.len(), 1);
+            assert!(library.add_to_custom_crate("Dub Weapons", "Library/Dub/Beta.wav".into()));
+            assert_eq!(library.sidebar_custom_crates()[0].count, 3);
 
-        library.sort_column = LibrarySortColumn::Time;
-        library.sort_direction = SortDirection::Asc;
-        library.search_text = "dub stepper".to_owned();
-        library.rebuild_view_cache(
-            &cache,
-            reference,
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        // An unknown duration on a path shared by several rows moves into a tied value.
-        check_move(
-            &mut library,
-            &cache,
-            &mut view,
-            0,
-            120.0,
-            "asc unknown duplicate",
-        );
-        // A known duration moves into another tied value, keeping order tie-breaks.
-        check_move(&mut library, &cache, &mut view, 24_000, 121.0, "asc tie");
-
-        library.sort_direction = SortDirection::Desc;
-        library.view_memo.get_mut().take();
-        library.rebuild_view_cache(
-            &cache,
-            reference,
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        check_move(&mut library, &cache, &mut view, 3, 121.0, "desc tie");
-        check_move(&mut library, &cache, &mut view, 48_000, 123.0, "desc tie");
-    }
-
-    #[test]
-    fn duration_change_moves_every_duplicate_imported_row_in_place() {
-        let mut library = LibraryState::new();
-        let mut playlist = ImportedPlaylist::new("Set");
-        for index in 0..300 {
-            let path = if index < 60 {
-                PathBuf::from("Imported/Dup A.flac")
-            } else if index < 120 {
-                PathBuf::from("Imported/Dup B.flac")
-            } else {
-                PathBuf::from(format!("Imported/Unique {index}.wav"))
-            };
-            let mut track = crate::track_meta::ImportedTrack::new(path);
-            track.title = format!("Track {index}");
-            track.duration = if index < 120 || index % 7 == 0 {
-                None
-            } else {
-                Some(120.0 + (index % 5) as f64)
-            };
-            playlist.tracks.push(track);
-        }
-        library.virtual_crates = vec![VirtualCrate {
-            id: "m3u:dup".to_owned(),
-            name: "Imported".to_owned(),
-            source: crate::track_meta::ImportSource::M3u,
-            origin: None,
-            playlists: vec![playlist],
-        }];
-        library.selection = LibrarySidebarSelection::ImportedCrate {
-            crate_id: "m3u:dup".to_owned(),
-            playlist: Vec::new(),
-        };
-        library.sort_column = LibrarySortColumn::Time;
-        let cache = TrackAnalysisCache::new();
-        let reference = CrateReference::default();
-        let no_deck = None::<PathBuf>;
-        let deck_paths = [&no_deck, &no_deck];
-        let mut view = LibraryViewCache::default();
-        let cases = [
-            (SortDirection::Asc, "Imported/Dup A.flac", 210.5),
-            (SortDirection::Desc, "Imported/Dup B.flac", 330.25),
-        ];
-        for (direction, path, seconds) in cases {
-            library.sort_direction = direction;
-            library.view_memo.get_mut().take();
+            // External persisted data and analysis-cache edits require the parent to invalidate.
+            library.entries[2].artist = Some("New Artist".to_owned());
+            library.search_text = "new artist".to_owned();
+            library.selection = LibrarySidebarSelection::AllTracks;
+            library.invalidate_indexes();
             library.rebuild_view_cache(
                 &cache,
-                reference,
+                CrateReference::default(),
                 deck_paths,
                 KeyNotation::Standard,
                 &mut view,
             );
-            assert!(library.set_duration(Path::new(path), seconds));
-            assert_eq!(
-                library.apply_duration_changes_to_view_cache(reference, deck_paths, &mut view),
-                DurationViewUpdate::Updated,
-                "direction {direction:?}"
-            );
-            let incremental_rows = view.rows.clone();
-            library.view_memo.get_mut().take();
+            assert_eq!(view.rows, vec![LibraryRowId::Local(2)]);
+            let version_before = view.version;
             library.rebuild_view_cache(
                 &cache,
-                reference,
+                CrateReference::default(),
                 deck_paths,
                 KeyNotation::Standard,
                 &mut view,
             );
-            assert_eq!(incremental_rows, view.rows, "direction {direction:?}");
+            assert_eq!(view.rows, vec![LibraryRowId::Local(2)]);
+            assert_eq!(view.version, version_before.wrapping_add(1));
         }
-    }
-
-    #[test]
-    fn thumb_hashes_update_for_video_and_audio_entries() {
-        let missing = PathBuf::from("Library/missing.wav");
-        let video = CrateEntry {
-            media_kind: MediaKind::Video,
-            thumb_hash: Some("0123abcd".to_owned()),
-            ..local_entry(
-                "Library/Clips/intro.mp4",
-                "Intro Clip",
-                "",
-                "MP4",
-                Some(15.0),
-            )
-        };
-        let audio_path = PathBuf::from("Library/Dub/alpha.wav");
-        let audio = local_entry(
-            "Library/Dub/alpha.wav",
-            "Alpha",
-            "King Tubby",
-            "WAV",
-            Some(200.0),
-        );
-        let mut library = LibraryState::new();
-        library.entries = vec![video, audio];
-        let video_path = PathBuf::from("Library/Clips/intro.mp4");
-        assert_eq!(library.thumb_hash_for_path(&video_path), Some("0123abcd"));
-        assert_eq!(library.thumb_hash_for_path(&audio_path), None);
-        assert!(!library.set_thumb_hash(&video_path, Some("0123abcd".to_owned())));
-        assert!(library.set_thumb_hash(&video_path, Some("ffff0000".to_owned())));
-        assert_eq!(library.thumb_hash_for_path(&video_path), Some("ffff0000"));
-        assert!(library.set_thumb_hash(&video_path, None));
-        assert_eq!(library.thumb_hash_for_path(&video_path), None);
-        assert!(library.set_thumb_hash(&audio_path, Some("feedbeef".to_owned())));
-        assert_eq!(library.thumb_hash_for_path(&audio_path), Some("feedbeef"));
-        assert!(!library.set_thumb_hash(&missing, Some("x".to_owned())));
-        assert_eq!(library.thumb_hash_for_path(&missing), None);
-    }
-
-    #[test]
-    fn indexed_sidebar_prepare_search_caches_refresh_after_mutations() {
-        let mut library = LibraryState::new();
-        library.entries = vec![
-            local_entry(
-                "Library/Dub/Alpha.flac",
-                "Alpha Dub",
-                "King Tubby",
+        {
+            // External analysis and library invalidation refreshes filters and sidebar.
+            let mut library = LibraryState::new();
+            library.entries = vec![local_entry(
+                "Music/one.flac",
+                "One",
+                "Artist",
                 "FLAC",
-                Some(200.0),
-            ),
-            local_entry(
-                "Library/Dub/Beta.wav",
-                "Beta Stepper",
-                "Scientist",
+                Some(180.0),
+            )];
+            library.folders = vec![PathBuf::from("Music")];
+            let mut cache = TrackAnalysisCache::new();
+            insert_analysis(
+                &mut cache,
+                "Music/one.flac",
+                Some(140.0),
+                Some(MusicalKey::minor(9)),
+            );
+            let no_deck = None::<PathBuf>;
+            let deck_paths = [&no_deck, &no_deck];
+            let mut view = LibraryViewCache::default();
+            library.key_match_only = false;
+            library.bpm_window_pct = Some(6.0);
+            library.rebuild_view_cache(
+                &cache,
+                CrateReference {
+                    key: Some(MusicalKey::minor(9)),
+                    bpm: Some(140.0),
+                },
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert_eq!(view.rows, vec![LibraryRowId::Local(0)]);
+            insert_analysis(
+                &mut cache,
+                "Music/one.flac",
+                Some(100.0),
+                Some(MusicalKey::minor(9)),
+            );
+            library.invalidate_analysis();
+            assert!(
+                library.indexes.borrow().built,
+                "analysis invalidation keeps search and folder indexes"
+            );
+            assert_eq!(library.sidebar_folder_items()[0].count, 1);
+            library.rebuild_view_cache(
+                &cache,
+                CrateReference {
+                    key: Some(MusicalKey::minor(9)),
+                    bpm: Some(140.0),
+                },
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert!(
+                view.rows.is_empty(),
+                "stale BPM snapshot must be invalidated"
+            );
+            library.bpm_window_pct = None;
+            library.entries.push(local_entry(
+                "Music/two.wav",
+                "Two",
+                "Artist",
                 "WAV",
-                Some(300.0),
-            ),
-            local_entry("Library/Jungle/Gamma.flac", "Gamma Echo", "", "", None),
-        ];
-        library.folders = vec![PathBuf::from("Library")];
-        let mut delta = crate::track_meta::ImportedTrack::new(PathBuf::from("Imported/Delta.wav"));
-        delta.title = "Delta Dub".to_owned();
-        delta.artist = "Augustus Pablo".to_owned();
-        let mut nested = ImportedPlaylist::new("Nested");
-        nested.tracks.push(delta.clone());
-        let mut warmup = ImportedPlaylist::new("Warmup");
-        warmup.tracks.push(delta);
-        warmup.children.push(nested);
-        library.virtual_crates = vec![VirtualCrate {
-            id: "m3u:imported".to_owned(),
-            name: "Imported Set".to_owned(),
-            source: crate::track_meta::ImportSource::M3u,
-            origin: None,
-            playlists: vec![warmup],
-        }];
-        let mut cache = TrackAnalysisCache::new();
-        insert_analysis(
-            &mut cache,
-            "Library/Jungle/Gamma.flac",
-            Some(128.0),
-            Some(MusicalKey::minor(6)),
-        );
-        if let Some(analysis) = cache.get_mut(Path::new("Library/Jungle/Gamma.flac")) {
-            analysis.artist = Some("Mad Professor".to_owned());
+                Some(120.0),
+            ));
+            library.invalidate_indexes();
+            assert_eq!(library.sidebar_folder_items()[0].count, 2);
+            library.rebuild_view_cache(
+                &cache,
+                CrateReference::default(),
+                deck_paths,
+                KeyNotation::Standard,
+                &mut view,
+            );
+            assert_eq!(view.rows.len(), 2);
         }
-
-        assert!(library.create_custom_crate("Dub Weapons"));
-        assert!(library.add_to_custom_crate("Dub Weapons", "Library/Dub/Alpha.flac".into()));
-        assert!(library.add_to_custom_crate("Dub Weapons", "Imported/Delta.wav".into()));
-        assert!(library.toggle_prepare(Path::new("Library/Dub/Alpha.flac")));
-        assert!(library.toggle_prepare(Path::new("Imported/Delta.wav")));
-        assert!(library.is_in_prepare(Path::new("Imported/Delta.wav")));
-        assert!(!library.is_in_prepare(Path::new("Library/Dub/Beta.wav")));
-
-        let custom = library.sidebar_custom_crates();
-        assert_eq!(custom.len(), 1);
-        assert_eq!(custom[0].label, "Dub Weapons");
-        assert_eq!(custom[0].count, 2);
-
-        let folders = library.sidebar_folder_items();
-        assert_eq!(folders.len(), 1);
-        assert_eq!(
-            (folders[0].label.as_str(), folders[0].count),
-            ("Library", 3)
-        );
-        assert!(folders[0].expandable && !folders[0].expanded);
-        library
-            .expanded_nodes
-            .insert(LibrarySidebarSelection::Folder(PathBuf::from("Library")));
-        let folders = library.sidebar_folder_items();
-        assert_eq!(
-            folders
-                .iter()
-                .map(|item| (item.label.as_str(), item.count, item.depth))
-                .collect::<Vec<_>>(),
-            vec![("Library", 3, 0), ("Dub", 2, 1), ("Jungle", 1, 1)]
-        );
-
-        let imported = library.sidebar_imported_items();
-        assert_eq!(imported.len(), 1);
-        assert_eq!(
-            (
-                imported[0].label.as_str(),
-                imported[0].count,
-                imported[0].expandable
-            ),
-            ("Imported Set", 2, true)
-        );
-        let root_selection = LibrarySidebarSelection::ImportedCrate {
-            crate_id: "m3u:imported".to_owned(),
-            playlist: Vec::new(),
-        };
-        library.expanded_nodes.insert(root_selection);
-        let imported = library.sidebar_imported_items();
-        assert_eq!(
-            imported
-                .iter()
-                .map(|item| (item.label.as_str(), item.count, item.depth))
-                .collect::<Vec<_>>(),
-            vec![("Imported Set", 2, 0), ("Warmup", 2, 1)]
-        );
-        library
-            .expanded_nodes
-            .insert(LibrarySidebarSelection::ImportedCrate {
-                crate_id: "m3u:imported".to_owned(),
-                playlist: vec![0],
-            });
-        assert_eq!(library.sidebar_imported_items().len(), 3);
-
-        let no_deck = None::<PathBuf>;
-        let deck_paths = [&no_deck, &no_deck];
-        let mut view = LibraryViewCache::default();
-        library.sort_column = LibrarySortColumn::Title;
-        library.sort_direction = SortDirection::Asc;
-        library.search_text = "mad professor".to_owned();
-        library.rebuild_view_cache(
-            &cache,
-            CrateReference::default(),
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(
-            view.rows,
-            vec![LibraryRowId::Local(2)],
-            "analysis artist fallback participates in search"
-        );
-
-        library.selection = LibrarySidebarSelection::CustomCrate("Dub Weapons".to_owned());
-        library.search_text = "dub weapons".to_owned();
-        library.rebuild_view_cache(
-            &cache,
-            CrateReference::default(),
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(
-            view.rows,
-            vec![
-                LibraryRowId::Local(0),
-                LibraryRowId::Virtual {
-                    crate_id: "m3u:imported".to_owned(),
-                    playlist: vec![0],
-                    track: 0,
-                }
-            ]
-        );
-
-        library.search_text.clear();
-        library.selection = LibrarySidebarSelection::Prepare;
-        library.rebuild_view_cache(
-            &cache,
-            CrateReference::default(),
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(
-            view.rows,
-            vec![
-                LibraryRowId::Local(0),
-                LibraryRowId::Virtual {
-                    crate_id: "m3u:imported".to_owned(),
-                    playlist: vec![0],
-                    track: 0,
-                }
-            ]
-        );
-        assert!(!library.toggle_prepare(Path::new("Library/Dub/Alpha.flac")));
-        assert!(
-            library.indexes.borrow().built,
-            "prepare toggle keeps indexes"
-        );
-        assert!(!library.is_in_prepare(Path::new("Library/Dub/Alpha.flac")));
-        assert_eq!(library.indexes.borrow().prepare_rows.len(), 1);
-        assert!(library.add_to_custom_crate("Dub Weapons", "Library/Dub/Beta.wav".into()));
-        assert_eq!(library.sidebar_custom_crates()[0].count, 3);
-
-        // External persisted data and analysis-cache edits require the parent to invalidate.
-        library.entries[2].artist = Some("New Artist".to_owned());
-        library.search_text = "new artist".to_owned();
-        library.selection = LibrarySidebarSelection::AllTracks;
-        library.invalidate_indexes();
-        library.rebuild_view_cache(
-            &cache,
-            CrateReference::default(),
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(view.rows, vec![LibraryRowId::Local(2)]);
-        let version_before = view.version;
-        library.rebuild_view_cache(
-            &cache,
-            CrateReference::default(),
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(view.rows, vec![LibraryRowId::Local(2)]);
-        assert_eq!(view.version, version_before.wrapping_add(1));
     }
 
     #[test]
-    fn external_analysis_and_library_invalidation_refreshes_filters_and_sidebar() {
-        let mut library = LibraryState::new();
-        library.entries = vec![local_entry(
-            "Music/one.flac",
-            "One",
-            "Artist",
-            "FLAC",
-            Some(180.0),
-        )];
-        library.folders = vec![PathBuf::from("Music")];
-        let mut cache = TrackAnalysisCache::new();
-        insert_analysis(
-            &mut cache,
-            "Music/one.flac",
-            Some(140.0),
-            Some(MusicalKey::minor(9)),
-        );
-        let no_deck = None::<PathBuf>;
-        let deck_paths = [&no_deck, &no_deck];
-        let mut view = LibraryViewCache::default();
-        library.key_match_only = false;
-        library.bpm_window_pct = Some(6.0);
-        library.rebuild_view_cache(
-            &cache,
-            CrateReference {
-                key: Some(MusicalKey::minor(9)),
-                bpm: Some(140.0),
-            },
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(view.rows, vec![LibraryRowId::Local(0)]);
-        insert_analysis(
-            &mut cache,
-            "Music/one.flac",
-            Some(100.0),
-            Some(MusicalKey::minor(9)),
-        );
-        library.invalidate_analysis();
-        assert!(
-            library.indexes.borrow().built,
-            "analysis invalidation keeps search and folder indexes"
-        );
-        assert_eq!(library.sidebar_folder_items()[0].count, 1);
-        library.rebuild_view_cache(
-            &cache,
-            CrateReference {
-                key: Some(MusicalKey::minor(9)),
-                bpm: Some(140.0),
-            },
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert!(
-            view.rows.is_empty(),
-            "stale BPM snapshot must be invalidated"
-        );
-        library.bpm_window_pct = None;
-        library.entries.push(local_entry(
-            "Music/two.wav",
-            "Two",
-            "Artist",
-            "WAV",
-            Some(120.0),
-        ));
-        library.invalidate_indexes();
-        assert_eq!(library.sidebar_folder_items()[0].count, 2);
-        library.rebuild_view_cache(
-            &cache,
-            CrateReference::default(),
-            deck_paths,
-            KeyNotation::Standard,
-            &mut view,
-        );
-        assert_eq!(view.rows.len(), 2);
-    }
+    fn removals_and_moves_keep_the_library_consistent() {
+        {
+            // Crate mutations invalidate indexes and preserve shared tracks.
+            let mut library = LibraryState::new();
+            library.entries = vec![
+                local_entry("Music/one.wav", "One", "Artist", "WAV", Some(120.0)),
+                local_entry("Music/two.wav", "Two", "Artist", "WAV", Some(180.0)),
+            ];
+            library.folders = vec![PathBuf::from("Music")];
+            assert!(library.create_custom_crate("Dub"));
+            assert!(library.create_custom_crate("Jungle"));
+            let one = PathBuf::from("Music/one.wav");
+            let two = PathBuf::from("Music/two.wav");
+            assert!(library.add_tracks_to_crate("dub", vec![one.clone(), two.clone()]));
+            assert!(library.prepare.is_empty());
+            assert!(library.toggle_prepare(&one));
+            assert!(!library.indexes.borrow().built);
 
-    #[test]
-    fn crate_mutations_invalidate_indexes_and_preserve_shared_tracks() {
-        let mut library = LibraryState::new();
-        library.entries = vec![
-            local_entry("Music/one.wav", "One", "Artist", "WAV", Some(120.0)),
-            local_entry("Music/two.wav", "Two", "Artist", "WAV", Some(180.0)),
-        ];
-        library.folders = vec![PathBuf::from("Music")];
-        assert!(library.create_custom_crate("Dub"));
-        assert!(library.create_custom_crate("Jungle"));
-        let one = PathBuf::from("Music/one.wav");
-        let two = PathBuf::from("Music/two.wav");
-        assert!(library.add_tracks_to_crate("dub", vec![one.clone(), two.clone()]));
-        assert!(library.prepare.is_empty());
-        assert!(library.toggle_prepare(&one));
-        assert!(!library.indexes.borrow().built);
+            // Add skips duplicates and empty paths; removing a membership keeps the shared track.
+            assert!(!library.add_tracks_to_crate("Dub", vec![one.clone(), PathBuf::new()]));
+            assert!(!library.add_tracks_to_crate("Missing", vec![two.clone()]));
+            assert!(library.remove_tracks_from_crate("DUB", vec![two.clone()]));
+            assert_eq!(library.custom_crates[0].tracks, vec![one.clone()]);
+            assert!(!library.remove_tracks_from_crate("Dub", vec![two]));
+            assert_eq!(library.entries.len(), 2);
+            assert_eq!(library.prepare, vec![one.clone()]);
+            assert!(!library.indexes.borrow().built);
 
-        // Add skips duplicates and empty paths; removing a membership keeps the shared track.
-        assert!(!library.add_tracks_to_crate("Dub", vec![one.clone(), PathBuf::new()]));
-        assert!(!library.add_tracks_to_crate("Missing", vec![two.clone()]));
-        assert!(library.remove_tracks_from_crate("DUB", vec![two.clone()]));
-        assert_eq!(library.custom_crates[0].tracks, vec![one.clone()]);
-        assert!(!library.remove_tracks_from_crate("Dub", vec![two]));
-        assert_eq!(library.entries.len(), 2);
-        assert_eq!(library.prepare, vec![one.clone()]);
-        assert!(!library.indexes.borrow().built);
+            // Rename validates uniqueness, updates the active selection and refreshes the sidebar.
+            library.selection = LibrarySidebarSelection::CustomCrate("Dub".to_owned());
+            assert!(!library.rename_custom_crate("Dub", "  "));
+            assert!(!library.rename_custom_crate("Dub", "jungle"));
+            assert!(!library.rename_custom_crate("Dub", "Dub"));
+            assert!(!library.rename_custom_crate("Missing", "Other"));
+            assert!(library.rename_custom_crate("Dub", "  Peak Time  "));
+            assert_eq!(library.custom_crates[0].name, "Peak Time");
+            assert_eq!(library.custom_crates[0].tracks, vec![one.clone()]);
+            assert_eq!(
+                library.selection,
+                LibrarySidebarSelection::CustomCrate("Peak Time".to_owned())
+            );
+            assert_eq!(
+                library
+                    .sidebar_custom_crates()
+                    .into_iter()
+                    .map(|item| item.label)
+                    .collect::<Vec<_>>(),
+                vec!["Peak Time".to_owned(), "Jungle".to_owned()]
+            );
 
-        // Rename validates uniqueness, updates the active selection and refreshes the sidebar.
-        library.selection = LibrarySidebarSelection::CustomCrate("Dub".to_owned());
-        assert!(!library.rename_custom_crate("Dub", "  "));
-        assert!(!library.rename_custom_crate("Dub", "jungle"));
-        assert!(!library.rename_custom_crate("Dub", "Dub"));
-        assert!(!library.rename_custom_crate("Missing", "Other"));
-        assert!(library.rename_custom_crate("Dub", "  Peak Time  "));
-        assert_eq!(library.custom_crates[0].name, "Peak Time");
-        assert_eq!(library.custom_crates[0].tracks, vec![one.clone()]);
-        assert_eq!(
-            library.selection,
-            LibrarySidebarSelection::CustomCrate("Peak Time".to_owned())
-        );
-        assert_eq!(
+            // Delete only drops the crate and falls back to All Tracks when it was selected.
+            assert!(library.delete_custom_crate("peak time"));
+            assert_eq!(library.selection, LibrarySidebarSelection::AllTracks);
+            assert_eq!(library.entries.len(), 2);
+            assert_eq!(library.folders, vec![PathBuf::from("Music")]);
+            assert_eq!(library.prepare, vec![one]);
+            assert_eq!(library.custom_crates.len(), 1);
+            assert_eq!(library.custom_crates[0].name, "Jungle");
+            assert!(!library.delete_custom_crate("Peak Time"));
+            assert!(!library.indexes.borrow().built);
+        }
+        {
+            // Remove folder prunes tracks crates prepare and selection.
+            let mut library = LibraryState::new();
+            let dub_one = PathBuf::from("Library/Dub/one.flac");
+            let dubstep_two = PathBuf::from("Library/Dubstep/two.wav");
+            let other_three = PathBuf::from("Other/three.wav");
+            library.entries = vec![
+                local_entry("Library/Dub/one.flac", "One", "Artist", "FLAC", None),
+                local_entry("Library/Dubstep/two.wav", "Two", "Artist", "WAV", None),
+                local_entry("Other/three.wav", "Three", "Artist", "WAV", None),
+            ];
+            library.folders = vec![PathBuf::from("Library"), PathBuf::from("Other")];
+            library.create_custom_crate("Set");
+            library.add_tracks_to_crate("Set", vec![dub_one.clone(), other_three.clone()]);
+            library.toggle_prepare(&dub_one);
+            library.toggle_prepare(&other_three);
+            let nested = PathBuf::from("Library/Dub");
+            library.selection = LibrarySidebarSelection::Folder(nested.clone());
             library
-                .sidebar_custom_crates()
-                .into_iter()
-                .map(|item| item.label)
-                .collect::<Vec<_>>(),
-            vec!["Peak Time".to_owned(), "Jungle".to_owned()]
-        );
+                .expanded_nodes
+                .insert(LibrarySidebarSelection::Folder(nested.clone()));
+            assert_eq!(library.sidebar_folder_items().len(), 2);
 
-        // Delete only drops the crate and falls back to All Tracks when it was selected.
-        assert!(library.delete_custom_crate("peak time"));
-        assert_eq!(library.selection, LibrarySidebarSelection::AllTracks);
-        assert_eq!(library.entries.len(), 2);
-        assert_eq!(library.folders, vec![PathBuf::from("Music")]);
-        assert_eq!(library.prepare, vec![one]);
-        assert_eq!(library.custom_crates.len(), 1);
-        assert_eq!(library.custom_crates[0].name, "Jungle");
-        assert!(!library.delete_custom_crate("Peak Time"));
-        assert!(!library.indexes.borrow().built);
-    }
+            // Removing a nested subfolder excludes it under the root and prunes only its tracks.
+            assert!(library.remove_folder(&nested));
+            assert_eq!(library.folders.len(), 2);
+            assert_eq!(library.entries.len(), 2);
+            assert!(library.entries.iter().all(|e| e.path != dub_one));
+            assert_eq!(library.custom_crates[0].tracks, vec![other_three.clone()]);
+            assert_eq!(library.prepare, vec![other_three.clone()]);
+            assert_eq!(library.selection, LibrarySidebarSelection::AllTracks);
+            assert!(library.expanded_nodes.is_empty());
+            assert!(!library.indexes.borrow().built);
 
-    #[test]
-    fn remove_folder_prunes_tracks_crates_prepare_and_selection() {
-        let mut library = LibraryState::new();
-        let dub_one = PathBuf::from("Library/Dub/one.flac");
-        let dubstep_two = PathBuf::from("Library/Dubstep/two.wav");
-        let other_three = PathBuf::from("Other/three.wav");
-        library.entries = vec![
-            local_entry("Library/Dub/one.flac", "One", "Artist", "FLAC", None),
-            local_entry("Library/Dubstep/two.wav", "Two", "Artist", "WAV", None),
-            local_entry("Other/three.wav", "Three", "Artist", "WAV", None),
-        ];
-        library.folders = vec![PathBuf::from("Library"), PathBuf::from("Other")];
-        library.create_custom_crate("Set");
-        library.add_tracks_to_crate("Set", vec![dub_one.clone(), other_three.clone()]);
-        library.toggle_prepare(&dub_one);
-        library.toggle_prepare(&other_three);
-        let nested = PathBuf::from("Library/Dub");
-        library.selection = LibrarySidebarSelection::Folder(nested.clone());
-        library
-            .expanded_nodes
-            .insert(LibrarySidebarSelection::Folder(nested.clone()));
-        assert_eq!(library.sidebar_folder_items().len(), 2);
+            let json = serde_json::to_vec(&library).unwrap();
+            let mut library: LibraryState = serde_json::from_slice(&json).unwrap();
+            let root = Path::new("Library");
+            assert!(!library.folder_includes(root, &nested));
+            assert!(library.folder_includes(root, &dubstep_two));
+            assert!(!library.remove_folder(&nested));
+            library.restore_folder(&nested);
+            assert!(library.folder_includes(root, &nested));
 
-        // Removing a nested subfolder excludes it under the root and prunes only its tracks.
-        assert!(library.remove_folder(&nested));
-        assert_eq!(library.folders.len(), 2);
-        assert_eq!(library.entries.len(), 2);
-        assert!(library.entries.iter().all(|e| e.path != dub_one));
-        assert_eq!(library.custom_crates[0].tracks, vec![other_three.clone()]);
-        assert_eq!(library.prepare, vec![other_three.clone()]);
-        assert_eq!(library.selection, LibrarySidebarSelection::AllTracks);
-        assert!(library.expanded_nodes.is_empty());
-        assert!(!library.indexes.borrow().built);
+            // Removing both roots prunes every track rooted under them.
+            assert!(library.remove_folder(root));
+            assert_eq!(library.entries.len(), 1);
+            assert!(library.remove_folder(&PathBuf::from("Other")));
+            assert!(library.folders.is_empty());
+            assert!(library.entries.is_empty());
+            assert!(library.custom_crates[0].tracks.is_empty());
+            assert!(library.prepare.is_empty());
+            assert!(!library.remove_folder(&PathBuf::from("Other")));
 
-        let json = serde_json::to_vec(&library).unwrap();
-        let mut library: LibraryState = serde_json::from_slice(&json).unwrap();
-        let root = Path::new("Library");
-        assert!(!library.folder_includes(root, &nested));
-        assert!(library.folder_includes(root, &dubstep_two));
-        assert!(!library.remove_folder(&nested));
-        library.restore_folder(&nested);
-        assert!(library.folder_includes(root, &nested));
+            // Queue FIFO reorder/remove/clear and full reset.
+            let a = PathBuf::from("A.wav");
+            let b = PathBuf::from("B.wav");
+            let c = PathBuf::from("C.wav");
+            library.toggle_prepare(&a);
+            library.toggle_prepare(&b);
+            library.toggle_prepare(&c);
+            assert!(library.move_prepare(2, -1));
+            assert_eq!(library.prepare, vec![a.clone(), c.clone(), b.clone()]);
+            assert!(library.remove_prepare_at(1));
+            assert_eq!(library.prepare, vec![a, b]);
+            assert!(library.clear_prepare());
+            assert!(library.prepare.is_empty());
+            assert!(!library.clear_prepare());
 
-        // Removing both roots prunes every track rooted under them.
-        assert!(library.remove_folder(root));
-        assert_eq!(library.entries.len(), 1);
-        assert!(library.remove_folder(&PathBuf::from("Other")));
-        assert!(library.folders.is_empty());
-        assert!(library.entries.is_empty());
-        assert!(library.custom_crates[0].tracks.is_empty());
-        assert!(library.prepare.is_empty());
-        assert!(!library.remove_folder(&PathBuf::from("Other")));
+            library.folders.push(PathBuf::from("Music"));
+            library.reset();
+            assert!(library.folders.is_empty());
+            assert!(library.custom_crates.is_empty());
+            assert!(library.prepare.is_empty());
+        }
+        {
+            // Missing files are runtime only and follow moved tracks.
+            let mut library = LibraryState::new();
+            let old = PathBuf::from("Music/old.wav");
+            let new = PathBuf::from("Moved/old.wav");
+            let other = PathBuf::from("Music/other.wav");
+            library.entries = vec![
+                local_entry("Music/old.wav", "Old", "A", "WAV", Some(10.0)),
+                local_entry("Music/other.wav", "Other", "B", "WAV", None),
+            ];
+            library.folders = vec![PathBuf::from("Music")];
+            library.custom_crates.push(CustomCrate {
+                name: "Set".into(),
+                tracks: vec![old.clone(), other.clone()],
+            });
+            library.prepare = vec![old.clone()];
+            library.mark_played(&old);
 
-        // Queue FIFO reorder/remove/clear and full reset.
-        let a = PathBuf::from("A.wav");
-        let b = PathBuf::from("B.wav");
-        let c = PathBuf::from("C.wav");
-        library.toggle_prepare(&a);
-        library.toggle_prepare(&b);
-        library.toggle_prepare(&c);
-        assert!(library.move_prepare(2, -1));
-        assert_eq!(library.prepare, vec![a.clone(), c.clone(), b.clone()]);
-        assert!(library.remove_prepare_at(1));
-        assert_eq!(library.prepare, vec![a, b]);
-        assert!(library.clear_prepare());
-        assert!(library.prepare.is_empty());
-        assert!(!library.clear_prepare());
+            let revision = library.data_revision;
+            assert!(library.set_missing_files(std::slice::from_ref(&old)));
+            assert!(library.data_revision != revision);
+            let clone = library.clone();
+            assert!(clone.is_file_missing(&old));
+            assert!(!library.set_missing_files(std::slice::from_ref(&old)));
+            assert!(!library.is_file_missing(&other));
 
-        library.folders.push(PathBuf::from("Music"));
-        library.reset();
-        assert!(library.folders.is_empty());
-        assert!(library.custom_crates.is_empty());
-        assert!(library.prepare.is_empty());
-    }
+            let moves = [TrackMove {
+                old: old.clone(),
+                new: new.clone(),
+                fingerprint: FileFingerprint {
+                    size: 10,
+                    modified_unix_ms: Some(1),
+                },
+            }];
+            library.move_tracks(&moves);
+            assert!(!library.is_file_missing(&old));
+            assert!(!library.is_file_missing(&new));
+            assert!(library.is_played(&new));
+            assert!(!library.is_played(&old));
+            assert_eq!(library.prepare, vec![new.clone()]);
+            assert_eq!(library.custom_crates[0].tracks, vec![new.clone(), other]);
+            assert_eq!(library.entries[0].path, new);
+            library.move_tracks(&moves);
+            assert_eq!(library.entries[0].path, new);
 
-    #[test]
-    fn missing_files_are_runtime_only_and_follow_moved_tracks() {
-        let mut library = LibraryState::new();
-        let old = PathBuf::from("Music/old.wav");
-        let new = PathBuf::from("Moved/old.wav");
-        let other = PathBuf::from("Music/other.wav");
-        library.entries = vec![
-            local_entry("Music/old.wav", "Old", "A", "WAV", Some(10.0)),
-            local_entry("Music/other.wav", "Other", "B", "WAV", None),
-        ];
-        library.folders = vec![PathBuf::from("Music")];
-        library.custom_crates.push(CustomCrate {
-            name: "Set".into(),
-            tracks: vec![old.clone(), other.clone()],
-        });
-        library.prepare = vec![old.clone()];
-        library.mark_played(&old);
-
-        let revision = library.data_revision;
-        assert!(library.set_missing_files(std::slice::from_ref(&old)));
-        assert!(library.data_revision != revision);
-        let clone = library.clone();
-        assert!(clone.is_file_missing(&old));
-        assert!(!library.set_missing_files(std::slice::from_ref(&old)));
-        assert!(!library.is_file_missing(&other));
-
-        let moves = [TrackMove {
-            old: old.clone(),
-            new: new.clone(),
-            fingerprint: FileFingerprint {
-                size: 10,
-                modified_unix_ms: Some(1),
-            },
-        }];
-        library.move_tracks(&moves);
-        assert!(!library.is_file_missing(&old));
-        assert!(!library.is_file_missing(&new));
-        assert!(library.is_played(&new));
-        assert!(!library.is_played(&old));
-        assert_eq!(library.prepare, vec![new.clone()]);
-        assert_eq!(library.custom_crates[0].tracks, vec![new.clone(), other]);
-        assert_eq!(library.entries[0].path, new);
-        library.move_tracks(&moves);
-        assert_eq!(library.entries[0].path, new);
-
-        let json = serde_json::to_vec(&library).unwrap();
-        assert!(!String::from_utf8(json).unwrap().contains("missing_files"));
-        assert!(library.set_missing_files(std::slice::from_ref(&new)));
-        library.reset();
-        assert!(library.missing_files.is_empty());
+            let json = serde_json::to_vec(&library).unwrap();
+            assert!(!String::from_utf8(json).unwrap().contains("missing_files"));
+            assert!(library.set_missing_files(std::slice::from_ref(&new)));
+            library.reset();
+            assert!(library.missing_files.is_empty());
+        }
     }
 }

@@ -539,85 +539,86 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channel_pair_parses_formats_and_checks_bounds() {
-        assert_eq!("1/2".parse::<ChannelPair>().unwrap(), ChannelPair::CH_1_2);
-        assert_eq!("3/4".parse::<ChannelPair>().unwrap(), ChannelPair::CH_3_4);
-        assert_eq!("5/6".parse::<ChannelPair>().unwrap(), ChannelPair::CH_5_6);
-        assert_eq!(ChannelPair::CH_3_4.label(), "3/4");
-        assert_eq!(ChannelPair::parse_optional("off").unwrap(), None);
-        assert_eq!(
-            ChannelPair::parse_optional("7/8").unwrap(),
-            Some(ChannelPair::new(6))
-        );
-        assert!("0/1".parse::<ChannelPair>().is_err());
-        assert!("1/3".parse::<ChannelPair>().is_err());
-        assert!("bad".parse::<ChannelPair>().is_err());
+    fn routing_pairs_fall_back_and_detect_collisions() {
+        {
+            // Channel pair parses formats and checks bounds.
+            assert_eq!("1/2".parse::<ChannelPair>().unwrap(), ChannelPair::CH_1_2);
+            assert_eq!("3/4".parse::<ChannelPair>().unwrap(), ChannelPair::CH_3_4);
+            assert_eq!("5/6".parse::<ChannelPair>().unwrap(), ChannelPair::CH_5_6);
+            assert_eq!(ChannelPair::CH_3_4.label(), "3/4");
+            assert_eq!(ChannelPair::parse_optional("off").unwrap(), None);
+            assert_eq!(
+                ChannelPair::parse_optional("7/8").unwrap(),
+                Some(ChannelPair::new(6))
+            );
+            assert!("0/1".parse::<ChannelPair>().is_err());
+            assert!("1/3".parse::<ChannelPair>().is_err());
+            assert!("bad".parse::<ChannelPair>().is_err());
 
-        assert!(ChannelPair::CH_1_2.fits(2));
-        assert!(!ChannelPair::CH_3_4.fits(2));
-        assert!(ChannelPair::CH_3_4.fits(4));
-        assert!(ChannelPair::new(1).overlaps(ChannelPair::CH_1_2));
-        assert!(!ChannelPair::CH_1_2.overlaps(ChannelPair::CH_3_4));
-    }
+            assert!(ChannelPair::CH_1_2.fits(2));
+            assert!(!ChannelPair::CH_3_4.fits(2));
+            assert!(ChannelPair::CH_3_4.fits(4));
+            assert!(ChannelPair::new(1).overlaps(ChannelPair::CH_1_2));
+            assert!(!ChannelPair::CH_1_2.overlaps(ChannelPair::CH_3_4));
+        }
+        {
+            // Output plan falls back gracefully on stereo and prevents cue leak.
+            // 2-channel device with cue requested on 3/4 falls back cleanly to split-mono.
+            let plan = OutputPlan::build(
+                2,
+                ChannelPair::CH_1_2,
+                Some(ChannelPair::CH_3_4),
+                Some(ChannelPair::CH_5_6),
+                false,
+                false,
+                true,
+            );
+            assert_eq!(plan.master, ChannelPair::CH_1_2);
+            assert_eq!(plan.cue, None);
+            assert_eq!(plan.booth, None);
+            assert!(plan.split_mono);
 
-    #[test]
-    fn output_plan_falls_back_gracefully_on_stereo_and_prevents_cue_leak() {
-        // 2-channel device with cue requested on 3/4 falls back cleanly to split-mono.
-        let plan = OutputPlan::build(
-            2,
-            ChannelPair::CH_1_2,
-            Some(ChannelPair::CH_3_4),
-            Some(ChannelPair::CH_5_6),
-            false,
-            false,
-            true,
-        );
-        assert_eq!(plan.master, ChannelPair::CH_1_2);
-        assert_eq!(plan.cue, None);
-        assert_eq!(plan.booth, None);
-        assert!(plan.split_mono);
+            // Separate cue device (`cue_ring = true`) must never also assign main ch 3/4.
+            let plan = OutputPlan::build(
+                6,
+                ChannelPair::CH_1_2,
+                Some(ChannelPair::CH_3_4),
+                Some(ChannelPair::CH_3_4),
+                true,
+                false,
+                true,
+            );
+            assert_eq!(plan.cue, None);
+            assert!(plan.cue_ring);
+            assert_eq!(plan.booth, Some(ChannelPair::CH_3_4));
+            assert!(!plan.split_mono);
+        }
+        {
+            // Routing config detects same device pair collisions.
+            let mut cfg = AudioRoutingConfig::default();
+            assert!(cfg.validate().is_ok());
 
-        // Separate cue device (`cue_ring = true`) must never also assign main ch 3/4.
-        let plan = OutputPlan::build(
-            6,
-            ChannelPair::CH_1_2,
-            Some(ChannelPair::CH_3_4),
-            Some(ChannelPair::CH_3_4),
-            true,
-            false,
-            true,
-        );
-        assert_eq!(plan.cue, None);
-        assert!(plan.cue_ring);
-        assert_eq!(plan.booth, Some(ChannelPair::CH_3_4));
-        assert!(!plan.split_mono);
-    }
+            cfg.cue = Some(OutputAssignment {
+                device: None,
+                pair: ChannelPair::CH_1_2,
+            });
+            assert!(cfg.validate().is_err());
 
-    #[test]
-    fn routing_config_detects_same_device_pair_collisions() {
-        let mut cfg = AudioRoutingConfig::default();
-        assert!(cfg.validate().is_ok());
+            cfg.cue = Some(OutputAssignment {
+                device: None,
+                pair: ChannelPair::CH_3_4,
+            });
+            cfg.booth = Some(OutputAssignment {
+                device: None,
+                pair: ChannelPair::CH_3_4,
+            });
+            assert!(cfg.validate().is_err());
 
-        cfg.cue = Some(OutputAssignment {
-            device: None,
-            pair: ChannelPair::CH_1_2,
-        });
-        assert!(cfg.validate().is_err());
-
-        cfg.cue = Some(OutputAssignment {
-            device: None,
-            pair: ChannelPair::CH_3_4,
-        });
-        cfg.booth = Some(OutputAssignment {
-            device: None,
-            pair: ChannelPair::CH_3_4,
-        });
-        assert!(cfg.validate().is_err());
-
-        cfg.booth = Some(OutputAssignment {
-            device: None,
-            pair: ChannelPair::CH_5_6,
-        });
-        assert!(cfg.validate().is_ok());
+            cfg.booth = Some(OutputAssignment {
+                device: None,
+                pair: ChannelPair::CH_5_6,
+            });
+            assert!(cfg.validate().is_ok());
+        }
     }
 }

@@ -39,6 +39,7 @@ use slktr_ui::popover::{
     popover_shell, skin_palette_preview,
 };
 use slktr_ui::scrollbar::{ScrollBarState, with_scroll_bar};
+use slktr_ui::skin;
 use slktr_ui::theme::{
     self, CONTROL_H, HARDWARE_RADIUS, Palette, TYPE_BRAND, TYPE_BUTTON_SMALL, TYPE_PANEL_TITLE,
     ThemeId,
@@ -101,10 +102,59 @@ enum GalleryTab {
     Waveforms,
     Modules,
     Morph,
+    Settings,
+}
+
+struct SettingsDemoState {
+    sidebar_section: usize,
+    sidebar_index: usize,
+    horizontal_tab: usize,
+    toggle_split_mono: bool,
+    toggle_auto_analyze: bool,
+    isolator_mode: usize,
+    rate_selected: usize,
+    rate_open: bool,
+    device_selected: usize,
+    device_open: bool,
+    device_scroll: ScrollBarState,
+    armed_row: Option<usize>,
+    conflict_resolved: bool,
+    unit_slots: Vec<(&'static str, &'static str, bool)>,
+    full_rows: Vec<(&'static str, &'static str, bool)>,
+}
+
+impl Default for SettingsDemoState {
+    fn default() -> Self {
+        Self {
+            sidebar_section: 0,
+            sidebar_index: 0,
+            horizontal_tab: 3,
+            toggle_split_mono: true,
+            toggle_auto_analyze: false,
+            isolator_mode: 0,
+            rate_selected: 1,
+            rate_open: false,
+            device_selected: 1,
+            device_open: true,
+            device_scroll: ScrollBarState::new(),
+            armed_row: Some(2),
+            conflict_resolved: false,
+            unit_slots: vec![
+                ("Tape Echo", "Delay & dub feedback", true),
+                ("Reverb", "Spring tank & decay", true),
+                ("Dub Filter", "Resonant sweep", false),
+            ],
+            full_rows: vec![
+                ("FX Rack", "Horizontal unit bay", true),
+                ("Library", "Crate browser & search", true),
+            ],
+        }
+    }
 }
 
 struct Gallery {
     tab: GalleryTab,
+    settings_demo: SettingsDemoState,
     mock: MockState,
     controls_scroll: ScrollBarState,
     modules_scroll: ScrollBarState,
@@ -183,6 +233,7 @@ fn initial_tab() -> GalleryTab {
         Some("waveforms" | "waveform" | "waves" | "wave") => GalleryTab::Waveforms,
         Some("modules" | "module") => GalleryTab::Modules,
         Some("morph" | "morph/grid" | "morph / grid" | "morph_grid" | "grid") => GalleryTab::Morph,
+        Some("settings" | "setting") => GalleryTab::Settings,
         _ => GalleryTab::Controls,
     }
 }
@@ -193,6 +244,7 @@ impl Default for Gallery {
         let crossfader = -0.18;
         let gallery = Self {
             tab: initial_tab(),
+            settings_demo: SettingsDemoState::default(),
             mock: MockState::new(),
             controls_scroll: ScrollBarState::new(),
             modules_scroll: ScrollBarState::new(),
@@ -309,12 +361,14 @@ fn fader_db(fraction: f32) -> f32 {
 
 fn view(state: &Gallery, _cx: &mut Cx<Gallery>) -> El {
     state.sync_live();
-    let p = theme::palette(state.theme);
+    let palette = skin::load_builtin_skin(state.theme);
+    let p = &palette;
     let body = match state.tab {
         GalleryTab::Controls => controls_body(state, p),
         GalleryTab::Waveforms => waveforms_body(state, p),
         GalleryTab::Modules => modules::modules_body(state, p),
         GalleryTab::Morph => morph::morph_body(state, p),
+        GalleryTab::Settings => showcase::settings_body(state, p),
     };
     col()
         .key("gallery-root")
@@ -406,6 +460,12 @@ fn header(state: &Gallery, p: &Palette) -> El {
             "MORPH / GRID",
             GalleryTab::Morph,
             state.tab == GalleryTab::Morph,
+        ),
+        (
+            "gallery-tab-settings",
+            "SETTINGS",
+            GalleryTab::Settings,
+            state.tab == GalleryTab::Settings,
         ),
     ]
     .into_iter()
@@ -2201,7 +2261,7 @@ fn popover_card(state: &Gallery, p: &Palette) -> El {
         .child(auto_row)
         .child(spacer())
         .child(theme::label(
-            "popover_shell · 12 pt padding · 1 px hairline · soft shadow",
+            "popover_shell · 12 pt padding · 1 px hairline · flat",
             8.5,
             600.0,
             p.dim,

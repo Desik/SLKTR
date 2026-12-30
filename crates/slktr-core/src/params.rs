@@ -376,6 +376,7 @@ const fn choice(name: &'static str, variants: &'static [&'static str], default: 
 
 const DUB_FILTER_ROUTING: &[&str] = &["Music only", "Master"];
 const FILTER_MODES: &[&str] = &["LP", "HP", "BP"];
+const FILTER_LFO_WAVES: &[&str] = &["SINE", "TRI", "SAW", "SQR"];
 const SIREN_WAVEFORMS: &[&str] = &["Sine", "Square", "Sawtooth", "Triangle", "Reed"];
 const SIREN_LFO_SHAPES: &[&str] = &["Sine", "Square", "Ramp Down", "Ramp Up", "Chopper", "Clash"];
 const ECHO_DIVISIONS: &[&str] = &["1/4", "1/8D", "1/8"];
@@ -675,10 +676,22 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     linear("Deck A fader", "dB", -60.0, 0.0, 0.0),
     linear("Deck B fader", "dB", -60.0, 0.0, 0.0),
     choice("Isolator mode", ISOLATOR_MODES, 0.0),
+    // 237..239 — v0.2.3 deck and mixer feel. Append-only.
+    linear("Crossfader cut in", "%", 0.0, 25.0, 1.0),
+    linear("Vinyl start", "ms", 0.0, 2_000.0, 10.0),
+    linear("Vinyl brake", "ms", 20.0, 2_000.0, 80.0),
+    // 240..245 — v0.2.3 Dub Filter drive, sweep and mix. Append-only; the defaults leave the
+    // filter as it sounded before.
+    linear("Filter drive", "gain", 0.0, 1.0, 0.0),
+    log("Filter LFO rate", "Hz", 0.05, 12.0, 0.5),
+    linear("Filter LFO depth", "gain", 0.0, 1.0, 0.0),
+    linear("Filter mix", "gain", 0.0, 1.0, 1.0),
+    boolean("Filter LFO sync", false),
+    choice("Filter LFO wave", FILTER_LFO_WAVES, 0.0),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 237;
+    pub const COUNT: usize = 246;
 
     /// Channel faders: after the isolator and the headphone cue, next to the crossfader.
     pub const DECK_A_FADER: Self = Self(234);
@@ -686,6 +699,18 @@ impl ParamId {
     pub const DECK_FADERS: [Self; 2] = [Self::DECK_A_FADER, Self::DECK_B_FADER];
     /// Copied from the saved settings by [`ParamStore::apply_isolator_mode`].
     pub const ISOLATOR_MODE: Self = Self(236);
+
+    /// Deck and mixer feel, copied from the saved settings.
+    pub const CROSSFADER_CUT_IN_PCT: Self = Self(237);
+    pub const VINYL_START_MS: Self = Self(238);
+    pub const VINYL_BRAKE_MS: Self = Self(239);
+
+    pub const FILTER_DRIVE: Self = Self(240);
+    pub const FILTER_LFO_RATE_HZ: Self = Self(241);
+    pub const FILTER_LFO_DEPTH: Self = Self(242);
+    pub const FILTER_MIX: Self = Self(243);
+    pub const FILTER_LFO_SYNC: Self = Self(244);
+    pub const FILTER_LFO_WAVE: Self = Self(245);
 
     pub const DECK_FILTERS: [Self; 2] = [Self(212), Self(213)];
     pub const DECK_RESONANCES: [Self; 2] = [Self(214), Self(215)];
@@ -1010,9 +1035,17 @@ impl ParamId {
 
     /// Whether a parameter belongs in the active MIDI Learn surface.
     ///
-    /// The isolator mode belongs to the settings; a MIDI change would be lost at the next launch.
+    /// The isolator mode and the feel values belong to the settings; a MIDI change would be lost
+    /// at the next launch.
     pub fn is_midi_learnable(self) -> bool {
-        !self.is_inert_legacy() && self != Self::ISOLATOR_MODE
+        !self.is_inert_legacy()
+            && !matches!(
+                self,
+                Self::ISOLATOR_MODE
+                    | Self::CROSSFADER_CUT_IN_PCT
+                    | Self::VINYL_START_MS
+                    | Self::VINYL_BRAKE_MS
+            )
     }
 
     /// `(deck, band)` when this is an isolator band gain.
@@ -1099,8 +1132,24 @@ impl ParamStore {
 
     /// Sets the mode and its split frequencies. Stored band gains and kills stay as they are.
     pub fn apply_isolator_mode(&self, mode: IsolatorMode) {
+        self.apply_isolator_mode_with_overrides(mode, None);
+    }
+
+    /// As [`Self::apply_isolator_mode`], with the user's split frequencies in place of the mode's
+    /// when given.
+    pub fn apply_isolator_mode_with_overrides(
+        &self,
+        mode: IsolatorMode,
+        custom_crossovers: Option<crate::preset::CustomCrossoversHz>,
+    ) {
         self.set(ParamId::ISOLATOR_MODE, mode as usize as f32);
-        let [sub, bass, mid] = mode.crossovers_hz();
+        let [sub, bass, mid] = custom_crossovers.map_or_else(
+            || mode.crossovers_hz(),
+            |custom| {
+                let custom = custom.clamped();
+                [custom.sub_hz, custom.bass_hz, custom.mid_hz]
+            },
+        );
         self.set(ParamId::CROSSOVER_SUB_HZ, sub);
         self.set(ParamId::CROSSOVER_BASS_HZ, bass);
         self.set(ParamId::CROSSOVER_MID_HZ, mid);
@@ -1175,386 +1224,410 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_parameter_has_an_aligned_id_a_unique_key_and_a_default_in_range() {
-        assert_eq!(SPECS.len(), ParamId::COUNT);
-        let store = ParamStore::new();
-        for index in 0..ParamId::COUNT {
-            let id = ParamId::from_index(index);
-            assert_eq!(id.index(), index);
-            let key = id.key();
-            assert!(!key.is_empty(), "empty key for {}", id.name());
-            // A duplicate key would resolve to the first parameter that uses it.
-            assert_eq!(ParamId::from_key(&key), Some(id));
-            let (spec, value) = (id.spec(), store.get(id));
-            assert!(
-                (spec.min..=spec.max).contains(&value),
-                "default for {} ({value}) is outside {}..={}",
-                id.name(),
-                spec.min,
-                spec.max
+    fn parameter_ids_and_keys_are_aligned_and_frozen() {
+        {
+            // Every parameter has an aligned id a unique key and a default in range.
+            assert_eq!(SPECS.len(), ParamId::COUNT);
+            let store = ParamStore::new();
+            for index in 0..ParamId::COUNT {
+                let id = ParamId::from_index(index);
+                assert_eq!(id.index(), index);
+                let key = id.key();
+                assert!(!key.is_empty(), "empty key for {}", id.name());
+                // A duplicate key would resolve to the first parameter that uses it.
+                assert_eq!(ParamId::from_key(&key), Some(id));
+                let (spec, value) = (id.spec(), store.get(id));
+                assert!(
+                    (spec.min..=spec.max).contains(&value),
+                    "default for {} ({value}) is outside {}..={}",
+                    id.name(),
+                    spec.min,
+                    spec.max
+                );
+            }
+            assert_eq!(ParamId::BAND_GAIN[0].key(), "sub_gain");
+            assert_eq!(ParamId::SAMPLE_GAIN[0].key(), "pad_1_gain");
+        }
+        {
+            // Zero one parameter indices and keys are frozen.
+            // These are the 0.1.0 deck/transport slots. Never renumber them.
+            assert_eq!(ParamId::DECK_GAIN.index(), 56);
+            assert_eq!(ParamId::DECK_PITCH.index(), 57);
+            assert_eq!(ParamId::DECK_LOOP.index(), 58);
+            assert_eq!(ParamId::DECK_CUE_SECONDS.index(), 60);
+            assert_eq!(ParamId::DECK_LOOP_START_SECONDS.index(), 61);
+            assert_eq!(ParamId::DECK_LOOP_END_SECONDS.index(), 62);
+            assert_eq!(ParamId::DECK_LOOP_AB.index(), 63);
+            assert_eq!(ParamId::DECK_GAIN.key(), "deck_gain");
+            assert_eq!(ParamId::DECK_PITCH.key(), "deck_pitch");
+            assert_eq!(ParamId::DECK_LOOP.key(), "deck_loop");
+            assert_eq!(ParamId::DECK_CUE_SECONDS.key(), "cue_point");
+            assert_eq!(ParamId::DECK_LOOP_START_SECONDS.key(), "loop_a");
+            assert_eq!(ParamId::DECK_LOOP_END_SECONDS.key(), "loop_b");
+            assert_eq!(ParamId::DECK_LOOP_AB.key(), "a_b_loop");
+            assert_eq!(ParamId::DECK_A_GAIN, ParamId::DECK_GAIN);
+            assert_eq!(ParamId::DECK_B_GAIN.index(), 94);
+            assert_eq!(ParamId::CROSSFADER.index(), 103);
+            assert_eq!(ParamId::CROSSFADER.key(), "crossfader");
+            assert_eq!(ParamId::CROSSFADER_CURVE.key(), "crossfader_curve");
+            assert_eq!(ParamId::DECK_A_CUE.key(), "deck_a_cue");
+            assert_eq!(ParamId::DECK_B_CUE.key(), "deck_b_cue");
+            assert_eq!(ParamId::CUE_MIX.key(), "cue_mix");
+            assert_eq!(ParamId::CUE_SPLIT_MONO.key(), "cue_split_mono");
+            assert_eq!(ParamId::BAND_GAIN_B[0].index(), 109);
+            assert_eq!(ParamId::BAND_GAIN_B[3].index(), 112);
+            assert_eq!(ParamId::BAND_KILL_B[0].index(), 113);
+            assert_eq!(ParamId::BAND_KILL_MOMENTARY_B[3].index(), 120);
+            assert_eq!(ParamId::DECK_A_ECHO_SEND.index(), 121);
+            assert_eq!(ParamId::DECK_B_REVERB_SEND.index(), 124);
+            assert_eq!(ParamId::SINGLE_DECK_MODE.index(), 125);
+            assert_eq!(ParamId::INPUT_ROUTING.index(), 126);
+            assert_eq!(ParamId::DECK_A_SOURCE.index(), 127);
+            assert_eq!(ParamId::DECK_B_SOURCE.index(), 128);
+            assert_eq!(ParamId::BAND_GAIN_B[0].key(), "deck_b_sub_gain");
+            assert_eq!(ParamId::BAND_KILL_B[1].key(), "deck_b_bass_kill");
+            assert_eq!(
+                ParamId::BAND_KILL_MOMENTARY_B[2].key(),
+                "deck_b_mids_kill_momentary"
             );
-        }
-        assert_eq!(ParamId::BAND_GAIN[0].key(), "sub_gain");
-        assert_eq!(ParamId::SAMPLE_GAIN[0].key(), "pad_1_gain");
-    }
-
-    #[test]
-    fn zero_one_parameter_indices_and_keys_are_frozen() {
-        // These are the 0.1.0 deck/transport slots. Never renumber them.
-        assert_eq!(ParamId::DECK_GAIN.index(), 56);
-        assert_eq!(ParamId::DECK_PITCH.index(), 57);
-        assert_eq!(ParamId::DECK_LOOP.index(), 58);
-        assert_eq!(ParamId::DECK_CUE_SECONDS.index(), 60);
-        assert_eq!(ParamId::DECK_LOOP_START_SECONDS.index(), 61);
-        assert_eq!(ParamId::DECK_LOOP_END_SECONDS.index(), 62);
-        assert_eq!(ParamId::DECK_LOOP_AB.index(), 63);
-        assert_eq!(ParamId::DECK_GAIN.key(), "deck_gain");
-        assert_eq!(ParamId::DECK_PITCH.key(), "deck_pitch");
-        assert_eq!(ParamId::DECK_LOOP.key(), "deck_loop");
-        assert_eq!(ParamId::DECK_CUE_SECONDS.key(), "cue_point");
-        assert_eq!(ParamId::DECK_LOOP_START_SECONDS.key(), "loop_a");
-        assert_eq!(ParamId::DECK_LOOP_END_SECONDS.key(), "loop_b");
-        assert_eq!(ParamId::DECK_LOOP_AB.key(), "a_b_loop");
-        assert_eq!(ParamId::DECK_A_GAIN, ParamId::DECK_GAIN);
-        assert_eq!(ParamId::DECK_B_GAIN.index(), 94);
-        assert_eq!(ParamId::CROSSFADER.index(), 103);
-        assert_eq!(ParamId::CROSSFADER.key(), "crossfader");
-        assert_eq!(ParamId::CROSSFADER_CURVE.key(), "crossfader_curve");
-        assert_eq!(ParamId::DECK_A_CUE.key(), "deck_a_cue");
-        assert_eq!(ParamId::DECK_B_CUE.key(), "deck_b_cue");
-        assert_eq!(ParamId::CUE_MIX.key(), "cue_mix");
-        assert_eq!(ParamId::CUE_SPLIT_MONO.key(), "cue_split_mono");
-        assert_eq!(ParamId::BAND_GAIN_B[0].index(), 109);
-        assert_eq!(ParamId::BAND_GAIN_B[3].index(), 112);
-        assert_eq!(ParamId::BAND_KILL_B[0].index(), 113);
-        assert_eq!(ParamId::BAND_KILL_MOMENTARY_B[3].index(), 120);
-        assert_eq!(ParamId::DECK_A_ECHO_SEND.index(), 121);
-        assert_eq!(ParamId::DECK_B_REVERB_SEND.index(), 124);
-        assert_eq!(ParamId::SINGLE_DECK_MODE.index(), 125);
-        assert_eq!(ParamId::INPUT_ROUTING.index(), 126);
-        assert_eq!(ParamId::DECK_A_SOURCE.index(), 127);
-        assert_eq!(ParamId::DECK_B_SOURCE.index(), 128);
-        assert_eq!(ParamId::BAND_GAIN_B[0].key(), "deck_b_sub_gain");
-        assert_eq!(ParamId::BAND_KILL_B[1].key(), "deck_b_bass_kill");
-        assert_eq!(
-            ParamId::BAND_KILL_MOMENTARY_B[2].key(),
-            "deck_b_mids_kill_momentary"
-        );
-        assert_eq!(ParamId::DECK_A_ECHO_SEND.key(), "deck_a_echo_send");
-        assert_eq!(ParamId::DECK_B_REVERB_SEND.key(), "deck_b_reverb_send");
-        assert_eq!(ParamId::SINGLE_DECK_MODE.key(), "single_deck_mode");
-        assert_eq!(ParamId::INPUT_ROUTING.key(), "input_routing");
-        assert_eq!(ParamId::DECK_A_SOURCE.key(), "deck_a_source");
-        assert_eq!(ParamId::DECK_B_SOURCE.key(), "deck_b_source");
-        assert_eq!(ParamId::DECK_A_SOURCE.spec().variants, &["File", "Live"]);
-        assert_eq!(ParamId::COLOR_FILTER_ENABLED.index(), 139);
-        assert_eq!(ParamId::COLOR_FILTER_SWEEP.index(), 140);
-        assert_eq!(ParamId::COLOR_FILTER_RESONANCE.index(), 141);
-        assert_eq!(ParamId::BUS_GLUE_ENABLED.index(), 142);
-        assert_eq!(ParamId::BUS_GLUE_THRESHOLD_DB.index(), 143);
-        assert_eq!(ParamId::BUS_GLUE_MIX.index(), 144);
-        assert_eq!(ParamId::DECK_A_FX_ENABLED.index(), 145);
-        assert_eq!(ParamId::DECK_B_FX_ENABLED.index(), 146);
-        assert_eq!(ParamId::PHONES_LEVEL.index(), 147);
-        assert_eq!(ParamId::SIREN_LFO_SHAPE.index(), 148);
-        assert_eq!(ParamId::SAMPLE_GAIN[0].index(), 68);
-        assert_eq!(ParamId::SAMPLE_GAIN[15].index(), 156);
-        assert_eq!(ParamId::SAMPLE_ECHO_SEND[0].index(), 76);
-        assert_eq!(ParamId::SAMPLE_ECHO_SEND[15].index(), 164);
-        assert_eq!(ParamId::SAMPLE_REVERB_SEND[0].index(), 84);
-        assert_eq!(ParamId::SAMPLE_REVERB_SEND[15].index(), 172);
-        assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].index(), 173);
-        assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].index(), 188);
-        assert_eq!(ParamId::SAMPLE_START[0].index(), 189);
-        assert_eq!(ParamId::SAMPLE_START[15].index(), 204);
-        assert_eq!(ParamId::DECK_A_SYNC.index(), 205);
-        assert_eq!(ParamId::DECK_B_SYNC.index(), 206);
-        assert_eq!(ParamId::DECK_A_MASTER.index(), 207);
-        assert_eq!(ParamId::DECK_B_MASTER.index(), 208);
-        assert_eq!(ParamId::DECK_A_KEY_LOCK.index(), 209);
-        assert_eq!(ParamId::DECK_B_KEY_LOCK.index(), 210);
-        assert_eq!(ParamId::ECHO_CLOCK_SYNC.index(), 211);
-        assert_eq!(
-            ParamId::DECK_SYNCS,
-            [ParamId::DECK_A_SYNC, ParamId::DECK_B_SYNC]
-        );
-        assert_eq!(
-            ParamId::DECK_MASTERS,
-            [ParamId::DECK_A_MASTER, ParamId::DECK_B_MASTER]
-        );
-        assert_eq!(
-            ParamId::DECK_KEY_LOCKS,
-            [ParamId::DECK_A_KEY_LOCK, ParamId::DECK_B_KEY_LOCK]
-        );
-        assert_eq!(ParamId::MIC_ENABLED.index(), 216);
-        assert_eq!(ParamId::MIC_GAIN_DB.index(), 217);
-        assert_eq!(ParamId::MIC_HPF_HZ.index(), 218);
-        assert_eq!(ParamId::MIC_EQ_LOW_DB.index(), 219);
-        assert_eq!(ParamId::MIC_EQ_HIGH_DB.index(), 220);
-        assert_eq!(ParamId::MIC_MUTE.index(), 221);
-        assert_eq!(ParamId::MIC_TALKOVER_ENABLED.index(), 222);
-        assert_eq!(ParamId::MIC_TALKOVER_DEPTH_DB.index(), 223);
-        assert_eq!(ParamId::MIC_TALKOVER_THRESHOLD_DB.index(), 224);
-        assert_eq!(ParamId::MIC_ECHO_SEND.index(), 225);
-        assert_eq!(ParamId::MIC_REVERB_SEND.index(), 226);
-        assert_eq!(ParamId::MIC_ENABLED.key(), "mic_enabled");
-        assert_eq!(ParamId::MIC_GAIN_DB.key(), "mic_gain");
-        assert_eq!(ParamId::MIC_HPF_HZ.key(), "mic_hpf");
-        assert_eq!(ParamId::MIC_EQ_LOW_DB.key(), "mic_eq_low");
-        assert_eq!(ParamId::MIC_EQ_HIGH_DB.key(), "mic_eq_high");
-        assert_eq!(ParamId::MIC_MUTE.key(), "mic_mute");
-        assert_eq!(ParamId::MIC_TALKOVER_ENABLED.key(), "mic_talkover_enabled");
-        assert_eq!(ParamId::MIC_TALKOVER_DEPTH_DB.key(), "mic_talkover_depth");
-        assert_eq!(
-            ParamId::MIC_TALKOVER_THRESHOLD_DB.key(),
-            "mic_talkover_threshold"
-        );
-        assert_eq!(ParamId::MIC_ECHO_SEND.key(), "mic_echo_send");
-        assert_eq!(ParamId::MIC_REVERB_SEND.key(), "mic_reverb_send");
-        assert_eq!(ParamId::MIC_HPF_HZ.spec().format(0.0), "OFF");
-        assert_eq!(ParamId::ECHO_PING_PONG.index(), 227);
-        assert_eq!(ParamId::ECHO_SATURATION.index(), 228);
-        assert_eq!(ParamId::ECHO_TO_REVERB_SEND.index(), 229);
-        assert_eq!(ParamId::REVERB_PRE_DELAY_MS.index(), 230);
-        assert_eq!(ParamId::FX_RETURN_HPF_HZ.index(), 231);
-        assert_eq!(ParamId::FX_RETURN_LEVEL.index(), 232);
-        assert_eq!(ParamId::FX_RETURN_KILL.index(), 233);
-        assert_eq!(ParamId::ECHO_PING_PONG.key(), "echo_ping_pong");
-        assert_eq!(ParamId::ECHO_SATURATION.key(), "echo_saturation");
-        assert_eq!(ParamId::ECHO_TO_REVERB_SEND.key(), "echo_to_reverb_send");
-        assert_eq!(ParamId::REVERB_PRE_DELAY_MS.key(), "reverb_pre_delay");
-        assert_eq!(ParamId::FX_RETURN_HPF_HZ.key(), "fx_return_hpf");
-        assert_eq!(ParamId::FX_RETURN_LEVEL.key(), "fx_return_level");
-        assert_eq!(ParamId::FX_RETURN_KILL.key(), "fx_return_kill");
-        assert_eq!(ParamId::DECK_A_FADER.index(), 234);
-        assert_eq!(ParamId::DECK_B_FADER.index(), 235);
-        assert_eq!(ParamId::ISOLATOR_MODE.index(), 236);
-        assert_eq!(ParamId::DECK_A_FADER.key(), "deck_a_fader");
-        assert_eq!(ParamId::DECK_B_FADER.key(), "deck_b_fader");
-        assert_eq!(ParamId::ISOLATOR_MODE.key(), "isolator_mode");
-        assert_eq!(ParamId::COUNT, 237);
-        assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].key(), "pad_1_play_mode");
-        assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].key(), "pad_16_play_mode");
-        assert_eq!(ParamId::SAMPLE_START[0].key(), "pad_1_start");
-        assert_eq!(ParamId::SAMPLE_START[15].key(), "pad_16_start");
-        assert_eq!(
-            ParamId::SAMPLE_PLAY_MODE[0].spec().variants,
-            &["OneShot", "Loop"]
-        );
-        assert_eq!(ParamId::SIREN_LFO_SHAPE.key(), "siren_lfo_shape");
-        assert_eq!(
-            ParamId::SIREN_LFO_SHAPE.spec().variants,
-            &["Sine", "Square", "Ramp Down", "Ramp Up", "Chopper", "Clash"]
-        );
-        assert_eq!(
-            ParamId::DECK_FX_ENABLED,
-            [ParamId::DECK_A_FX_ENABLED, ParamId::DECK_B_FX_ENABLED]
-        );
-        assert_eq!(ParamId::COLOR_FILTER_SWEEP.key(), "color_filter_sweep");
-        assert_eq!(ParamId::BUS_GLUE_THRESHOLD_DB.key(), "bus_glue_threshold");
-        assert_eq!(ParamId::DECK_A_FX_ENABLED.key(), "deck_a_fx_enabled");
-        assert_eq!(ParamId::DECK_A_SYNC.key(), "deck_a_sync");
-        assert_eq!(ParamId::DECK_B_SYNC.key(), "deck_b_sync");
-        assert_eq!(ParamId::DECK_A_MASTER.key(), "deck_a_master");
-        assert_eq!(ParamId::DECK_B_MASTER.key(), "deck_b_master");
-        assert_eq!(ParamId::DECK_A_KEY_LOCK.key(), "deck_a_key_lock");
-        assert_eq!(ParamId::DECK_B_KEY_LOCK.key(), "deck_b_key_lock");
-        assert_eq!(ParamId::ECHO_CLOCK_SYNC.key(), "echo_clock_sync");
-        assert_eq!(ParamId::PHONES_LEVEL.key(), "phones_level");
-    }
-
-    #[test]
-    fn legacy_insert_slots_are_addressable_but_not_active_learn_targets() {
-        let legacy = [
-            ParamId::DUB_DRIVE_ENABLED,
-            ParamId::DUB_DRIVE_AMOUNT,
-            ParamId::DUB_DRIVE_MIX,
-            ParamId::TREMOLO_ENABLED,
-            ParamId::TREMOLO_RATE_HZ,
-            ParamId::TREMOLO_DEPTH,
-        ];
-        for id in legacy {
-            assert!(id.is_inert_legacy(), "{} should be inert", id.name());
-            assert!(
-                !id.is_midi_learnable(),
-                "{} should not be an active learn target",
-                id.name()
+            assert_eq!(ParamId::DECK_A_ECHO_SEND.key(), "deck_a_echo_send");
+            assert_eq!(ParamId::DECK_B_REVERB_SEND.key(), "deck_b_reverb_send");
+            assert_eq!(ParamId::SINGLE_DECK_MODE.key(), "single_deck_mode");
+            assert_eq!(ParamId::INPUT_ROUTING.key(), "input_routing");
+            assert_eq!(ParamId::DECK_A_SOURCE.key(), "deck_a_source");
+            assert_eq!(ParamId::DECK_B_SOURCE.key(), "deck_b_source");
+            assert_eq!(ParamId::DECK_A_SOURCE.spec().variants, &["File", "Live"]);
+            assert_eq!(ParamId::COLOR_FILTER_ENABLED.index(), 139);
+            assert_eq!(ParamId::COLOR_FILTER_SWEEP.index(), 140);
+            assert_eq!(ParamId::COLOR_FILTER_RESONANCE.index(), 141);
+            assert_eq!(ParamId::BUS_GLUE_ENABLED.index(), 142);
+            assert_eq!(ParamId::BUS_GLUE_THRESHOLD_DB.index(), 143);
+            assert_eq!(ParamId::BUS_GLUE_MIX.index(), 144);
+            assert_eq!(ParamId::DECK_A_FX_ENABLED.index(), 145);
+            assert_eq!(ParamId::DECK_B_FX_ENABLED.index(), 146);
+            assert_eq!(ParamId::PHONES_LEVEL.index(), 147);
+            assert_eq!(ParamId::SIREN_LFO_SHAPE.index(), 148);
+            assert_eq!(ParamId::SAMPLE_GAIN[0].index(), 68);
+            assert_eq!(ParamId::SAMPLE_GAIN[15].index(), 156);
+            assert_eq!(ParamId::SAMPLE_ECHO_SEND[0].index(), 76);
+            assert_eq!(ParamId::SAMPLE_ECHO_SEND[15].index(), 164);
+            assert_eq!(ParamId::SAMPLE_REVERB_SEND[0].index(), 84);
+            assert_eq!(ParamId::SAMPLE_REVERB_SEND[15].index(), 172);
+            assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].index(), 173);
+            assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].index(), 188);
+            assert_eq!(ParamId::SAMPLE_START[0].index(), 189);
+            assert_eq!(ParamId::SAMPLE_START[15].index(), 204);
+            assert_eq!(ParamId::DECK_A_SYNC.index(), 205);
+            assert_eq!(ParamId::DECK_B_SYNC.index(), 206);
+            assert_eq!(ParamId::DECK_A_MASTER.index(), 207);
+            assert_eq!(ParamId::DECK_B_MASTER.index(), 208);
+            assert_eq!(ParamId::DECK_A_KEY_LOCK.index(), 209);
+            assert_eq!(ParamId::DECK_B_KEY_LOCK.index(), 210);
+            assert_eq!(ParamId::ECHO_CLOCK_SYNC.index(), 211);
+            assert_eq!(
+                ParamId::DECK_SYNCS,
+                [ParamId::DECK_A_SYNC, ParamId::DECK_B_SYNC]
             );
-            // Old mapping files still address these by stable key.
-            assert_eq!(ParamId::from_key(&id.key()), Some(id));
-        }
-
-        let active = [
-            ParamId::COLOR_FILTER_ENABLED,
-            ParamId::COLOR_FILTER_SWEEP,
-            ParamId::COLOR_FILTER_RESONANCE,
-            ParamId::BUS_GLUE_ENABLED,
-            ParamId::BUS_GLUE_THRESHOLD_DB,
-            ParamId::BUS_GLUE_MIX,
-            ParamId::DECK_A_FX_ENABLED,
-            ParamId::DECK_B_FX_ENABLED,
-            ParamId::PHONES_LEVEL,
-            ParamId::SIREN_LFO_SHAPE,
-        ];
-        for id in active {
-            assert!(!id.is_inert_legacy(), "{} is not legacy", id.name());
-            assert!(id.is_midi_learnable(), "{} must be learnable", id.name());
-            assert_eq!(ParamId::from_key(&id.key()), Some(id));
-        }
-    }
-
-    #[test]
-    fn values_clamp_reject_nan_and_round_choices_one_by_one_or_in_bulk() {
-        let store = ParamStore::new();
-        store.set(ParamId::MASTER_GAIN, 99.0);
-        assert_eq!(store.get(ParamId::MASTER_GAIN), 12.0);
-        store.set(ParamId::MASTER_GAIN, -99.0);
-        assert_eq!(store.get(ParamId::MASTER_GAIN), -60.0);
-        store.set(ParamId::MASTER_GAIN, f32::NAN);
-        assert_eq!(store.get(ParamId::MASTER_GAIN), 0.0);
-        store.set(ParamId::FILTER_MODE, 1.6);
-        assert_eq!(store.get_choice(ParamId::FILTER_MODE), 2);
-        store.set_bool(ParamId::BAND_KILL[1], true);
-        assert!(store.get_bool(ParamId::BAND_KILL[1]));
-
-        // Bulk values clamp the same way. A short list leaves later parameters alone.
-        let mut values = ParamStore::default_values();
-        values[ParamId::MASTER_GAIN.index()] = 99.0;
-        store.apply_values(&values[..10]);
-        assert_eq!(store.get(ParamId::MASTER_GAIN), 0.0);
-        store.apply_values(&values);
-        assert_eq!(store.get(ParamId::MASTER_GAIN), 12.0);
-    }
-
-    #[test]
-    fn echo_clock_sync_requires_tempo_sync_and_never_clears_it_when_turned_off() {
-        let store = ParamStore::new();
-        assert!(!store.get_bool(ParamId::ECHO_SYNC));
-        assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
-
-        // Turning CLK on enables tempo sync first, so the audio thread cannot see CLK alone.
-        store.set_bool(ParamId::ECHO_CLOCK_SYNC, true);
-        assert!(store.get_bool(ParamId::ECHO_CLOCK_SYNC));
-        assert!(store.get_bool(ParamId::ECHO_SYNC));
-
-        // Turning CLK off leaves tempo sync alone.
-        store.set_bool(ParamId::ECHO_CLOCK_SYNC, false);
-        assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
-        assert!(store.get_bool(ParamId::ECHO_SYNC));
-
-        // Turning tempo sync off clears CLK so it cannot stay lit as a no-op.
-        store.set_bool(ParamId::ECHO_CLOCK_SYNC, true);
-        store.set_bool(ParamId::ECHO_SYNC, false);
-        assert!(!store.get_bool(ParamId::ECHO_SYNC));
-        assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
-
-        // A preset applying SYNC=false before CLK=true still ends with both on.
-        let mut values = ParamStore::default_values();
-        values[ParamId::ECHO_SYNC.index()] = 0.0;
-        values[ParamId::ECHO_CLOCK_SYNC.index()] = 1.0;
-        store.apply_values(&values);
-        assert!(store.get_bool(ParamId::ECHO_CLOCK_SYNC));
-        assert!(store.get_bool(ParamId::ECHO_SYNC));
-
-        store.reset();
-        assert!(!store.get_bool(ParamId::ECHO_SYNC));
-        assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
-    }
-
-    #[test]
-    fn log_and_fader_laws_round_trip_with_unity_near_three_quarters() {
-        let spec = ParamId::FILTER_CUTOFF_HZ.spec();
-        for normalized in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let round_trip = spec.normalize(spec.denormalize(normalized));
-            assert!((round_trip - normalized).abs() < 1.0e-4);
-        }
-        for (db, position) in [(-60.0, 0.0), (0.0, 0.72), (12.0, 1.0)] {
-            assert!((gain_db_to_fader(db) - position).abs() < 1.0e-6, "{db} dB");
-            assert!(
-                (gain_db_from_fader(position) - db).abs() < 1.0e-6,
-                "{db} dB"
+            assert_eq!(
+                ParamId::DECK_MASTERS,
+                [ParamId::DECK_A_MASTER, ParamId::DECK_B_MASTER]
             );
+            assert_eq!(
+                ParamId::DECK_KEY_LOCKS,
+                [ParamId::DECK_A_KEY_LOCK, ParamId::DECK_B_KEY_LOCK]
+            );
+            assert_eq!(ParamId::MIC_ENABLED.index(), 216);
+            assert_eq!(ParamId::MIC_GAIN_DB.index(), 217);
+            assert_eq!(ParamId::MIC_HPF_HZ.index(), 218);
+            assert_eq!(ParamId::MIC_EQ_LOW_DB.index(), 219);
+            assert_eq!(ParamId::MIC_EQ_HIGH_DB.index(), 220);
+            assert_eq!(ParamId::MIC_MUTE.index(), 221);
+            assert_eq!(ParamId::MIC_TALKOVER_ENABLED.index(), 222);
+            assert_eq!(ParamId::MIC_TALKOVER_DEPTH_DB.index(), 223);
+            assert_eq!(ParamId::MIC_TALKOVER_THRESHOLD_DB.index(), 224);
+            assert_eq!(ParamId::MIC_ECHO_SEND.index(), 225);
+            assert_eq!(ParamId::MIC_REVERB_SEND.index(), 226);
+            assert_eq!(ParamId::MIC_ENABLED.key(), "mic_enabled");
+            assert_eq!(ParamId::MIC_GAIN_DB.key(), "mic_gain");
+            assert_eq!(ParamId::MIC_HPF_HZ.key(), "mic_hpf");
+            assert_eq!(ParamId::MIC_EQ_LOW_DB.key(), "mic_eq_low");
+            assert_eq!(ParamId::MIC_EQ_HIGH_DB.key(), "mic_eq_high");
+            assert_eq!(ParamId::MIC_MUTE.key(), "mic_mute");
+            assert_eq!(ParamId::MIC_TALKOVER_ENABLED.key(), "mic_talkover_enabled");
+            assert_eq!(ParamId::MIC_TALKOVER_DEPTH_DB.key(), "mic_talkover_depth");
+            assert_eq!(
+                ParamId::MIC_TALKOVER_THRESHOLD_DB.key(),
+                "mic_talkover_threshold"
+            );
+            assert_eq!(ParamId::MIC_ECHO_SEND.key(), "mic_echo_send");
+            assert_eq!(ParamId::MIC_REVERB_SEND.key(), "mic_reverb_send");
+            assert_eq!(ParamId::MIC_HPF_HZ.spec().format(0.0), "OFF");
+            assert_eq!(ParamId::ECHO_PING_PONG.index(), 227);
+            assert_eq!(ParamId::ECHO_SATURATION.index(), 228);
+            assert_eq!(ParamId::ECHO_TO_REVERB_SEND.index(), 229);
+            assert_eq!(ParamId::REVERB_PRE_DELAY_MS.index(), 230);
+            assert_eq!(ParamId::FX_RETURN_HPF_HZ.index(), 231);
+            assert_eq!(ParamId::FX_RETURN_LEVEL.index(), 232);
+            assert_eq!(ParamId::FX_RETURN_KILL.index(), 233);
+            assert_eq!(ParamId::ECHO_PING_PONG.key(), "echo_ping_pong");
+            assert_eq!(ParamId::ECHO_SATURATION.key(), "echo_saturation");
+            assert_eq!(ParamId::ECHO_TO_REVERB_SEND.key(), "echo_to_reverb_send");
+            assert_eq!(ParamId::REVERB_PRE_DELAY_MS.key(), "reverb_pre_delay");
+            assert_eq!(ParamId::FX_RETURN_HPF_HZ.key(), "fx_return_hpf");
+            assert_eq!(ParamId::FX_RETURN_LEVEL.key(), "fx_return_level");
+            assert_eq!(ParamId::FX_RETURN_KILL.key(), "fx_return_kill");
+            assert_eq!(ParamId::DECK_A_FADER.index(), 234);
+            assert_eq!(ParamId::DECK_B_FADER.index(), 235);
+            assert_eq!(ParamId::ISOLATOR_MODE.index(), 236);
+            assert_eq!(ParamId::DECK_A_FADER.key(), "deck_a_fader");
+            assert_eq!(ParamId::DECK_B_FADER.key(), "deck_b_fader");
+            assert_eq!(ParamId::ISOLATOR_MODE.key(), "isolator_mode");
+            assert_eq!(ParamId::CROSSFADER_CUT_IN_PCT.index(), 237);
+            assert_eq!(ParamId::VINYL_START_MS.index(), 238);
+            assert_eq!(ParamId::VINYL_BRAKE_MS.index(), 239);
+            assert_eq!(ParamId::CROSSFADER_CUT_IN_PCT.key(), "crossfader_cut_in");
+            assert_eq!(ParamId::VINYL_START_MS.key(), "vinyl_start");
+            assert_eq!(ParamId::VINYL_BRAKE_MS.key(), "vinyl_brake");
+            assert_eq!(ParamId::FILTER_DRIVE.index(), 240);
+            assert_eq!(ParamId::FILTER_LFO_WAVE.index(), 245);
+            assert_eq!(ParamId::FILTER_LFO_RATE_HZ.key(), "filter_lfo_rate");
+            assert_eq!(ParamId::COUNT, 246);
+            assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].key(), "pad_1_play_mode");
+            assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].key(), "pad_16_play_mode");
+            assert_eq!(ParamId::SAMPLE_START[0].key(), "pad_1_start");
+            assert_eq!(ParamId::SAMPLE_START[15].key(), "pad_16_start");
+            assert_eq!(
+                ParamId::SAMPLE_PLAY_MODE[0].spec().variants,
+                &["OneShot", "Loop"]
+            );
+            assert_eq!(ParamId::SIREN_LFO_SHAPE.key(), "siren_lfo_shape");
+            assert_eq!(
+                ParamId::SIREN_LFO_SHAPE.spec().variants,
+                &["Sine", "Square", "Ramp Down", "Ramp Up", "Chopper", "Clash"]
+            );
+            assert_eq!(
+                ParamId::DECK_FX_ENABLED,
+                [ParamId::DECK_A_FX_ENABLED, ParamId::DECK_B_FX_ENABLED]
+            );
+            assert_eq!(ParamId::COLOR_FILTER_SWEEP.key(), "color_filter_sweep");
+            assert_eq!(ParamId::BUS_GLUE_THRESHOLD_DB.key(), "bus_glue_threshold");
+            assert_eq!(ParamId::DECK_A_FX_ENABLED.key(), "deck_a_fx_enabled");
+            assert_eq!(ParamId::DECK_A_SYNC.key(), "deck_a_sync");
+            assert_eq!(ParamId::DECK_B_SYNC.key(), "deck_b_sync");
+            assert_eq!(ParamId::DECK_A_MASTER.key(), "deck_a_master");
+            assert_eq!(ParamId::DECK_B_MASTER.key(), "deck_b_master");
+            assert_eq!(ParamId::DECK_A_KEY_LOCK.key(), "deck_a_key_lock");
+            assert_eq!(ParamId::DECK_B_KEY_LOCK.key(), "deck_b_key_lock");
+            assert_eq!(ParamId::ECHO_CLOCK_SYNC.key(), "echo_clock_sync");
+            assert_eq!(ParamId::PHONES_LEVEL.key(), "phones_level");
         }
-        assert_eq!(format_gain_db(-60.0), "−∞ dB");
-        assert_eq!(format_gain_db(0.0), "+0.0 dB");
-    }
+        {
+            // Legacy insert slots are addressable but not active learn targets.
+            let legacy = [
+                ParamId::DUB_DRIVE_ENABLED,
+                ParamId::DUB_DRIVE_AMOUNT,
+                ParamId::DUB_DRIVE_MIX,
+                ParamId::TREMOLO_ENABLED,
+                ParamId::TREMOLO_RATE_HZ,
+                ParamId::TREMOLO_DEPTH,
+            ];
+            for id in legacy {
+                assert!(id.is_inert_legacy(), "{} should be inert", id.name());
+                assert!(
+                    !id.is_midi_learnable(),
+                    "{} should not be an active learn target",
+                    id.name()
+                );
+                // Old mapping files still address these by stable key.
+                assert_eq!(ParamId::from_key(&id.key()), Some(id));
+            }
 
-    #[test]
-    fn isolator_and_channel_laws_hit_their_marks_and_round_trip() {
-        for mode in IsolatorMode::ALL {
-            let cap = mode.cap_db();
-            assert_eq!(band_knob_to_db(0.5, cap), 0.0);
-            assert_eq!(band_knob_from_db(0.0, cap), 0.5);
-            assert_eq!(band_knob_to_db(0.0, cap), GAIN_MIN_DB);
-            assert_eq!(band_knob_from_db(GAIN_MIN_DB, cap), 0.0);
-            assert_eq!(band_fader_from_db(0.0, cap), GAIN_UNITY_FADER);
-            assert_eq!(band_fader_to_db(GAIN_UNITY_FADER, cap), 0.0);
-            for (to_db, from_db) in [
-                (
-                    band_knob_to_db as fn(f32, f32) -> f32,
-                    band_knob_from_db as fn(f32, f32) -> f32,
-                ),
-                (band_fader_to_db, band_fader_from_db),
-            ] {
-                assert_eq!(to_db(1.0, cap), cap);
-                // A stored boost above the cap parks the control at the top.
-                assert_eq!(from_db(12.0, cap), 1.0);
-                let mut last = f32::NEG_INFINITY;
-                for step in 0..=1_000 {
-                    let position = step as f32 / 1_000.0;
-                    let db = to_db(position, cap);
-                    assert!(db > last, "{mode:?} stops rising at {position}");
-                    assert!((from_db(db, cap) - position).abs() < 1.0e-4);
-                    last = db;
-                }
+            let active = [
+                ParamId::COLOR_FILTER_ENABLED,
+                ParamId::COLOR_FILTER_SWEEP,
+                ParamId::COLOR_FILTER_RESONANCE,
+                ParamId::BUS_GLUE_ENABLED,
+                ParamId::BUS_GLUE_THRESHOLD_DB,
+                ParamId::BUS_GLUE_MIX,
+                ParamId::DECK_A_FX_ENABLED,
+                ParamId::DECK_B_FX_ENABLED,
+                ParamId::PHONES_LEVEL,
+                ParamId::SIREN_LFO_SHAPE,
+            ];
+            for id in active {
+                assert!(!id.is_inert_legacy(), "{} is not legacy", id.name());
+                assert!(id.is_midi_learnable(), "{} must be learnable", id.name());
+                assert_eq!(ParamId::from_key(&id.key()), Some(id));
             }
         }
-        assert_eq!(channel_fader_to_db(1.0), 0.0);
-        assert_eq!(channel_fader_from_db(0.0), 1.0);
-        assert!((channel_fader_to_db(0.5) + 12.04).abs() < 0.01);
-        for muted in [0.0, 0.01, 0.0316] {
-            assert_eq!(channel_fader_to_db(muted), GAIN_MIN_DB);
+    }
+
+    #[test]
+    fn values_clamp_and_echo_sync_stays_consistent() {
+        {
+            // Values clamp reject nan and round choices one by one or in bulk.
+            let store = ParamStore::new();
+            store.set(ParamId::MASTER_GAIN, 99.0);
+            assert_eq!(store.get(ParamId::MASTER_GAIN), 12.0);
+            store.set(ParamId::MASTER_GAIN, -99.0);
+            assert_eq!(store.get(ParamId::MASTER_GAIN), -60.0);
+            store.set(ParamId::MASTER_GAIN, f32::NAN);
+            assert_eq!(store.get(ParamId::MASTER_GAIN), 0.0);
+            store.set(ParamId::FILTER_MODE, 1.6);
+            assert_eq!(store.get_choice(ParamId::FILTER_MODE), 2);
+            store.set_bool(ParamId::BAND_KILL[1], true);
+            assert!(store.get_bool(ParamId::BAND_KILL[1]));
+
+            // Bulk values clamp the same way. A short list leaves later parameters alone.
+            let mut values = ParamStore::default_values();
+            values[ParamId::MASTER_GAIN.index()] = 99.0;
+            store.apply_values(&values[..10]);
+            assert_eq!(store.get(ParamId::MASTER_GAIN), 0.0);
+            store.apply_values(&values);
+            assert_eq!(store.get(ParamId::MASTER_GAIN), 12.0);
         }
-        assert_eq!(channel_fader_from_db(GAIN_MIN_DB), 0.0);
-        for position in [0.05, 0.25, 0.72, 0.99] {
-            let back = channel_fader_from_db(channel_fader_to_db(position));
-            assert!((back - position).abs() < 1.0e-4);
+        {
+            // Echo clock sync requires tempo sync and never clears it when turned off.
+            let store = ParamStore::new();
+            assert!(!store.get_bool(ParamId::ECHO_SYNC));
+            assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
+
+            // Turning CLK on enables tempo sync first, so the audio thread cannot see CLK alone.
+            store.set_bool(ParamId::ECHO_CLOCK_SYNC, true);
+            assert!(store.get_bool(ParamId::ECHO_CLOCK_SYNC));
+            assert!(store.get_bool(ParamId::ECHO_SYNC));
+
+            // Turning CLK off leaves tempo sync alone.
+            store.set_bool(ParamId::ECHO_CLOCK_SYNC, false);
+            assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
+            assert!(store.get_bool(ParamId::ECHO_SYNC));
+
+            // Turning tempo sync off clears CLK so it cannot stay lit as a no-op.
+            store.set_bool(ParamId::ECHO_CLOCK_SYNC, true);
+            store.set_bool(ParamId::ECHO_SYNC, false);
+            assert!(!store.get_bool(ParamId::ECHO_SYNC));
+            assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
+
+            // A preset applying SYNC=false before CLK=true still ends with both on.
+            let mut values = ParamStore::default_values();
+            values[ParamId::ECHO_SYNC.index()] = 0.0;
+            values[ParamId::ECHO_CLOCK_SYNC.index()] = 1.0;
+            store.apply_values(&values);
+            assert!(store.get_bool(ParamId::ECHO_CLOCK_SYNC));
+            assert!(store.get_bool(ParamId::ECHO_SYNC));
+
+            store.reset();
+            assert!(!store.get_bool(ParamId::ECHO_SYNC));
+            assert!(!store.get_bool(ParamId::ECHO_CLOCK_SYNC));
         }
     }
 
     #[test]
-    fn isolator_modes_limit_and_join_bands_without_losing_stored_values() {
-        let store = ParamStore::new();
-        store.set(ParamId::BAND_GAINS[0][0], -20.0);
-        store.set(ParamId::BAND_GAINS[0][1], 10.0);
-        store.set_bool(ParamId::BAND_KILLS[0][0], true);
-        store.apply_isolator_mode(IsolatorMode::Standard);
-        assert_eq!(store.effective_band_db(0, 0), 6.0);
-        assert_eq!(store.effective_band_db(0, 1), 6.0);
-        assert!(store.effective_band_killed(0, 1), "SUB kill cuts LOW");
-        assert!(!store.effective_band_killed(0, 2) && !store.effective_band_killed(1, 1));
-        store.toggle_band_kill(0, 1);
-        assert!(
-            !store.effective_band_killed(0, 1),
-            "a hidden latch is cleared"
-        );
-        store.toggle_band_kill(0, 0);
-        assert!(store.effective_band_killed(0, 1));
-        store.apply_isolator_mode(IsolatorMode::Club);
-        assert_eq!(store.get(ParamId::CROSSOVER_BASS_HZ), 1_000.0);
-        assert!(!store.effective_band_killed(0, 1));
-        store.apply_isolator_mode(IsolatorMode::SoundSystem);
-        assert_eq!(store.effective_band_db(0, 0), -20.0);
-        assert_eq!(store.effective_band_db(0, 1), 10.0);
-    }
-
-    #[test]
-    fn only_controls_that_reach_silence_print_minus_infinity() {
-        for id in [ParamId::DECK_A_GAIN, ParamId::MIC_EQ_LOW_DB] {
-            assert_eq!(id.spec().format(-12.0), "-12.0 dB");
+    fn laws_and_isolator_modes_round_trip() {
+        {
+            // Log and fader laws round trip with unity near three quarters.
+            let spec = ParamId::FILTER_CUTOFF_HZ.spec();
+            for normalized in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let round_trip = spec.normalize(spec.denormalize(normalized));
+                assert!((round_trip - normalized).abs() < 1.0e-4);
+            }
+            for (db, position) in [(-60.0, 0.0), (0.0, 0.72), (12.0, 1.0)] {
+                assert!((gain_db_to_fader(db) - position).abs() < 1.0e-6, "{db} dB");
+                assert!(
+                    (gain_db_from_fader(position) - db).abs() < 1.0e-6,
+                    "{db} dB"
+                );
+            }
+            assert_eq!(format_gain_db(-60.0), "−∞ dB");
+            assert_eq!(format_gain_db(0.0), "+0.0 dB");
         }
-        for id in [ParamId::DECK_A_FADER, ParamId::MASTER_GAIN] {
-            assert_eq!(id.spec().format(GAIN_MIN_DB), "−∞ dB");
+        {
+            // Isolator and channel laws hit their marks and round trip.
+            for mode in IsolatorMode::ALL {
+                let cap = mode.cap_db();
+                assert_eq!(band_knob_to_db(0.5, cap), 0.0);
+                assert_eq!(band_knob_from_db(0.0, cap), 0.5);
+                assert_eq!(band_knob_to_db(0.0, cap), GAIN_MIN_DB);
+                assert_eq!(band_knob_from_db(GAIN_MIN_DB, cap), 0.0);
+                assert_eq!(band_fader_from_db(0.0, cap), GAIN_UNITY_FADER);
+                assert_eq!(band_fader_to_db(GAIN_UNITY_FADER, cap), 0.0);
+                for (to_db, from_db) in [
+                    (
+                        band_knob_to_db as fn(f32, f32) -> f32,
+                        band_knob_from_db as fn(f32, f32) -> f32,
+                    ),
+                    (band_fader_to_db, band_fader_from_db),
+                ] {
+                    assert_eq!(to_db(1.0, cap), cap);
+                    // A stored boost above the cap parks the control at the top.
+                    assert_eq!(from_db(12.0, cap), 1.0);
+                    let mut last = f32::NEG_INFINITY;
+                    for step in 0..=1_000 {
+                        let position = step as f32 / 1_000.0;
+                        let db = to_db(position, cap);
+                        assert!(db > last, "{mode:?} stops rising at {position}");
+                        assert!((from_db(db, cap) - position).abs() < 1.0e-4);
+                        last = db;
+                    }
+                }
+            }
+            assert_eq!(channel_fader_to_db(1.0), 0.0);
+            assert_eq!(channel_fader_from_db(0.0), 1.0);
+            assert!((channel_fader_to_db(0.5) + 12.04).abs() < 0.01);
+            for muted in [0.0, 0.01, 0.0316] {
+                assert_eq!(channel_fader_to_db(muted), GAIN_MIN_DB);
+            }
+            assert_eq!(channel_fader_from_db(GAIN_MIN_DB), 0.0);
+            for position in [0.05, 0.25, 0.72, 0.99] {
+                let back = channel_fader_from_db(channel_fader_to_db(position));
+                assert!((back - position).abs() < 1.0e-4);
+            }
+        }
+        {
+            // Isolator modes limit and join bands without losing stored values.
+            let store = ParamStore::new();
+            store.set(ParamId::BAND_GAINS[0][0], -20.0);
+            store.set(ParamId::BAND_GAINS[0][1], 10.0);
+            store.set_bool(ParamId::BAND_KILLS[0][0], true);
+            store.apply_isolator_mode(IsolatorMode::Standard);
+            assert_eq!(store.effective_band_db(0, 0), 6.0);
+            assert_eq!(store.effective_band_db(0, 1), 6.0);
+            assert!(store.effective_band_killed(0, 1), "SUB kill cuts LOW");
+            assert!(!store.effective_band_killed(0, 2) && !store.effective_band_killed(1, 1));
+            store.toggle_band_kill(0, 1);
+            assert!(
+                !store.effective_band_killed(0, 1),
+                "a hidden latch is cleared"
+            );
+            store.toggle_band_kill(0, 0);
+            assert!(store.effective_band_killed(0, 1));
+            store.apply_isolator_mode(IsolatorMode::Club);
+            assert_eq!(store.get(ParamId::CROSSOVER_BASS_HZ), 1_000.0);
+            assert!(!store.effective_band_killed(0, 1));
+            store.apply_isolator_mode(IsolatorMode::SoundSystem);
+            assert_eq!(store.effective_band_db(0, 0), -20.0);
+            assert_eq!(store.effective_band_db(0, 1), 10.0);
+        }
+        {
+            // Custom crossovers survive isolator mode changes until a plain reset.
+            let store = ParamStore::new();
+            let splits = |store: &ParamStore| {
+                [
+                    store.get(ParamId::CROSSOVER_SUB_HZ),
+                    store.get(ParamId::CROSSOVER_BASS_HZ),
+                    store.get(ParamId::CROSSOVER_MID_HZ),
+                ]
+            };
+            let custom = crate::preset::CustomCrossoversHz {
+                sub_hz: 120.0,
+                bass_hz: 50.0,
+                mid_hz: 4_000.0,
+            };
+            store.apply_isolator_mode_with_overrides(IsolatorMode::Club, Some(custom));
+            assert_eq!(store.isolator_mode(), IsolatorMode::Club);
+            assert_eq!(splits(&store), [120.0, 144.0, 4_000.0]);
+            store.apply_isolator_mode(IsolatorMode::Club);
+            assert_eq!(splits(&store), IsolatorMode::Club.crossovers_hz());
         }
     }
 }

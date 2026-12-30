@@ -14,8 +14,12 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
     match id {
         // Header and layout
         Id::HamburgerMenu => Some(tip(
-            "Menú principal",
+            "Ajustes",
             "Abre el enrutamiento de audio y las opciones generales de la app.",
+        )),
+        Id::KeybindModeToggle => Some(tip(
+            "Modo de teclas",
+            "Haz clic en un control iluminado y pulsa la tecla que quieras asignarle.",
         )),
         Id::LayoutSingleDeck => Some(key(
             "Diseño de un plato",
@@ -60,11 +64,6 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         Id::MixSettings => Some(tip(
             "Ajustes de mezcla",
             "Elige el estilo y la duración de las transiciones automáticas.",
-        )),
-        Id::FullscreenToggle => Some(key(
-            "Pantalla completa",
-            "Ocupa toda la pantalla o vuelve a una ventana.",
-            "F11",
         )),
         Id::WindowMinimize => Some(tip(
             "Minimizar ventana",
@@ -125,7 +124,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckCue => Some(key(
             "Punto CUE",
-            "Salta al punto CUE guardado o mantén Shift para guardar uno nuevo.",
+            "Salta al punto CUE guardado. Shift+Click, o la tecla de fijar, guarda uno nuevo.",
             "G (A), J (B); set: A, H",
         )),
         Id::DeckSync => Some(tip(
@@ -172,9 +171,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Tamaño del salto",
             "Elige cuántos beats mueve cada salto.",
         )),
-        Id::DeckAutoLoop => Some(tip(
+        Id::DeckAutoLoop => Some(key(
             "Bucle automático",
-            "Haz clic, o pulsa N (Shift+N para el plato B), para repetir la cantidad elegida de beats hasta que lo desactives. L (A), O (B) o Shift+Click repiten la pista completa.",
+            "Repite la cantidad elegida de beats hasta que lo desactives. Shift+Click repite la pista completa.",
+            "N (A), Shift+N (B); whole track: L, O",
         )),
         Id::DeckLoopHalve => Some(tip(
             "Reducir bucle a la mitad",
@@ -489,6 +489,30 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         Id::FxDubFilterRes => Some(tip(
             "Resonancia del filtro",
             "Hace que el barrido del filtro suene más marcado.",
+        )),
+        Id::FxDubFilterDrive => Some(tip(
+            "Saturación del filtro",
+            "Empuja el sonido hacia el filtro para un tono cálido y áspero.",
+        )),
+        Id::FxDubFilterLfoRate => Some(tip(
+            "Velocidad del barrido",
+            "Ajusta lo rápido que se mueve el filtro solo. Con SYNC, elige el número de tiempos.",
+        )),
+        Id::FxDubFilterLfoDepth => Some(tip(
+            "Profundidad del barrido",
+            "Ajusta cuánto se mueve el filtro solo. En cero se queda quieto.",
+        )),
+        Id::FxDubFilterMix => Some(tip(
+            "Mezcla del filtro",
+            "Mezcla el sonido limpio con el sonido filtrado.",
+        )),
+        Id::FxDubFilterLfoSync => Some(tip(
+            "Sincronía del barrido",
+            "Ajusta el barrido del filtro al ritmo.",
+        )),
+        Id::FxDubFilterLfoWave => Some(tip(
+            "Forma del barrido",
+            "Elige cómo se mueve el filtro: suave, recto, ascendente o a saltos.",
         )),
         Id::FxDubFilterMode => Some(tip(
             "Tipo de filtro",

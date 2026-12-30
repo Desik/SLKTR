@@ -72,8 +72,8 @@ macro_rules! tooltip_ids {
 tooltip_ids! {
     // Header and layout
     HamburgerMenu, LayoutSingleDeck, LayoutDualDeck, ConsoleSelector,
-    ConsoleMaster, ThemeToggle, MidiLearn, AutoDjToggle, AutoDjSettings, MixToggle, MixSettings,
-    FullscreenToggle, WindowMinimize, WindowMaximize, WindowClose, AudioMatrix, DvsScopeOpen,
+    ConsoleMaster, ThemeToggle, MidiLearn, KeybindModeToggle, AutoDjToggle, AutoDjSettings, MixToggle, MixSettings,
+    WindowMinimize, WindowMaximize, WindowClose, AudioMatrix, DvsScopeOpen,
     DvsEnableToggle, TooltipModeSelector, LanguageSelector, CheckUpdatesToggle, ResetLibrary,
     PresetMenu, SamplerToggle, HelpManual, WaveformMode, WaveformStyle, WaveformColorPreset,
     IsolatorMode, KeyNotation,
@@ -97,7 +97,8 @@ tooltip_ids! {
     // Sound system FX rack
     FxTapeEchoToggle, FxTapeEchoTime, FxTapeEchoFeedback, FxTapeEchoMix, FxTapeEchoFilter,
     FxReverbToggle, FxReverbDecay, FxReverbDamp, FxReverbMix, FxDubFilterToggle, FxDubFilterFreq,
-    FxDubFilterRes, FxDubFilterMode, FxAuxPunch, FxDubSirenTrigger, FxDubSirenFreq,
+    FxDubFilterRes, FxDubFilterMode, FxDubFilterDrive, FxDubFilterLfoRate, FxDubFilterLfoDepth,
+    FxDubFilterMix, FxDubFilterLfoSync, FxDubFilterLfoWave, FxAuxPunch, FxDubSirenTrigger, FxDubSirenFreq,
     FxDubSirenRate, FxDubSirenDepth, FxDubSirenMode, FxPresetStepPill,
     // Footer and updates
     FooterRecordToggle, FooterRecordSave, FooterRecordDiscard, FooterStopAll, FooterUpdateBadge,
@@ -149,7 +150,11 @@ const fn key(title: &'static str, detail: &'static str, shortcut: &'static str) 
 fn en_spec(id: TooltipId) -> TooltipSpec {
     use TooltipId as Id;
     match id {
-        Id::HamburgerMenu => tip("Main menu", "Open audio routing and general app options."),
+        Id::HamburgerMenu => tip("Settings", "Open audio routing and general app options."),
+        Id::KeybindModeToggle => tip(
+            "Key mode",
+            "Click a highlighted control, then press the key you want for it.",
+        ),
         Id::LayoutSingleDeck => key("Single deck layout", "Show one large deck at a time.", "\\"),
         Id::LayoutDualDeck => key(
             "Dual deck layout",
@@ -185,11 +190,6 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::MixSettings => tip(
             "Mix settings",
             "Choose the style and length of automatic transitions.",
-        ),
-        Id::FullscreenToggle => key(
-            "Full screen",
-            "Fill the whole screen, or return to a window.",
-            "F11",
         ),
         Id::WindowMinimize => tip(
             "Minimize window",
@@ -243,7 +243,7 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         ),
         Id::DeckCue => key(
             "Cue point",
-            "Jump to the saved cue point, or hold Shift to save a new one.",
+            "Jump to the saved cue point. Shift+Click, or press the set key, to save a new one.",
             "G (A), J (B); set: A, H",
         ),
         Id::DeckSync => tip("Sync tempo", "Match this deck's tempo to the other deck."),
@@ -278,9 +278,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Ctrl+Right (A), Ctrl+Shift+Right (B)",
         ),
         Id::DeckBeatJumpSize => tip("Jump size", "Choose how many beats each jump moves."),
-        Id::DeckAutoLoop => tip(
+        Id::DeckAutoLoop => key(
             "Auto loop",
-            "Click, or press N (Shift+N for Deck B), to repeat the chosen number of beats until you turn it off. L (A), O (B) or Shift+Click repeat the whole track.",
+            "Repeat the chosen number of beats until you turn it off. Shift+Click repeats the whole track.",
+            "N (A), Shift+N (B); whole track: L, O",
         ),
         Id::DeckLoopHalve => tip(
             "Halve loop",
@@ -533,6 +534,27 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Sweep the filter from low sounds to high sounds.",
         ),
         Id::FxDubFilterRes => tip("Filter resonance", "Make the filter sweep sound sharper."),
+        Id::FxDubFilterDrive => tip(
+            "Filter drive",
+            "Push the sound into the filter for a warm, rough tone.",
+        ),
+        Id::FxDubFilterLfoRate => tip(
+            "Sweep speed",
+            "Set how fast the filter moves by itself. With SYNC on, set the number of beats.",
+        ),
+        Id::FxDubFilterLfoDepth => tip(
+            "Sweep depth",
+            "Set how far the filter moves by itself. At zero it stays still.",
+        ),
+        Id::FxDubFilterMix => tip(
+            "Filter mix",
+            "Blend the clean sound with the filtered sound.",
+        ),
+        Id::FxDubFilterLfoSync => tip("Sweep sync", "Lock the filter sweep to the beat."),
+        Id::FxDubFilterLfoWave => tip(
+            "Sweep shape",
+            "Choose how the filter moves: smooth, straight, rising or in jumps.",
+        ),
         Id::FxDubFilterMode => tip(
             "Filter type",
             "Choose which sounds the filter lets through.",

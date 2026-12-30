@@ -859,143 +859,143 @@ mod tests {
     }
 
     #[test]
-    fn report_keeps_the_note_as_typed_without_controls_and_hides_private_values() {
-        let home = env_value("USERPROFILE").or_else(|| env_value("HOME"));
-        let user = env_value("USERNAME")
-            .or_else(|| env_value("USER"))
-            .or_else(|| env_value("LOGNAME"));
-        let mut note = String::from(
-            "it worked after I set the deck to INT and back to ABS\x07\r\nsecond line\twith tab and \x1b[31mcolour\x1b[0m",
-        );
-        let ipv4 = "192.168.10.77";
-        let ipv6 = "2001:db8::5eed";
-        let win_path = r"C:\PrivateSets\secret\track.wav";
-        let unix_path = "/srv/private/music/set.wav";
-        note.push_str(&format!(
-            " at {ipv4} and {ipv6} in {win_path} and {unix_path}"
-        ));
-        let planted_home;
-        let planted_user;
-        match &home {
-            Some(home) => {
-                planted_home = format!("home-{home}-end");
-                note.push_str(&format!(" and {planted_home}"));
+    fn report_hides_private_values_and_keeps_ordinary_text() {
+        // Report keeps the note as typed without controls and hides private values.
+        {
+            let home = env_value("USERPROFILE").or_else(|| env_value("HOME"));
+            let user = env_value("USERNAME")
+                .or_else(|| env_value("USER"))
+                .or_else(|| env_value("LOGNAME"));
+            let mut note = String::from(
+                "it worked after I set the deck to INT and back to ABS\x07\r\nsecond line\twith tab and \x1b[31mcolour\x1b[0m",
+            );
+            let ipv4 = "192.168.10.77";
+            let ipv6 = "2001:db8::5eed";
+            let win_path = r"C:\PrivateSets\secret\track.wav";
+            let unix_path = "/srv/private/music/set.wav";
+            note.push_str(&format!(
+                " at {ipv4} and {ipv6} in {win_path} and {unix_path}"
+            ));
+            let planted_home;
+            let planted_user;
+            match &home {
+                Some(home) => {
+                    planted_home = format!("home-{home}-end");
+                    note.push_str(&format!(" and {planted_home}"));
+                }
+                None => planted_home = String::new(),
             }
-            None => planted_home = String::new(),
-        }
-        match &user {
-            Some(user) if user.chars().count() >= 3 => {
-                planted_user = format!("account-{user}-end");
-                note.push_str(&format!(" and {planted_user}"));
+            match &user {
+                Some(user) if user.chars().count() >= 3 => {
+                    planted_user = format!("account-{user}-end");
+                    note.push_str(&format!(" and {planted_user}"));
+                }
+                _ => planted_user = String::new(),
             }
-            _ => planted_user = String::new(),
-        }
-        let results = vec![record(
-            "A3",
-            Outcome::Failed,
-            "2026-12-28 21:10",
-            vec![step("No click heard", AnsweredBy::Person)],
-            Some(&note),
-        )];
-        let mut gear = gear();
-        gear.told.insert("turntable".into(), "RP-8000 MK2".into());
-        gear.told.insert("splitter_cable".into(), "yes".into());
-        let report = build_report(&results, &gear, 1_798_502_340_000);
-        let text = &report.text;
-        assert!(text.is_ascii(), "{text}");
-        assert!(
-            !text.chars().any(|c| c.is_control() && c != '\n'),
-            "{text:?}"
-        );
-        assert!(
+            let results = vec![record(
+                "A3",
+                Outcome::Failed,
+                "2026-12-28 21:10",
+                vec![step("No click heard", AnsweredBy::Person)],
+                Some(&note),
+            )];
+            let mut gear = gear();
+            gear.told.insert("turntable".into(), "RP-8000 MK2".into());
+            gear.told.insert("splitter_cable".into(), "yes".into());
+            let report = build_report(&results, &gear, 1_798_502_340_000);
+            let text = &report.text;
+            assert!(text.is_ascii(), "{text}");
+            assert!(
+                !text.chars().any(|c| c.is_control() && c != '\n'),
+                "{text:?}"
+            );
+            assert!(
             text.contains(
                 "Note: it worked after I set the deck to INT and back to ABS second line with tab and [31mcolour[0m at"
             ),
             "{text}"
         );
-        assert!(text.contains("Turntable: RP-8000 MK2"), "{text}");
-        assert!(!text.contains("Splitter cable:"), "{text}");
-        assert!(!text.contains(ipv4), "{text}");
-        assert!(!text.contains(ipv6), "{text}");
-        assert!(!text.contains(win_path), "{text}");
-        assert!(!text.contains(unix_path), "{text}");
-        assert!(!text.contains("PrivateSets"), "{text}");
-        assert!(text.contains("[address]"), "{text}");
-        assert!(text.contains("[path]"), "{text}");
-        if !planted_home.is_empty() {
-            assert!(!text.contains(&planted_home), "{text}");
+            assert!(text.contains("Turntable: RP-8000 MK2"), "{text}");
+            assert!(!text.contains("Splitter cable:"), "{text}");
+            assert!(!text.contains(ipv4), "{text}");
+            assert!(!text.contains(ipv6), "{text}");
+            assert!(!text.contains(win_path), "{text}");
+            assert!(!text.contains(unix_path), "{text}");
+            assert!(!text.contains("PrivateSets"), "{text}");
+            assert!(text.contains("[address]"), "{text}");
+            assert!(text.contains("[path]"), "{text}");
+            if !planted_home.is_empty() {
+                assert!(!text.contains(&planted_home), "{text}");
+            }
+            if !planted_user.is_empty() {
+                assert!(
+                    !text
+                        .to_ascii_lowercase()
+                        .contains(&planted_user.to_ascii_lowercase()),
+                    "{text}"
+                );
+                assert!(text.contains("[user]"), "{text}");
+            }
         }
-        if !planted_user.is_empty() {
-            assert!(
-                !text
-                    .to_ascii_lowercase()
-                    .contains(&planted_user.to_ascii_lowercase()),
-                "{text}"
-            );
-            assert!(text.contains("[user]"), "{text}");
+        // Version line is not rewritten.
+        {
+            let mut gear = gear();
+            let user = env_value("USERNAME").or_else(|| env_value("USER"));
+            // A version never contains private text in real use; the guard must still leave it whole.
+            if let Some(user) = user.filter(|user| user.chars().count() >= 3) {
+                gear.slktr_version = format!("0.2.2-{user}");
+                let report = build_report(&[], &gear, 1_798_502_340_000);
+                assert!(
+                    report.text.contains(&format!("SLKTR 0.2.2-{user}, built")),
+                    "{}",
+                    report.text
+                );
+            } else {
+                let report = build_report(&[], &gear, 1_798_502_340_000);
+                assert!(
+                    report.text.contains("SLKTR 0.2.2, built"),
+                    "{}",
+                    report.text
+                );
+            }
         }
-    }
-
-    #[test]
-    fn version_line_is_not_rewritten() {
-        let mut gear = gear();
-        let user = env_value("USERNAME").or_else(|| env_value("USER"));
-        // A version never contains private text in real use; the guard must still leave it whole.
-        if let Some(user) = user.filter(|user| user.chars().count() >= 3) {
-            gear.slktr_version = format!("0.2.2-{user}");
-            let report = build_report(&[], &gear, 1_798_502_340_000);
-            assert!(
-                report.text.contains(&format!("SLKTR 0.2.2-{user}, built")),
-                "{}",
-                report.text
+        // Scrubbing keeps times and ordinary numbers.
+        {
+            let secrets = Secrets {
+                homes: Vec::new(),
+                users: Vec::new(),
+            };
+            assert_eq!(scrub_line("at 21:40 UTC", &secrets), "at 21:40 UTC");
+            assert_eq!(
+                scrub_line("version 0.2.2 on 2026-12-28", &secrets),
+                "version 0.2.2 on 2026-12-28"
             );
-        } else {
-            let report = build_report(&[], &gear, 1_798_502_340_000);
-            assert!(
-                report.text.contains("SLKTR 0.2.2, built"),
-                "{}",
-                report.text
+            assert_eq!(
+                scrub_line("range 40.0 to 60.0 and 1.2.3", &secrets),
+                "range 40.0 to 60.0 and 1.2.3"
+            );
+            assert_eq!(
+                scrub_line("host 127.0.0.1:9876 and 2001:db8::1", &secrets),
+                "host [address]:9876 and [address]"
+            );
+            assert_eq!(
+                scrub_line("open C:\\Music\\set.wav or /home/dj/set.wav", &secrets),
+                "open [path] or [path]"
+            );
+            assert_eq!(
+                scrub_line(
+                    "a click in C:\\My Music\\King Tubby - Dub.mp3 at the start",
+                    &secrets
+                ),
+                "a click in [path] at the start"
             );
         }
-    }
-
-    #[test]
-    fn scrubbing_keeps_times_and_ordinary_numbers() {
-        let secrets = Secrets {
-            homes: Vec::new(),
-            users: Vec::new(),
-        };
-        assert_eq!(scrub_line("at 21:40 UTC", &secrets), "at 21:40 UTC");
-        assert_eq!(
-            scrub_line("version 0.2.2 on 2026-12-28", &secrets),
-            "version 0.2.2 on 2026-12-28"
-        );
-        assert_eq!(
-            scrub_line("range 40.0 to 60.0 and 1.2.3", &secrets),
-            "range 40.0 to 60.0 and 1.2.3"
-        );
-        assert_eq!(
-            scrub_line("host 127.0.0.1:9876 and 2001:db8::1", &secrets),
-            "host [address]:9876 and [address]"
-        );
-        assert_eq!(
-            scrub_line("open C:\\Music\\set.wav or /home/dj/set.wav", &secrets),
-            "open [path] or [path]"
-        );
-        assert_eq!(
-            scrub_line(
-                "a click in C:\\My Music\\King Tubby - Dub.mp3 at the start",
-                &secrets
-            ),
-            "a click in [path] at the start"
-        );
-    }
-
-    #[test]
-    fn letters_of_every_language_survive() {
-        assert_eq!(
-            printable("El clic se oyó en el bajo \u{202e}\u{1b}ñ"),
-            "El clic se oyó en el bajo ñ"
-        );
+        // Letters of every language survive.
+        {
+            assert_eq!(
+                printable("El clic se oyó en el bajo \u{202e}\u{1b}ñ"),
+                "El clic se oyó en el bajo ñ"
+            );
+        }
     }
 }

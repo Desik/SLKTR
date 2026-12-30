@@ -384,239 +384,237 @@ mod tests {
     }
 
     #[test]
-    fn parses_full_key_paths_with_crlf_and_sorts_case_insensitively() {
-        let output = concat!(
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Voicemeeter Virtual ASIO\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\beta Driver\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Ableton Move\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Alpha Driver\r\n",
-        );
-        assert_eq!(
-            parse_reg_query_asio(output),
-            [
-                driver("Ableton Move", None),
-                driver("Alpha Driver", None),
-                driver("beta Driver", None),
-                driver("Voicemeeter Virtual ASIO", None),
-            ]
-        );
-    }
-
-    #[test]
-    fn parses_clsid_values_and_ignores_nested_subkey_clsid() {
-        let output = concat!(
-            "\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Realtek ASIO\r\n",
-            "    CLSID    REG_SZ    {a80362ff-ce76-4dd9-874a-704c57bf0d6a}\r\n",
-            "    Description    REG_SZ    Realtek ASIO\r\n",
-            "\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\FlexASIO\\Settings\r\n",
-            "    clsid    REG_SZ    {11111111-1111-1111-1111-111111111111}\r\n",
-            "    BufferSize    REG_DWORD    0x100\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\FlexASIO\r\n",
-            "    CLSID    REG_SZ    {00000000-0000-0000-0000-000000000000}\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\FlexASIO\r\n",
-        );
-        assert_eq!(
-            parse_reg_query_asio(output),
-            [
-                driver("FlexASIO", Some("00000000-0000-0000-0000-000000000000")),
-                driver("Realtek ASIO", Some("A80362FF-CE76-4DD9-874A-704C57BF0D6A")),
-            ],
-            "nested subkey CLSIDs do not attach to the driver"
-        );
-    }
-
-    #[test]
-    fn ignores_malformed_clsid_values_and_stray_clsid_lines() {
-        let output = concat!(
-            "    CLSID    REG_SZ    {A80362FF-CE76-4DD9-874A-704C57BF0D6A}\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Short GUID\r\n",
-            "    CLSID    REG_SZ    {A80362FF-CE76-4DD9-874A-704C57BF0D6}\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Not Hex\r\n",
-            "    CLSID    REG_SZ    {Z80362FF-CE76-4DD9-874A-704C57BF0D6A}\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\No Braces\r\n",
-            "    CLSID    REG_SZ    A80362FF-CE76-4DD9-874A-704C57BF0D6A\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Wrong Type\r\n",
-            "    CLSID    REG_DWORD    0x1\r\n",
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Extra Data\r\n",
-            "    CLSID    REG_SZ    {A80362FF-CE76-4DD9-874A-704C57BF0D6A} more\r\n",
-        );
-        assert_eq!(
-            parse_reg_query_asio(output),
-            [
-                driver("Extra Data", None),
-                driver("No Braces", None),
-                driver("Not Hex", None),
-                driver("Short GUID", None),
-                driver("Wrong Type", None),
-            ]
-        );
-    }
-
-    #[test]
-    fn parses_indented_subkey_listing_and_deduplicates_case_insensitively() {
-        let output = concat!(
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\r\n",
-            "    FlexASIO\r\n",
-            "    ASIO4ALL v2\r\n",
-            "    flexasio\r\n",
-            "    (Default)    REG_SZ    something\r\n",
-        );
-        assert_eq!(
-            parse_reg_query_asio(output),
-            [driver("ASIO4ALL v2", None), driver("FlexASIO", None)]
-        );
-    }
-
-    #[test]
-    fn ignores_empty_output_errors_root_and_unrelated_keys() {
-        assert!(parse_reg_query_asio("").is_empty());
-        assert!(parse_reg_query_asio("   \r\n\r\n").is_empty());
-        assert!(parse_reg_query_asio("HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\r\n").is_empty());
-        assert!(
-            parse_reg_query_asio(
-                "ERROR: The system was unable to find the specified registry key or value.\r\n"
-            )
-            .is_empty()
-        );
-        assert!(
-            parse_reg_query_asio(concat!(
-                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO64\\OtherDriver\r\n",
-                "HKEY_LOCAL_MACHINE\\SOFTWARE\\Other\\ASIO\\FakeDriver\r\n",
-            ))
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn strips_nested_paths_after_mixed_case_root() {
-        let output = "hkey_local_machine\\Software\\Asio\\My Driver\\Parameters\r\n";
-        assert_eq!(parse_reg_query_asio(output), [driver("My Driver", None)]);
-    }
-
-    #[test]
-    fn device_ids_match_the_backend() {
-        let realtek = driver("Realtek ASIO", Some("A80362FF-CE76-4DD9-874A-704C57BF0D6A"));
-        assert_eq!(
-            realtek.device_id(AudioBackend::AsioNew).as_deref(),
-            Some("asionew:A80362FF-CE76-4DD9-874A-704C57BF0D6A")
-        );
-        assert_eq!(
-            realtek.device_id(AudioBackend::AsioLegacy).as_deref(),
-            Some("asio:Realtek ASIO")
-        );
-        assert_eq!(realtek.device_id(AudioBackend::Wasapi), None);
-
-        let no_clsid = driver("No CLSID", None);
-        assert_eq!(no_clsid.device_id(AudioBackend::AsioNew), None);
-        assert_eq!(
-            no_clsid.device_id(AudioBackend::AsioLegacy).as_deref(),
-            Some("asio:No CLSID")
-        );
-        assert_eq!(no_clsid.device_id(AudioBackend::Wasapi), None);
-    }
-
-    #[test]
-    fn backends_map_from_device_ids_and_host_names() {
-        assert_eq!(
-            AudioBackend::from_device_id("asionew:A80362FF-CE76-4DD9-874A-704C57BF0D6A"),
-            AudioBackend::AsioNew
-        );
-        assert_eq!(
-            AudioBackend::from_device_id("ASIONEW:abc"),
-            AudioBackend::AsioNew
-        );
-        assert_eq!(
-            AudioBackend::from_device_id("asio:Realtek ASIO"),
-            AudioBackend::AsioLegacy
-        );
-        assert_eq!(
-            AudioBackend::from_device_id("ASIO:Realtek ASIO"),
-            AudioBackend::AsioLegacy
-        );
-        assert_eq!(
-            AudioBackend::from_device_id("wasapi:{0.0.0.00000000}"),
-            AudioBackend::Wasapi
-        );
-        assert_eq!(AudioBackend::from_device_id(""), AudioBackend::Wasapi);
-
-        assert_eq!(AudioBackend::from_host("ASIOnew"), AudioBackend::AsioNew);
-        assert_eq!(AudioBackend::from_host("asionew"), AudioBackend::AsioNew);
-        assert_eq!(AudioBackend::from_host("ASIO"), AudioBackend::AsioLegacy);
-        assert_eq!(AudioBackend::from_host("asio"), AudioBackend::AsioLegacy);
-        assert_eq!(AudioBackend::from_host("WASAPI"), AudioBackend::Wasapi);
-        assert_eq!(AudioBackend::from_host("ASIO extra"), AudioBackend::Wasapi);
-    }
-
-    #[test]
-    fn or_available_keeps_listed_backends_and_falls_back_to_wasapi() {
-        assert_eq!(
-            AudioBackend::AsioNew.or_available(&[AudioBackend::Wasapi, AudioBackend::AsioNew]),
-            AudioBackend::AsioNew
-        );
-        assert_eq!(
-            AudioBackend::AsioNew.or_available(&[AudioBackend::Wasapi, AudioBackend::AsioLegacy]),
-            AudioBackend::Wasapi
-        );
-        assert_eq!(
-            AudioBackend::AsioLegacy.or_available(&[AudioBackend::Wasapi]),
-            AudioBackend::Wasapi
-        );
-        assert_eq!(
-            AudioBackend::AsioLegacy
-                .or_available(&[AudioBackend::Wasapi, AudioBackend::AsioLegacy]),
-            AudioBackend::AsioLegacy
-        );
-        assert_eq!(
-            AudioBackend::Wasapi.or_available(&[AudioBackend::Wasapi]),
-            AudioBackend::Wasapi
-        );
-    }
-
-    #[test]
-    fn compiled_backends_start_with_wasapi_and_describe_themselves() {
-        let mut expected = vec![AudioBackend::Wasapi];
-        if cfg!(all(windows, feature = "asio-new")) {
-            expected.push(AudioBackend::AsioNew);
-        }
-        if cfg!(all(windows, feature = "asio")) {
-            expected.push(AudioBackend::AsioLegacy);
-        }
-        assert_eq!(AudioBackend::compiled(), expected.as_slice());
-        assert_eq!(
-            AudioBackend::compiled().first(),
-            Some(&AudioBackend::Wasapi)
-        );
-
-        assert_eq!(AudioBackend::Wasapi.caption(), "WASAPI");
-        assert_eq!(AudioBackend::AsioNew.caption(), "ASIO");
-        assert_eq!(AudioBackend::AsioLegacy.caption(), "ASIO SDK");
-        assert!(!AudioBackend::Wasapi.is_asio());
-        assert!(AudioBackend::AsioNew.is_asio());
-        assert!(AudioBackend::AsioLegacy.is_asio());
-    }
-
-    #[test]
-    fn backend_serde_round_trips_and_unknown_names_read_as_wasapi() {
-        for (backend, text) in [
-            (AudioBackend::Wasapi, "\"wasapi\""),
-            (AudioBackend::AsioNew, "\"asio_new\""),
-            (AudioBackend::AsioLegacy, "\"asio_legacy\""),
-        ] {
-            let encoded = serde_json::to_string(&backend).unwrap();
-            assert_eq!(encoded, text);
+    fn reg_query_output_parses_and_ignores_junk() {
+        {
+            // Parses full key paths with crlf and sorts case insensitively.
+            let output = concat!(
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Voicemeeter Virtual ASIO\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\beta Driver\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Ableton Move\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Alpha Driver\r\n",
+            );
             assert_eq!(
-                serde_json::from_str::<AudioBackend>(&encoded).unwrap(),
-                backend
+                parse_reg_query_asio(output),
+                [
+                    driver("Ableton Move", None),
+                    driver("Alpha Driver", None),
+                    driver("beta Driver", None),
+                    driver("Voicemeeter Virtual ASIO", None),
+                ]
             );
         }
-        assert_eq!(
-            serde_json::from_str::<AudioBackend>("\"asio_future\"").unwrap(),
-            AudioBackend::Wasapi
-        );
-        assert_eq!(AudioBackend::default(), AudioBackend::Wasapi);
+        {
+            // Parses clsid values and ignores nested subkey clsid.
+            let output = concat!(
+                "\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Realtek ASIO\r\n",
+                "    CLSID    REG_SZ    {a80362ff-ce76-4dd9-874a-704c57bf0d6a}\r\n",
+                "    Description    REG_SZ    Realtek ASIO\r\n",
+                "\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\FlexASIO\\Settings\r\n",
+                "    clsid    REG_SZ    {11111111-1111-1111-1111-111111111111}\r\n",
+                "    BufferSize    REG_DWORD    0x100\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\FlexASIO\r\n",
+                "    CLSID    REG_SZ    {00000000-0000-0000-0000-000000000000}\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\FlexASIO\r\n",
+            );
+            assert_eq!(
+                parse_reg_query_asio(output),
+                [
+                    driver("FlexASIO", Some("00000000-0000-0000-0000-000000000000")),
+                    driver("Realtek ASIO", Some("A80362FF-CE76-4DD9-874A-704C57BF0D6A")),
+                ],
+                "nested subkey CLSIDs do not attach to the driver"
+            );
+        }
+        {
+            // Ignores malformed clsid values and stray clsid lines.
+            let output = concat!(
+                "    CLSID    REG_SZ    {A80362FF-CE76-4DD9-874A-704C57BF0D6A}\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Short GUID\r\n",
+                "    CLSID    REG_SZ    {A80362FF-CE76-4DD9-874A-704C57BF0D6}\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Not Hex\r\n",
+                "    CLSID    REG_SZ    {Z80362FF-CE76-4DD9-874A-704C57BF0D6A}\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\No Braces\r\n",
+                "    CLSID    REG_SZ    A80362FF-CE76-4DD9-874A-704C57BF0D6A\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Wrong Type\r\n",
+                "    CLSID    REG_DWORD    0x1\r\n",
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\\Extra Data\r\n",
+                "    CLSID    REG_SZ    {A80362FF-CE76-4DD9-874A-704C57BF0D6A} more\r\n",
+            );
+            assert_eq!(
+                parse_reg_query_asio(output),
+                [
+                    driver("Extra Data", None),
+                    driver("No Braces", None),
+                    driver("Not Hex", None),
+                    driver("Short GUID", None),
+                    driver("Wrong Type", None),
+                ]
+            );
+        }
+        {
+            // Parses indented subkey listing and deduplicates case insensitively.
+            let output = concat!(
+                "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\r\n",
+                "    FlexASIO\r\n",
+                "    ASIO4ALL v2\r\n",
+                "    flexasio\r\n",
+                "    (Default)    REG_SZ    something\r\n",
+            );
+            assert_eq!(
+                parse_reg_query_asio(output),
+                [driver("ASIO4ALL v2", None), driver("FlexASIO", None)]
+            );
+        }
+        {
+            // Ignores empty output errors root and unrelated keys.
+            assert!(parse_reg_query_asio("").is_empty());
+            assert!(parse_reg_query_asio("   \r\n\r\n").is_empty());
+            assert!(parse_reg_query_asio("HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO\r\n").is_empty());
+            assert!(
+                parse_reg_query_asio(
+                    "ERROR: The system was unable to find the specified registry key or value.\r\n"
+                )
+                .is_empty()
+            );
+            assert!(
+                parse_reg_query_asio(concat!(
+                    "HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO64\\OtherDriver\r\n",
+                    "HKEY_LOCAL_MACHINE\\SOFTWARE\\Other\\ASIO\\FakeDriver\r\n",
+                ))
+                .is_empty()
+            );
+        }
+        {
+            // Strips nested paths after mixed case root.
+            let output = "hkey_local_machine\\Software\\Asio\\My Driver\\Parameters\r\n";
+            assert_eq!(parse_reg_query_asio(output), [driver("My Driver", None)]);
+        }
+    }
+
+    #[test]
+    fn backends_map_persist_and_fall_back_safely() {
+        {
+            // Device ids match the backend.
+            let realtek = driver("Realtek ASIO", Some("A80362FF-CE76-4DD9-874A-704C57BF0D6A"));
+            assert_eq!(
+                realtek.device_id(AudioBackend::AsioNew).as_deref(),
+                Some("asionew:A80362FF-CE76-4DD9-874A-704C57BF0D6A")
+            );
+            assert_eq!(
+                realtek.device_id(AudioBackend::AsioLegacy).as_deref(),
+                Some("asio:Realtek ASIO")
+            );
+            assert_eq!(realtek.device_id(AudioBackend::Wasapi), None);
+
+            let no_clsid = driver("No CLSID", None);
+            assert_eq!(no_clsid.device_id(AudioBackend::AsioNew), None);
+            assert_eq!(
+                no_clsid.device_id(AudioBackend::AsioLegacy).as_deref(),
+                Some("asio:No CLSID")
+            );
+            assert_eq!(no_clsid.device_id(AudioBackend::Wasapi), None);
+        }
+        {
+            // Backends map from device ids and host names.
+            assert_eq!(
+                AudioBackend::from_device_id("asionew:A80362FF-CE76-4DD9-874A-704C57BF0D6A"),
+                AudioBackend::AsioNew
+            );
+            assert_eq!(
+                AudioBackend::from_device_id("ASIONEW:abc"),
+                AudioBackend::AsioNew
+            );
+            assert_eq!(
+                AudioBackend::from_device_id("asio:Realtek ASIO"),
+                AudioBackend::AsioLegacy
+            );
+            assert_eq!(
+                AudioBackend::from_device_id("ASIO:Realtek ASIO"),
+                AudioBackend::AsioLegacy
+            );
+            assert_eq!(
+                AudioBackend::from_device_id("wasapi:{0.0.0.00000000}"),
+                AudioBackend::Wasapi
+            );
+            assert_eq!(AudioBackend::from_device_id(""), AudioBackend::Wasapi);
+
+            assert_eq!(AudioBackend::from_host("ASIOnew"), AudioBackend::AsioNew);
+            assert_eq!(AudioBackend::from_host("asionew"), AudioBackend::AsioNew);
+            assert_eq!(AudioBackend::from_host("ASIO"), AudioBackend::AsioLegacy);
+            assert_eq!(AudioBackend::from_host("asio"), AudioBackend::AsioLegacy);
+            assert_eq!(AudioBackend::from_host("WASAPI"), AudioBackend::Wasapi);
+            assert_eq!(AudioBackend::from_host("ASIO extra"), AudioBackend::Wasapi);
+        }
+        {
+            // Or available keeps listed backends and falls back to wasapi.
+            assert_eq!(
+                AudioBackend::AsioNew.or_available(&[AudioBackend::Wasapi, AudioBackend::AsioNew]),
+                AudioBackend::AsioNew
+            );
+            assert_eq!(
+                AudioBackend::AsioNew
+                    .or_available(&[AudioBackend::Wasapi, AudioBackend::AsioLegacy]),
+                AudioBackend::Wasapi
+            );
+            assert_eq!(
+                AudioBackend::AsioLegacy.or_available(&[AudioBackend::Wasapi]),
+                AudioBackend::Wasapi
+            );
+            assert_eq!(
+                AudioBackend::AsioLegacy
+                    .or_available(&[AudioBackend::Wasapi, AudioBackend::AsioLegacy]),
+                AudioBackend::AsioLegacy
+            );
+            assert_eq!(
+                AudioBackend::Wasapi.or_available(&[AudioBackend::Wasapi]),
+                AudioBackend::Wasapi
+            );
+        }
+        {
+            // Compiled backends start with wasapi and describe themselves.
+            let mut expected = vec![AudioBackend::Wasapi];
+            if cfg!(all(windows, feature = "asio-new")) {
+                expected.push(AudioBackend::AsioNew);
+            }
+            if cfg!(all(windows, feature = "asio")) {
+                expected.push(AudioBackend::AsioLegacy);
+            }
+            assert_eq!(AudioBackend::compiled(), expected.as_slice());
+            assert_eq!(
+                AudioBackend::compiled().first(),
+                Some(&AudioBackend::Wasapi)
+            );
+
+            assert_eq!(AudioBackend::Wasapi.caption(), "WASAPI");
+            assert_eq!(AudioBackend::AsioNew.caption(), "ASIO");
+            assert_eq!(AudioBackend::AsioLegacy.caption(), "ASIO SDK");
+            assert!(!AudioBackend::Wasapi.is_asio());
+            assert!(AudioBackend::AsioNew.is_asio());
+            assert!(AudioBackend::AsioLegacy.is_asio());
+        }
+        {
+            // Backend serde round trips and unknown names read as wasapi.
+            for (backend, text) in [
+                (AudioBackend::Wasapi, "\"wasapi\""),
+                (AudioBackend::AsioNew, "\"asio_new\""),
+                (AudioBackend::AsioLegacy, "\"asio_legacy\""),
+            ] {
+                let encoded = serde_json::to_string(&backend).unwrap();
+                assert_eq!(encoded, text);
+                assert_eq!(
+                    serde_json::from_str::<AudioBackend>(&encoded).unwrap(),
+                    backend
+                );
+            }
+            assert_eq!(
+                serde_json::from_str::<AudioBackend>("\"asio_future\"").unwrap(),
+                AudioBackend::Wasapi
+            );
+            assert_eq!(AudioBackend::default(), AudioBackend::Wasapi);
+        }
     }
 
     #[cfg(not(windows))]
@@ -681,169 +679,165 @@ mod tests {
     }
 
     #[test]
-    fn wasapi_only_build_with_drivers_hides_install_links() {
-        let wasapi = [AudioBackend::Wasapi];
-        let one = windows_snapshot(&wasapi, &["FlexASIO"]);
-        assert_copy(
-            asio_status_copy(Some(&one), false),
-            "WASAPI ONLY",
-            "1 ASIO driver found on Windows, but this build is WASAPI-only. Use an ASIO build to enable them.",
-            false,
-        );
-
-        let two = windows_snapshot(&wasapi, &["ASIO4ALL v2", "FlexASIO"]);
-        assert_copy(
-            asio_status_copy(Some(&two), false),
-            "WASAPI ONLY",
-            "2 ASIO drivers found on Windows, but this build is WASAPI-only. Use an ASIO build to enable them.",
-            false,
-        );
-    }
-
-    #[test]
-    fn wasapi_only_build_without_drivers_offers_install_links() {
-        let empty = windows_snapshot(&[AudioBackend::Wasapi], &[]);
-        assert_copy(
-            asio_status_copy(Some(&empty), false),
-            "WASAPI ONLY",
-            "No ASIO drivers found on Windows, and this build is WASAPI-only.",
-            true,
-        );
-    }
-
-    #[test]
-    fn asio_build_with_drivers_is_ready_and_hides_install_links() {
-        let new = [AudioBackend::Wasapi, AudioBackend::AsioNew];
-        let one = windows_snapshot(&new, &["FlexASIO"]);
-        assert_copy(
-            asio_status_copy(Some(&one), false),
-            "ASIO READY",
-            "1 ASIO driver ready. Switch to ASIO in the OUTPUT row above to use them.",
-            false,
-        );
-
-        let both = [
-            AudioBackend::Wasapi,
-            AudioBackend::AsioNew,
-            AudioBackend::AsioLegacy,
-        ];
-        let two = windows_snapshot(&both, &["ASIO4ALL v2", "FlexASIO"]);
-        assert_copy(
-            asio_status_copy(Some(&two), false),
-            "ASIO READY",
-            "2 ASIO drivers ready. Switch to ASIO in the OUTPUT row above to use them.",
-            false,
-        );
-    }
-
-    #[test]
-    fn sdk_only_build_reports_sdk_ready_without_install_links_or_with_them() {
-        let sdk = [AudioBackend::Wasapi, AudioBackend::AsioLegacy];
-        let one = windows_snapshot(&sdk, &["FlexASIO"]);
-        assert_copy(
-            asio_status_copy(Some(&one), false),
-            "ASIO READY (SDK)",
-            "1 ASIO driver ready. Switch to ASIO in the OUTPUT row above to use them.",
-            false,
-        );
-
-        let empty = windows_snapshot(&sdk, &[]);
-        assert_copy(
-            asio_status_copy(Some(&empty), false),
-            "ASIO READY (SDK)",
-            "ASIO is enabled in this build, but no Windows ASIO drivers were detected.",
-            true,
-        );
-    }
-
-    #[test]
-    fn asio_build_without_drivers_is_ready_and_offers_install_links() {
-        let empty = windows_snapshot(&[AudioBackend::Wasapi, AudioBackend::AsioNew], &[]);
-        assert_copy(
-            asio_status_copy(Some(&empty), false),
-            "ASIO READY",
-            "ASIO is enabled in this build, but no Windows ASIO drivers were detected.",
-            true,
-        );
-    }
-
-    #[test]
-    fn probing_shows_scanning_state_even_with_a_windows_snapshot() {
-        let snapshot = windows_snapshot(
-            &[AudioBackend::Wasapi, AudioBackend::AsioNew],
-            &["FlexASIO"],
-        );
-        assert_copy(
-            asio_status_copy(Some(&snapshot), true),
-            "SCANNING",
-            "Scanning Windows for installed ASIO drivers...",
-            false,
-        );
-        if cfg!(windows) {
+    fn asio_panel_state_follows_build_drivers_and_platform() {
+        {
+            // Wasapi only build with drivers hides install links.
+            let wasapi = [AudioBackend::Wasapi];
+            let one = windows_snapshot(&wasapi, &["FlexASIO"]);
             assert_copy(
-                asio_status_copy(None, true),
+                asio_status_copy(Some(&one), false),
+                "WASAPI ONLY",
+                "1 ASIO driver found on Windows, but this build is WASAPI-only. Use an ASIO build to enable them.",
+                false,
+            );
+
+            let two = windows_snapshot(&wasapi, &["ASIO4ALL v2", "FlexASIO"]);
+            assert_copy(
+                asio_status_copy(Some(&two), false),
+                "WASAPI ONLY",
+                "2 ASIO drivers found on Windows, but this build is WASAPI-only. Use an ASIO build to enable them.",
+                false,
+            );
+        }
+        {
+            // Wasapi only build without drivers offers install links.
+            let empty = windows_snapshot(&[AudioBackend::Wasapi], &[]);
+            assert_copy(
+                asio_status_copy(Some(&empty), false),
+                "WASAPI ONLY",
+                "No ASIO drivers found on Windows, and this build is WASAPI-only.",
+                true,
+            );
+        }
+        {
+            // Asio build with drivers is ready and hides install links.
+            let new = [AudioBackend::Wasapi, AudioBackend::AsioNew];
+            let one = windows_snapshot(&new, &["FlexASIO"]);
+            assert_copy(
+                asio_status_copy(Some(&one), false),
+                "ASIO READY",
+                "1 ASIO driver ready. Switch to ASIO in the OUTPUT row above to use them.",
+                false,
+            );
+
+            let both = [
+                AudioBackend::Wasapi,
+                AudioBackend::AsioNew,
+                AudioBackend::AsioLegacy,
+            ];
+            let two = windows_snapshot(&both, &["ASIO4ALL v2", "FlexASIO"]);
+            assert_copy(
+                asio_status_copy(Some(&two), false),
+                "ASIO READY",
+                "2 ASIO drivers ready. Switch to ASIO in the OUTPUT row above to use them.",
+                false,
+            );
+        }
+        {
+            // Sdk only build reports sdk ready without install links or with them.
+            let sdk = [AudioBackend::Wasapi, AudioBackend::AsioLegacy];
+            let one = windows_snapshot(&sdk, &["FlexASIO"]);
+            assert_copy(
+                asio_status_copy(Some(&one), false),
+                "ASIO READY (SDK)",
+                "1 ASIO driver ready. Switch to ASIO in the OUTPUT row above to use them.",
+                false,
+            );
+
+            let empty = windows_snapshot(&sdk, &[]);
+            assert_copy(
+                asio_status_copy(Some(&empty), false),
+                "ASIO READY (SDK)",
+                "ASIO is enabled in this build, but no Windows ASIO drivers were detected.",
+                true,
+            );
+        }
+        {
+            // Asio build without drivers is ready and offers install links.
+            let empty = windows_snapshot(&[AudioBackend::Wasapi, AudioBackend::AsioNew], &[]);
+            assert_copy(
+                asio_status_copy(Some(&empty), false),
+                "ASIO READY",
+                "ASIO is enabled in this build, but no Windows ASIO drivers were detected.",
+                true,
+            );
+        }
+        {
+            // Probing shows scanning state even with a windows snapshot.
+            let snapshot = windows_snapshot(
+                &[AudioBackend::Wasapi, AudioBackend::AsioNew],
+                &["FlexASIO"],
+            );
+            assert_copy(
+                asio_status_copy(Some(&snapshot), true),
                 "SCANNING",
                 "Scanning Windows for installed ASIO drivers...",
                 false,
             );
-        } else {
-            assert_copy(
-                asio_status_copy(None, true),
-                "WINDOWS ONLY",
-                "ASIO audio is available in Windows builds only.",
-                false,
-            );
-        }
-    }
-
-    #[test]
-    fn missing_snapshot_on_windows_shows_scanning_state() {
-        let none = asio_status_copy(None, false);
-        if cfg!(windows) {
-            assert_copy(
-                none,
-                "SCANNING",
-                "Scanning Windows for installed ASIO drivers...",
-                false,
-            );
-        } else {
-            assert_copy(
-                none,
-                "WINDOWS ONLY",
-                "ASIO audio is available in Windows builds only.",
-                false,
-            );
-        }
-    }
-
-    #[test]
-    fn unsupported_platform_reports_windows_only() {
-        let unsupported = AsioProbeSnapshot {
-            drivers: vec![driver("Not A Real Driver", None)],
-            backends: vec![AudioBackend::AsioNew],
-            platform_supported: false,
-        };
-        for probing in [false, true] {
-            assert_copy(
-                asio_status_copy(Some(&unsupported), probing),
-                "WINDOWS ONLY",
-                "ASIO audio is available in Windows builds only.",
-                false,
-            );
-        }
-
-        let probed = probe_asio(AudioBackend::compiled());
-        let expected_badge = if cfg!(windows) {
-            if AudioBackend::compiled().contains(&AudioBackend::AsioNew) {
-                "ASIO READY"
-            } else if AudioBackend::compiled().contains(&AudioBackend::AsioLegacy) {
-                "ASIO READY (SDK)"
+            if cfg!(windows) {
+                assert_copy(
+                    asio_status_copy(None, true),
+                    "SCANNING",
+                    "Scanning Windows for installed ASIO drivers...",
+                    false,
+                );
             } else {
-                "WASAPI ONLY"
+                assert_copy(
+                    asio_status_copy(None, true),
+                    "WINDOWS ONLY",
+                    "ASIO audio is available in Windows builds only.",
+                    false,
+                );
             }
-        } else {
-            "WINDOWS ONLY"
-        };
-        assert_eq!(asio_status_copy(Some(&probed), false).badge, expected_badge);
+        }
+        {
+            // Missing snapshot on windows shows scanning state.
+            let none = asio_status_copy(None, false);
+            if cfg!(windows) {
+                assert_copy(
+                    none,
+                    "SCANNING",
+                    "Scanning Windows for installed ASIO drivers...",
+                    false,
+                );
+            } else {
+                assert_copy(
+                    none,
+                    "WINDOWS ONLY",
+                    "ASIO audio is available in Windows builds only.",
+                    false,
+                );
+            }
+        }
+        {
+            // Unsupported platform reports windows only.
+            let unsupported = AsioProbeSnapshot {
+                drivers: vec![driver("Not A Real Driver", None)],
+                backends: vec![AudioBackend::AsioNew],
+                platform_supported: false,
+            };
+            for probing in [false, true] {
+                assert_copy(
+                    asio_status_copy(Some(&unsupported), probing),
+                    "WINDOWS ONLY",
+                    "ASIO audio is available in Windows builds only.",
+                    false,
+                );
+            }
+
+            let probed = probe_asio(AudioBackend::compiled());
+            let expected_badge = if cfg!(windows) {
+                if AudioBackend::compiled().contains(&AudioBackend::AsioNew) {
+                    "ASIO READY"
+                } else if AudioBackend::compiled().contains(&AudioBackend::AsioLegacy) {
+                    "ASIO READY (SDK)"
+                } else {
+                    "WASAPI ONLY"
+                }
+            } else {
+                "WINDOWS ONLY"
+            };
+            assert_eq!(asio_status_copy(Some(&probed), false).badge, expected_badge);
+        }
     }
 }

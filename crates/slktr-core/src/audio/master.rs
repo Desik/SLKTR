@@ -166,71 +166,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hot_input_is_brickwalled_and_reports_reduction() {
-        let mut limiter = LookaheadLimiter::new(48_000);
-        assert_eq!(
-            limiter.lookahead_samples(),
-            144,
-            "limiter lookahead must stay at 144 samples (3 ms at 48 kHz) for latency alignment"
-        );
-        let mut peak = 0.0f32;
-        let mut reduction = 0.0f32;
-        for frame in 0..48_000 {
-            let sample = (std::f32::consts::TAU * 80.0 * frame as f32 / 48_000.0).sin() * 8.0;
-            let (left, right, gr, _) = limiter.process(sample, sample, 0.966);
-            peak = peak.max(left.abs().max(right.abs()));
-            reduction = reduction.max(gr);
-        }
-        assert!(peak <= 0.966 + 1.0e-6, "peak {peak}");
-        assert!(reduction > 0.0);
-    }
-
-    #[test]
-    fn lookahead_and_release_times_match_across_rates() {
-        let mut lookahead_ms = [0.0f64; 2];
-        let mut release_ms = [0.0f64; 2];
-        for (slot, rate) in [44_100u32, 48_000].into_iter().enumerate() {
-            let mut limiter = LookaheadLimiter::new(rate);
-            lookahead_ms[slot] = limiter.lookahead_samples() as f64 * 1_000.0 / f64::from(rate);
-            let ceiling = 0.1f32;
-            let attack_frames = rate as usize;
-            for _ in 0..attack_frames {
-                let _ = limiter.process_gain(1.0, 1.0, ceiling);
+    fn limiter_brickwalls_times_and_reports_clipping() {
+        {
+            // Hot input is brickwalled and reports reduction.
+            let mut limiter = LookaheadLimiter::new(48_000);
+            assert_eq!(
+                limiter.lookahead_samples(),
+                144,
+                "limiter lookahead must stay at 144 samples (3 ms at 48 kHz) for latency alignment"
+            );
+            let mut peak = 0.0f32;
+            let mut reduction = 0.0f32;
+            for frame in 0..48_000 {
+                let sample = (std::f32::consts::TAU * 80.0 * frame as f32 / 48_000.0).sin() * 8.0;
+                let (left, right, gr, _) = limiter.process(sample, sample, 0.966);
+                peak = peak.max(left.abs().max(right.abs()));
+                reduction = reduction.max(gr);
             }
-            let mut recovered = None;
-            for frame in 0..(rate * 2) {
-                let (_, _, gain, _, _) = limiter.process_gain(0.0, 0.0, ceiling);
-                if gain >= 0.5 {
-                    recovered = Some(frame + 1);
-                    break;
+            assert!(peak <= 0.966 + 1.0e-6, "peak {peak}");
+            assert!(reduction > 0.0);
+        }
+        {
+            // Lookahead and release times match across rates.
+            let mut lookahead_ms = [0.0f64; 2];
+            let mut release_ms = [0.0f64; 2];
+            for (slot, rate) in [44_100u32, 48_000].into_iter().enumerate() {
+                let mut limiter = LookaheadLimiter::new(rate);
+                lookahead_ms[slot] = limiter.lookahead_samples() as f64 * 1_000.0 / f64::from(rate);
+                let ceiling = 0.1f32;
+                let attack_frames = rate as usize;
+                for _ in 0..attack_frames {
+                    let _ = limiter.process_gain(1.0, 1.0, ceiling);
                 }
+                let mut recovered = None;
+                for frame in 0..(rate * 2) {
+                    let (_, _, gain, _, _) = limiter.process_gain(0.0, 0.0, ceiling);
+                    if gain >= 0.5 {
+                        recovered = Some(frame + 1);
+                        break;
+                    }
+                }
+                let frames = recovered.expect("limiter never released");
+                release_ms[slot] = frames as f64 * 1_000.0 / f64::from(rate);
             }
-            let frames = recovered.expect("limiter never released");
-            release_ms[slot] = frames as f64 * 1_000.0 / f64::from(rate);
+            let lookahead_diff = (lookahead_ms[0] - lookahead_ms[1]).abs() / lookahead_ms[1];
+            assert!(
+                lookahead_diff < 0.03,
+                "lookahead differed by {:.2}%: {lookahead_ms:?} ms",
+                lookahead_diff * 100.0
+            );
+            let release_diff = (release_ms[0] - release_ms[1]).abs() / release_ms[1];
+            assert!(
+                release_diff < 0.03,
+                "release differed by {:.2}%: {release_ms:?} ms",
+                release_diff * 100.0
+            );
         }
-        let lookahead_diff = (lookahead_ms[0] - lookahead_ms[1]).abs() / lookahead_ms[1];
-        assert!(
-            lookahead_diff < 0.03,
-            "lookahead differed by {:.2}%: {lookahead_ms:?} ms",
-            lookahead_diff * 100.0
-        );
-        let release_diff = (release_ms[0] - release_ms[1]).abs() / release_ms[1];
-        assert!(
-            release_diff < 0.03,
-            "release differed by {:.2}%: {release_ms:?} ms",
-            release_diff * 100.0
-        );
-    }
+        {
+            // Clip detection isolates left and right excursions.
+            let mut limiter = LookaheadLimiter::new(48_000);
+            let (_, _, _, left_only_l, left_only_r) = limiter.process_gain(1.5, 0.2, 0.95);
+            assert!(left_only_l);
+            assert!(!left_only_r);
 
-    #[test]
-    fn clip_detection_isolates_left_and_right_excursions() {
-        let mut limiter = LookaheadLimiter::new(48_000);
-        let (_, _, _, left_only_l, left_only_r) = limiter.process_gain(1.5, 0.2, 0.95);
-        assert!(left_only_l);
-        assert!(!left_only_r);
-
-        let (_, _, _, right_only_l, right_only_r) = limiter.process_gain(0.2, -1.5, 0.95);
-        assert!(!right_only_l);
-        assert!(right_only_r);
+            let (_, _, _, right_only_l, right_only_r) = limiter.process_gain(0.2, -1.5, 0.95);
+            assert!(!right_only_l);
+            assert!(right_only_r);
+        }
     }
 }

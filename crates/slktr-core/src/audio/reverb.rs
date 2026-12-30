@@ -178,17 +178,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn impulse_produces_a_stereo_tail() {
-        let mut reverb = Reverb::new(48_000.0);
-        let mut energy = 0.0;
-        for i in 0..48_000 {
-            let input = if i == 0 { 1.0 } else { 0.0 };
-            let out = reverb.process([input, input]);
-            if i > 1_000 {
-                energy += out[0].abs() + out[1].abs();
+    fn stereo_tail_decays_the_same_at_both_rates() {
+        {
+            // Impulse produces a stereo tail.
+            let mut reverb = Reverb::new(48_000.0);
+            let mut energy = 0.0;
+            for i in 0..48_000 {
+                let input = if i == 0 { 1.0 } else { 0.0 };
+                let out = reverb.process([input, input]);
+                if i > 1_000 {
+                    energy += out[0].abs() + out[1].abs();
+                }
             }
+            assert!(energy > 0.001, "reverb should ring out");
         }
-        assert!(energy > 0.001, "reverb should ring out");
+        {
+            // Decay time to minus 40 db agrees between rates.
+            let cd = decay_seconds_to_minus_40_db(44_100.0);
+            let full = decay_seconds_to_minus_40_db(48_000.0);
+            let difference = (cd - full).abs() / full;
+            assert!(
+                difference < 0.05,
+                "-40 dB decay differed by {:.2}%: 44.1k={cd:.4}s, 48k={full:.4}s",
+                difference * 100.0
+            );
+        }
     }
 
     fn decay_seconds_to_minus_40_db(sample_rate: f32) -> f64 {
@@ -240,17 +254,5 @@ mod tests {
             "rate={sample_rate}: room reverb is not decaying"
         );
         -(100.0f64).ln() / slope
-    }
-
-    #[test]
-    fn decay_time_to_minus_40_db_agrees_between_rates() {
-        let cd = decay_seconds_to_minus_40_db(44_100.0);
-        let full = decay_seconds_to_minus_40_db(48_000.0);
-        let difference = (cd - full).abs() / full;
-        assert!(
-            difference < 0.05,
-            "-40 dB decay differed by {:.2}%: 44.1k={cd:.4}s, 48k={full:.4}s",
-            difference * 100.0
-        );
     }
 }

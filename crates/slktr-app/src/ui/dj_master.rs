@@ -3,8 +3,8 @@
 //! the master/phones/mic/cue-mix knobs, and the inline headphone cue pills at the bottom.
 
 use super::controls::{KnobLayout, knob, master_channel_meter, stacked_compact_knob};
-use super::learn::LearnControl;
-use super::theme::{HARDWARE_RADIUS, Palette, TYPE_META, label, palette, panel_col};
+use super::learn::{KeyModeControl, LearnControl};
+use super::theme::{HARDWARE_RADIUS, Palette, TYPE_META, label, panel_col};
 use super::tooltip::TooltipExt;
 use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
@@ -12,6 +12,7 @@ use crate::params::{IsolatorMode, ParamId};
 use crate::preset::LayoutMode;
 use crate::{MasterSideMode, State};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
+use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::button::{TextButton, TextButtonColors, fx_hold_paddle_face, text_button};
 
@@ -91,6 +92,7 @@ fn fx_hold_paddle(state: &State, p: &Palette, deck: usize, accent: Color) -> El 
         },
     )
     .learn_face(super::learn::selection(state, MidiAction::DeckFxHold(deck)))
+    .key_mode_press(state, ActionId::DeckFxHold(deck as u8))
 }
 
 /// Classic hardware `A [FX] ON` / `B [FX] ON` toggle with the paddle-style `HOLD` button
@@ -261,7 +263,7 @@ fn gr_strip(state: &State, p: &Palette) -> El {
                     text(state.live_gr.get().to_string())
                         .key("dj-master-gr-text")
                         .font(
-                            TextStyle::new(TYPE_META - 0.5, 700.0)
+                            TextStyle::new(TYPE_META - 0.5, 500.0)
                                 .mono()
                                 .features("'tnum' 1"),
                         )
@@ -322,6 +324,7 @@ fn phones(state: &State, p: &Palette, d: usize) -> El {
     )
     .on_press(move |s: &mut State| s.toggle_headphone_cue(d))
     .learn_press(state, id)
+    .key_mode_press(state, ActionId::DeckCueMonitor(d as u8))
 }
 fn cue_pills(state: &State, p: &Palette) -> El {
     row().w_full().justify_center().child(
@@ -337,7 +340,8 @@ fn cue_pills(state: &State, p: &Palette) -> El {
         .label("Split cue")
         .tooltip(TooltipId::MixerSplitCue)
         .w(44.)
-        .learn_press(state, ParamId::CUE_SPLIT_MONO),
+        .learn_press(state, ParamId::CUE_SPLIT_MONO)
+        .key_mode_press(state, ActionId::ToggleSplitCue),
     )
 }
 
@@ -422,7 +426,7 @@ fn center_column(state: &State, p: &Palette) -> El {
 /// via the header `FX | ISO` toggle between `FX` (ECHO / VERB / FILTER / RES) and `ISO`
 /// (the current mode's isolator bands, plus FILTER in the fourth slot in Standard mode).
 pub(crate) fn dj_master_panel(state: &State) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let single_deck = state.settings.layout == LayoutMode::SingleDeck;
     let width = if single_deck {
         super::single_master_width(state.window_size()[0])

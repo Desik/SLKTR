@@ -1,25 +1,25 @@
-//! Dedicated Mic Channel preamp strip: device selector, CaptureState badge, enable/mute/PTT,
+//! Dedicated Mic Channel preamp strip: tone presets, CaptureState badge, enable/mute/PTT,
 //! gain, HPF (OFF / 20..300 Hz), 2-band EQ, Talkover ducking controls + indicator, FX sends,
 //! and Peak/RMS meter.
 
 #![forbid(unsafe_code)]
 
 use super::controls::{
-    dropdown_trigger, module_header_label, momentary_button, power_button, segmented_horizontal,
+    module_header_label, momentary_button, power_button, segmented_horizontal, segmented_vertical,
     stacked_compact_knob, tiny_button,
 };
-use super::learn::LearnControl;
+use super::learn::{KeyModeControl, LearnControl};
 use super::theme::{
-    HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label, mono, palette,
-    panel_col,
+    Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label, mono, panel_col,
 };
 use super::tooltip::TooltipExt;
+use crate::State;
 use crate::audio::capture::CaptureState;
 use crate::held::HeldControl;
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
-use crate::{DropdownId, State};
 use rune::{Color, El, TextStyle, col, el, row, text};
+use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 
@@ -27,6 +27,16 @@ use slktr_ui::badge::{Badge, badge};
 pub(crate) const MIC_STRIP_H: f32 = 68.0;
 const MIC_DIAL: f32 = 22.0;
 const MIC_SLOT_W: f32 = 52.0;
+/// Rack card metrics: four knob cells, the button stack and the level ladder share one column.
+/// The row height and dial match the FX cards in `panels.rs`.
+const CARD_ROW_H: f32 = 55.0;
+const CARD_DIAL: f32 = 26.0;
+const CARD_SLOT_W: f32 = 40.0;
+/// Empty space above the top dial and below the bottom readout inside a knob row.
+const CARD_STACK_W: f32 = 52.0;
+const STACK_H: f32 = 103.0;
+const METER_BAR_H: f32 = STACK_H - 12.0;
+const CARD_METER_W: f32 = 16.0;
 
 fn capture_badge(p: &Palette, state: &CaptureState) -> (&'static str, Color) {
     match state {
@@ -62,14 +72,240 @@ fn status_badge(p: &Palette, tag: &'static str, color: Color) -> El {
     )
 }
 
+/// MIC power button and title.
+fn power_group(state: &State, p: &Palette) -> El {
+    row()
+        .items_center()
+        .gap(4.0)
+        .child(
+            power_button(
+                p,
+                "mic-enabled",
+                "MIC",
+                ParamId::MIC_ENABLED,
+                state.params.get_bool(ParamId::MIC_ENABLED),
+                p.violet,
+            )
+            .learn_press(state, ParamId::MIC_ENABLED)
+            .key_mode_press(state, ActionId::ToggleMic),
+        )
+        .child(module_header_label(
+            "MIC",
+            TYPE_PANEL_TITLE - 2.0,
+            800.0,
+            p.ink,
+        ))
+}
+
+fn capture_status(state: &State, p: &Palette) -> El {
+    let (badge_text, badge_color) = capture_badge(p, &state.mic_input_status);
+    let badge = status_badge(p, badge_text, badge_color).key("mic-capture-badge");
+    if !matches!(state.mic_input_status, CaptureState::Open { .. })
+        || !state.params.get_bool(ParamId::MIC_TALKOVER_ENABLED)
+    {
+        return badge;
+    }
+    row().items_center().gap(2.0).child(badge).child(
+        text("")
+            .key("mic-talkover-duck")
+            .w(44.0)
+            .font(TextStyle::new(8.5, 700.0).mono().features("'tnum' 1"))
+            .color(p.amber)
+            .live_text(&state.live_talkover_duck),
+    )
+}
+
+pub(super) fn mic_heading(state: &State, p: &Palette) -> El {
+    row()
+        .h(21.0)
+        .gap(3.0)
+        .items_center()
+        .child(power_group(state, p).gap(3.0))
+        .child(capture_status(state, p))
+}
+
+fn mute_button(state: &State, p: &Palette, width: f32) -> El {
+    let muted = state.params.get_bool(ParamId::MIC_MUTE);
+    tiny_button(p, "mic-mute", "MUTE", muted, p.red, |state| {
+        state.toggle_param(ParamId::MIC_MUTE);
+    })
+    .size(width, 22.0)
+    .px(0.0)
+    .py(0.0)
+    .center()
+    .learn_press(state, ParamId::MIC_MUTE)
+    .tooltip(TooltipId::MixerMicMute)
+    .key_mode_press(state, ActionId::MicMute)
+}
+
+fn ptt_button(state: &State, p: &Palette, width: f32) -> El {
+    momentary_button(
+        p,
+        "mic-ptt",
+        "PTT",
+        state.mic_ptt_active(),
+        p.green,
+        TYPE_BUTTON_SMALL,
+        |state, active| state.hold_with_pointer(HeldControl::MicPtt, active),
+    )
+    .size(width, 22.0)
+    .px(0.0)
+    .py(0.0)
+    .center()
+    .tooltip_with_note(TooltipId::MixerMicPtt, "Overrides MUTE while held.")
+    .learn_press(state, MidiAction::MicPtt)
+    .key_mode_press(state, ActionId::MicPtt)
+}
+
+fn talk_button(state: &State, p: &Palette, width: f32) -> El {
+    let talkover_on = state.params.get_bool(ParamId::MIC_TALKOVER_ENABLED);
+    tiny_button(p, "mic-talkover", "TALK", talkover_on, p.amber, |state| {
+        state.toggle_param(ParamId::MIC_TALKOVER_ENABLED)
+    })
+    .size(width, 22.0)
+    .px(0.0)
+    .py(0.0)
+    .center()
+    .learn_press(state, ParamId::MIC_TALKOVER_ENABLED)
+    .dynamic_tooltip(
+        "Talkover",
+        Some("Turn the music down while you speak.".to_owned()),
+    )
+    .key_mode_press(state, ActionId::MicTalkover)
+}
+
+pub(super) fn rack_meter(p: &Palette, meter: &crate::SegmentMeter, key: &'static str) -> El {
+    col()
+        .w(CARD_METER_W)
+        .min_w(CARD_METER_W)
+        .h_full()
+        .shrink_by(0.0)
+        .items_center()
+        .justify_center()
+        .child(
+            col()
+                .w_full()
+                .h(STACK_H)
+                .items_center()
+                .justify_between()
+                .child(segmented_vertical(p, meter, CARD_METER_W, METER_BAR_H).key(key))
+                .child(mono("LVL".to_owned(), 7.5, 700.0, p.dim)),
+        )
+}
+
+fn level_meter(state: &State, p: &Palette, width: f32) -> El {
+    segmented_horizontal(p, &state.live_mic_segment, width, 10.0).key("mic-level-meter")
+}
+
+/// The Mic Channel as one rack column: the module header, then a 2x4 knob grid, the gate button
+/// stack and a full-height level ladder. Header and row metrics mirror the FX rack cards in
+/// `panels.rs`. Shares every `mic-*` key with the strip; only one of the two is ever drawn.
+pub(crate) fn mic_card(state: &State) -> El {
+    let p = &state.active_palette;
+    let header = super::panels::module_header(state, p, "MIC", crate::ModuleKind::Mic, p.violet);
+    let knob_row = |knobs: [(&'static str, &'static str, ParamId, Color); 4]| {
+        row()
+            .w_full()
+            .h(CARD_ROW_H)
+            .min_h(CARD_ROW_H)
+            .items_center()
+            .children(knobs.map(|(key, caption, id, accent)| {
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .items_center()
+                    .child(stacked_compact_knob(
+                        state,
+                        key,
+                        caption,
+                        id,
+                        accent,
+                        CARD_DIAL,
+                        CARD_SLOT_W,
+                    ))
+            }))
+    };
+    let knobs = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .justify_evenly()
+        .child(knob_row([
+            ("mic-gain", "GAIN", ParamId::MIC_GAIN_DB, p.violet),
+            ("mic-hpf", "HPF", ParamId::MIC_HPF_HZ, p.violet),
+            ("mic-eq-low", "LOW", ParamId::MIC_EQ_LOW_DB, p.violet),
+            ("mic-eq-high", "HIGH", ParamId::MIC_EQ_HIGH_DB, p.violet),
+        ]))
+        .child(knob_row([
+            ("mic-echo-send", "ECHO", ParamId::MIC_ECHO_SEND, p.green),
+            (
+                "mic-reverb-send",
+                "VERB",
+                ParamId::MIC_REVERB_SEND,
+                p.violet,
+            ),
+            (
+                "mic-talkover-depth",
+                "DEPTH",
+                ParamId::MIC_TALKOVER_DEPTH_DB,
+                p.amber,
+            ),
+            (
+                "mic-talkover-threshold",
+                "THRESH",
+                ParamId::MIC_TALKOVER_THRESHOLD_DB,
+                p.amber,
+            ),
+        ]));
+    // Exact span of the two knob rows: meter bar + 3 buttons share `METER_BAR_H` (top of upper
+    // dials to bottom of lower labels), with `LVL` sitting underneath aligned to the dB readouts.
+    const BTN_GAP: f32 = 5.0;
+    const BTN_H: f32 = (METER_BAR_H - 2.0 * BTN_GAP) / 3.0;
+
+    let gate = |button: El| button.h(BTN_H).min_h(BTN_H).shrink_by(0.0);
+    let buttons = col()
+        .w(CARD_STACK_W)
+        .min_w(CARD_STACK_W)
+        .h_full()
+        .shrink_by(0.0)
+        .justify_center()
+        .child(
+            col()
+                .w_full()
+                .h(STACK_H)
+                .justify_start()
+                .gap(BTN_GAP)
+                .child(gate(mute_button(state, p, CARD_STACK_W)))
+                .child(gate(ptt_button(state, p, CARD_STACK_W)))
+                .child(gate(talk_button(state, p, CARD_STACK_W))),
+        );
+    let meter = rack_meter(p, &state.live_mic_segment, "mic-level-meter");
+    let body = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_stretch()
+        .gap(4.0)
+        .child(knobs)
+        .child(buttons)
+        .child(meter);
+    let card = col()
+        .key("mic-channel-strip")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(2.0)
+        .pt(5.0)
+        .pb(1.0)
+        .child(header)
+        .child(body);
+    super::probe(card, "mic-strip")
+}
+
 /// Horizontal Mic Channel strip rendered above the FX rack when toggled open.
 pub(crate) fn mic_strip(state: &State) -> El {
-    let p = palette(state.settings.theme);
-    let enabled = state.params.get_bool(ParamId::MIC_ENABLED);
-    let muted = state.params.get_bool(ParamId::MIC_MUTE);
-    let ptt_active = state.mic_ptt_active();
-    let talkover_on = state.params.get_bool(ParamId::MIC_TALKOVER_ENABLED);
-    let (badge_text, badge_color) = capture_badge(p, &state.mic_input_status);
+    let p = &state.active_palette;
 
     let routing_block = col()
         .w(166.0)
@@ -83,36 +319,15 @@ pub(crate) fn mic_strip(state: &State) -> El {
                 .items_center()
                 .justify_between()
                 .gap(4.0)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(4.0)
-                        .child(
-                            power_button(
-                                p,
-                                "mic-enabled",
-                                "MIC",
-                                ParamId::MIC_ENABLED,
-                                enabled,
-                                p.violet,
-                            )
-                            .learn_press(state, ParamId::MIC_ENABLED),
-                        )
-                        .child(module_header_label(
-                            "MIC",
-                            TYPE_PANEL_TITLE - 2.0,
-                            800.0,
-                            p.ink,
-                        )),
-                )
-                .child(status_badge(p, badge_text, badge_color).key("mic-capture-badge")),
+                .child(power_group(state, p))
+                .child(capture_status(state, p)),
         )
-        .child(
-            dropdown_trigger(state, p, DropdownId::MicInput, p.violet, 166.0)
-                .h(22.0)
-                .min_h(22.0)
-                .px(6.0),
-        );
+        .child(super::controls::fx_preset_step_pill(
+            state,
+            p,
+            crate::ModuleKind::Mic,
+            p.violet,
+        ));
 
     let preamp_block = row()
         .grow(1.0)
@@ -165,67 +380,8 @@ pub(crate) fn mic_strip(state: &State) -> El {
         .items_center()
         .justify_evenly()
         .gap(4.0)
-        .child(
-            tiny_button(p, "mic-mute", "MUTE", muted, p.red, |state| {
-                state.toggle_param(ParamId::MIC_MUTE);
-            })
-            .size(62.0, 22.0)
-            .px(0.0)
-            .py(0.0)
-            .center()
-            .learn_press(state, ParamId::MIC_MUTE)
-            .tooltip(TooltipId::MixerMicMute),
-        )
-        .child(
-            momentary_button(
-                p,
-                "mic-ptt",
-                "PTT",
-                ptt_active,
-                p.green,
-                TYPE_BUTTON_SMALL,
-                |state, active| state.hold_with_pointer(HeldControl::MicPtt, active),
-            )
-            .size(62.0, 22.0)
-            .px(0.0)
-            .py(0.0)
-            .center()
-            .tooltip_with_note(TooltipId::MixerMicPtt, "Overrides MUTE while held.")
-            .learn_press(state, MidiAction::MicPtt),
-        );
-
-    let duck_led = el()
-        .size(7.0, 7.0)
-        .radius(3.5)
-        .fill(p.well)
-        .border(1.0, p.line)
-        .shrink_by(0.0)
-        .child(
-            el().w_full()
-                .h_full()
-                .radius(3.0)
-                .fill(p.amber)
-                .live_opacity(&state.live_talkover_active),
-        );
-
-    let talkover_status = row()
-        .w(64.0)
-        .h(20.0)
-        .px(4.0)
-        .gap(4.0)
-        .items_center()
-        .justify_center()
-        .radius(HARDWARE_RADIUS)
-        .fill(p.well)
-        .border(1.0, p.line)
-        .child(duck_led)
-        .child(
-            text("IDLE")
-                .key("mic-talkover-duck")
-                .font(TextStyle::new(8.5, 700.0).mono().features("'tnum' 1"))
-                .color(if talkover_on { p.amber } else { p.dim })
-                .live_text(&state.live_talkover_duck),
-        );
+        .child(mute_button(state, p, 62.0))
+        .child(ptt_button(state, p, 62.0));
 
     let talkover_block = row()
         .grow(1.0)
@@ -243,21 +399,7 @@ pub(crate) fn mic_strip(state: &State) -> El {
                 .items_center()
                 .justify_evenly()
                 .gap(4.0)
-                .child(
-                    tiny_button(p, "mic-talkover", "TALK", talkover_on, p.amber, |state| {
-                        state.toggle_param(ParamId::MIC_TALKOVER_ENABLED)
-                    })
-                    .size(64.0, 22.0)
-                    .px(0.0)
-                    .py(0.0)
-                    .center()
-                    .learn_press(state, ParamId::MIC_TALKOVER_ENABLED)
-                    .dynamic_tooltip(
-                        "Talkover",
-                        Some("Turn the music down while you speak.".to_owned()),
-                    ),
-                )
-                .child(talkover_status),
+                .child(talk_button(state, p, 64.0)),
         )
         .child(stacked_compact_knob(
             state,
@@ -313,7 +455,7 @@ pub(crate) fn mic_strip(state: &State) -> El {
         .justify_center()
         .gap(5.0)
         .child(section_tag("MIC LEVEL", p.muted))
-        .child(segmented_horizontal(p, &state.live_mic_segment, 88.0, 10.0).key("mic-level-meter"))
+        .child(level_meter(state, p, 88.0))
         .child(mono("RMS / PEAK".to_owned(), 8.0, 600.0, p.dim));
 
     let panel = panel_col(p)
@@ -346,114 +488,4 @@ pub(crate) fn mic_strip(state: &State) -> El {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::theme::{DROPDOWN_PAD, DROPDOWN_ROW_H};
-    use super::*;
-
-    const FRAME: f64 = 1.0 / 60.0;
-    const WINDOW: (f32, f32) = (1360.0, 720.0);
-
-    fn rect(rt: &rune::Runtime<State>, key: &str) -> [f32; 4] {
-        rt.elements()
-            .into_iter()
-            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
-            .map(|element| element.rect)
-            .unwrap_or_else(|| panic!("missing {key}"))
-    }
-
-    fn click(rt: &mut rune::Runtime<State>, x: f32, y: f32) {
-        rt.pointer_move(x, y);
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(FRAME);
-    }
-
-    /// Opens the mic strip's input dropdown and checks the rendered menu surface, not just the
-    /// cached anchor: it must sit directly against the trigger, never at the window corner or
-    /// wherever the hamburger menu's MIC INPUT selector last sat.
-    fn assert_mic_dropdown_anchored(rt: &mut rune::Runtime<State>) {
-        let strip = rect(rt, "mic-channel-strip");
-        let trigger = rect(rt, "dropdown-trigger-6");
-        assert!(
-            trigger[0] >= strip[0] - 1.0 && trigger[1] >= strip[1] - 1.0,
-            "trigger {trigger:?} must sit inside the mic strip {strip:?}"
-        );
-        let (x, y) = (trigger[0] + trigger[2] * 0.5, trigger[1] + trigger[3] * 0.5);
-        click(rt, x, y);
-        assert_eq!(rt.state.dropdown_open(), Some(DropdownId::MicInput));
-
-        let elements = rt.elements();
-        assert!(
-            elements
-                .iter()
-                .any(|element| !element.exiting
-                    && element.key.as_deref() == Some("dropdown-overlay")),
-            "dropdown overlay must be rendered"
-        );
-        let rows = elements
-            .iter()
-            .filter(|element| {
-                !element.exiting
-                    && element
-                        .key
-                        .as_deref()
-                        .is_some_and(|key| key.starts_with("dropdown-row-6-"))
-            })
-            .count();
-        assert!(rows > 0, "mic input menu must have rows");
-        let first = rect(rt, "dropdown-row-6-0");
-        let menu_x = first[0] - DROPDOWN_PAD;
-        let menu_y = first[1] - DROPDOWN_PAD;
-        let menu_w = 230.0;
-        let menu_h = rows as f32 * DROPDOWN_ROW_H + 2.0 * DROPDOWN_PAD;
-        let [want_x, want_y] =
-            super::super::dropdown_position(trigger, [menu_w, menu_h], [WINDOW.0, WINDOW.1]);
-        assert!(
-            (menu_x - want_x).abs() < 0.5 && (menu_y - want_y).abs() < 0.5,
-            "menu at [{menu_x}, {menu_y}] should be at [{want_x}, {want_y}] for trigger {trigger:?}"
-        );
-        assert!(
-            (menu_x - trigger[0]).abs() < 0.5,
-            "menu x {menu_x} must line up with trigger x {}",
-            trigger[0]
-        );
-        let above = (menu_y + menu_h + 2.0 - trigger[1]).abs() < 0.5;
-        let below = (menu_y - (trigger[1] + trigger[3]) - 2.0).abs() < 0.5;
-        assert!(
-            above || below,
-            "menu [{menu_x}, {menu_y}, {menu_w}, {menu_h}] must touch trigger {trigger:?}"
-        );
-    }
-
-    #[test]
-    fn mic_input_dropdown_opens_anchored_to_the_mic_strip_trigger() {
-        // First open right after toggling the MIC drawer on, with a hamburger anchor left behind.
-        let mut rt = crate::app().headless_runtime(WINDOW, rune::Env::default());
-        rt.update(|state, _| state.mic_visible = false);
-        rt.frame(FRAME);
-        rt.frame(FRAME);
-        rt.update(|state, _| state.toggle_hamburger());
-        rt.frame(FRAME);
-        let stale = rect(&rt, "dropdown-trigger-6");
-        rt.update(|state, _| state.close_hamburger());
-        rt.frame(FRAME);
-        rt.update(|state, _| state.toggle_mic_panel());
-        rt.frame(FRAME);
-        assert_mic_dropdown_anchored(&mut rt);
-        let first = rect(&rt, "dropdown-row-6-0");
-        assert!(
-            (first[0] - DROPDOWN_PAD - stale[0]).abs() > 1.0,
-            "menu must not stay at the hamburger trigger's x"
-        );
-        rt.update(|state, _| state.close_dropdown());
-        rt.frame(FRAME);
-
-        // A hamburger pass while the MIC strip is already visible overwrites the shared anchor;
-        // opening the strip's own dropdown afterwards must still anchor at the strip trigger.
-        rt.update(|state, _| state.toggle_hamburger());
-        rt.frame(FRAME);
-        rt.update(|state, _| state.close_hamburger());
-        rt.frame(FRAME);
-        assert_mic_dropdown_anchored(&mut rt);
-    }
-}
+mod tests {}

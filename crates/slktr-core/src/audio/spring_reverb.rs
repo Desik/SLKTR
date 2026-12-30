@@ -210,20 +210,48 @@ mod tests {
     use std::f32::consts::TAU;
 
     #[test]
-    fn impulse_rings_and_stays_finite() {
-        let mut reverb = SpringReverb::new(48_000.0);
-        reverb.set_decay(0.8);
-        reverb.set_tone(0.6);
-        let mut energy = 0.0;
-        for index in 0..48_000 * 2 {
-            let input = if index == 0 { 1.0 } else { 0.0 };
-            let output = reverb.process([input, input]);
-            assert!(output[0].is_finite() && output[1].is_finite());
-            if index > 4_800 {
-                energy += output[0].abs() + output[1].abs();
+    fn spring_rings_bounded_and_decays_the_same_at_both_rates() {
+        {
+            // Impulse rings and stays finite.
+            let mut reverb = SpringReverb::new(48_000.0);
+            reverb.set_decay(0.8);
+            reverb.set_tone(0.6);
+            let mut energy = 0.0;
+            for index in 0..48_000 * 2 {
+                let input = if index == 0 { 1.0 } else { 0.0 };
+                let output = reverb.process([input, input]);
+                assert!(output[0].is_finite() && output[1].is_finite());
+                if index > 4_800 {
+                    energy += output[0].abs() + output[1].abs();
+                }
             }
+            assert!(energy > 0.001, "spring reverb should ring out");
         }
-        assert!(energy > 0.001, "spring reverb should ring out");
+        {
+            // Decay time to minus 40 db agrees between rates.
+            let cd = decay_seconds_to_minus_40_db(44_100.0);
+            let full = decay_seconds_to_minus_40_db(48_000.0);
+            let difference = (cd - full).abs() / full;
+            assert!(
+                difference < 0.05,
+                "-40 dB decay differed by {:.2}%: 44.1k={cd:.4}s, 48k={full:.4}s",
+                difference * 100.0
+            );
+        }
+        {
+            // Maximum decay with continuous input remains bounded.
+            let mut reverb = SpringReverb::new(48_000.0);
+            reverb.set_decay(1.0);
+            reverb.set_tone(0.0);
+            let mut peak = 0.0f32;
+            for index in 0..48_000 * 4 {
+                let input = (TAU * 110.0 * index as f32 / 48_000.0).sin() * 0.5;
+                let output = reverb.process([input, input]);
+                peak = peak.max(output[0].abs().max(output[1].abs()));
+                assert!(output[0].is_finite() && output[1].is_finite());
+            }
+            assert!(peak < 4.0, "spring reverb ran away to {peak}");
+        }
     }
 
     fn decay_seconds_to_minus_40_db(sample_rate: f32) -> f64 {
@@ -272,32 +300,5 @@ mod tests {
         let slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
         assert!(slope < 0.0, "rate={sample_rate}: reverb is not decaying");
         -(100.0f64).ln() / slope
-    }
-
-    #[test]
-    fn decay_time_to_minus_40_db_agrees_between_rates() {
-        let cd = decay_seconds_to_minus_40_db(44_100.0);
-        let full = decay_seconds_to_minus_40_db(48_000.0);
-        let difference = (cd - full).abs() / full;
-        assert!(
-            difference < 0.05,
-            "-40 dB decay differed by {:.2}%: 44.1k={cd:.4}s, 48k={full:.4}s",
-            difference * 100.0
-        );
-    }
-
-    #[test]
-    fn maximum_decay_with_continuous_input_remains_bounded() {
-        let mut reverb = SpringReverb::new(48_000.0);
-        reverb.set_decay(1.0);
-        reverb.set_tone(0.0);
-        let mut peak = 0.0f32;
-        for index in 0..48_000 * 4 {
-            let input = (TAU * 110.0 * index as f32 / 48_000.0).sin() * 0.5;
-            let output = reverb.process([input, input]);
-            peak = peak.max(output[0].abs().max(output[1].abs()));
-            assert!(output[0].is_finite() && output[1].is_finite());
-        }
-        assert!(peak < 4.0, "spring reverb ran away to {peak}");
     }
 }

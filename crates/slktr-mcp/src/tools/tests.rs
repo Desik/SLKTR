@@ -108,104 +108,106 @@ fn schemas_and_handlers_agree() {
     }
 }
 
-/// Refused before the library or the app is reached, which would be `Failed` here.
 #[test]
-fn bad_arguments_are_refused_before_anything_happens() {
-    let ctx = nowhere();
-    let bind = |mut extra: Value| {
-        extra["target"] = json!("param:x");
-        ("slktr_midi_learn_bind", extra)
-    };
-    for (tool, arguments) in [
-        ("slktr_deck_status", json!({"deck": "c"})),
-        ("slktr_deck_beat_jump", json!({"deck": "a", "beats": 0})),
-        ("slktr_mic_set", json!({})),
-        ("slktr_app_set", json!({})),
-        ("slktr_mic_set", json!({"hpf_hz": 10.0})),
-        ("slktr_fx_set", json!({})),
-        ("slktr_fx_set", json!({"return_hpf_hz": 999.0})),
-        ("slktr_audio_set", json!({"force": true})),
-        ("slktr_audio_set", json!({"booth_gain_db": 7})),
-        ("slktr_dvs_set", json!({"deck": "a"})),
-        ("slktr_dvs_set", json!({"deck": "a", "hold_ms": 2001})),
-        (
-            "slktr_dvs_telemetry",
-            json!({"deck": "a", "scope_points": 513}),
-        ),
-        ("slktr_midi_set", json!({})),
-        ("slktr_midi_learn_start", json!({"target": " "})),
-        (
-            "slktr_midi_learn_start",
-            json!({"target": "param:x", "timeout_ms": 0}),
-        ),
-        bind(json!({"cc": 128})),
-        bind(json!({"cc": 1, "channel": 17})),
-        bind(json!({"cc": 1, "note": 1})),
-        bind(json!({"note": 1, "fourteen_bit": true})),
-        ("slktr_midi_preset_load", json!({"name": ""})),
-        (
-            "slktr_test_start",
-            json!({"tests": [], "person_agreed": true}),
-        ),
-        ("slktr_test_start", json!({"tests": ["A1"]})),
-        (
-            "slktr_test_start",
-            json!({"tests": [1], "person_agreed": true}),
-        ),
-        (
-            "slktr_test_start",
-            json!({"tests": ["A1"], "person_agreed": "yes"}),
-        ),
-        ("slktr_test_wait", json!({"seconds": 0})),
-        ("slktr_test_wait", json!({"seconds": 21})),
-        ("slktr_test_wait", json!({"seconds": "5"})),
-        ("slktr_test_answer", json!({"answer": "maybe"})),
-        ("slktr_test_answer", json!({"answer": "next", "text": "x"})),
-        ("slktr_test_answer", json!({"answer": "note", "text": 3})),
-        ("slktr_test_list", json!({"has": ["turnable"]})),
-        ("slktr_test_list", json!({"has": "turntable"})),
-        ("slktr_test_finish", json!({"overwrite": "yes"})),
-        ("slktr_library_search", json!({"limit": "5"})),
-        ("slktr_library_search", json!({"harmonic": true})),
-        ("slktr_library_scan", json!({"paths": ["music"]})),
-        ("slktr_library_analyze", json!({"redo": true})),
-        ("slktr_smart_crates_save", json!({"name": "x", "rules": []})),
-    ] {
-        let result = call(&ctx, tool, arguments.clone());
-        assert!(
-            matches!(result, Err(ToolError::InvalidParams(_))),
-            "{tool} {arguments}: {result:?}"
-        );
-    }
-}
-
-#[test]
-fn rules_are_decoded_strictly_and_validated() {
-    let good = vec![
-        json!({"field": "bpm", "max": 146.5, "half_double": true}),
-        json!({"field": "key", "key": "Am"}),
-        json!({"field": "genre", "value": "dub"}),
-        json!({"field": "riddim_tag", "op": "not_equals", "value": "x"}),
-    ];
-    assert_eq!(rules::parse(good).unwrap().len(), 4);
-    for bad in [
-        json!({"field": "bpm"}),
-        json!({"field": "bpm", "min": 0}),
-        json!({"field": "bpm", "min": 150, "max": 140}),
-        json!({"field": "bpm", "min": 90, "halfdouble": true}),
-        json!({"field": "key", "key": "H#"}),
-        json!({"field": "key", "key": "Am", "value": "x"}),
-        json!({"field": "genre", "value": " "}),
-        json!({"field": "genre", "op": "like", "value": "dub"}),
-        json!({"field": "mood", "value": "x"}),
-        json!("bpm"),
-    ] {
-        assert!(
-            matches!(
-                rules::parse(vec![bad.clone()]),
-                Err(ToolError::InvalidParams(_))
+fn bad_arguments_and_rules_are_refused_before_anything_happens() {
+    // Refused before the library or the app is reached, which would be `Failed` here.
+    // Bad arguments are refused before anything happens.
+    {
+        let ctx = nowhere();
+        let bind = |mut extra: Value| {
+            extra["target"] = json!("param:x");
+            ("slktr_midi_learn_bind", extra)
+        };
+        for (tool, arguments) in [
+            ("slktr_deck_status", json!({"deck": "c"})),
+            ("slktr_deck_beat_jump", json!({"deck": "a", "beats": 0})),
+            ("slktr_mic_set", json!({})),
+            ("slktr_app_set", json!({})),
+            ("slktr_mic_set", json!({"hpf_hz": 10.0})),
+            ("slktr_fx_set", json!({})),
+            ("slktr_fx_set", json!({"return_hpf_hz": 999.0})),
+            ("slktr_audio_set", json!({"force": true})),
+            ("slktr_audio_set", json!({"booth_gain_db": 7})),
+            ("slktr_dvs_set", json!({"deck": "a"})),
+            ("slktr_dvs_set", json!({"deck": "a", "hold_ms": 2001})),
+            (
+                "slktr_dvs_telemetry",
+                json!({"deck": "a", "scope_points": 513}),
             ),
-            "{bad}"
-        );
+            ("slktr_midi_set", json!({})),
+            ("slktr_midi_learn_start", json!({"target": " "})),
+            (
+                "slktr_midi_learn_start",
+                json!({"target": "param:x", "timeout_ms": 0}),
+            ),
+            bind(json!({"cc": 128})),
+            bind(json!({"cc": 1, "channel": 17})),
+            bind(json!({"cc": 1, "note": 1})),
+            bind(json!({"note": 1, "fourteen_bit": true})),
+            ("slktr_midi_preset_load", json!({"name": ""})),
+            (
+                "slktr_test_start",
+                json!({"tests": [], "person_agreed": true}),
+            ),
+            ("slktr_test_start", json!({"tests": ["A1"]})),
+            (
+                "slktr_test_start",
+                json!({"tests": [1], "person_agreed": true}),
+            ),
+            (
+                "slktr_test_start",
+                json!({"tests": ["A1"], "person_agreed": "yes"}),
+            ),
+            ("slktr_test_wait", json!({"seconds": 0})),
+            ("slktr_test_wait", json!({"seconds": 21})),
+            ("slktr_test_wait", json!({"seconds": "5"})),
+            ("slktr_test_answer", json!({"answer": "maybe"})),
+            ("slktr_test_answer", json!({"answer": "next", "text": "x"})),
+            ("slktr_test_answer", json!({"answer": "note", "text": 3})),
+            ("slktr_test_list", json!({"has": ["turnable"]})),
+            ("slktr_test_list", json!({"has": "turntable"})),
+            ("slktr_test_finish", json!({"overwrite": "yes"})),
+            ("slktr_library_search", json!({"limit": "5"})),
+            ("slktr_library_search", json!({"harmonic": true})),
+            ("slktr_library_scan", json!({"paths": ["music"]})),
+            ("slktr_library_analyze", json!({"redo": true})),
+            ("slktr_smart_crates_save", json!({"name": "x", "rules": []})),
+        ] {
+            let result = call(&ctx, tool, arguments.clone());
+            assert!(
+                matches!(result, Err(ToolError::InvalidParams(_))),
+                "{tool} {arguments}: {result:?}"
+            );
+        }
+    }
+    // Rules are decoded strictly and validated.
+    {
+        let good = vec![
+            json!({"field": "bpm", "max": 146.5, "half_double": true}),
+            json!({"field": "key", "key": "Am"}),
+            json!({"field": "genre", "value": "dub"}),
+            json!({"field": "riddim_tag", "op": "not_equals", "value": "x"}),
+        ];
+        assert_eq!(rules::parse(good).unwrap().len(), 4);
+        for bad in [
+            json!({"field": "bpm"}),
+            json!({"field": "bpm", "min": 0}),
+            json!({"field": "bpm", "min": 150, "max": 140}),
+            json!({"field": "bpm", "min": 90, "halfdouble": true}),
+            json!({"field": "key", "key": "H#"}),
+            json!({"field": "key", "key": "Am", "value": "x"}),
+            json!({"field": "genre", "value": " "}),
+            json!({"field": "genre", "op": "like", "value": "dub"}),
+            json!({"field": "mood", "value": "x"}),
+            json!("bpm"),
+        ] {
+            assert!(
+                matches!(
+                    rules::parse(vec![bad.clone()]),
+                    Err(ToolError::InvalidParams(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 }

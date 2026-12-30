@@ -10,3 +10,5 @@ description = "Shared matte hardware UI kit for SLKTR: theme tokens, icons, butt
 
 [dependencies]
 rune.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -903,102 +903,103 @@ mod tests {
     }
 
     #[test]
-    fn bits_lock_forward_and_reverse_and_survive_errors() {
-        for &id in TimecodeId::ALL {
-            let mut decoder = decoder(id);
-            let bits = sequence(&decoder.format, 6_000);
-            for forward in [true, false] {
-                decoder.reset();
-                for count in 0..200_usize {
-                    let index = if forward {
-                        5_000 + count
-                    } else {
-                        5_000 - count
-                    };
-                    let update = decoder.feed_bit(bits[index], forward);
-                    if count > 32 {
-                        assert_eq!(update.lock, LockState::Locked, "{id:?}");
-                        assert_eq!(update.position_bits, Some(index as u32), "{id:?}");
+    fn bit_locking_survives_errors_drops_scratches_and_junk() {
+        {
+            // Bits lock forward and reverse and survive errors.
+            for &id in TimecodeId::ALL {
+                let mut decoder = decoder(id);
+                let bits = sequence(&decoder.format, 6_000);
+                for forward in [true, false] {
+                    decoder.reset();
+                    for count in 0..200_usize {
+                        let index = if forward {
+                            5_000 + count
+                        } else {
+                            5_000 - count
+                        };
+                        let update = decoder.feed_bit(bits[index], forward);
+                        if count > 32 {
+                            assert_eq!(update.lock, LockState::Locked, "{id:?}");
+                            assert_eq!(update.position_bits, Some(index as u32), "{id:?}");
+                        }
                     }
                 }
-            }
-            // Now at 4,801 in reverse. Turn around, with every ninth bit read wrongly.
-            for (index, &bit) in bits.iter().enumerate().take(5_800).skip(4_802) {
-                let update = decoder.feed_bit(bit ^ (index % 9 == 0), true);
-                assert_eq!(update.position_bits, Some(index as u32), "{id:?}");
-            }
-            assert_eq!(decoder.relocks(), 0, "{id:?}");
-        }
-    }
-
-    #[test]
-    fn needle_drops_relock_once_within_25_ms() {
-        for &id in TimecodeId::ALL {
-            let mut decoder = decoder(id);
-            let bits = sequence(&decoder.format, 60_000);
-            let budget = (f64::from(decoder.format.carrier_hz) * 0.025) as usize;
-            for (drop, start) in (1_000..56_000).step_by(1_103).enumerate() {
-                // The needle lifts, then lands inside a cycle.
-                for _ in 0..3_000 {
-                    decoder.process_carrier_sample(0.0, 0.0, true);
+                // Now at 4,801 in reverse. Turn around, with every ninth bit read wrongly.
+                for (index, &bit) in bits.iter().enumerate().take(5_800).skip(4_802) {
+                    let update = decoder.feed_bit(bit ^ (index % 9 == 0), true);
+                    assert_eq!(update.position_bits, Some(index as u32), "{id:?}");
                 }
-                assert_eq!(decoder.lock_state(), LockState::Unlocked);
-                let theta = play(&mut decoder, &bits, start as f64, budget as f64, 1.0);
-                let position = decoder.position_bits().expect("locked within 25 ms");
-                assert!((f64::from(position) - theta).abs() < 1.5, "{id:?} {start}");
-                assert_eq!(decoder.relocks(), drop as u64, "{id:?}");
-
-                // Skip to another groove without any silence.
-                let elsewhere = (start + 700) as f64;
-                play(&mut decoder, &bits, elsewhere, 100.0, 1.0);
-                let position = decoder.position_bits().expect("locked after a skip");
-                assert!((f64::from(position) - elsewhere - 100.0).abs() < 1.5);
-                decoder.relocks -= 1;
+                assert_eq!(decoder.relocks(), 0, "{id:?}");
             }
         }
-    }
+        {
+            // Needle drops relock once within 25 ms.
+            for &id in TimecodeId::ALL {
+                let mut decoder = decoder(id);
+                let bits = sequence(&decoder.format, 60_000);
+                let budget = (f64::from(decoder.format.carrier_hz) * 0.025) as usize;
+                for (drop, start) in (1_000..56_000).step_by(1_103).enumerate() {
+                    // The needle lifts, then lands inside a cycle.
+                    for _ in 0..3_000 {
+                        decoder.process_carrier_sample(0.0, 0.0, true);
+                    }
+                    assert_eq!(decoder.lock_state(), LockState::Unlocked);
+                    let theta = play(&mut decoder, &bits, start as f64, budget as f64, 1.0);
+                    let position = decoder.position_bits().expect("locked within 25 ms");
+                    assert!((f64::from(position) - theta).abs() < 1.5, "{id:?} {start}");
+                    assert_eq!(decoder.relocks(), drop as u64, "{id:?}");
 
-    #[test]
-    fn scratching_keeps_the_exact_position() {
-        for &id in TimecodeId::ALL {
-            let mut decoder = decoder(id);
+                    // Skip to another groove without any silence.
+                    let elsewhere = (start + 700) as f64;
+                    play(&mut decoder, &bits, elsewhere, 100.0, 1.0);
+                    let position = decoder.position_bits().expect("locked after a skip");
+                    assert!((f64::from(position) - elsewhere - 100.0).abs() < 1.5);
+                    decoder.relocks -= 1;
+                }
+            }
+        }
+        {
+            // Scratching keeps the exact position.
+            for &id in TimecodeId::ALL {
+                let mut decoder = decoder(id);
+                let bits = sequence(&decoder.format, 4_000);
+                let mut theta = play(&mut decoder, &bits, 1_000.3, 200.0, 1.0);
+                for stroke in 0..200 {
+                    let speed = if stroke % 2 == 0 { -2.3 } else { 1.9 };
+                    // Strokes shorter than the register, with turning points all over the cycle.
+                    theta = play(&mut decoder, &bits, theta, 7.37, speed);
+                    let position = decoder.position_bits().expect("still locked");
+                    // A bit is reported three quarters into its cycle, so it can lag by 1.25 cycles
+                    // plus the frames either side. A lost or doubled bit would exceed this.
+                    let limit =
+                        1.26 + 2.0 * f64::from(decoder.format.carrier_hz) * speed.abs() / RATE;
+                    let lag = (f64::from(position) + 0.5 - theta).abs();
+                    assert!(lag < limit, "{id:?}: lag {lag} cycles");
+                }
+                assert_eq!(decoder.relocks(), 0, "{id:?}");
+            }
+        }
+        {
+            // Bad input is harmless and mono never locks.
+            let mut decoder = decoder(TimecodeId::SeratoVinylA);
             let bits = sequence(&decoder.format, 4_000);
-            let mut theta = play(&mut decoder, &bits, 1_000.3, 200.0, 1.0);
-            for stroke in 0..200 {
-                let speed = if stroke % 2 == 0 { -2.3 } else { 1.9 };
-                // Strokes shorter than the register, with turning points all over the cycle.
-                theta = play(&mut decoder, &bits, theta, 7.37, speed);
-                let position = decoder.position_bits().expect("still locked");
-                // A bit is reported three quarters into its cycle, so it can lag by 1.25 cycles
-                // plus the frames either side. A lost or doubled bit would exceed this.
-                let limit = 1.26 + 2.0 * f64::from(decoder.format.carrier_hz) * speed.abs() / RATE;
-                let lag = (f64::from(position) + 0.5 - theta).abs();
-                assert!(lag < limit, "{id:?}: lag {lag} cycles");
+            let extremes = [f32::NAN, f32::INFINITY, f32::MAX, f32::MIN, 0.0, 1.0e-30];
+            for index in 0..20_000 {
+                let left = extremes[index % 6];
+                let right = extremes[(index / 6) % 6];
+                let update = decoder.process_carrier_sample(left, right, index % 5 == 0);
+                assert!((0.0..=1.0).contains(&update.signal_quality));
             }
-            assert_eq!(decoder.relocks(), 0, "{id:?}");
+            for index in 0..48_000 {
+                let theta = f64::from(index) / 48.0;
+                let env = if bits[theta as usize] { 0.5 } else { 0.25 };
+                let mono = (env * (theta * std::f64::consts::TAU).cos()) as f32;
+                let update = decoder.process_carrier_sample(mono, mono, true);
+                assert_ne!(update.lock, LockState::Locked);
+            }
+            // A lock must still be possible afterwards.
+            play(&mut decoder, &bits, 100.0, 200.0, 1.0);
+            assert_eq!(decoder.lock_state(), LockState::Locked);
         }
-    }
-
-    #[test]
-    fn bad_input_is_harmless_and_mono_never_locks() {
-        let mut decoder = decoder(TimecodeId::SeratoVinylA);
-        let bits = sequence(&decoder.format, 4_000);
-        let extremes = [f32::NAN, f32::INFINITY, f32::MAX, f32::MIN, 0.0, 1.0e-30];
-        for index in 0..20_000 {
-            let left = extremes[index % 6];
-            let right = extremes[(index / 6) % 6];
-            let update = decoder.process_carrier_sample(left, right, index % 5 == 0);
-            assert!((0.0..=1.0).contains(&update.signal_quality));
-        }
-        for index in 0..48_000 {
-            let theta = f64::from(index) / 48.0;
-            let env = if bits[theta as usize] { 0.5 } else { 0.25 };
-            let mono = (env * (theta * std::f64::consts::TAU).cos()) as f32;
-            let update = decoder.process_carrier_sample(mono, mono, true);
-            assert_ne!(update.lock, LockState::Locked);
-        }
-        // A lock must still be possible afterwards.
-        play(&mut decoder, &bits, 100.0, 200.0, 1.0);
-        assert_eq!(decoder.lock_state(), LockState::Locked);
     }
 }

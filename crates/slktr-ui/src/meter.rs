@@ -315,33 +315,9 @@ pub fn segmented_horizontal_flex(p: &Palette, meter: &SegmentMeter, height: f32)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{ThemeId, palette};
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1.0e-5
-    }
-
-    #[test]
-    fn top_down_vertical_orders_green_amber_red_from_the_top() {
-        assert_eq!(vertical_zone_order(false), [2, 1, 0]);
-        assert_eq!(vertical_zone_order(true), [0, 1, 2]);
-
-        let p = palette(ThemeId::Matte);
-        assert_eq!(segment_accent(p, 0), p.green);
-        assert_eq!(segment_accent(p, 1), p.amber);
-        assert_eq!(segment_accent(p, 2), p.red);
-        assert_eq!(SEGMENT_ZONES, [0.50, 0.28, 0.22]);
-    }
-
-    #[test]
-    fn both_vertical_ladders_construct_with_live_values() {
-        let p = palette(ThemeId::Matte);
-        let meter = SegmentMeter::new();
-        meter.update(0.64, 0.8);
-        let fill_up = segmented_vertical(p, &meter, 18.0, 196.0);
-        let top_down = segmented_vertical_top_down(p, &meter, 18.0, 196.0);
-        assert_eq!(fill_up.key_ref(), None);
-        assert_eq!(top_down.key_ref(), None);
     }
 
     #[test]

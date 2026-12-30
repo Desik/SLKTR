@@ -667,96 +667,97 @@ mod tests {
     }
 
     #[test]
-    fn location_decoding_maps_file_uris_and_rejects_non_file_schemes() {
-        #[cfg(windows)]
+    fn rekordbox_imports_locations_grids_and_playlists() {
         {
+            // Location decoding maps file uris and rejects non file schemes.
+            #[cfg(windows)]
+            {
+                assert_eq!(
+                    rekordbox_location_to_path("file://localhost/C:/Music/a%20b.flac"),
+                    Some(PathBuf::from(r"C:\Music\a b.flac")),
+                    "percent-encoded space in Windows file URI should decode"
+                );
+                assert_eq!(
+                    rekordbox_location_to_path("file:///C:/Music/a%23b.flac"),
+                    Some(PathBuf::from(r"C:\Music\a#b.flac")),
+                    "percent-encoded hash in Windows file URI should decode"
+                );
+                assert_eq!(
+                    rekordbox_location_to_path("file://localhost/C:/Music/caf%C3%A9.flac"),
+                    Some(PathBuf::from("C:\\Music\\café.flac")),
+                    "UTF-8 Windows file URI should decode"
+                );
+                assert_eq!(
+                    rekordbox_location_to_path("file://localhost/C:/Music/a+b.flac"),
+                    Some(PathBuf::from(r"C:\Music\a+b.flac")),
+                    "plus should stay literal in Windows file URI"
+                );
+                assert_eq!(
+                    rekordbox_location_to_path(r"D:\Sets\track.wav"),
+                    Some(PathBuf::from(r"D:\Sets\track.wav")),
+                    "plain Windows drive path should pass through"
+                );
+            }
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    rekordbox_location_to_path("file://localhost/Volumes/Music/a.flac"),
+                    Some(PathBuf::from("/Volumes/Music/a.flac")),
+                    "localhost POSIX file URI should decode"
+                );
+                assert_eq!(
+                    rekordbox_location_to_path("file:///home/user/a%20b.flac"),
+                    Some(PathBuf::from("/home/user/a b.flac")),
+                    "percent-encoded space in POSIX file URI should decode"
+                );
+                assert_eq!(
+                    rekordbox_location_to_path("file:///home/user/a%23b.flac"),
+                    Some(PathBuf::from("/home/user/a#b.flac")),
+                    "percent-encoded hash in POSIX file URI should decode"
+                );
+                assert_eq!(
+                    rekordbox_location_to_path("file:///home/user/caf%C3%A9.flac"),
+                    Some(PathBuf::from("/home/user/café.flac")),
+                    "UTF-8 POSIX file URI should decode"
+                );
+                assert_eq!(
+                    rekordbox_location_to_path("file:///home/user/a+b.flac"),
+                    Some(PathBuf::from("/home/user/a+b.flac")),
+                    "plus should stay literal in POSIX file URI"
+                );
+            }
+            assert_eq!(rekordbox_location_to_path(""), None, "empty location");
+            assert_eq!(rekordbox_location_to_path("   "), None, "blank location");
             assert_eq!(
-                rekordbox_location_to_path("file://localhost/C:/Music/a%20b.flac"),
-                Some(PathBuf::from(r"C:\Music\a b.flac")),
-                "percent-encoded space in Windows file URI should decode"
+                rekordbox_location_to_path("file://"),
+                None,
+                "empty file URI"
             );
             assert_eq!(
-                rekordbox_location_to_path("file:///C:/Music/a%23b.flac"),
-                Some(PathBuf::from(r"C:\Music\a#b.flac")),
-                "percent-encoded hash in Windows file URI should decode"
+                rekordbox_location_to_path("file://localhost"),
+                None,
+                "file URI without path"
             );
             assert_eq!(
-                rekordbox_location_to_path("file://localhost/C:/Music/caf%C3%A9.flac"),
-                Some(PathBuf::from("C:\\Music\\café.flac")),
-                "UTF-8 Windows file URI should decode"
+                rekordbox_location_to_path("https://example.com/a.flac"),
+                None,
+                "https scheme should be rejected"
             );
             assert_eq!(
-                rekordbox_location_to_path("file://localhost/C:/Music/a+b.flac"),
-                Some(PathBuf::from(r"C:\Music\a+b.flac")),
-                "plus should stay literal in Windows file URI"
-            );
-            assert_eq!(
-                rekordbox_location_to_path(r"D:\Sets\track.wav"),
-                Some(PathBuf::from(r"D:\Sets\track.wav")),
-                "plain Windows drive path should pass through"
+                rekordbox_location_to_path("smb://server/share/a.flac"),
+                None,
+                "smb scheme should be rejected"
             );
         }
-        #[cfg(unix)]
         {
-            assert_eq!(
-                rekordbox_location_to_path("file://localhost/Volumes/Music/a.flac"),
-                Some(PathBuf::from("/Volumes/Music/a.flac")),
-                "localhost POSIX file URI should decode"
-            );
-            assert_eq!(
-                rekordbox_location_to_path("file:///home/user/a%20b.flac"),
-                Some(PathBuf::from("/home/user/a b.flac")),
-                "percent-encoded space in POSIX file URI should decode"
-            );
-            assert_eq!(
-                rekordbox_location_to_path("file:///home/user/a%23b.flac"),
-                Some(PathBuf::from("/home/user/a#b.flac")),
-                "percent-encoded hash in POSIX file URI should decode"
-            );
-            assert_eq!(
-                rekordbox_location_to_path("file:///home/user/caf%C3%A9.flac"),
-                Some(PathBuf::from("/home/user/café.flac")),
-                "UTF-8 POSIX file URI should decode"
-            );
-            assert_eq!(
-                rekordbox_location_to_path("file:///home/user/a+b.flac"),
-                Some(PathBuf::from("/home/user/a+b.flac")),
-                "plus should stay literal in POSIX file URI"
-            );
-        }
-        assert_eq!(rekordbox_location_to_path(""), None, "empty location");
-        assert_eq!(rekordbox_location_to_path("   "), None, "blank location");
-        assert_eq!(
-            rekordbox_location_to_path("file://"),
-            None,
-            "empty file URI"
-        );
-        assert_eq!(
-            rekordbox_location_to_path("file://localhost"),
-            None,
-            "file URI without path"
-        );
-        assert_eq!(
-            rekordbox_location_to_path("https://example.com/a.flac"),
-            None,
-            "https scheme should be rejected"
-        );
-        assert_eq!(
-            rekordbox_location_to_path("smb://server/share/a.flac"),
-            None,
-            "smb scheme should be rejected"
-        );
-    }
+            // Rekordbox imports tags cues nested playlists and missing tracks.
+            let directory = super::super::temp_test_dir("rekordbox-import");
+            let alpha = directory.join("alpha.wav");
+            std::fs::write(&alpha, b"RIFFalpha").unwrap();
+            let missing = directory.join("missing-beta.flac");
 
-    #[test]
-    fn rekordbox_imports_tags_cues_nested_playlists_and_missing_tracks() {
-        let directory = super::super::temp_test_dir("rekordbox-import");
-        let alpha = directory.join("alpha.wav");
-        std::fs::write(&alpha, b"RIFFalpha").unwrap();
-        let missing = directory.join("missing-beta.flac");
-
-        let xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <DJ_PLAYLISTS Version="1.0.0">
   <PRODUCT Name="rekordbox" Version="6.8.1"/>
   <COLLECTION Entries="3">
@@ -781,87 +782,86 @@ mod tests {
     </NODE>
   </PLAYLISTS>
 </DJ_PLAYLISTS>"#,
-            alpha = file_uri(&alpha),
-            missing = file_uri(&missing),
-        );
-        let path = write_xml("library.xml", &xml);
+                alpha = file_uri(&alpha),
+                missing = file_uri(&missing),
+            );
+            let path = write_xml("library.xml", &xml);
 
-        let imported = parse_rekordbox_xml(&path).unwrap();
-        assert_eq!(imported.name, "library");
-        assert_eq!(imported.source, ImportSource::Rekordbox);
-        assert_eq!(imported.origin.as_deref(), Some(path.as_path()));
-        assert_eq!(imported.playlists.len(), 2);
-        assert_eq!(imported.playlists[0].name, "House");
-        assert_eq!(imported.playlists[1].name, "Empty");
-        assert!(imported.playlists[1].tracks.is_empty());
+            let imported = parse_rekordbox_xml(&path).unwrap();
+            assert_eq!(imported.name, "library");
+            assert_eq!(imported.source, ImportSource::Rekordbox);
+            assert_eq!(imported.origin.as_deref(), Some(path.as_path()));
+            assert_eq!(imported.playlists.len(), 2);
+            assert_eq!(imported.playlists[0].name, "House");
+            assert_eq!(imported.playlists[1].name, "Empty");
+            assert!(imported.playlists[1].tracks.is_empty());
 
-        let deep = &imported.playlists[0].children[0];
-        assert_eq!(deep.name, "Deep");
-        assert_eq!(deep.tracks.len(), 2, "unknown TrackID is skipped");
+            let deep = &imported.playlists[0].children[0];
+            assert_eq!(deep.name, "Deep");
+            assert_eq!(deep.tracks.len(), 2, "unknown TrackID is skipped");
 
-        let alpha = &deep.tracks[0];
-        assert_eq!(alpha.title, "Alpha");
-        assert_eq!(alpha.artist, "Tester");
-        assert_eq!(alpha.duration, Some(245.0));
-        assert!(!alpha.missing);
-        assert_eq!(alpha.analysis.bpm, Some(128.5));
-        assert_eq!(alpha.analysis.key, MusicalKey::parse("8A"));
-        assert_eq!(alpha.analysis.source, AnalysisSource::Import);
-        assert!(!alpha.analysis.fingerprint.is_empty());
-        assert_eq!(alpha.analysis.hot_cues.len(), 1);
-        assert_eq!(alpha.analysis.hot_cues[0].index, 2);
-        assert_eq!(alpha.analysis.hot_cues[0].position_seconds, 1.5);
-        assert_eq!(alpha.analysis.hot_cues[0].label.as_deref(), Some("Intro"));
-        assert_eq!(alpha.analysis.hot_cues[0].color, Some(0x00FF8000));
-        let grid = alpha.analysis.beat_grid.as_ref().unwrap();
-        assert_eq!(grid.kind, BeatGridKind::Constant);
-        assert_eq!(grid.bpm, 128.5);
-        assert_eq!(grid.first_beat_seconds, 0.25);
-        assert_eq!(alpha.analysis.downbeat_offset, 0.25);
+            let alpha = &deep.tracks[0];
+            assert_eq!(alpha.title, "Alpha");
+            assert_eq!(alpha.artist, "Tester");
+            assert_eq!(alpha.duration, Some(245.0));
+            assert!(!alpha.missing);
+            assert_eq!(alpha.analysis.bpm, Some(128.5));
+            assert_eq!(alpha.analysis.key, MusicalKey::parse("8A"));
+            assert_eq!(alpha.analysis.source, AnalysisSource::Import);
+            assert!(!alpha.analysis.fingerprint.is_empty());
+            assert_eq!(alpha.analysis.hot_cues.len(), 1);
+            assert_eq!(alpha.analysis.hot_cues[0].index, 2);
+            assert_eq!(alpha.analysis.hot_cues[0].position_seconds, 1.5);
+            assert_eq!(alpha.analysis.hot_cues[0].label.as_deref(), Some("Intro"));
+            assert_eq!(alpha.analysis.hot_cues[0].color, Some(0x00FF8000));
+            let grid = alpha.analysis.beat_grid.as_ref().unwrap();
+            assert_eq!(grid.kind, BeatGridKind::Constant);
+            assert_eq!(grid.bpm, 128.5);
+            assert_eq!(grid.first_beat_seconds, 0.25);
+            assert_eq!(alpha.analysis.downbeat_offset, 0.25);
 
-        let beta = &deep.tracks[1];
-        assert_eq!(beta.title, "Beta");
-        assert!(beta.missing);
-        assert!(beta.analysis.fingerprint.is_empty());
-        assert_eq!(beta.analysis.source, AnalysisSource::Import);
+            let beta = &deep.tracks[1];
+            assert_eq!(beta.title, "Beta");
+            assert!(beta.missing);
+            assert!(beta.analysis.fingerprint.is_empty());
+            assert_eq!(beta.analysis.source, AnalysisSource::Import);
 
-        assert!(
-            imported
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("unknown track IDs")),
-            "{:?}",
-            imported.warnings
-        );
-        assert!(
-            imported
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("unsupported Location")),
-            "{:?}",
-            imported.warnings
-        );
-        assert!(
-            imported
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("invalid start times")),
-            "{:?}",
-            imported.warnings
-        );
-        let _ = std::fs::remove_dir_all(directory);
-    }
+            assert!(
+                imported
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("unknown track IDs")),
+                "{:?}",
+                imported.warnings
+            );
+            assert!(
+                imported
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("unsupported Location")),
+                "{:?}",
+                imported.warnings
+            );
+            assert!(
+                imported
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("invalid start times")),
+                "{:?}",
+                imported.warnings
+            );
+            let _ = std::fs::remove_dir_all(directory);
+        }
+        {
+            // Multiple tempo markers build a variable grid and agreeing bpms stay constant.
+            let directory = super::super::temp_test_dir("rekordbox-tempo");
+            let first = directory.join("variable.wav");
+            let second = directory.join("steady.wav");
+            std::fs::write(&first, b"RIFF").unwrap();
+            std::fs::write(&second, b"RIFF").unwrap();
 
-    #[test]
-    fn multiple_tempo_markers_build_a_variable_grid_and_agreeing_bpms_stay_constant() {
-        let directory = super::super::temp_test_dir("rekordbox-tempo");
-        let first = directory.join("variable.wav");
-        let second = directory.join("steady.wav");
-        std::fs::write(&first, b"RIFF").unwrap();
-        std::fs::write(&second, b"RIFF").unwrap();
-
-        let xml = format!(
-            r#"<DJ_PLAYLISTS>
+            let xml = format!(
+                r#"<DJ_PLAYLISTS>
   <COLLECTION>
     <TRACK TrackID="10" Name="Variable" Location="{first}" TotalTime="30">
       <TEMPO Inizio="0" Bpm="120" Metro="4"/>
@@ -875,43 +875,44 @@ mod tests {
   </COLLECTION>
   <PLAYLISTS><NODE Type="0" Name="ROOT"><NODE Type="1" Name="All"><TRACK Key="10"/><TRACK Key="11"/></NODE></NODE></PLAYLISTS>
 </DJ_PLAYLISTS>"#,
-            first = file_uri(&first),
-            second = file_uri(&second),
-        );
-        let path = write_xml("tempo.xml", &xml);
+                first = file_uri(&first),
+                second = file_uri(&second),
+            );
+            let path = write_xml("tempo.xml", &xml);
 
-        let imported = parse_rekordbox_xml(&path).unwrap();
-        let tracks = imported.playlists[0].all_tracks();
-        assert_eq!(tracks.len(), 2);
+            let imported = parse_rekordbox_xml(&path).unwrap();
+            let tracks = imported.playlists[0].all_tracks();
+            assert_eq!(tracks.len(), 2);
 
-        let variable = tracks[0].analysis.beat_grid.as_ref().unwrap();
-        assert_eq!(variable.kind, BeatGridKind::Variable);
-        assert!(variable.beats.len() > 40, "{}", variable.beats.len());
-        assert_eq!(variable.beats.first(), Some(&0.0));
-        assert!(
-            variable
-                .beats
-                .iter()
-                .any(|beat| (beat - 10.0).abs() < 1.0e-6)
-        );
-        assert!(!variable.downbeats.is_empty());
-        assert!(!variable.bars.is_empty());
-        assert_eq!(tracks[0].analysis.bpm, Some(120.0));
-        assert_eq!(tracks[0].analysis.downbeat_offset, 0.0);
+            let variable = tracks[0].analysis.beat_grid.as_ref().unwrap();
+            assert_eq!(variable.kind, BeatGridKind::Variable);
+            assert!(variable.beats.len() > 40, "{}", variable.beats.len());
+            assert_eq!(variable.beats.first(), Some(&0.0));
+            assert!(
+                variable
+                    .beats
+                    .iter()
+                    .any(|beat| (beat - 10.0).abs() < 1.0e-6)
+            );
+            assert!(!variable.downbeats.is_empty());
+            assert!(!variable.bars.is_empty());
+            assert_eq!(tracks[0].analysis.bpm, Some(120.0));
+            assert_eq!(tracks[0].analysis.downbeat_offset, 0.0);
 
-        let steady = tracks[1].analysis.beat_grid.as_ref().unwrap();
-        assert_eq!(steady.kind, BeatGridKind::Constant);
-        assert_eq!(steady.bpm, 124.0);
-        assert_eq!(steady.first_beat_seconds, 0.5);
-        assert!(
-            imported
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("variable-tempo")),
-            "{:?}",
-            imported.warnings
-        );
-        let _ = std::fs::remove_dir_all(directory);
+            let steady = tracks[1].analysis.beat_grid.as_ref().unwrap();
+            assert_eq!(steady.kind, BeatGridKind::Constant);
+            assert_eq!(steady.bpm, 124.0);
+            assert_eq!(steady.first_beat_seconds, 0.5);
+            assert!(
+                imported
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("variable-tempo")),
+                "{:?}",
+                imported.warnings
+            );
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 
     #[test]

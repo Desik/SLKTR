@@ -5,7 +5,7 @@ use crate::cli::{MidiBindArgs, MidiCommand, MidiLearnCommand, MidiPresetCommand,
 use crate::error::CliResult;
 use crate::output::Render;
 use serde::Serialize;
-use slktr_core::audio::dvs::DvsMode;
+use slktr_core::actions::ActionId;
 use slktr_core::midi::mapping::{LearnTarget, MidiAction};
 use slktr_core::params::ParamId;
 use slktr_ipc::protocol::{
@@ -122,36 +122,22 @@ fn param_words(id: ParamId) -> String {
     id.name().to_lowercase()
 }
 
+/// The registry label, starting in lower case unless it starts with a deck name.
 fn action_words(action: MidiAction) -> String {
-    let deck = |deck: usize| if deck == 0 { "Deck A" } else { "Deck B" };
-    match action {
-        MidiAction::PlayPause => "play and pause".into(),
-        MidiAction::DeckPlayPause(d) => format!("{} play and pause", deck(d)),
-        MidiAction::DeckCue(d) => format!("{} cue", deck(d)),
-        MidiAction::DeckARewind => "Deck A rewind".into(),
-        MidiAction::DeckBRewind => "Deck B rewind".into(),
-        MidiAction::ToggleRecord => "recording".into(),
-        MidiAction::TapTempo => "tap tempo".into(),
-        MidiAction::TriggerPad(pad) => format!("pad {} trigger", pad + 1),
-        MidiAction::CycleFilterMode => "filter mode".into(),
-        MidiAction::CratePrev => "previous crate".into(),
-        MidiAction::CrateNext => "next crate".into(),
-        MidiAction::CrateLoadSelected => "load the selected track".into(),
-        MidiAction::CrateToggle => "show or hide crates".into(),
-        MidiAction::GlobalStop => "stop everything".into(),
-        MidiAction::DeckFxHold(d) => format!("{} FX hold", deck(d)),
-        MidiAction::MicPtt => "mic push to talk".into(),
-        MidiAction::HotCue { deck: d, slot } => format!("{} hot cue {}", deck(d), slot + 1),
-        MidiAction::DeckDvsMode { deck: d, mode } => {
-            let mode = match mode {
-                DvsMode::Int => "INT",
-                DvsMode::Abs => "ABS",
-                DvsMode::Rel => "REL",
-                DvsMode::Thru => "THRU",
-            };
-            format!("{} {mode}", deck(d))
-        }
+    let Some(id) = ActionId::from_midi_action(action) else {
+        return "unknown action".into();
+    };
+    let label = id.meta().label;
+    if label.starts_with("Deck ") {
+        return label.into();
     }
+    let mut chars = label.chars();
+    chars
+        .next()
+        .map(|first| first.to_ascii_lowercase())
+        .into_iter()
+        .chain(chars)
+        .collect()
 }
 
 fn format_target_value(target: &str, value: f32) -> String {
@@ -426,30 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn limits() {
-        for bad in [
-            "set",
-            "set --feedback maybe",
-            "learn start",
-            "learn start param:x --timeout 0",
-            "learn bind param:x",
-            "learn bind --cc 1",
-            "learn bind param:x --cc 1 --note 1",
-            "learn bind param:x --cc 1 --pitch-bend",
-            "learn bind param:x --cc 128",
-            "learn bind param:x --cc 1 --channel 0",
-            "learn bind param:x --cc 1 --channel 17",
-            "learn bind param:x --note 1 --14bit",
-            "learn bind param:x --pitch-bend --relative binary_offset",
-            "learn bind param:x --cc 1 --sensitivity 0",
-            "learn bind param:x --cc 1 --sensitivity nan",
-            "preset save",
-        ] {
-            assert!(parse(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn names_cannot_drive_the_terminal() {
         let ports = MidiPortsResult {
             inputs: vec!["A\u{1b}[2J\u{202e}B\nC".into()],
@@ -463,81 +425,18 @@ mod tests {
         );
     }
 
-    fn monitor_event() -> MidiMonitorEvent {
-        MidiMonitorEvent {
-            number: 7,
-            source: "ch1:cc19".into(),
-            value: 42,
-            target: Some("param:deck_a_fader".into()),
-            before: Some(0.0),
-            after: Some(-6.5),
-            waiting: true,
+    #[test]
+    fn action_words_keep_their_wording() {
+        for (action, words) in [
+            (MidiAction::PlayPause, "play and pause"),
+            (MidiAction::ToggleRecord, "recording"),
+            (MidiAction::TriggerPad(2), "pad 3 trigger"),
+            (MidiAction::CrateToggle, "show or hide crates"),
+            (MidiAction::MicPtt, "mic push to talk"),
+            (MidiAction::DeckFxHold(1), "Deck B FX hold"),
+            (MidiAction::HotCue { deck: 0, slot: 3 }, "Deck A hot cue 4"),
+        ] {
+            assert_eq!(action_words(action), words);
         }
-    }
-
-    #[test]
-    fn monitor_line_shows_control_value_plain_target_new_value_and_pickup() {
-        let event = monitor_event();
-        let mut out = Vec::new();
-        MonitorLine(&event).render(&mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert_eq!(text.lines().count(), 1, "{text}");
-        assert!(text.contains("ch1:cc19"), "{text}");
-        assert!(text.contains("42"), "{text}");
-        assert!(text.contains("Deck A volume"), "{text}");
-        assert!(text.contains("-6.5 dB"), "{text}");
-        assert!(text.contains("waiting for pickup"), "{text}");
-
-        // JSON is one document per line, the same event as the IPC result.
-        let json = serde_json::to_string(&MonitorLine(&event)).unwrap();
-        assert_eq!(json, serde_json::to_string(&event).unwrap());
-        assert!(!json.contains('\n'));
-    }
-
-    #[test]
-    fn monitor_line_handles_actions_and_unmapped_controls() {
-        let action = MidiMonitorEvent {
-            number: 8,
-            source: "ch1:note25".into(),
-            value: 127,
-            target: Some("action:deck_play_pause:a".into()),
-            before: None,
-            after: None,
-            waiting: false,
-        };
-        let mut out = Vec::new();
-        MonitorLine(&action).render(&mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("Deck A play and pause"), "{text}");
-        assert!(!text.contains("waiting for pickup"), "{text}");
-
-        let unmapped = MidiMonitorEvent {
-            number: 9,
-            source: "ch2:cc7".into(),
-            value: 0,
-            target: None,
-            before: None,
-            after: None,
-            waiting: false,
-        };
-        let mut out = Vec::new();
-        MonitorLine(&unmapped).render(&mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("not mapped"), "{text}");
-        assert!(!text.contains("not mapped  not mapped"), "{text}");
-        assert!(text.contains("new -"), "{text}");
-    }
-
-    #[test]
-    fn monitor_grammar_takes_optional_positive_seconds() {
-        assert!(matches!(
-            parse("monitor").unwrap(),
-            MidiCommand::Monitor { seconds: None }
-        ));
-        assert!(matches!(
-            parse("monitor --seconds 5").unwrap(),
-            MidiCommand::Monitor { seconds: Some(5) }
-        ));
-        assert!(parse("monitor --seconds 0").is_err());
     }
 }

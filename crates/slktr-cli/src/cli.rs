@@ -1070,30 +1070,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grammar_is_valid() {
-        use clap::CommandFactory;
-        Cli::command().debug_assert();
-    }
-
-    /// The command line and the protocol must spell every value alike.
-    #[test]
-    fn values_match_the_protocol() {
-        fn same<A: ValueEnum + Into<W>, W: serde::Serialize>() {
-            for value in A::value_variants() {
-                let name = value.to_possible_value().unwrap().get_name().to_owned();
-                let wire: W = value.clone().into();
-                assert_eq!(serde_json::to_value(wire).unwrap(), name);
-            }
+    fn the_grammar_is_valid_and_matches_the_protocol() {
+        // Grammar is valid.
+        {
+            use clap::CommandFactory;
+            Cli::command().debug_assert();
         }
-        same::<EchoDivisionArg, EchoDivision>();
-        same::<ReverbKindArg, ReverbKind>();
-        same::<DvsModeArg, DvsMode>();
-        same::<DvsFormatArg, DvsTimecodeFormat>();
-        same::<DvsSignalLossArg, DvsSignalLossPolicy>();
-        same::<DvsCalibrateArg, DvsCalibrateAction>();
-        same::<MidiRelativeArg, MidiRelativeEncoding>();
-        same::<TooltipModeArg, TooltipMode>();
-        same::<IsolatorModeArg, IsolatorMode>();
-        same::<LocaleArg, Locale>();
+        // The command line and the protocol must spell every value alike.
+        // Values match the protocol.
+        {
+            fn same<A: ValueEnum + Into<W>, W: serde::Serialize>() {
+                for value in A::value_variants() {
+                    let name = value.to_possible_value().unwrap().get_name().to_owned();
+                    let wire: W = value.clone().into();
+                    assert_eq!(serde_json::to_value(wire).unwrap(), name);
+                }
+            }
+            same::<EchoDivisionArg, EchoDivision>();
+            same::<ReverbKindArg, ReverbKind>();
+            same::<DvsModeArg, DvsMode>();
+            same::<DvsFormatArg, DvsTimecodeFormat>();
+            same::<DvsSignalLossArg, DvsSignalLossPolicy>();
+            same::<DvsCalibrateArg, DvsCalibrateAction>();
+            same::<MidiRelativeArg, MidiRelativeEncoding>();
+            same::<TooltipModeArg, TooltipMode>();
+            same::<IsolatorModeArg, IsolatorMode>();
+            same::<LocaleArg, Locale>();
+        }
     }
 }

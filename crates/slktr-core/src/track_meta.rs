@@ -1726,689 +1726,687 @@ mod tests {
     }
 
     #[test]
-    fn keys_convert_between_notations_and_parse_back() {
-        for (key, standard, camelot, open_key) in [
-            (MusicalKey::major(0), "C", "8B", "1d"),
-            (MusicalKey::minor(9), "Am", "8A", "1m"),
-            (MusicalKey::major(7), "G", "9B", "2d"),
-            (MusicalKey::minor(4), "Em", "9A", "2m"),
-        ] {
-            assert_eq!(key.notation(KeyNotation::Standard), standard);
-            assert_eq!(key.notation(KeyNotation::Camelot), camelot);
-            assert_eq!(key.notation(KeyNotation::OpenKey), open_key);
-        }
-        for tonic in 0..12 {
-            for key in [MusicalKey::major(tonic), MusicalKey::minor(tonic)] {
-                for notation in KeyNotation::ALL {
-                    let text = key.notation(notation);
-                    assert_eq!(MusicalKey::parse(&text), Some(key), "{text}");
+    fn keys_bpm_windows_and_multipliers() {
+        {
+            // Keys convert between notations and parse back.
+            for (key, standard, camelot, open_key) in [
+                (MusicalKey::major(0), "C", "8B", "1d"),
+                (MusicalKey::minor(9), "Am", "8A", "1m"),
+                (MusicalKey::major(7), "G", "9B", "2d"),
+                (MusicalKey::minor(4), "Em", "9A", "2m"),
+            ] {
+                assert_eq!(key.notation(KeyNotation::Standard), standard);
+                assert_eq!(key.notation(KeyNotation::Camelot), camelot);
+                assert_eq!(key.notation(KeyNotation::OpenKey), open_key);
+            }
+            for tonic in 0..12 {
+                for key in [MusicalKey::major(tonic), MusicalKey::minor(tonic)] {
+                    for notation in KeyNotation::ALL {
+                        let text = key.notation(notation);
+                        assert_eq!(MusicalKey::parse(&text), Some(key), "{text}");
+                    }
                 }
             }
+            for (text, expected) in [
+                ("a minor", Some(MusicalKey::minor(9))),
+                ("8a", Some(MusicalKey::minor(9))),
+                ("C major", Some(MusicalKey::major(0))),
+                ("F#m", Some(MusicalKey::minor(6))),
+                ("Gb", Some(MusicalKey::major(6))),
+                ("B♭m", Some(MusicalKey::minor(10))),
+                ("13A", None),
+                ("H", None),
+                ("", None),
+            ] {
+                assert_eq!(MusicalKey::parse(text), expected, "{text:?}");
+            }
+            assert_eq!(KeyNotation::Standard.next(), KeyNotation::Camelot);
+            assert_eq!(KeyNotation::Camelot.next(), KeyNotation::OpenKey);
+            assert_eq!(KeyNotation::OpenKey.next(), KeyNotation::Standard);
         }
-        for (text, expected) in [
-            ("a minor", Some(MusicalKey::minor(9))),
-            ("8a", Some(MusicalKey::minor(9))),
-            ("C major", Some(MusicalKey::major(0))),
-            ("F#m", Some(MusicalKey::minor(6))),
-            ("Gb", Some(MusicalKey::major(6))),
-            ("B♭m", Some(MusicalKey::minor(10))),
-            ("13A", None),
-            ("H", None),
-            ("", None),
-        ] {
-            assert_eq!(MusicalKey::parse(text), expected, "{text:?}");
+        {
+            // Harmonic match classifies all keys symmetrically with wheel wrap.
+            let all_keys = (0..12)
+                .flat_map(|tonic| [MusicalKey::major(tonic), MusicalKey::minor(tonic)])
+                .collect::<Vec<_>>();
+            assert_eq!(all_keys.len(), 24);
+
+            for &reference in &all_keys {
+                let reference_number = i16::from(reference.camelot_number());
+                for &candidate in &all_keys {
+                    let candidate_number = i16::from(candidate.camelot_number());
+                    let expected = if candidate == reference {
+                        HarmonicMatch::Exact
+                    } else if candidate_number == reference_number
+                        && candidate.is_minor() != reference.is_minor()
+                    {
+                        HarmonicMatch::Relative
+                    } else if candidate.is_minor() == reference.is_minor()
+                        && matches!((candidate_number - reference_number).abs(), 1 | 11)
+                    {
+                        HarmonicMatch::Adjacent
+                    } else {
+                        HarmonicMatch::None
+                    };
+                    assert_eq!(
+                        candidate.harmonic_match(reference),
+                        expected,
+                        "{} against {}",
+                        candidate.camelot(),
+                        reference.camelot()
+                    );
+                    assert_eq!(
+                        reference.harmonic_match(candidate),
+                        expected,
+                        "harmony must be symmetric: {} vs {}",
+                        reference.camelot(),
+                        candidate.camelot()
+                    );
+                }
+            }
+
+            // Relative A/B pairs share the wheel number.
+            let a_minor = MusicalKey::parse("8A").unwrap();
+            let c_major = MusicalKey::parse("8B").unwrap();
+            assert_eq!(a_minor.harmonic_match(c_major), HarmonicMatch::Relative);
+
+            // ±1 steps wrap 12↔1 on both letters.
+            for (left, right) in [("12A", "1A"), ("12B", "1B")] {
+                let left = MusicalKey::parse(left).unwrap();
+                let right = MusicalKey::parse(right).unwrap();
+                assert_eq!(left.harmonic_match(right), HarmonicMatch::Adjacent);
+                assert_eq!(right.harmonic_match(left), HarmonicMatch::Adjacent);
+            }
+            // Diagonal moves are not compatible under the approved rule.
+            assert_eq!(
+                MusicalKey::parse("8A")
+                    .unwrap()
+                    .harmonic_match(MusicalKey::parse("7B").unwrap()),
+                HarmonicMatch::None
+            );
+            assert_eq!(
+                MusicalKey::parse("12A")
+                    .unwrap()
+                    .harmonic_match(MusicalKey::parse("1B").unwrap()),
+                HarmonicMatch::None
+            );
+            assert!(HarmonicMatch::Exact.is_compatible());
+            assert!(!HarmonicMatch::None.is_compatible());
         }
-        assert_eq!(KeyNotation::Standard.next(), KeyNotation::Camelot);
-        assert_eq!(KeyNotation::Camelot.next(), KeyNotation::OpenKey);
-        assert_eq!(KeyNotation::OpenKey.next(), KeyNotation::Standard);
+        {
+            // Bpm window matches straight half and double time with boundaries.
+            // Straight tempo, including inclusive ±6% edges.
+            assert!(bpm_matches_window(140.0, 140.0, 6.0));
+            assert!(bpm_matches_window(131.6, 140.0, 6.0));
+            assert!(bpm_matches_window(148.4, 140.0, 6.0));
+            assert!(!bpm_matches_window(131.59, 140.0, 6.0));
+            assert!(!bpm_matches_window(148.41, 140.0, 6.0));
+
+            // Half-time dubplate against a double-time master, and 174 against 87.
+            assert!(bpm_matches_window(70.0, 140.0, 6.0));
+            assert!(bpm_matches_window(65.8, 140.0, 6.0));
+            assert!(bpm_matches_window(74.2, 140.0, 6.0));
+            assert!(!bpm_matches_window(74.3, 140.0, 6.0));
+            assert!(bpm_matches_window(174.0, 87.0, 6.0));
+            assert!(bpm_matches_window(87.0, 174.0, 6.0));
+            assert!(bpm_matches_window(280.0, 140.0, 6.0));
+            assert!(bpm_matches_window(70.0, 140.0, 0.0));
+            assert!(!bpm_matches_window(70.1, 140.0, 0.0));
+
+            // Invalid inputs never match.
+            for (track, reference, tolerance) in [
+                (f64::NAN, 140.0, 6.0),
+                (140.0, f64::INFINITY, 6.0),
+                (0.0, 140.0, 6.0),
+                (-140.0, 140.0, 6.0),
+                (140.0, 0.0, 6.0),
+                (140.0, 140.0, -1.0),
+                (140.0, 140.0, f64::NAN),
+            ] {
+                assert!(!bpm_matches_window(track, reference, tolerance));
+            }
+        }
+        {
+            // Bpm multiplier override cycles and applies to effective tempo.
+            let mut analysis = TrackAnalysis::default();
+            analysis.set_bpm(140.0, 0.9);
+            assert_eq!(analysis.effective_bpm(), Some(140.0));
+            assert_eq!(analysis.bpm_text(), "140");
+
+            assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Normal);
+            assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Double);
+            assert_eq!(analysis.effective_bpm(), Some(280.0));
+            assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Half);
+            assert_eq!(analysis.effective_bpm(), Some(70.0));
+            assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Normal);
+            assert_eq!(analysis.effective_bpm(), Some(140.0));
+
+            analysis.set_bpm(0.0, 1.0);
+            assert_eq!(analysis.bpm, None, "zero BPM should be treated as absent");
+            assert_eq!(analysis.bpm_text(), "—");
+        }
     }
 
     #[test]
-    fn harmonic_match_classifies_all_keys_symmetrically_with_wheel_wrap() {
-        let all_keys = (0..12)
-            .flat_map(|tonic| [MusicalKey::major(tonic), MusicalKey::minor(tonic)])
-            .collect::<Vec<_>>();
-        assert_eq!(all_keys.len(), 24);
+    fn beat_grid_and_hot_cue_edits_round_trip() {
+        {
+            // Beat grid nearest beat uses constant anchor and explicit beats.
+            let grid = BeatGrid::constant(120.0, 0.25).unwrap();
+            assert_eq!(grid.beat_interval_seconds(), Some(0.5));
+            assert_eq!(grid.nearest_beat_seconds(2.26), Some(2.25));
+            assert_eq!(grid.beats_per_bar(), 4.0);
 
-        for &reference in &all_keys {
-            let reference_number = i16::from(reference.camelot_number());
-            for &candidate in &all_keys {
-                let candidate_number = i16::from(candidate.camelot_number());
-                let expected = if candidate == reference {
-                    HarmonicMatch::Exact
-                } else if candidate_number == reference_number
-                    && candidate.is_minor() != reference.is_minor()
-                {
-                    HarmonicMatch::Relative
-                } else if candidate.is_minor() == reference.is_minor()
-                    && matches!((candidate_number - reference_number).abs(), 1 | 11)
-                {
-                    HarmonicMatch::Adjacent
-                } else {
-                    HarmonicMatch::None
-                };
+            let explicit = BeatGrid {
+                bpm: 120.0,
+                first_beat_seconds: 0.0,
+                beats: vec![0.0, 0.51, 1.02, 1.55],
+                downbeats: vec![0.0, 2.04],
+                bars: vec![0.0],
+                kind: BeatGridKind::Variable,
+            };
+            assert_eq!(explicit.nearest_beat_seconds(0.50), Some(0.51));
+            assert_eq!(explicit.nearest_beat_seconds(1.54), Some(1.55));
+            assert_eq!(explicit.nearest_beat_seconds(-0.1), Some(0.0));
+            let track = TrackAnalysis {
+                beat_grid: Some(explicit),
+                ..Default::default()
+            };
+            let moved = track.beat_offset(0.255, 2).unwrap();
+            assert!((moved - 1.285).abs() < 1e-9);
+            assert!((track.beat_offset(moved, -2).unwrap() - 0.255).abs() < 1e-9);
+            let track = TrackAnalysis {
+                beat_grid: Some(grid),
+                ..Default::default()
+            };
+            assert_eq!(track.beat_offset(0.25, 4), Some(2.25));
+        }
+        {
+            // Constant beat grids omit derived arrays from json.
+            let grid = BeatGrid {
+                bpm: 140.0,
+                first_beat_seconds: 0.5,
+                beats: vec![0.5, 0.9286, 1.3571, 1.7857],
+                downbeats: vec![0.5],
+                bars: vec![0.5],
+                kind: BeatGridKind::Constant,
+            };
+            let value = serde_json::to_value(&grid).unwrap();
+            assert_eq!(value["kind"], "constant");
+            assert_eq!(value["bpm"], 140.0);
+            assert!(value.get("beats").is_none());
+            assert!(value.get("downbeats").is_none());
+            assert!(value.get("bars").is_none());
+
+            let restored: BeatGrid = serde_json::from_value(value).unwrap();
+            assert!(restored.is_constant());
+            assert!(restored.beats.is_empty());
+            let nearest = restored.nearest_beat_seconds(1.0).unwrap();
+            assert!((nearest - 0.9286).abs() < 1.0e-3);
+
+            let variable = BeatGrid::variable(120.0, 0.0, vec![0.0, 0.51], vec![0.0], vec![0.0]);
+            let value = serde_json::to_value(&variable).unwrap();
+            assert_eq!(value["beats"].as_array().map(Vec::len), Some(2));
+            assert!(value.get("kind").is_none(), "variable is the default kind");
+            let restored: BeatGrid = serde_json::from_value(value).unwrap();
+            assert_eq!(restored.kind, BeatGridKind::Variable);
+            assert_eq!(restored.beats.len(), 2);
+
+            // Old v3/late-v2 JSON without `kind` keeps explicit arrays as a variable grid.
+            let old: BeatGrid = serde_json::from_str(
+                r#"{"bpm":120.0,"first_beat_seconds":0.0,"beats":[0.0,0.52]}"#,
+            )
+            .unwrap();
+            assert_eq!(old.kind, BeatGridKind::Variable);
+            assert_eq!(old.beats.len(), 2);
+        }
+        {
+            // Downbeat set moves constant anchor and variable bar anchor only.
+            let mut constant = TrackAnalysis::default();
+            constant.beat_grid = BeatGrid::constant(140.0, 0.5);
+            constant.downbeat_offset = 0.5;
+            assert!(constant.set_downbeat(1.25));
+            assert_eq!(constant.downbeat_offset, 1.25);
+            assert_eq!(
+                constant.beat_grid.as_ref().unwrap().first_beat_seconds,
+                1.25
+            );
+            assert!(!constant.set_downbeat(f64::NAN));
+            assert!(!constant.set_downbeat(-0.1));
+
+            let mut variable = TrackAnalysis::default();
+            variable.beat_grid = Some(BeatGrid::variable(
+                140.0,
+                0.5,
+                vec![0.5, 0.93, 1.36],
+                vec![0.5, 2.21],
+                vec![0.5, 2.21],
+            ));
+            variable.downbeat_offset = 0.5;
+            assert!(variable.set_downbeat(1.75));
+            assert_eq!(variable.downbeat_offset, 1.75);
+            let grid = variable.beat_grid.as_ref().unwrap();
+            assert_eq!(grid.first_beat_seconds, 0.5);
+            assert_eq!(grid.beats, vec![0.5, 0.93, 1.36]);
+            assert_eq!(grid.downbeats, vec![0.5, 2.21]);
+        }
+        {
+            // Grid nudge shifts constant and variable phase together and clamps at zero.
+            let mut constant = TrackAnalysis::default();
+            let mut grid = BeatGrid::constant(120.0, 0.5).unwrap();
+            grid.beats = vec![0.5, 1.0, 1.5];
+            grid.downbeats = vec![0.5];
+            grid.bars = vec![0.5];
+            constant.beat_grid = Some(grid);
+            constant.downbeat_offset = 0.5;
+
+            assert_eq!(constant.nudge_beat_grid(-0.010), Some(-0.010));
+            let grid = constant.beat_grid.as_ref().unwrap();
+            assert!((grid.first_beat_seconds - 0.49).abs() < 1.0e-9);
+            assert!((grid.beats[0] - 0.49).abs() < 1.0e-9);
+            assert!((grid.downbeats[0] - 0.49).abs() < 1.0e-9);
+            assert!((constant.downbeat_offset - 0.49).abs() < 1.0e-9);
+            assert_eq!(constant.nudge_beat_grid(0.020), Some(0.020));
+            assert!((constant.downbeat_offset - 0.51).abs() < 1.0e-9);
+
+            // A shift that would push a marker before track start is reduced to land on 0 s.
+            let mut edge = TrackAnalysis {
+                beat_grid: BeatGrid::constant(120.0, 0.006),
+                downbeat_offset: 0.006,
+                ..Default::default()
+            };
+            assert_eq!(edge.nudge_beat_grid(-0.010), Some(-0.006));
+            assert_eq!(edge.beat_grid.as_ref().unwrap().first_beat_seconds, 0.0);
+            assert_eq!(edge.downbeat_offset, 0.0);
+            assert_eq!(edge.nudge_beat_grid(-0.010), Some(0.0));
+            assert_eq!(edge.beat_grid.as_ref().unwrap().first_beat_seconds, 0.0);
+
+            let mut variable = TrackAnalysis::default();
+            variable.beat_grid = Some(BeatGrid::variable(
+                140.0,
+                0.100,
+                vec![0.100, 0.528],
+                vec![0.100, 0.957],
+                vec![0.100, 0.957],
+            ));
+            variable.downbeat_offset = 0.100;
+            assert_eq!(variable.nudge_beat_grid(0.010), Some(0.010));
+            let grid = variable.beat_grid.as_ref().unwrap();
+            assert!((grid.first_beat_seconds - 0.110).abs() < 1.0e-9);
+            assert!((grid.beats[0] - 0.110).abs() < 1.0e-9);
+            assert!((grid.beats[1] - 0.538).abs() < 1.0e-9);
+            assert!((grid.downbeats[1] - 0.967).abs() < 1.0e-9);
+            assert!((grid.bars[1] - 0.967).abs() < 1.0e-9);
+            assert!((variable.downbeat_offset - 0.110).abs() < 1.0e-9);
+
+            let mut empty = TrackAnalysis::default();
+            assert_eq!(empty.nudge_beat_grid(0.010), None);
+            empty.beat_grid = BeatGrid::constant(120.0, 0.0);
+            empty.beat_grid.as_mut().unwrap().bpm = 0.0;
+            empty.beat_grid.as_mut().unwrap().first_beat_seconds = f64::NAN;
+            assert_eq!(empty.nudge_beat_grid(0.010), None);
+        }
+        {
+            // Hot cue slots preserve imported colors and validate placement.
+            let mut analysis = TrackAnalysis::default();
+            analysis.hot_cues.push(HotCue {
+                index: 0,
+                position_seconds: 1.0,
+                label: None,
+                color: Some(0x123456),
+            });
+            assert!(analysis.place_hot_cue(1, 2.0));
+            let imported = analysis.hot_cue_for_slot(0).unwrap();
+            assert_eq!(
+                imported.color,
+                Some(0x123456),
+                "imported Serato/Rekordbox color survives"
+            );
+            let placed = analysis.hot_cue_for_slot(1).unwrap();
+            assert_eq!(
+                placed.color, None,
+                "newly placed cues stay unset until display"
+            );
+
+            let mut analysis = TrackAnalysis::default();
+            analysis.hot_cues.push(HotCue {
+                index: 2,
+                position_seconds: 4.5,
+                label: Some("Drop".into()),
+                color: Some(0x00FF88),
+            });
+            analysis.hot_cues.push(HotCue {
+                index: 7,
+                position_seconds: 9.0,
+                label: Some("Outro".into()),
+                color: Some(0xFF0000),
+            });
+            assert_eq!(
+                analysis
+                    .hot_cue_for_slot(2)
+                    .and_then(|cue| cue.label.as_deref()),
+                Some("Drop"),
+                "out-of-range imported slot should still be found by index"
+            );
+            assert!(analysis.hot_cue_for_slot(4).is_none());
+
+            assert!(analysis.place_hot_cue(0, 1.25));
+            assert!(
+                !analysis.place_hot_cue(0, 2.0),
+                "populated slots stay intact"
+            );
+            assert!(!analysis.place_hot_cue(4, 2.0), "slot 4 is out of range");
+            assert!(!analysis.place_hot_cue(1, f64::NAN), "NaN is invalid");
+            assert!(!analysis.place_hot_cue(1, -1.0), "negative time is invalid");
+            assert_eq!(analysis.hot_cue_for_slot(0).unwrap().position_seconds, 1.25);
+            assert_eq!(analysis.hot_cue_for_slot(0).unwrap().label, None);
+            assert_eq!(analysis.hot_cue_for_slot(0).unwrap().color, None);
+
+            assert!(analysis.clear_hot_cue(2));
+            assert!(!analysis.clear_hot_cue(2));
+            assert!(!analysis.clear_hot_cue(4));
+            assert!(analysis.hot_cue_for_slot(2).is_none());
+            assert_eq!(analysis.hot_cues.len(), 2, "slot 0 and index 7 remain");
+            assert_eq!(analysis.hot_cues[0].index, 7);
+            assert_eq!(analysis.hot_cues[0].position_seconds, 9.0);
+            assert_eq!(analysis.hot_cues[1].index, 0);
+        }
+        {
+            // Analysis grid and hot cue edits round trip through json.
+            let path = PathBuf::from("Z:/does/not/exist/edited.wav");
+            let fingerprint = FileFingerprint {
+                size: 321,
+                modified_unix_ms: Some(1_700_000_000_000),
+            };
+            let mut analysis = TrackAnalysis::new(fingerprint);
+            analysis.set_bpm(140.0, 0.9);
+            analysis.beat_grid = BeatGrid::constant(140.0, 0.25);
+            analysis.downbeat_offset = 0.25;
+            assert!(analysis.place_hot_cue(0, 1.5));
+            assert!(analysis.set_downbeat(0.35));
+            assert_eq!(analysis.nudge_beat_grid(-0.010), Some(-0.010));
+
+            let mut cache = TrackAnalysisCache::default();
+            cache.insert(path.clone(), fingerprint, analysis.clone());
+            let json = serde_json::to_string(&cache).unwrap();
+            let restored: TrackAnalysisCache = serde_json::from_str(&json).unwrap();
+            let restored = restored.get(&path).unwrap();
+            assert_eq!(restored, &analysis);
+            assert!((restored.downbeat_offset - 0.34).abs() < 1.0e-9);
+            assert!(
+                (restored.beat_grid.as_ref().unwrap().first_beat_seconds - 0.34).abs() < 1.0e-9
+            );
+            assert_eq!(restored.hot_cues.len(), 1);
+            assert_eq!(restored.hot_cues[0].index, 0);
+            assert_eq!(restored.hot_cues[0].position_seconds, 1.5);
+
+            let mut full = TrackAnalysis::new(FileFingerprint {
+                size: 42,
+                modified_unix_ms: Some(1_700_000_000_000),
+            });
+            full.set_bpm(140.0, 0.75);
+            full.set_key(MusicalKey::minor(9), 0.5);
+            full.beat_grid = Some(BeatGrid {
+                bpm: 140.0,
+                first_beat_seconds: 0.1,
+                beats: vec![0.1, 0.528, 0.957],
+                downbeats: vec![0.1, 1.385],
+                bars: vec![0.1],
+                kind: BeatGridKind::Variable,
+            });
+            full.hot_cues.push(HotCue {
+                index: 0,
+                position_seconds: 0.1,
+                label: Some("Intro".into()),
+                color: Some(0x00FF88),
+            });
+            full.downbeat_offset = 0.1;
+            full.source = AnalysisSource::Audio;
+
+            let json = serde_json::to_string(&full).unwrap();
+            let restored: TrackAnalysis = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored, full);
+            assert_eq!(restored.hot_cues[0].label.as_deref(), Some("Intro"));
+            assert_eq!(restored.beat_grid.unwrap().beats.len(), 3);
+        }
+    }
+
+    #[test]
+    fn analysis_cache_keys_merges_and_prunes() {
+        {
+            // Analysis needs work until bpm key and grid are present.
+            let mut analysis = TrackAnalysis::default();
+            assert!(analysis.needs_analysis());
+            analysis.set_bpm(128.0, 0.8);
+            assert!(analysis.needs_analysis());
+            analysis.set_key(MusicalKey::minor(9), 0.8);
+            assert!(analysis.needs_analysis());
+            analysis.beat_grid = BeatGrid::constant(128.0, 0.0);
+            assert!(!analysis.needs_analysis());
+
+            let mut imported = TrackAnalysis::default();
+            imported.set_bpm(174.0, 0.0);
+            imported.set_key(MusicalKey::major(7), 0.0);
+            analysis.fill_missing_from(&imported);
+            assert_eq!(analysis.bpm, Some(128.0), "existing values win");
+            assert_eq!(analysis.key, Some(MusicalKey::minor(9)));
+        }
+        {
+            // Fingerprint detects file changes.
+            let path = temp_file("fingerprint", b"one");
+            let fingerprint = FileFingerprint::from_path(&path).unwrap();
+            assert_eq!(fingerprint.size, 3);
+            assert!(fingerprint.matches(&path));
+
+            std::fs::write(&path, b"two-two").unwrap();
+            assert!(!fingerprint.matches(&path));
+            assert_eq!(FileFingerprint::from_path(&path).unwrap().size, 7);
+
+            let missing = path.with_extension("absent");
+            assert!(FileFingerprint::from_path(&missing).is_none());
+            assert!(!FileFingerprint::from_path(&path).unwrap().is_empty());
+            let _ = std::fs::remove_file(path);
+        }
+        {
+            // Shared analysis cache lookup is pure and fingerprint checked.
+            let path = PathBuf::from("Z:/does/not/exist/track.wav");
+            let fingerprint = FileFingerprint {
+                size: 42,
+                modified_unix_ms: Some(1_700_000_000_000),
+            };
+            let mut analysis = TrackAnalysis::new(fingerprint);
+            analysis.set_bpm(140.0, 0.9);
+            analysis.set_key(MusicalKey::minor(9), 0.8);
+
+            let mut cache = TrackAnalysisCache::default();
+            cache.insert(path.clone(), fingerprint, analysis);
+            // No filesystem entry exists; these lookups must stay in memory.
+            assert_eq!(cache.get(&path).unwrap().bpm, Some(140.0));
+            assert!(cache.is_current(&path, fingerprint));
+            assert!(!cache.is_current(
+                &path,
+                FileFingerprint {
+                    size: 43,
+                    ..fingerprint
+                }
+            ));
+            assert_eq!(cache.len(), 1);
+
+            cache.get_mut(&path).unwrap().cycle_bpm_multiplier();
+            assert_eq!(cache.get(&path).unwrap().effective_bpm(), Some(280.0));
+
+            let json = serde_json::to_string(&cache).unwrap();
+            let restored: TrackAnalysisCache = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.len(), 1);
+            assert_eq!(restored.get(&path).unwrap().effective_bpm(), Some(280.0));
+            assert_eq!(restored.fingerprint(&path), Some(fingerprint));
+        }
+        {
+            // Cache merge keeps manual multiplier and imported cues.
+            let path = PathBuf::from("Z:/does/not/exist/merged.flac");
+            let fingerprint = FileFingerprint {
+                size: 99,
+                modified_unix_ms: Some(1_700_000_000_000),
+            };
+            let mut imported = TrackAnalysis::new(fingerprint);
+            imported.set_bpm(150.0, 0.0);
+            imported.set_key(MusicalKey::minor(9), 0.0);
+            imported.bpm_multiplier = BpmMultiplier::Double;
+            imported.hot_cues.push(HotCue {
+                index: 0,
+                position_seconds: 1.25,
+                label: Some("Drop".into()),
+                color: Some(0xFF0000),
+            });
+            imported.genre = Some("Dub".into());
+            imported.riddim = Some("Sleng Teng".into());
+            imported.tags = vec!["Roots".into()];
+
+            let mut cache = TrackAnalysisCache::default();
+            cache.insert(path.clone(), fingerprint, imported);
+
+            let mut analyzed = TrackAnalysis::new(fingerprint);
+            analyzed.set_bpm(151.0, 0.9);
+            analyzed.beat_grid = BeatGrid::constant(151.0, 0.1);
+            cache.merge_analysis(path.clone(), fingerprint, analyzed);
+
+            let merged = cache.get(&path).unwrap();
+            assert_eq!(merged.bpm, Some(151.0), "measured audio BPM wins");
+            assert_eq!(
+                merged.bpm_multiplier,
+                BpmMultiplier::Double,
+                "manual override survives a worker result"
+            );
+            assert_eq!(merged.key, Some(MusicalKey::minor(9)));
+            assert_eq!(merged.hot_cues.len(), 1);
+            assert!(merged.beat_grid.is_some());
+            assert_eq!(merged.genre.as_deref(), Some("Dub"));
+            assert_eq!(merged.riddim.as_deref(), Some("Sleng Teng"));
+            assert_eq!(merged.tags, vec!["Roots".to_owned()]);
+
+            let new_path = PathBuf::from("Z:/does/not/exist/tagged.wav");
+            cache.set_track_tags(
+                &new_path,
+                Some("  Dub   Roots ".into()),
+                Some("   ".into()),
+                vec![
+                    " Roots ".into(),
+                    "ROOTS".into(),
+                    String::new(),
+                    "Steppers   Dub".into(),
+                ],
+            );
+            let tagged = cache.get(&new_path).unwrap();
+            assert_eq!(tagged.genre.as_deref(), Some("Dub Roots"));
+            assert_eq!(tagged.riddim, None);
+            assert_eq!(
+                tagged.tags,
+                vec!["Roots".to_owned(), "Steppers Dub".to_owned()]
+            );
+            assert_eq!(
+                normalize_tag_text("  Heavy   Steppers "),
+                Some("Heavy Steppers".to_owned())
+            );
+            assert_eq!(normalize_tag_text("   "), None);
+
+            let mut root = ImportedPlaylist::new("My Set");
+            let mut missing = ImportedTrack::new(PathBuf::from("moved/track.mp3"));
+            missing.missing = true;
+            root.tracks.push(missing);
+            let mut child = ImportedPlaylist::new("%%House");
+            child
+                .tracks
+                .push(ImportedTrack::new(PathBuf::from("a.wav")));
+            child
+                .tracks
+                .push(ImportedTrack::new(PathBuf::from("b.wav")));
+            root.children.push(child);
+
+            let mut imported = ImportedCrate::new("rekordbox.xml", ImportSource::Rekordbox);
+            imported.playlists.push(root);
+            assert_eq!(imported.track_count(), 3, "nested tracks should be counted");
+            assert_eq!(
+                imported.missing_count(),
+                1,
+                "nested missing tracks should count"
+            );
+            assert_eq!(
+                imported.all_tracks().len(),
+                3,
+                "all_tracks should flatten children"
+            );
+            assert!(!imported.is_empty(), "crate with playlists is not empty");
+        }
+        {
+            // Path cache key normalizes separators roots and platform case.
+            assert_eq!(
+                path_cache_key(Path::new("C:/Music/Set/Track.wav")),
+                path_cache_key(Path::new(r"C:\Music\Set\Track.wav"))
+            );
+            assert_eq!(
+                path_cache_key(Path::new("/music//set/track.wav")),
+                path_cache_key(Path::new("/music/set/track.wav"))
+            );
+            assert_eq!(
+                path_cache_key(Path::new("/music/set/")),
+                path_cache_key(Path::new("/music/set"))
+            );
+            assert_eq!(path_cache_key(Path::new("/")), "/");
+            #[cfg(windows)]
+            {
                 assert_eq!(
-                    candidate.harmonic_match(reference),
-                    expected,
-                    "{} against {}",
-                    candidate.camelot(),
-                    reference.camelot()
+                    path_cache_key(Path::new(r"c:\MUSIC\Track.WAV")),
+                    path_cache_key(Path::new("C:/music/track.wav"))
                 );
-                assert_eq!(
-                    reference.harmonic_match(candidate),
-                    expected,
-                    "harmony must be symmetric: {} vs {}",
-                    reference.camelot(),
-                    candidate.camelot()
+                assert_eq!(path_cache_key(Path::new(r"C:\")), "c:/");
+            }
+            #[cfg(not(windows))]
+            {
+                assert_ne!(
+                    path_cache_key(Path::new("/music/Track.wav")),
+                    path_cache_key(Path::new("/music/track.wav"))
                 );
             }
         }
-
-        // Relative A/B pairs share the wheel number.
-        let a_minor = MusicalKey::parse("8A").unwrap();
-        let c_major = MusicalKey::parse("8B").unwrap();
-        assert_eq!(a_minor.harmonic_match(c_major), HarmonicMatch::Relative);
-
-        // ±1 steps wrap 12↔1 on both letters.
-        for (left, right) in [("12A", "1A"), ("12B", "1B")] {
-            let left = MusicalKey::parse(left).unwrap();
-            let right = MusicalKey::parse(right).unwrap();
-            assert_eq!(left.harmonic_match(right), HarmonicMatch::Adjacent);
-            assert_eq!(right.harmonic_match(left), HarmonicMatch::Adjacent);
-        }
-        // Diagonal moves are not compatible under the approved rule.
-        assert_eq!(
-            MusicalKey::parse("8A")
-                .unwrap()
-                .harmonic_match(MusicalKey::parse("7B").unwrap()),
-            HarmonicMatch::None
-        );
-        assert_eq!(
-            MusicalKey::parse("12A")
-                .unwrap()
-                .harmonic_match(MusicalKey::parse("1B").unwrap()),
-            HarmonicMatch::None
-        );
-        assert!(HarmonicMatch::Exact.is_compatible());
-        assert!(!HarmonicMatch::None.is_compatible());
-    }
-
-    #[test]
-    fn bpm_window_matches_straight_half_and_double_time_with_boundaries() {
-        // Straight tempo, including inclusive ±6% edges.
-        assert!(bpm_matches_window(140.0, 140.0, 6.0));
-        assert!(bpm_matches_window(131.6, 140.0, 6.0));
-        assert!(bpm_matches_window(148.4, 140.0, 6.0));
-        assert!(!bpm_matches_window(131.59, 140.0, 6.0));
-        assert!(!bpm_matches_window(148.41, 140.0, 6.0));
-
-        // Half-time dubplate against a double-time master, and 174 against 87.
-        assert!(bpm_matches_window(70.0, 140.0, 6.0));
-        assert!(bpm_matches_window(65.8, 140.0, 6.0));
-        assert!(bpm_matches_window(74.2, 140.0, 6.0));
-        assert!(!bpm_matches_window(74.3, 140.0, 6.0));
-        assert!(bpm_matches_window(174.0, 87.0, 6.0));
-        assert!(bpm_matches_window(87.0, 174.0, 6.0));
-        assert!(bpm_matches_window(280.0, 140.0, 6.0));
-        assert!(bpm_matches_window(70.0, 140.0, 0.0));
-        assert!(!bpm_matches_window(70.1, 140.0, 0.0));
-
-        // Invalid inputs never match.
-        for (track, reference, tolerance) in [
-            (f64::NAN, 140.0, 6.0),
-            (140.0, f64::INFINITY, 6.0),
-            (0.0, 140.0, 6.0),
-            (-140.0, 140.0, 6.0),
-            (140.0, 0.0, 6.0),
-            (140.0, 140.0, -1.0),
-            (140.0, 140.0, f64::NAN),
-        ] {
-            assert!(!bpm_matches_window(track, reference, tolerance));
-        }
-    }
-
-    #[test]
-    fn bpm_multiplier_override_cycles_and_applies_to_effective_tempo() {
-        let mut analysis = TrackAnalysis::default();
-        analysis.set_bpm(140.0, 0.9);
-        assert_eq!(analysis.effective_bpm(), Some(140.0));
-        assert_eq!(analysis.bpm_text(), "140");
-
-        assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Normal);
-        assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Double);
-        assert_eq!(analysis.effective_bpm(), Some(280.0));
-        assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Half);
-        assert_eq!(analysis.effective_bpm(), Some(70.0));
-        assert_eq!(analysis.cycle_bpm_multiplier(), BpmMultiplier::Normal);
-        assert_eq!(analysis.effective_bpm(), Some(140.0));
-
-        analysis.set_bpm(0.0, 1.0);
-        assert_eq!(analysis.bpm, None, "zero BPM should be treated as absent");
-        assert_eq!(analysis.bpm_text(), "—");
-    }
-
-    #[test]
-    fn beat_grid_nearest_beat_uses_constant_anchor_and_explicit_beats() {
-        let grid = BeatGrid::constant(120.0, 0.25).unwrap();
-        assert_eq!(grid.beat_interval_seconds(), Some(0.5));
-        assert_eq!(grid.nearest_beat_seconds(2.26), Some(2.25));
-        assert_eq!(grid.beats_per_bar(), 4.0);
-
-        let explicit = BeatGrid {
-            bpm: 120.0,
-            first_beat_seconds: 0.0,
-            beats: vec![0.0, 0.51, 1.02, 1.55],
-            downbeats: vec![0.0, 2.04],
-            bars: vec![0.0],
-            kind: BeatGridKind::Variable,
-        };
-        assert_eq!(explicit.nearest_beat_seconds(0.50), Some(0.51));
-        assert_eq!(explicit.nearest_beat_seconds(1.54), Some(1.55));
-        assert_eq!(explicit.nearest_beat_seconds(-0.1), Some(0.0));
-        let track = TrackAnalysis {
-            beat_grid: Some(explicit),
-            ..Default::default()
-        };
-        let moved = track.beat_offset(0.255, 2).unwrap();
-        assert!((moved - 1.285).abs() < 1e-9);
-        assert!((track.beat_offset(moved, -2).unwrap() - 0.255).abs() < 1e-9);
-        let track = TrackAnalysis {
-            beat_grid: Some(grid),
-            ..Default::default()
-        };
-        assert_eq!(track.beat_offset(0.25, 4), Some(2.25));
-    }
-
-    #[test]
-    fn constant_beat_grids_omit_derived_arrays_from_json() {
-        let grid = BeatGrid {
-            bpm: 140.0,
-            first_beat_seconds: 0.5,
-            beats: vec![0.5, 0.9286, 1.3571, 1.7857],
-            downbeats: vec![0.5],
-            bars: vec![0.5],
-            kind: BeatGridKind::Constant,
-        };
-        let value = serde_json::to_value(&grid).unwrap();
-        assert_eq!(value["kind"], "constant");
-        assert_eq!(value["bpm"], 140.0);
-        assert!(value.get("beats").is_none());
-        assert!(value.get("downbeats").is_none());
-        assert!(value.get("bars").is_none());
-
-        let restored: BeatGrid = serde_json::from_value(value).unwrap();
-        assert!(restored.is_constant());
-        assert!(restored.beats.is_empty());
-        let nearest = restored.nearest_beat_seconds(1.0).unwrap();
-        assert!((nearest - 0.9286).abs() < 1.0e-3);
-
-        let variable = BeatGrid::variable(120.0, 0.0, vec![0.0, 0.51], vec![0.0], vec![0.0]);
-        let value = serde_json::to_value(&variable).unwrap();
-        assert_eq!(value["beats"].as_array().map(Vec::len), Some(2));
-        assert!(value.get("kind").is_none(), "variable is the default kind");
-        let restored: BeatGrid = serde_json::from_value(value).unwrap();
-        assert_eq!(restored.kind, BeatGridKind::Variable);
-        assert_eq!(restored.beats.len(), 2);
-
-        // Old v3/late-v2 JSON without `kind` keeps explicit arrays as a variable grid.
-        let old: BeatGrid =
-            serde_json::from_str(r#"{"bpm":120.0,"first_beat_seconds":0.0,"beats":[0.0,0.52]}"#)
-                .unwrap();
-        assert_eq!(old.kind, BeatGridKind::Variable);
-        assert_eq!(old.beats.len(), 2);
-    }
-
-    #[test]
-    fn analysis_needs_work_until_bpm_key_and_grid_are_present() {
-        let mut analysis = TrackAnalysis::default();
-        assert!(analysis.needs_analysis());
-        analysis.set_bpm(128.0, 0.8);
-        assert!(analysis.needs_analysis());
-        analysis.set_key(MusicalKey::minor(9), 0.8);
-        assert!(analysis.needs_analysis());
-        analysis.beat_grid = BeatGrid::constant(128.0, 0.0);
-        assert!(!analysis.needs_analysis());
-
-        let mut imported = TrackAnalysis::default();
-        imported.set_bpm(174.0, 0.0);
-        imported.set_key(MusicalKey::major(7), 0.0);
-        analysis.fill_missing_from(&imported);
-        assert_eq!(analysis.bpm, Some(128.0), "existing values win");
-        assert_eq!(analysis.key, Some(MusicalKey::minor(9)));
-    }
-
-    #[test]
-    fn fingerprint_detects_file_changes() {
-        let path = temp_file("fingerprint", b"one");
-        let fingerprint = FileFingerprint::from_path(&path).unwrap();
-        assert_eq!(fingerprint.size, 3);
-        assert!(fingerprint.matches(&path));
-
-        std::fs::write(&path, b"two-two").unwrap();
-        assert!(!fingerprint.matches(&path));
-        assert_eq!(FileFingerprint::from_path(&path).unwrap().size, 7);
-
-        let missing = path.with_extension("absent");
-        assert!(FileFingerprint::from_path(&missing).is_none());
-        assert!(!FileFingerprint::from_path(&path).unwrap().is_empty());
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn shared_analysis_cache_lookup_is_pure_and_fingerprint_checked() {
-        let path = PathBuf::from("Z:/does/not/exist/track.wav");
-        let fingerprint = FileFingerprint {
-            size: 42,
-            modified_unix_ms: Some(1_700_000_000_000),
-        };
-        let mut analysis = TrackAnalysis::new(fingerprint);
-        analysis.set_bpm(140.0, 0.9);
-        analysis.set_key(MusicalKey::minor(9), 0.8);
-
-        let mut cache = TrackAnalysisCache::default();
-        cache.insert(path.clone(), fingerprint, analysis);
-        // No filesystem entry exists; these lookups must stay in memory.
-        assert_eq!(cache.get(&path).unwrap().bpm, Some(140.0));
-        assert!(cache.is_current(&path, fingerprint));
-        assert!(!cache.is_current(
-            &path,
-            FileFingerprint {
-                size: 43,
-                ..fingerprint
+        {
+            // Shared cache dedupes slash and case variants on insert and load.
+            let fingerprint = FileFingerprint {
+                size: 42,
+                modified_unix_ms: Some(1_700_000_000_000),
+            };
+            let same_case_a = if cfg!(windows) {
+                "C:/Music/Track.wav"
+            } else {
+                "/music/Track.wav"
+            };
+            let same_case_b = if cfg!(windows) {
+                r"C:\Music\Track.wav"
+            } else {
+                "/music//Track.wav"
+            };
+            let mut cache = TrackAnalysisCache::default();
+            let mut first = TrackAnalysis::new(fingerprint);
+            first.set_bpm(140.0, 0.9);
+            cache.insert(PathBuf::from(same_case_a), fingerprint, first);
+            let mut second = TrackAnalysis::new(fingerprint);
+            second.set_key(MusicalKey::minor(9), 0.8);
+            cache.insert(PathBuf::from(same_case_b), fingerprint, second);
+            assert_eq!(cache.len(), 1, "slash variants must share one cache entry");
+            assert_eq!(
+                cache.get(Path::new(same_case_a)).unwrap().key,
+                Some(MusicalKey::minor(9))
+            );
+            if cfg!(windows) {
+                let mut third = TrackAnalysis::new(fingerprint);
+                third.set_bpm(141.0, 0.8);
+                cache.insert(PathBuf::from(r"c:\music\TRACK.WAV"), fingerprint, third);
+                assert_eq!(cache.len(), 1, "Windows case variants share one entry");
+                assert_eq!(
+                    cache.get(Path::new("C:/music/track.wav")).unwrap().bpm,
+                    Some(141.0)
+                );
             }
-        ));
-        assert_eq!(cache.len(), 1);
 
-        cache.get_mut(&path).unwrap().cycle_bpm_multiplier();
-        assert_eq!(cache.get(&path).unwrap().effective_bpm(), Some(280.0));
-
-        let json = serde_json::to_string(&cache).unwrap();
-        let restored: TrackAnalysisCache = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.len(), 1);
-        assert_eq!(restored.get(&path).unwrap().effective_bpm(), Some(280.0));
-        assert_eq!(restored.fingerprint(&path), Some(fingerprint));
-    }
-
-    #[test]
-    fn cache_merge_keeps_manual_multiplier_and_imported_cues() {
-        let path = PathBuf::from("Z:/does/not/exist/merged.flac");
-        let fingerprint = FileFingerprint {
-            size: 99,
-            modified_unix_ms: Some(1_700_000_000_000),
-        };
-        let mut imported = TrackAnalysis::new(fingerprint);
-        imported.set_bpm(150.0, 0.0);
-        imported.set_key(MusicalKey::minor(9), 0.0);
-        imported.bpm_multiplier = BpmMultiplier::Double;
-        imported.hot_cues.push(HotCue {
-            index: 0,
-            position_seconds: 1.25,
-            label: Some("Drop".into()),
-            color: Some(0xFF0000),
-        });
-        imported.genre = Some("Dub".into());
-        imported.riddim = Some("Sleng Teng".into());
-        imported.tags = vec!["Roots".into()];
-
-        let mut cache = TrackAnalysisCache::default();
-        cache.insert(path.clone(), fingerprint, imported);
-
-        let mut analyzed = TrackAnalysis::new(fingerprint);
-        analyzed.set_bpm(151.0, 0.9);
-        analyzed.beat_grid = BeatGrid::constant(151.0, 0.1);
-        cache.merge_analysis(path.clone(), fingerprint, analyzed);
-
-        let merged = cache.get(&path).unwrap();
-        assert_eq!(merged.bpm, Some(151.0), "measured audio BPM wins");
-        assert_eq!(
-            merged.bpm_multiplier,
-            BpmMultiplier::Double,
-            "manual override survives a worker result"
-        );
-        assert_eq!(merged.key, Some(MusicalKey::minor(9)));
-        assert_eq!(merged.hot_cues.len(), 1);
-        assert!(merged.beat_grid.is_some());
-        assert_eq!(merged.genre.as_deref(), Some("Dub"));
-        assert_eq!(merged.riddim.as_deref(), Some("Sleng Teng"));
-        assert_eq!(merged.tags, vec!["Roots".to_owned()]);
-
-        let new_path = PathBuf::from("Z:/does/not/exist/tagged.wav");
-        cache.set_track_tags(
-            &new_path,
-            Some("  Dub   Roots ".into()),
-            Some("   ".into()),
-            vec![
-                " Roots ".into(),
-                "ROOTS".into(),
-                String::new(),
-                "Steppers   Dub".into(),
-            ],
-        );
-        let tagged = cache.get(&new_path).unwrap();
-        assert_eq!(tagged.genre.as_deref(), Some("Dub Roots"));
-        assert_eq!(tagged.riddim, None);
-        assert_eq!(
-            tagged.tags,
-            vec!["Roots".to_owned(), "Steppers Dub".to_owned()]
-        );
-        assert_eq!(
-            normalize_tag_text("  Heavy   Steppers "),
-            Some("Heavy Steppers".to_owned())
-        );
-        assert_eq!(normalize_tag_text("   "), None);
-
-        let mut root = ImportedPlaylist::new("My Set");
-        let mut missing = ImportedTrack::new(PathBuf::from("moved/track.mp3"));
-        missing.missing = true;
-        root.tracks.push(missing);
-        let mut child = ImportedPlaylist::new("%%House");
-        child
-            .tracks
-            .push(ImportedTrack::new(PathBuf::from("a.wav")));
-        child
-            .tracks
-            .push(ImportedTrack::new(PathBuf::from("b.wav")));
-        root.children.push(child);
-
-        let mut imported = ImportedCrate::new("rekordbox.xml", ImportSource::Rekordbox);
-        imported.playlists.push(root);
-        assert_eq!(imported.track_count(), 3, "nested tracks should be counted");
-        assert_eq!(
-            imported.missing_count(),
-            1,
-            "nested missing tracks should count"
-        );
-        assert_eq!(
-            imported.all_tracks().len(),
-            3,
-            "all_tracks should flatten children"
-        );
-        assert!(!imported.is_empty(), "crate with playlists is not empty");
-    }
-
-    #[test]
-    fn downbeat_set_moves_constant_anchor_and_variable_bar_anchor_only() {
-        let mut constant = TrackAnalysis::default();
-        constant.beat_grid = BeatGrid::constant(140.0, 0.5);
-        constant.downbeat_offset = 0.5;
-        assert!(constant.set_downbeat(1.25));
-        assert_eq!(constant.downbeat_offset, 1.25);
-        assert_eq!(
-            constant.beat_grid.as_ref().unwrap().first_beat_seconds,
-            1.25
-        );
-        assert!(!constant.set_downbeat(f64::NAN));
-        assert!(!constant.set_downbeat(-0.1));
-
-        let mut variable = TrackAnalysis::default();
-        variable.beat_grid = Some(BeatGrid::variable(
-            140.0,
-            0.5,
-            vec![0.5, 0.93, 1.36],
-            vec![0.5, 2.21],
-            vec![0.5, 2.21],
-        ));
-        variable.downbeat_offset = 0.5;
-        assert!(variable.set_downbeat(1.75));
-        assert_eq!(variable.downbeat_offset, 1.75);
-        let grid = variable.beat_grid.as_ref().unwrap();
-        assert_eq!(grid.first_beat_seconds, 0.5);
-        assert_eq!(grid.beats, vec![0.5, 0.93, 1.36]);
-        assert_eq!(grid.downbeats, vec![0.5, 2.21]);
-    }
-
-    #[test]
-    fn grid_nudge_shifts_constant_and_variable_phase_together_and_clamps_at_zero() {
-        let mut constant = TrackAnalysis::default();
-        let mut grid = BeatGrid::constant(120.0, 0.5).unwrap();
-        grid.beats = vec![0.5, 1.0, 1.5];
-        grid.downbeats = vec![0.5];
-        grid.bars = vec![0.5];
-        constant.beat_grid = Some(grid);
-        constant.downbeat_offset = 0.5;
-
-        assert_eq!(constant.nudge_beat_grid(-0.010), Some(-0.010));
-        let grid = constant.beat_grid.as_ref().unwrap();
-        assert!((grid.first_beat_seconds - 0.49).abs() < 1.0e-9);
-        assert!((grid.beats[0] - 0.49).abs() < 1.0e-9);
-        assert!((grid.downbeats[0] - 0.49).abs() < 1.0e-9);
-        assert!((constant.downbeat_offset - 0.49).abs() < 1.0e-9);
-        assert_eq!(constant.nudge_beat_grid(0.020), Some(0.020));
-        assert!((constant.downbeat_offset - 0.51).abs() < 1.0e-9);
-
-        // A shift that would push a marker before track start is reduced to land on 0 s.
-        let mut edge = TrackAnalysis {
-            beat_grid: BeatGrid::constant(120.0, 0.006),
-            downbeat_offset: 0.006,
-            ..Default::default()
-        };
-        assert_eq!(edge.nudge_beat_grid(-0.010), Some(-0.006));
-        assert_eq!(edge.beat_grid.as_ref().unwrap().first_beat_seconds, 0.0);
-        assert_eq!(edge.downbeat_offset, 0.0);
-        assert_eq!(edge.nudge_beat_grid(-0.010), Some(0.0));
-        assert_eq!(edge.beat_grid.as_ref().unwrap().first_beat_seconds, 0.0);
-
-        let mut variable = TrackAnalysis::default();
-        variable.beat_grid = Some(BeatGrid::variable(
-            140.0,
-            0.100,
-            vec![0.100, 0.528],
-            vec![0.100, 0.957],
-            vec![0.100, 0.957],
-        ));
-        variable.downbeat_offset = 0.100;
-        assert_eq!(variable.nudge_beat_grid(0.010), Some(0.010));
-        let grid = variable.beat_grid.as_ref().unwrap();
-        assert!((grid.first_beat_seconds - 0.110).abs() < 1.0e-9);
-        assert!((grid.beats[0] - 0.110).abs() < 1.0e-9);
-        assert!((grid.beats[1] - 0.538).abs() < 1.0e-9);
-        assert!((grid.downbeats[1] - 0.967).abs() < 1.0e-9);
-        assert!((grid.bars[1] - 0.967).abs() < 1.0e-9);
-        assert!((variable.downbeat_offset - 0.110).abs() < 1.0e-9);
-
-        let mut empty = TrackAnalysis::default();
-        assert_eq!(empty.nudge_beat_grid(0.010), None);
-        empty.beat_grid = BeatGrid::constant(120.0, 0.0);
-        empty.beat_grid.as_mut().unwrap().bpm = 0.0;
-        empty.beat_grid.as_mut().unwrap().first_beat_seconds = f64::NAN;
-        assert_eq!(empty.nudge_beat_grid(0.010), None);
-    }
-
-    #[test]
-    fn hot_cue_slots_preserve_imported_colors_and_validate_placement() {
-        let mut analysis = TrackAnalysis::default();
-        analysis.hot_cues.push(HotCue {
-            index: 0,
-            position_seconds: 1.0,
-            label: None,
-            color: Some(0x123456),
-        });
-        assert!(analysis.place_hot_cue(1, 2.0));
-        let imported = analysis.hot_cue_for_slot(0).unwrap();
-        assert_eq!(
-            imported.color,
-            Some(0x123456),
-            "imported Serato/Rekordbox color survives"
-        );
-        let placed = analysis.hot_cue_for_slot(1).unwrap();
-        assert_eq!(
-            placed.color, None,
-            "newly placed cues stay unset until display"
-        );
-
-        let mut analysis = TrackAnalysis::default();
-        analysis.hot_cues.push(HotCue {
-            index: 2,
-            position_seconds: 4.5,
-            label: Some("Drop".into()),
-            color: Some(0x00FF88),
-        });
-        analysis.hot_cues.push(HotCue {
-            index: 7,
-            position_seconds: 9.0,
-            label: Some("Outro".into()),
-            color: Some(0xFF0000),
-        });
-        assert_eq!(
-            analysis
-                .hot_cue_for_slot(2)
-                .and_then(|cue| cue.label.as_deref()),
-            Some("Drop"),
-            "out-of-range imported slot should still be found by index"
-        );
-        assert!(analysis.hot_cue_for_slot(4).is_none());
-
-        assert!(analysis.place_hot_cue(0, 1.25));
-        assert!(
-            !analysis.place_hot_cue(0, 2.0),
-            "populated slots stay intact"
-        );
-        assert!(!analysis.place_hot_cue(4, 2.0), "slot 4 is out of range");
-        assert!(!analysis.place_hot_cue(1, f64::NAN), "NaN is invalid");
-        assert!(!analysis.place_hot_cue(1, -1.0), "negative time is invalid");
-        assert_eq!(analysis.hot_cue_for_slot(0).unwrap().position_seconds, 1.25);
-        assert_eq!(analysis.hot_cue_for_slot(0).unwrap().label, None);
-        assert_eq!(analysis.hot_cue_for_slot(0).unwrap().color, None);
-
-        assert!(analysis.clear_hot_cue(2));
-        assert!(!analysis.clear_hot_cue(2));
-        assert!(!analysis.clear_hot_cue(4));
-        assert!(analysis.hot_cue_for_slot(2).is_none());
-        assert_eq!(analysis.hot_cues.len(), 2, "slot 0 and index 7 remain");
-        assert_eq!(analysis.hot_cues[0].index, 7);
-        assert_eq!(analysis.hot_cues[0].position_seconds, 9.0);
-        assert_eq!(analysis.hot_cues[1].index, 0);
-    }
-
-    #[test]
-    fn analysis_grid_and_hot_cue_edits_round_trip_through_json() {
-        let path = PathBuf::from("Z:/does/not/exist/edited.wav");
-        let fingerprint = FileFingerprint {
-            size: 321,
-            modified_unix_ms: Some(1_700_000_000_000),
-        };
-        let mut analysis = TrackAnalysis::new(fingerprint);
-        analysis.set_bpm(140.0, 0.9);
-        analysis.beat_grid = BeatGrid::constant(140.0, 0.25);
-        analysis.downbeat_offset = 0.25;
-        assert!(analysis.place_hot_cue(0, 1.5));
-        assert!(analysis.set_downbeat(0.35));
-        assert_eq!(analysis.nudge_beat_grid(-0.010), Some(-0.010));
-
-        let mut cache = TrackAnalysisCache::default();
-        cache.insert(path.clone(), fingerprint, analysis.clone());
-        let json = serde_json::to_string(&cache).unwrap();
-        let restored: TrackAnalysisCache = serde_json::from_str(&json).unwrap();
-        let restored = restored.get(&path).unwrap();
-        assert_eq!(restored, &analysis);
-        assert!((restored.downbeat_offset - 0.34).abs() < 1.0e-9);
-        assert!((restored.beat_grid.as_ref().unwrap().first_beat_seconds - 0.34).abs() < 1.0e-9);
-        assert_eq!(restored.hot_cues.len(), 1);
-        assert_eq!(restored.hot_cues[0].index, 0);
-        assert_eq!(restored.hot_cues[0].position_seconds, 1.5);
-
-        let mut full = TrackAnalysis::new(FileFingerprint {
-            size: 42,
-            modified_unix_ms: Some(1_700_000_000_000),
-        });
-        full.set_bpm(140.0, 0.75);
-        full.set_key(MusicalKey::minor(9), 0.5);
-        full.beat_grid = Some(BeatGrid {
-            bpm: 140.0,
-            first_beat_seconds: 0.1,
-            beats: vec![0.1, 0.528, 0.957],
-            downbeats: vec![0.1, 1.385],
-            bars: vec![0.1],
-            kind: BeatGridKind::Variable,
-        });
-        full.hot_cues.push(HotCue {
-            index: 0,
-            position_seconds: 0.1,
-            label: Some("Intro".into()),
-            color: Some(0x00FF88),
-        });
-        full.downbeat_offset = 0.1;
-        full.source = AnalysisSource::Audio;
-
-        let json = serde_json::to_string(&full).unwrap();
-        let restored: TrackAnalysis = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored, full);
-        assert_eq!(restored.hot_cues[0].label.as_deref(), Some("Intro"));
-        assert_eq!(restored.beat_grid.unwrap().beats.len(), 3);
-    }
-
-    #[test]
-    fn path_cache_key_normalizes_separators_roots_and_platform_case() {
-        assert_eq!(
-            path_cache_key(Path::new("C:/Music/Set/Track.wav")),
-            path_cache_key(Path::new(r"C:\Music\Set\Track.wav"))
-        );
-        assert_eq!(
-            path_cache_key(Path::new("/music//set/track.wav")),
-            path_cache_key(Path::new("/music/set/track.wav"))
-        );
-        assert_eq!(
-            path_cache_key(Path::new("/music/set/")),
-            path_cache_key(Path::new("/music/set"))
-        );
-        assert_eq!(path_cache_key(Path::new("/")), "/");
-        #[cfg(windows)]
-        {
-            assert_eq!(
-                path_cache_key(Path::new(r"c:\MUSIC\Track.WAV")),
-                path_cache_key(Path::new("C:/music/track.wav"))
-            );
-            assert_eq!(path_cache_key(Path::new(r"C:\")), "c:/");
-        }
-        #[cfg(not(windows))]
-        {
-            assert_ne!(
-                path_cache_key(Path::new("/music/Track.wav")),
-                path_cache_key(Path::new("/music/track.wav"))
-            );
-        }
-    }
-
-    #[test]
-    fn shared_cache_dedupes_slash_and_case_variants_on_insert_and_load() {
-        let fingerprint = FileFingerprint {
-            size: 42,
-            modified_unix_ms: Some(1_700_000_000_000),
-        };
-        let same_case_a = if cfg!(windows) {
-            "C:/Music/Track.wav"
-        } else {
-            "/music/Track.wav"
-        };
-        let same_case_b = if cfg!(windows) {
-            r"C:\Music\Track.wav"
-        } else {
-            "/music//Track.wav"
-        };
-        let mut cache = TrackAnalysisCache::default();
-        let mut first = TrackAnalysis::new(fingerprint);
-        first.set_bpm(140.0, 0.9);
-        cache.insert(PathBuf::from(same_case_a), fingerprint, first);
-        let mut second = TrackAnalysis::new(fingerprint);
-        second.set_key(MusicalKey::minor(9), 0.8);
-        cache.insert(PathBuf::from(same_case_b), fingerprint, second);
-        assert_eq!(cache.len(), 1, "slash variants must share one cache entry");
-        assert_eq!(
-            cache.get(Path::new(same_case_a)).unwrap().key,
-            Some(MusicalKey::minor(9))
-        );
-        if cfg!(windows) {
-            let mut third = TrackAnalysis::new(fingerprint);
-            third.set_bpm(141.0, 0.8);
-            cache.insert(PathBuf::from(r"c:\music\TRACK.WAV"), fingerprint, third);
-            assert_eq!(cache.len(), 1, "Windows case variants share one entry");
-            assert_eq!(
-                cache.get(Path::new("C:/music/track.wav")).unwrap().bpm,
-                Some(141.0)
-            );
-        }
-
-        let stored = r#"{
+            let stored = r#"{
             "C:/Music/Track.wav": {
                 "path": "C:/Music/Track.wav",
                 "fingerprint": {"size": 42},
@@ -2420,79 +2418,78 @@ mod tests {
                 "analysis": {"key": {"Minor": 9}}
             }
         }"#;
-        let migrated: TrackAnalysisCache = serde_json::from_str(stored).unwrap();
-        assert_eq!(migrated.len(), 1, "duplicate keys collapse on load");
-        let merged = migrated.get(Path::new("C:/Music/Track.wav")).unwrap();
-        assert_eq!(merged.bpm, Some(140.0));
-        assert_eq!(merged.key, Some(MusicalKey::minor(9)));
-    }
-
-    #[test]
-    fn prune_unreferenced_keeps_only_referenced_paths() {
-        let fingerprint = FileFingerprint {
-            size: 7,
-            modified_unix_ms: None,
-        };
-        let kept_a = PathBuf::from("C:/Music/Keep A.wav");
-        let kept_b = PathBuf::from("C:/Music/Keep B.wav");
-        let orphan = PathBuf::from("C:/Music/Orphan.wav");
-        let mut cache = TrackAnalysisCache::default();
-        for path in [&kept_a, &kept_b, &orphan] {
-            cache.insert(path.clone(), fingerprint, TrackAnalysis::new(fingerprint));
+            let migrated: TrackAnalysisCache = serde_json::from_str(stored).unwrap();
+            assert_eq!(migrated.len(), 1, "duplicate keys collapse on load");
+            let merged = migrated.get(Path::new("C:/Music/Track.wav")).unwrap();
+            assert_eq!(merged.bpm, Some(140.0));
+            assert_eq!(merged.key, Some(MusicalKey::minor(9)));
         }
-        assert_eq!(cache.len(), 3);
-        let referenced = [kept_a.as_path(), kept_b.as_path()];
-        assert_eq!(cache.prune_unreferenced(referenced), 1);
-        assert_eq!(cache.len(), 2);
-        assert!(cache.get(&kept_a).is_some());
-        assert!(cache.get(&kept_b).is_some());
-        assert!(cache.get(&orphan).is_none());
-        assert_eq!(cache.prune_unreferenced(referenced), 0);
-    }
+        {
+            // Prune unreferenced keeps only referenced paths.
+            let fingerprint = FileFingerprint {
+                size: 7,
+                modified_unix_ms: None,
+            };
+            let kept_a = PathBuf::from("C:/Music/Keep A.wav");
+            let kept_b = PathBuf::from("C:/Music/Keep B.wav");
+            let orphan = PathBuf::from("C:/Music/Orphan.wav");
+            let mut cache = TrackAnalysisCache::default();
+            for path in [&kept_a, &kept_b, &orphan] {
+                cache.insert(path.clone(), fingerprint, TrackAnalysis::new(fingerprint));
+            }
+            assert_eq!(cache.len(), 3);
+            let referenced = [kept_a.as_path(), kept_b.as_path()];
+            assert_eq!(cache.prune_unreferenced(referenced), 1);
+            assert_eq!(cache.len(), 2);
+            assert!(cache.get(&kept_a).is_some());
+            assert!(cache.get(&kept_b).is_some());
+            assert!(cache.get(&orphan).is_none());
+            assert_eq!(cache.prune_unreferenced(referenced), 0);
+        }
+        {
+            // Invalidate keeps user tags across reanalysis.
+            let path = PathBuf::from("Z:/does/not/exist/changed.wav");
+            let old = FileFingerprint {
+                size: 1,
+                modified_unix_ms: Some(1),
+            };
+            let mut analysis = TrackAnalysis::new(old);
+            analysis.set_bpm(140.0, 0.9);
+            analysis.beat_grid = BeatGrid::constant(140.0, 0.0);
+            let mut cache = TrackAnalysisCache::default();
+            cache.insert(path.clone(), old, analysis);
+            cache.set_track_tags(
+                &path,
+                Some("Dub".into()),
+                Some("Sleng Teng".into()),
+                vec!["Roots".into()],
+            );
 
-    #[test]
-    fn invalidate_keeps_user_tags_across_reanalysis() {
-        let path = PathBuf::from("Z:/does/not/exist/changed.wav");
-        let old = FileFingerprint {
-            size: 1,
-            modified_unix_ms: Some(1),
-        };
-        let mut analysis = TrackAnalysis::new(old);
-        analysis.set_bpm(140.0, 0.9);
-        analysis.beat_grid = BeatGrid::constant(140.0, 0.0);
-        let mut cache = TrackAnalysisCache::default();
-        cache.insert(path.clone(), old, analysis);
-        cache.set_track_tags(
-            &path,
-            Some("Dub".into()),
-            Some("Sleng Teng".into()),
-            vec!["Roots".into()],
-        );
+            assert!(cache.invalidate(&path));
+            let kept = cache.get_entry(&path).unwrap();
+            assert!(kept.fingerprint.is_empty());
+            assert_eq!(kept.analysis.bpm, None);
+            assert!(kept.analysis.beat_grid.is_none());
+            assert_eq!(kept.analysis.riddim.as_deref(), Some("Sleng Teng"));
 
-        assert!(cache.invalidate(&path));
-        let kept = cache.get_entry(&path).unwrap();
-        assert!(kept.fingerprint.is_empty());
-        assert_eq!(kept.analysis.bpm, None);
-        assert!(kept.analysis.beat_grid.is_none());
-        assert_eq!(kept.analysis.riddim.as_deref(), Some("Sleng Teng"));
+            let fresh = FileFingerprint {
+                size: 2,
+                modified_unix_ms: Some(2),
+            };
+            let mut reanalyzed = TrackAnalysis::new(fresh);
+            reanalyzed.set_bpm(141.0, 0.9);
+            cache.merge_analysis(path.clone(), fresh, reanalyzed);
+            let merged = cache.get(&path).unwrap();
+            assert_eq!(merged.bpm, Some(141.0));
+            assert_eq!(merged.riddim.as_deref(), Some("Sleng Teng"));
+            assert_eq!(merged.tags, vec!["Roots".to_owned()]);
 
-        let fresh = FileFingerprint {
-            size: 2,
-            modified_unix_ms: Some(2),
-        };
-        let mut reanalyzed = TrackAnalysis::new(fresh);
-        reanalyzed.set_bpm(141.0, 0.9);
-        cache.merge_analysis(path.clone(), fresh, reanalyzed);
-        let merged = cache.get(&path).unwrap();
-        assert_eq!(merged.bpm, Some(141.0));
-        assert_eq!(merged.riddim.as_deref(), Some("Sleng Teng"));
-        assert_eq!(merged.tags, vec!["Roots".to_owned()]);
-
-        // Without user-authored riddim/tags nothing is worth keeping.
-        cache.set_track_tags(&path, Some("Dub".into()), None, Vec::new());
-        assert!(cache.invalidate(&path));
-        assert!(cache.get_entry(&path).is_none());
-        assert!(!cache.invalidate(&path));
+            // Without user-authored riddim/tags nothing is worth keeping.
+            cache.set_track_tags(&path, Some("Dub".into()), None, Vec::new());
+            assert!(cache.invalidate(&path));
+            assert!(cache.get_entry(&path).is_none());
+            assert!(!cache.invalidate(&path));
+        }
     }
 
     struct TempArtRoot(PathBuf);
@@ -2537,165 +2534,165 @@ mod tests {
     }
 
     #[test]
-    fn art_cache_survives_reload_and_stays_inside_its_own_root() {
-        // Test and headless runs must never write into the user's config folder.
-        let default_root = ArtCache::new(true).root().to_path_buf();
-        assert!(default_root.starts_with(std::env::temp_dir()));
-        assert!(!default_root.starts_with(crate::preset::config_dir()));
-
-        let temp = TempArtRoot::new("round-trip");
-        let jpeg = sample_art(ArtFormat::Jpeg, 0x11);
-        let png = sample_art(ArtFormat::Png, 0x22);
-        let jpeg_hash = art_thumb_hash(&jpeg);
-        let png_hash = art_thumb_hash(&png);
-
+    fn art_cache_persists_caps_and_remembers_misses() {
         {
-            let cache = ArtCache::with_root(temp.path());
-            assert_eq!(cache.root(), temp.path());
-            assert_eq!(cache.len(), 0);
+            // Art cache survives reload and stays inside its own root.
+            // Test and headless runs must never write into the user's config folder.
+            let default_root = ArtCache::new(true).root().to_path_buf();
+            assert!(default_root.starts_with(std::env::temp_dir()));
+            assert!(!default_root.starts_with(crate::preset::config_dir()));
+
+            let temp = TempArtRoot::new("round-trip");
+            let jpeg = sample_art(ArtFormat::Jpeg, 0x11);
+            let png = sample_art(ArtFormat::Png, 0x22);
+            let jpeg_hash = art_thumb_hash(&jpeg);
+            let png_hash = art_thumb_hash(&png);
+
+            {
+                let cache = ArtCache::with_root(temp.path());
+                assert_eq!(cache.root(), temp.path());
+                assert_eq!(cache.len(), 0);
+                assert!(
+                    !temp.path().exists(),
+                    "len must not create cache directories"
+                );
+
+                let normalized = normalize_art_bytes(&jpeg).unwrap();
+                assert_eq!(normalized.format, ArtFormat::Jpeg);
+                cache.put(&jpeg_hash, &normalized.bytes).unwrap();
+                cache.put(&png_hash, &png).unwrap();
+                assert_eq!(cache.len(), 2);
+                assert_eq!(cache.get(&jpeg_hash), Some(normalized));
+                let stored = temp.path().join(&png_hash[..2]);
+                assert!(stored.join(format!("{png_hash}.png")).is_file());
+                assert!(cache.put("../escape", &png).is_err());
+                assert!(cache.get("../escape").is_none());
+                assert!(!cache.remove("../escape"));
+            }
+
+            let reloaded = ArtCache::with_root(temp.path());
+            assert_eq!(
+                reloaded.get(&jpeg_hash),
+                Some(CachedArt {
+                    bytes: jpeg,
+                    format: ArtFormat::Jpeg,
+                })
+            );
+            assert_eq!(
+                reloaded.get(&png_hash),
+                Some(CachedArt {
+                    bytes: png,
+                    format: ArtFormat::Png,
+                })
+            );
+            assert_eq!(reloaded.len(), 2);
+            assert!(reloaded.remove(&jpeg_hash));
+            assert!(!reloaded.remove(&jpeg_hash));
+            assert!(reloaded.get(&jpeg_hash).is_none());
+            assert_eq!(reloaded.len(), 1);
+        }
+        {
+            // Art resolver hits disk cache without audio file.
+            let temp = TempArtRoot::new("resolver-disk");
+            let art = CachedArt {
+                bytes: sample_art(ArtFormat::Png, 0x33),
+                format: ArtFormat::Png,
+            };
+            let hash = art_thumb_hash(&art.bytes);
+            ArtCache::with_root(temp.path())
+                .put(&hash, &art.bytes)
+                .unwrap();
+
+            let mut resolver = ArtResolver::with_root(temp.path());
+            let missing = temp.path().join("does-not-exist.mp3");
+            let resolved = resolver
+                .resolve(&missing, Some(&hash))
+                .expect("disk cache should resolve before touching the audio file");
+            assert_eq!(resolved.thumb_hash, hash);
+            assert_eq!(resolved.art, art);
+            // Memory LRU serves the same entry without touching disk or the audio path again.
+            assert_eq!(resolver.lookup(&hash), Some(resolved));
+            assert!(!resolver.is_negative(&missing));
+            assert_eq!(resolver.cache().len(), 1);
+        }
+        {
+            // Art resolver remembers missing art without touching cache.
+            let temp = TempArtRoot::new("junk");
+            let cache_root = TempArtRoot::new("negative-cache");
+            std::fs::create_dir_all(temp.path()).unwrap();
+            let junk = temp.path().join("tagless.mp3");
+            std::fs::write(&junk, b"not actually an mp3 with any embedded cover art").unwrap();
+
+            let mut resolver = ArtResolver::with_root(cache_root.path());
+            assert!(resolver.resolve(&junk, None).is_none());
+            assert!(resolver.is_negative(&junk));
+            assert_eq!(resolver.cache().len(), 0);
             assert!(
-                !temp.path().exists(),
-                "len must not create cache directories"
+                !cache_root.path().exists(),
+                "missing art must not create the disk cache"
             );
 
-            let normalized = normalize_art_bytes(&jpeg).unwrap();
-            assert_eq!(normalized.format, ArtFormat::Jpeg);
-            cache.put(&jpeg_hash, &normalized.bytes).unwrap();
-            cache.put(&png_hash, &png).unwrap();
-            assert_eq!(cache.len(), 2);
-            assert_eq!(cache.get(&jpeg_hash), Some(normalized));
-            let stored = temp.path().join(&png_hash[..2]);
-            assert!(stored.join(format!("{png_hash}.png")).is_file());
-            assert!(cache.put("../escape", &png).is_err());
-            assert!(cache.get("../escape").is_none());
-            assert!(!cache.remove("../escape"));
+            // The negative set short-circuits before any cache or file access.
+            assert!(resolver.resolve(&junk, Some("deadbeef")).is_none());
+            assert!(resolver.cache().is_empty());
+            assert!(!cache_root.path().exists());
         }
+        {
+            // Art cache enforces lru caps and validates payloads.
+            let temp = TempArtRoot::new("lru");
+            let cache = ArtCache::with_root(temp.path()).with_limits(2, u64::MAX);
+            let payloads: Vec<Vec<u8>> = [0x11, 0x22, 0x33]
+                .into_iter()
+                .map(|fill| sample_art(ArtFormat::Png, fill))
+                .collect();
+            let hashes: Vec<String> = payloads.iter().map(|bytes| art_thumb_hash(bytes)).collect();
 
-        let reloaded = ArtCache::with_root(temp.path());
-        assert_eq!(
-            reloaded.get(&jpeg_hash),
-            Some(CachedArt {
-                bytes: jpeg,
-                format: ArtFormat::Jpeg,
-            })
-        );
-        assert_eq!(
-            reloaded.get(&png_hash),
-            Some(CachedArt {
-                bytes: png,
-                format: ArtFormat::Png,
-            })
-        );
-        assert_eq!(reloaded.len(), 2);
-        assert!(reloaded.remove(&jpeg_hash));
-        assert!(!reloaded.remove(&jpeg_hash));
-        assert!(reloaded.get(&jpeg_hash).is_none());
-        assert_eq!(reloaded.len(), 1);
-    }
-
-    #[test]
-    fn art_resolver_hits_disk_cache_without_audio_file() {
-        let temp = TempArtRoot::new("resolver-disk");
-        let art = CachedArt {
-            bytes: sample_art(ArtFormat::Png, 0x33),
-            format: ArtFormat::Png,
-        };
-        let hash = art_thumb_hash(&art.bytes);
-        ArtCache::with_root(temp.path())
-            .put(&hash, &art.bytes)
-            .unwrap();
-
-        let mut resolver = ArtResolver::with_root(temp.path());
-        let missing = temp.path().join("does-not-exist.mp3");
-        let resolved = resolver
-            .resolve(&missing, Some(&hash))
-            .expect("disk cache should resolve before touching the audio file");
-        assert_eq!(resolved.thumb_hash, hash);
-        assert_eq!(resolved.art, art);
-        // Memory LRU serves the same entry without touching disk or the audio path again.
-        assert_eq!(resolver.lookup(&hash), Some(resolved));
-        assert!(!resolver.is_negative(&missing));
-        assert_eq!(resolver.cache().len(), 1);
-    }
-
-    #[test]
-    fn art_resolver_remembers_missing_art_without_touching_cache() {
-        let temp = TempArtRoot::new("junk");
-        let cache_root = TempArtRoot::new("negative-cache");
-        std::fs::create_dir_all(temp.path()).unwrap();
-        let junk = temp.path().join("tagless.mp3");
-        std::fs::write(&junk, b"not actually an mp3 with any embedded cover art").unwrap();
-
-        let mut resolver = ArtResolver::with_root(cache_root.path());
-        assert!(resolver.resolve(&junk, None).is_none());
-        assert!(resolver.is_negative(&junk));
-        assert_eq!(resolver.cache().len(), 0);
-        assert!(
-            !cache_root.path().exists(),
-            "missing art must not create the disk cache"
-        );
-
-        // The negative set short-circuits before any cache or file access.
-        assert!(resolver.resolve(&junk, Some("deadbeef")).is_none());
-        assert!(resolver.cache().is_empty());
-        assert!(!cache_root.path().exists());
-    }
-
-    #[test]
-    fn art_cache_enforces_lru_caps_and_validates_payloads() {
-        let temp = TempArtRoot::new("lru");
-        let cache = ArtCache::with_root(temp.path()).with_limits(2, u64::MAX);
-        let payloads: Vec<Vec<u8>> = [0x11, 0x22, 0x33]
-            .into_iter()
-            .map(|fill| sample_art(ArtFormat::Png, fill))
-            .collect();
-        let hashes: Vec<String> = payloads.iter().map(|bytes| art_thumb_hash(bytes)).collect();
-
-        for (index, (hash, bytes)) in hashes.iter().zip(&payloads).enumerate() {
-            cache.put(hash, bytes).unwrap();
-            if index + 1 < payloads.len() {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            for (index, (hash, bytes)) in hashes.iter().zip(&payloads).enumerate() {
+                cache.put(hash, bytes).unwrap();
+                if index + 1 < payloads.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
             }
-        }
-        assert_eq!(cache.len(), 2, "oldest entry should be evicted");
-        assert!(cache.get(&hashes[0]).is_none());
-        assert!(cache.get(&hashes[1]).is_some());
-        assert!(cache.get(&hashes[2]).is_some());
-        assert_eq!(cache.enforce_limits(), 0);
+            assert_eq!(cache.len(), 2, "oldest entry should be evicted");
+            assert!(cache.get(&hashes[0]).is_none());
+            assert!(cache.get(&hashes[1]).is_some());
+            assert!(cache.get(&hashes[2]).is_some());
+            assert_eq!(cache.enforce_limits(), 0);
 
-        // Byte cap: three 32-byte payloads fit two at a time into 70 bytes.
-        let byte_temp = TempArtRoot::new("lru-bytes");
-        let byte_cache = ArtCache::with_root(byte_temp.path()).with_limits(10, 70);
-        for (index, (hash, bytes)) in hashes.iter().zip(&payloads).enumerate() {
-            byte_cache.put(hash, bytes).unwrap();
-            if index + 1 < payloads.len() {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            // Byte cap: three 32-byte payloads fit two at a time into 70 bytes.
+            let byte_temp = TempArtRoot::new("lru-bytes");
+            let byte_cache = ArtCache::with_root(byte_temp.path()).with_limits(10, 70);
+            for (index, (hash, bytes)) in hashes.iter().zip(&payloads).enumerate() {
+                byte_cache.put(hash, bytes).unwrap();
+                if index + 1 < payloads.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
             }
+            assert_eq!(byte_cache.len(), 2);
+            assert!(byte_cache.get(&hashes[0]).is_none());
+            assert!(byte_cache.get(&hashes[2]).is_some());
+
+            // Validation, normalization and deterministic content hashing.
+            assert!(normalize_art_bytes(b"").is_none());
+            assert!(normalize_art_bytes(b"not an image").is_none());
+            let mut oversized = sample_art(ArtFormat::Png, 0x55);
+            oversized.resize(MAX_ART_BYTES + 1, 0);
+            assert!(normalize_art_bytes(&oversized).is_none());
+            assert!(cache.put(&"f".repeat(8), &oversized).is_err());
+            assert!(cache.put(&"f".repeat(8), b"not an image").is_err());
+            assert!(cache.put(&"a".repeat(65), &payloads[0]).is_err());
+            assert_eq!(cache.len(), 2, "rejected writes must not touch the cache");
+
+            assert_eq!(art_thumb_hash(&payloads[0]), hashes[0]);
+            assert_ne!(hashes[0], hashes[1]);
+            assert_ne!(hashes[1], hashes[2]);
+            assert_ne!(hashes[0], hashes[2]);
+            assert!(hashes.iter().all(|hash| {
+                hash.len() == 32
+                    && hash
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            }));
         }
-        assert_eq!(byte_cache.len(), 2);
-        assert!(byte_cache.get(&hashes[0]).is_none());
-        assert!(byte_cache.get(&hashes[2]).is_some());
-
-        // Validation, normalization and deterministic content hashing.
-        assert!(normalize_art_bytes(b"").is_none());
-        assert!(normalize_art_bytes(b"not an image").is_none());
-        let mut oversized = sample_art(ArtFormat::Png, 0x55);
-        oversized.resize(MAX_ART_BYTES + 1, 0);
-        assert!(normalize_art_bytes(&oversized).is_none());
-        assert!(cache.put(&"f".repeat(8), &oversized).is_err());
-        assert!(cache.put(&"f".repeat(8), b"not an image").is_err());
-        assert!(cache.put(&"a".repeat(65), &payloads[0]).is_err());
-        assert_eq!(cache.len(), 2, "rejected writes must not touch the cache");
-
-        assert_eq!(art_thumb_hash(&payloads[0]), hashes[0]);
-        assert_ne!(hashes[0], hashes[1]);
-        assert_ne!(hashes[1], hashes[2]);
-        assert_ne!(hashes[0], hashes[2]);
-        assert!(hashes.iter().all(|hash| {
-            hash.len() == 32
-                && hash
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        }));
     }
 }

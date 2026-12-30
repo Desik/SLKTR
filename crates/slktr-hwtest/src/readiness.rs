@@ -953,331 +953,356 @@ mod tests {
     }
 
     #[test]
-    fn a_loopback_port_is_not_a_controller() {
-        let devices = AudioDevicesResult {
-            generation: 1,
-            devices: Vec::new(),
-        };
-        let targets = targets_from_preset("Generic 2-Deck Controller");
-        let midi = midi_status(Some("Default App Loopback (A)"), false);
-        let facts = detect_facts(None, &devices, &midi, &targets);
-        assert!(!facts.contains(&Need::Controller), "{facts:?}");
-    }
-
-    #[test]
-    fn rp8000_preset_has_no_volume_faders_or_band_knobs_but_has_load_button() {
-        let rp = targets_from_preset("Reloop RP-8000 MK2");
-        let devices = AudioDevicesResult {
-            generation: 1,
-            devices: Vec::new(),
-        };
-        let midi = midi_status(Some("RP-8000 MK2"), false);
-        let facts = detect_facts(None, &devices, &midi, &rp);
-        assert!(!facts.contains(&Need::VolumeFaders), "{facts:?}");
-        assert!(!facts.contains(&Need::BandKnob), "{facts:?}");
-        assert!(facts.contains(&Need::LoadButton), "{facts:?}");
-        assert!(facts.contains(&Need::Controller), "{facts:?}");
-        assert!(!facts.contains(&Need::TwoControls), "{facts:?}");
-
-        let assessment = assess(&[Need::VolumeFaders], &facts, &[]);
-        assert!(!assessment.ready);
-        assert_eq!(
-            assessment.missing.as_deref(),
-            Some("a controller with volume faders")
-        );
-        let assessment = assess(&[Need::BandKnob], &facts, &[]);
-        assert!(!assessment.ready);
-        assert_eq!(
-            assessment.missing.as_deref(),
-            Some("a controller with band knobs")
-        );
-
-        let mut app = app_for(rp);
-        let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
-        assert_eq!(ready.found.gear.controller.as_deref(), Some("RP-8000 MK2"));
-        for test in &ready.tests {
-            let Some(def) = crate::catalog::find(test.id) else {
-                continue;
+    fn controller_facts_come_from_the_port_and_its_mappings() {
+        // A loopback port is not a controller.
+        {
+            let devices = AudioDevicesResult {
+                generation: 1,
+                devices: Vec::new(),
             };
-            if def.needs.contains(&Need::VolumeFaders) {
-                assert!(!test.ready, "{}", test.id);
-                assert!(
-                    test.missing
-                        .as_deref()
-                        .is_some_and(|missing| missing.contains("volume faders")),
-                    "{}: {:?}",
-                    test.id,
-                    test.missing
-                );
-            }
-            if def.needs.contains(&Need::BandKnob) {
-                assert!(!test.ready, "{}", test.id);
-                assert!(
-                    test.missing
-                        .as_deref()
-                        .is_some_and(|missing| missing.contains("band knobs")),
-                    "{}: {:?}",
-                    test.id,
-                    test.missing
-                );
+            let targets = targets_from_preset("Generic 2-Deck Controller");
+            let midi = midi_status(Some("Default App Loopback (A)"), false);
+            let facts = detect_facts(None, &devices, &midi, &targets);
+            assert!(!facts.contains(&Need::Controller), "{facts:?}");
+        }
+        // Rp8000 preset has no volume faders or band knobs but has load button.
+        {
+            let rp = targets_from_preset("Reloop RP-8000 MK2");
+            let devices = AudioDevicesResult {
+                generation: 1,
+                devices: Vec::new(),
+            };
+            let midi = midi_status(Some("RP-8000 MK2"), false);
+            let facts = detect_facts(None, &devices, &midi, &rp);
+            assert!(!facts.contains(&Need::VolumeFaders), "{facts:?}");
+            assert!(!facts.contains(&Need::BandKnob), "{facts:?}");
+            assert!(facts.contains(&Need::LoadButton), "{facts:?}");
+            assert!(facts.contains(&Need::Controller), "{facts:?}");
+            assert!(!facts.contains(&Need::TwoControls), "{facts:?}");
+
+            let assessment = assess(&[Need::VolumeFaders], &facts, &[]);
+            assert!(!assessment.ready);
+            assert_eq!(
+                assessment.missing.as_deref(),
+                Some("a controller with volume faders")
+            );
+            let assessment = assess(&[Need::BandKnob], &facts, &[]);
+            assert!(!assessment.ready);
+            assert_eq!(
+                assessment.missing.as_deref(),
+                Some("a controller with band knobs")
+            );
+
+            let mut app = app_for(rp);
+            let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
+            assert_eq!(ready.found.gear.controller.as_deref(), Some("RP-8000 MK2"));
+            for test in &ready.tests {
+                let Some(def) = crate::catalog::find(test.id) else {
+                    continue;
+                };
+                if def.needs.contains(&Need::VolumeFaders) {
+                    assert!(!test.ready, "{}", test.id);
+                    assert!(
+                        test.missing
+                            .as_deref()
+                            .is_some_and(|missing| missing.contains("volume faders")),
+                        "{}: {:?}",
+                        test.id,
+                        test.missing
+                    );
+                }
+                if def.needs.contains(&Need::BandKnob) {
+                    assert!(!test.ready, "{}", test.id);
+                    assert!(
+                        test.missing
+                            .as_deref()
+                            .is_some_and(|missing| missing.contains("band knobs")),
+                        "{}: {:?}",
+                        test.id,
+                        test.missing
+                    );
+                }
             }
         }
-    }
-
-    #[test]
-    fn generic_two_deck_preset_has_volume_faders_and_band_knobs() {
-        let generic = targets_from_preset("Generic 2-Deck Controller");
-        let devices = AudioDevicesResult {
-            generation: 1,
-            devices: Vec::new(),
-        };
-        let midi = midi_status(Some("Generic Controller"), false);
-        let facts = detect_facts(None, &devices, &midi, &generic);
-        assert!(facts.contains(&Need::VolumeFaders), "{facts:?}");
-        assert!(facts.contains(&Need::BandKnob), "{facts:?}");
-        assert!(facts.contains(&Need::LoadButton), "{facts:?}");
-        assert!(facts.contains(&Need::Controller), "{facts:?}");
-
-        let assessment = assess(&[Need::VolumeFaders], &facts, &[]);
-        assert!(assessment.ready, "{:?}", assessment.missing);
-        assert_eq!(assessment.missing, None);
-        let assessment = assess(&[Need::BandKnob], &facts, &[]);
-        assert!(assessment.ready, "{:?}", assessment.missing);
-
-        let mut app = app_for(generic);
-        let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
-        for test in &ready.tests {
-            let Some(def) = crate::catalog::find(test.id) else {
-                continue;
+        // Generic two deck preset has volume faders and band knobs.
+        {
+            let generic = targets_from_preset("Generic 2-Deck Controller");
+            let devices = AudioDevicesResult {
+                generation: 1,
+                devices: Vec::new(),
             };
-            if def.needs.contains(&Need::VolumeFaders) {
-                assert!(
-                    test.missing
-                        .as_deref()
-                        .is_none_or(|missing| !missing.contains("volume faders")),
-                    "{}: {:?}",
-                    test.id,
-                    test.missing
-                );
-            }
-            if def.needs.contains(&Need::BandKnob) {
-                assert!(
-                    test.missing
-                        .as_deref()
-                        .is_none_or(|missing| !missing.contains("band knobs")),
-                    "{}: {:?}",
-                    test.id,
-                    test.missing
-                );
+            let midi = midi_status(Some("Generic Controller"), false);
+            let facts = detect_facts(None, &devices, &midi, &generic);
+            assert!(facts.contains(&Need::VolumeFaders), "{facts:?}");
+            assert!(facts.contains(&Need::BandKnob), "{facts:?}");
+            assert!(facts.contains(&Need::LoadButton), "{facts:?}");
+            assert!(facts.contains(&Need::Controller), "{facts:?}");
+
+            let assessment = assess(&[Need::VolumeFaders], &facts, &[]);
+            assert!(assessment.ready, "{:?}", assessment.missing);
+            assert_eq!(assessment.missing, None);
+            let assessment = assess(&[Need::BandKnob], &facts, &[]);
+            assert!(assessment.ready, "{:?}", assessment.missing);
+
+            let mut app = app_for(generic);
+            let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
+            for test in &ready.tests {
+                let Some(def) = crate::catalog::find(test.id) else {
+                    continue;
+                };
+                if def.needs.contains(&Need::VolumeFaders) {
+                    assert!(
+                        test.missing
+                            .as_deref()
+                            .is_none_or(|missing| !missing.contains("volume faders")),
+                        "{}: {:?}",
+                        test.id,
+                        test.missing
+                    );
+                }
+                if def.needs.contains(&Need::BandKnob) {
+                    assert!(
+                        test.missing
+                            .as_deref()
+                            .is_none_or(|missing| !missing.contains("band knobs")),
+                        "{}: {:?}",
+                        test.id,
+                        test.missing
+                    );
+                }
             }
         }
-    }
-
-    #[test]
-    fn relative_faders_and_two_absolute_sources_are_counted_right() {
-        let devices = AudioDevicesResult {
-            generation: 1,
-            devices: Vec::new(),
-        };
-        let midi = midi_status(Some("Controller"), false);
-        let relative = MidiTargetsResult {
-            targets: vec![MidiTarget {
-                source: "ch1:cc1".into(),
-                target: "param:deck_a_fader".into(),
-                relative: true,
-            }],
-        };
-        let facts = detect_facts(None, &devices, &midi, &relative);
-        assert!(!facts.contains(&Need::VolumeFaders));
-        assert!(!facts.contains(&Need::BandKnob));
-
-        let two = MidiTargetsResult {
-            targets: vec![
-                MidiTarget {
+        // Relative faders and two absolute sources are counted right.
+        {
+            let devices = AudioDevicesResult {
+                generation: 1,
+                devices: Vec::new(),
+            };
+            let midi = midi_status(Some("Controller"), false);
+            let relative = MidiTargetsResult {
+                targets: vec![MidiTarget {
                     source: "ch1:cc1".into(),
-                    target: "param:deck_a_fader".into(),
-                    relative: false,
-                },
-                MidiTarget {
-                    source: "ch2:cc1".into(),
-                    target: "param:deck_a_fader".into(),
-                    relative: false,
-                },
-                MidiTarget {
-                    source: "ch1:cc2".into(),
-                    target: "param:sub_gain".into(),
-                    relative: false,
-                },
-            ],
-        };
-        let facts = detect_facts(None, &devices, &midi, &two);
-        assert!(facts.contains(&Need::VolumeFaders));
-        assert!(facts.contains(&Need::BandKnob));
-        assert!(facts.contains(&Need::TwoControls));
-
-        let one_absolute_one_relative = MidiTargetsResult {
-            targets: vec![
-                MidiTarget {
-                    source: "ch1:cc1".into(),
-                    target: "param:deck_a_fader".into(),
-                    relative: false,
-                },
-                MidiTarget {
-                    source: "ch2:cc1".into(),
                     target: "param:deck_a_fader".into(),
                     relative: true,
-                },
-            ],
-        };
-        let facts = detect_facts(None, &devices, &midi, &one_absolute_one_relative);
-        assert!(!facts.contains(&Need::TwoControls));
-    }
+                }],
+            };
+            let facts = detect_facts(None, &devices, &midi, &relative);
+            assert!(!facts.contains(&Need::VolumeFaders));
+            assert!(!facts.contains(&Need::BandKnob));
 
-    #[test]
-    fn gear_has_output_kind_names_and_no_ids() {
-        let preset = find_builtin_preset("Reloop RP-8000 MK2").unwrap();
-        let table = MappingTable::from_profile(&preset).unwrap();
-        let targets = MidiTargetsResult {
-            targets: table
-                .bindings()
-                .iter()
-                .map(|binding| MidiTarget {
-                    source: "ch1:cc1".into(),
-                    target: binding.target().canonical_key(),
-                    relative: false,
-                })
-                .collect(),
-        };
-        let mut app = app_for(targets);
-        let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
-        let gear = &ready.found.gear;
-        assert_eq!(gear.slktr_version, "0.2.2");
-        assert_eq!(gear.slktr_built.as_deref(), Some("2026-12-28 19:12"));
-        assert_eq!(gear.system, system_name());
-        assert_eq!(gear.output.as_deref(), Some("Studio Interface"));
-        assert_eq!(gear.output_kind.as_deref(), Some("ASIO"));
-        assert_eq!(gear.sample_rate, Some(48_000));
-        assert_eq!(gear.buffer_frames, Some(256));
-        assert_eq!(
-            gear.headphones.as_deref(),
-            Some("Studio Interface, channels 3/4")
-        );
-        assert_eq!(gear.controller.as_deref(), Some("RP-8000 MK2"));
-        assert_eq!(gear.deck_inputs, ["Turntable In"]);
-        let all = format!("{gear:?}");
-        assert!(!all.contains("asio-1"), "{all}");
-        assert!(!all.contains("in-42"), "{all}");
+            let two = MidiTargetsResult {
+                targets: vec![
+                    MidiTarget {
+                        source: "ch1:cc1".into(),
+                        target: "param:deck_a_fader".into(),
+                        relative: false,
+                    },
+                    MidiTarget {
+                        source: "ch2:cc1".into(),
+                        target: "param:deck_a_fader".into(),
+                        relative: false,
+                    },
+                    MidiTarget {
+                        source: "ch1:cc2".into(),
+                        target: "param:sub_gain".into(),
+                        relative: false,
+                    },
+                ],
+            };
+            let facts = detect_facts(None, &devices, &midi, &two);
+            assert!(facts.contains(&Need::VolumeFaders));
+            assert!(facts.contains(&Need::BandKnob));
+            assert!(facts.contains(&Need::TwoControls));
 
-        // Bypass the app's WASAPI output: it is a named Windows output.
-        app.status = status_with(Some(audio_status(
-            Some("Speakers"),
-            Some("wasapi-2"),
-            false,
-        )));
-        let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
-        assert_eq!(ready.found.gear.output_kind.as_deref(), Some("Windows"));
-        assert!(ready.found.gear.headphones.is_none());
-
-        // System Default has no device name.
-        app.status = status_with(Some(audio_status(None, None, false)));
-        let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
-        assert_eq!(
-            ready.found.gear.output_kind.as_deref(),
-            Some("System Default")
-        );
-        assert!(ready.found.gear.output.is_none());
-    }
-
-    #[test]
-    fn asked_needs_make_questions_only_when_an_answer_can_help() {
-        let mut facts = HashSet::new();
-        facts.insert(Need::Controller);
-        let alone = assess(&[Need::Turntable], &facts, &[]);
-        assert!(!alone.ready);
-        assert_eq!(
-            alone.missing.as_deref(),
-            Some("a turntable connected to a deck input")
-        );
-        assert_eq!(alone.prompts, [Need::Turntable]);
-
-        // Another missing need means the question cannot make the test ready yet.
-        let blocked = assess(&[Need::Turntable, Need::VolumeFaders], &facts, &[]);
-        assert!(!blocked.ready);
-        assert!(blocked.prompts.is_empty());
-        assert!(blocked.missing.as_deref().unwrap().contains("turntable"));
-
-        let answered_yes = [(Need::Turntable, true)];
-        let done = assess(&[Need::Turntable], &facts, &answered_yes);
-        assert!(done.ready);
-        assert!(done.prompts.is_empty());
-
-        let answered_no = [(Need::Turntable, false)];
-        let decided = assess(
-            &[Need::Turntable, Need::TimecodeRecord],
-            &facts,
-            &answered_no,
-        );
-        assert!(!decided.ready);
-        assert!(decided.prompts.is_empty());
-        assert_eq!(
-            decided.missing.as_deref(),
-            Some("a turntable connected to a deck input and a timecode record")
-        );
-    }
-
-    #[test]
-    fn a_dj_without_a_turntable_gets_one_turntable_question() {
-        let mut app = app_for(targets_from_preset("Generic 2-Deck Controller"));
-        let asked = |app: &mut FakeApp, told: &BTreeMap<Need, bool>| {
-            let ready = readiness(app, told).unwrap();
-            let needs: Vec<Need> = ready.questions.iter().map(|q| q.need).collect();
-            needs
-        };
-        let first = asked(&mut app, &BTreeMap::new());
-        assert!(first.contains(&Need::Turntable), "{first:?}");
-        assert!(
-            !first.iter().any(|&need| needs_turntable(need)),
-            "{first:?}"
-        );
-
-        let no = BTreeMap::from([(Need::Turntable, false)]);
-        assert!(
-            !asked(&mut app, &no)
-                .iter()
-                .any(|&need| needs_turntable(need))
-        );
-        let ready = readiness(&mut app, &no).unwrap();
-        for test in ready.tests.iter().filter(|test| test.id.starts_with('V')) {
-            assert!(!test.ready, "{}", test.id);
+            let one_absolute_one_relative = MidiTargetsResult {
+                targets: vec![
+                    MidiTarget {
+                        source: "ch1:cc1".into(),
+                        target: "param:deck_a_fader".into(),
+                        relative: false,
+                    },
+                    MidiTarget {
+                        source: "ch2:cc1".into(),
+                        target: "param:deck_a_fader".into(),
+                        relative: true,
+                    },
+                ],
+            };
+            let facts = detect_facts(None, &devices, &midi, &one_absolute_one_relative);
+            assert!(!facts.contains(&Need::TwoControls));
         }
-
-        let yes = BTreeMap::from([(Need::Turntable, true)]);
-        assert!(asked(&mut app, &yes).contains(&Need::TimecodeRecord));
     }
 
     #[test]
-    fn system_default_counts_as_such_although_its_device_has_a_name() {
-        let mut app = app_for(targets_from_preset("Generic 2-Deck Controller"));
-        app.status.audio.as_mut().unwrap().system_default = Some(true);
-        let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
-        assert_eq!(
-            ready.found.gear.output_kind.as_deref(),
-            Some("System Default")
-        );
-        assert!(ready.found.gear.output.is_some());
-        let is_ready = |id: &str| ready.tests.iter().any(|test| test.id == id && test.ready);
-        assert_eq!(is_ready("A7"), cfg!(windows));
-        assert!(!is_ready("A1") && !is_ready("A6"));
+    fn gear_is_named_without_ids_or_account_names() {
+        // Gear has output kind names and no ids.
+        {
+            let preset = find_builtin_preset("Reloop RP-8000 MK2").unwrap();
+            let table = MappingTable::from_profile(&preset).unwrap();
+            let targets = MidiTargetsResult {
+                targets: table
+                    .bindings()
+                    .iter()
+                    .map(|binding| MidiTarget {
+                        source: "ch1:cc1".into(),
+                        target: binding.target().canonical_key(),
+                        relative: false,
+                    })
+                    .collect(),
+            };
+            let mut app = app_for(targets);
+            let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
+            let gear = &ready.found.gear;
+            assert_eq!(gear.slktr_version, "0.2.2");
+            assert_eq!(gear.slktr_built.as_deref(), Some("2026-12-28 19:12"));
+            assert_eq!(gear.system, system_name());
+            assert_eq!(gear.output.as_deref(), Some("Studio Interface"));
+            assert_eq!(gear.output_kind.as_deref(), Some("ASIO"));
+            assert_eq!(gear.sample_rate, Some(48_000));
+            assert_eq!(gear.buffer_frames, Some(256));
+            assert_eq!(
+                gear.headphones.as_deref(),
+                Some("Studio Interface, channels 3/4")
+            );
+            assert_eq!(gear.controller.as_deref(), Some("RP-8000 MK2"));
+            assert_eq!(gear.deck_inputs, ["Turntable In"]);
+            let all = format!("{gear:?}");
+            assert!(!all.contains("asio-1"), "{all}");
+            assert!(!all.contains("in-42"), "{all}");
+
+            // Bypass the app's WASAPI output: it is a named Windows output.
+            app.status = status_with(Some(audio_status(
+                Some("Speakers"),
+                Some("wasapi-2"),
+                false,
+            )));
+            let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
+            assert_eq!(ready.found.gear.output_kind.as_deref(), Some("Windows"));
+            assert!(ready.found.gear.headphones.is_none());
+
+            // System Default has no device name.
+            app.status = status_with(Some(audio_status(None, None, false)));
+            let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
+            assert_eq!(
+                ready.found.gear.output_kind.as_deref(),
+                Some("System Default")
+            );
+            assert!(ready.found.gear.output.is_none());
+        }
+        // System default counts as such although its device has a name.
+        {
+            let mut app = app_for(targets_from_preset("Generic 2-Deck Controller"));
+            app.status.audio.as_mut().unwrap().system_default = Some(true);
+            let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
+            assert_eq!(
+                ready.found.gear.output_kind.as_deref(),
+                Some("System Default")
+            );
+            assert!(ready.found.gear.output.is_some());
+            let is_ready = |id: &str| ready.tests.iter().any(|test| test.id == id && test.ready);
+            assert_eq!(is_ready("A7"), cfg!(windows));
+            assert!(!is_ready("A1") && !is_ready("A6"));
+        }
+        // Device names drop a clear account name and leave generic ones.
+        {
+            assert_eq!(
+                sanitize_device_name("  Studio   Interface  "),
+                "Studio Interface"
+            );
+            assert_eq!(sanitize_device_name(""), "");
+            assert!(!sanitize_device_name("()").is_empty());
+            let user = environment_user_names().into_iter().next();
+            if let Some(user) = user {
+                let name = format!("Studio {user} Interface");
+                let cleaned = sanitize_device_name(&name);
+                assert!(
+                    !cleaned.to_lowercase().contains(&user.to_lowercase()),
+                    "{cleaned}"
+                );
+                assert_eq!(cleaned, "Studio Interface");
+                // Inside a longer word it is not removed.
+                let joined = format!("Studio {user}X Interface");
+                assert!(sanitize_device_name(&joined).contains(&format!("{user}X")));
+            }
+        }
     }
 
     #[test]
-    fn developer_tests_are_never_listed() {
-        let mut app = app_for(targets_from_preset("Generic 2-Deck Controller"));
-        let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
-        for test in &ready.tests {
-            if let Some(def) = crate::catalog::find(test.id) {
-                assert_ne!(def.audience, Audience::Developer, "{}", test.id);
-                assert!(audience_visible(def.audience), "{}", test.id);
+    fn questions_and_listed_tests_fit_the_dj() {
+        // Asked needs make questions only when an answer can help.
+        {
+            let mut facts = HashSet::new();
+            facts.insert(Need::Controller);
+            let alone = assess(&[Need::Turntable], &facts, &[]);
+            assert!(!alone.ready);
+            assert_eq!(
+                alone.missing.as_deref(),
+                Some("a turntable connected to a deck input")
+            );
+            assert_eq!(alone.prompts, [Need::Turntable]);
+
+            // Another missing need means the question cannot make the test ready yet.
+            let blocked = assess(&[Need::Turntable, Need::VolumeFaders], &facts, &[]);
+            assert!(!blocked.ready);
+            assert!(blocked.prompts.is_empty());
+            assert!(blocked.missing.as_deref().unwrap().contains("turntable"));
+
+            let answered_yes = [(Need::Turntable, true)];
+            let done = assess(&[Need::Turntable], &facts, &answered_yes);
+            assert!(done.ready);
+            assert!(done.prompts.is_empty());
+
+            let answered_no = [(Need::Turntable, false)];
+            let decided = assess(
+                &[Need::Turntable, Need::TimecodeRecord],
+                &facts,
+                &answered_no,
+            );
+            assert!(!decided.ready);
+            assert!(decided.prompts.is_empty());
+            assert_eq!(
+                decided.missing.as_deref(),
+                Some("a turntable connected to a deck input and a timecode record")
+            );
+        }
+        // A dj without a turntable gets one turntable question.
+        {
+            let mut app = app_for(targets_from_preset("Generic 2-Deck Controller"));
+            let asked = |app: &mut FakeApp, told: &BTreeMap<Need, bool>| {
+                let ready = readiness(app, told).unwrap();
+                let needs: Vec<Need> = ready.questions.iter().map(|q| q.need).collect();
+                needs
+            };
+            let first = asked(&mut app, &BTreeMap::new());
+            assert!(first.contains(&Need::Turntable), "{first:?}");
+            assert!(
+                !first.iter().any(|&need| needs_turntable(need)),
+                "{first:?}"
+            );
+
+            let no = BTreeMap::from([(Need::Turntable, false)]);
+            assert!(
+                !asked(&mut app, &no)
+                    .iter()
+                    .any(|&need| needs_turntable(need))
+            );
+            let ready = readiness(&mut app, &no).unwrap();
+            for test in ready.tests.iter().filter(|test| test.id.starts_with('V')) {
+                assert!(!test.ready, "{}", test.id);
+            }
+
+            let yes = BTreeMap::from([(Need::Turntable, true)]);
+            assert!(asked(&mut app, &yes).contains(&Need::TimecodeRecord));
+        }
+        // Developer tests are never listed.
+        {
+            let mut app = app_for(targets_from_preset("Generic 2-Deck Controller"));
+            let ready = readiness(&mut app, &BTreeMap::new()).unwrap();
+            for test in &ready.tests {
+                if let Some(def) = crate::catalog::find(test.id) {
+                    assert_ne!(def.audience, Audience::Developer, "{}", test.id);
+                    assert!(audience_visible(def.audience), "{}", test.id);
+                }
             }
         }
     }
@@ -1306,28 +1331,5 @@ mod tests {
                 "AutoDJ is on",
             ]
         );
-    }
-
-    #[test]
-    fn device_names_drop_a_clear_account_name_and_leave_generic_ones() {
-        assert_eq!(
-            sanitize_device_name("  Studio   Interface  "),
-            "Studio Interface"
-        );
-        assert_eq!(sanitize_device_name(""), "");
-        assert!(!sanitize_device_name("()").is_empty());
-        let user = environment_user_names().into_iter().next();
-        if let Some(user) = user {
-            let name = format!("Studio {user} Interface");
-            let cleaned = sanitize_device_name(&name);
-            assert!(
-                !cleaned.to_lowercase().contains(&user.to_lowercase()),
-                "{cleaned}"
-            );
-            assert_eq!(cleaned, "Studio Interface");
-            // Inside a longer word it is not removed.
-            let joined = format!("Studio {user}X Interface");
-            assert!(sanitize_device_name(&joined).contains(&format!("{user}X")));
-        }
     }
 }

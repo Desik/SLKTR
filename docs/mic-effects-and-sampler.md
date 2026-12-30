@@ -6,7 +6,7 @@ order: 5
 
 # Effects, Microphone and Sampler
 
-This chapter covers everything you add on top of the music. If you cannot see the panels, click **CONSOLE**, **MIC** or **SAMPLER** in the top bar.
+This chapter covers everything you add on top of the music. If you cannot see the panels, click **CONSOLE**, **MIC** or **SAMPLER** in the top bar. To change their order, see [Choose the layout](settings-and-files.md#choose-the-layout).
 
 ## How effects work
 
@@ -80,11 +80,22 @@ Three controls here change the echo **and** the reverb together:
 
 ## Dub filter
 
-**DUB FILTER** starts on, but it does not change the sound until you turn **CUT**. At the start, **CUT** is at `20 kHz`.
+**DUB FILTER** starts on, but it does not change the sound until you turn **CUT**, **DRIVE** or **DEPTH**. At the start, **CUT** is at `20 kHz`, **DRIVE** and **DEPTH** are at `0%` and **MIX** is at `100%`.
 
 1. Choose **LP** to keep the low sounds, **HP** to keep the high sounds or **BP** to keep the middle.
 2. Turn **CUT** to sweep. Turn **RES** up for a sharper sound.
 3. To turn the filter off, click the power button beside **DUB FILTER**.
+
+| Control | What it does |
+| --- | --- |
+| **DRIVE** | Pushes the sound into the filter for a warm, rough tone. |
+| **MIX** | Blends the clean sound with the filtered sound. At `100%`, you hear only the filtered sound. |
+| **RATE** | How fast the filter sweeps by itself. |
+| **DEPTH** | How far the sweep moves from **CUT**. At `0%`, the filter stays still. |
+| **SYNC** | Locks the sweep to the beat. **RATE** then sets its length in beats, from `4B` (4 beats) to `1/16B`. |
+| **SINE** / **TRI** / **SAW** / **SQR** | The shape of the sweep: smooth, straight, rising or in jumps. Click to try the next one. |
+
+To make the filter sweep by itself, set **CUT** to the middle of the sweep, then turn up **DEPTH**.
 
 **MUSIC** filters the music and leaves the echoes alone. Click it to change to **MASTER**, which filters the echoes too. Your voice is never filtered.
 
@@ -118,15 +129,15 @@ See [the picture of this view](the-screen.md#isolator-view).
 
 ### Set it up
 
-1. Click **MIC** in the top bar.
-2. Choose your microphone.
+1. Open Settings, choose **Audio Routing**, and select your microphone under **Mic**. Click **APPLY**.
+2. Click **MIC** in the top bar.
 3. Turn the microphone on with the round button beside **MIC**.
 4. Speak at your normal level and turn up **GAIN** until the meter moves well.
 
 ![The left side of the microphone panel with seven numbered controls](images/microphone.webp)
 
 1. **On or off.** The badge on the right shows the state of the microphone.
-2. **Device.** The microphone or input to use.
+2. **Preset.** Choose a voice preset (tone and effects) without changing your microphone input, gain, mute or talkover settings.
 3. **GAIN.** How loud your voice is. The **MIC** knob in the mixer is the same control.
 4. **HPF.** Removes rumble and handling noise.
 5. **LOW** and **HIGH.** The tone of your voice.
@@ -204,7 +215,7 @@ A kit remembers where your sound files are. If you move the files, SLKTR cannot 
 2. Press `M` again, or click **END**, to stop.
 3. Click **SAVE** and choose a place. Click **×** to throw the recording away.
 
-SLKTR records exactly what your main speakers play, as a stereo WAV file.
+SLKTR records exactly what your main speakers play, as a stereo WAV file. The **Recording** page in Settings shows the status of the recording, its format and the longest take, and lets you choose a default save folder (**CHOOSE FOLDER** / **RESET**).
 
 > **Each recording can be up to three minutes long.** SLKTR shows a warning for the last 15 seconds, then stops recording. The music continues. To record a longer set, use a separate recorder.
 

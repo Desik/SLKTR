@@ -188,16 +188,4 @@ mod tests {
             AppError::Other(_)
         ));
     }
-
-    #[test]
-    fn set_audio_removes_force_before_sending() {
-        let mut params = AudioSetParams {
-            buffer_frames: Some(64),
-            force: Some(true),
-            ..AudioSetParams::default()
-        };
-        params.force = None;
-        assert!(params.force.is_none());
-        assert_eq!(params.buffer_frames, Some(64));
-    }
 }

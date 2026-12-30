@@ -14,7 +14,7 @@ To learn a control while you play, hold the pointer over it for a moment. A shor
 
 ![The SLKTR window with ten numbered areas](images/screen-overview.webp)
 
-1. **Top bar.** The menu, layouts, automatic mixing, the panels, sound presets, skin and MIDI.
+1. **Top bar.** Settings, layouts, automatic mixing, the panels, sound presets, skin, shortcut keys and MIDI.
 2. **Deck A.** Plays one track. Its color is green.
 3. **Mixer.** Shapes the sound of both decks and sets your volume.
 4. **Deck B.** Plays the other track. Its color is blue.
@@ -31,38 +31,29 @@ To learn a control while you play, hold the pointer over it for a moment. A shor
 
 ![The left side of the top bar with seven numbered controls](images/screen-header.webp)
 
-1. **Menu.** Audio devices, tooltips, language, waveform settings, updates and **HELP / MANUAL**.
-2. **1 DECK / 2 DECK.** Show one large deck, or both side by side. Press `\` to switch.
-3. **SELECTOR / DJ MODE.** Chooses what the mixer columns show first. Selector shows each deck's effects. DJ mode shows the sound bands.
-4. **BLEND.** How sharply the crossfader changes from one deck to the other.
+1. **SETTINGS** (`≡`). Opens and closes the [Settings window](settings-and-files.md#open-settings): audio devices, DVS, MIDI, shortcuts, looks, layout and more. Press `Ctrl` + `,`.
+2. **1 DECK / 2 DECK.** **1 DECK** shows one large deck. **2 DECK** shows both side by side. Press `\` to switch.
+3. **SELECTOR / DJ MODE.** Chooses what the mixer columns show first. **SELECTOR** shows each deck's effects. **DJ MODE** shows the sound bands.
+4. **BLEND.** How sharply the crossfader changes from one deck to the other. Click it for **CUT** or **LINEAR**.
 5. **AUTO.** SLKTR loads and mixes the next track for you. The arrow opens its settings.
 6. **MIX.** Turns automatic transitions between the decks on or off. The arrow opens the style and length.
 7. **FX / ISO.** Changes this deck's column in the mixer. **FX** shows echo, reverb and filter. **ISO** shows the four sound bands.
 
 ### Right side
 
-![The right side of the top bar with four numbered controls](images/screen-header-right.webp)
+![The right side of the top bar with five numbered controls](images/screen-header-right.webp)
 
-1. **LIBRARY, CONSOLE, MIC and SAMPLER.** Show or hide each panel. A filled button means the panel is open.
+1. **LIBRARY, CONSOLE, SAMPLER and MIC.** Show or hide each panel. A filled button means the panel is open. On a small window, these buttons show only their icons.
 2. **PRESET.** Save or recall a set of sound settings.
-3. **Skin.** Choose **MATTE**, **REGGAE**, **PREAMP** or **ROOTS**. Press `/` to try the next one.
-4. **MIDI.** Assign a button or knob on your controller. See [MIDI Controllers](midi-controllers.md).
+3. **Skin.** Choose **MATTE**, **REGGAE**, **PREAMP** or **ROOTS**. Press `/` to try the next one. For your own skin, use [Appearance](settings-and-files.md#change-how-it-looks).
+4. **KEY** (the letter K). Turns on [KEY mode](keyboard-and-mouse.md#set-keys-on-the-console), to set keyboard shortcuts on the screen.
+5. **MIDI** (the piano keys). Assigns a button or knob on your controller. See [MIDI Controllers](midi-controllers.md).
 
-### The menu
+When **KEY** is on, its button is solid amber. When **MIDI** is on, its button is solid teal. These are the **MATTE** skin colors; other skins use their own. **KEY** and **MIDI** cannot be on at the same time. The window buttons to their right minimize, maximize and close SLKTR. Press `F11` for full screen.
 
-![The menu with nine numbered areas](images/main-menu.webp)
+### Settings
 
-1. **AUDIO OUTPUTS.** Your speakers, headphones and microphone.
-2. **ISOLATOR.** Four sound system bands (**SYSTEM**), four club bands (**CLUB**) or three bands with a filter (**STANDARD**). See [Choose the isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
-3. **KEYS.** How musical keys are written: **STANDARD**, **CAMELOT** or **OPEN KEY**.
-4. **LANGUAGE.** The language of the tooltips, English or Spanish.
-5. **WAVEFORM.** One color (**MONO**) or three (**3-BAND**), and a smooth outline (**CONT**) or **BARS**.
-6. **WAVE COLORS.** The colors for **3-BAND**: **RGB**, **RBX**, **DUB**, **COOL** or **IR**.
-7. **AUDIO I/O & CHANNEL MATRIX.** All your sound devices and their settings. See [Audio Setup](audio-setup.md).
-8. **ENABLE DVS.** Turns on control with timecode vinyl. See [Timecode Vinyl](timecode-vinyl.md).
-9. **HELP / MANUAL.** Opens this manual, also without the internet.
-
-The menu also has the crossfader curve, the tooltip detail, full screen, **RESCAN DEVICES**, updates and **RESET LIBRARY**.
+Everything else is in the [Settings window](settings-and-files.md#open-settings). Open it with **SETTINGS** at the top left.
 
 ## A deck
 
@@ -127,7 +118,7 @@ Press `Tab` to close the library. Large faders take its place, for working the s
 
 ![The isolator view with six numbered controls](images/isolators.webp)
 
-1. **Sound bands.** The same bands as in the mixer. There are four, or three wider ones in the **STANDARD** [isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
+1. **Sound bands.** The same bands as in the mixer. There are four, or three wider ones in the **Standard** [isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
 2. **KILL.** Cuts the band until you press it again.
 3. **HOLD.** Cuts the band while you hold it.
 4. **A VOL and B VOL.** The volume of each deck. The top is normal volume and the bottom is silent. Your headphones still play the deck when its volume is down. To make a quiet track louder, use **GAIN**.
@@ -182,7 +173,10 @@ Each effect has a power button beside its name. **TAPE ECHO**, **REVERB**, **DUB
 
 1. **DUB FILTER.** Turns the sweeping filter on or off. It starts on at 20 kHz, which does not change the sound until you turn **CUT**.
 2. **CUT.** Sweeps the filter from low sounds to high sounds. **RES** makes the sweep sharper.
-3. **LP, HP and BP.** Let through the low, high or middle sounds. The button beside them shows **MUSIC** or **MASTER** and sets what the filter changes: the music only, or the whole master mix.
+3. **LP, HP and BP.** Let through the low, high or middle sounds. The button beside them shows **MUSIC** or **MASTER** and sets what the filter changes: the music only, or the whole master mix. The other filter controls are in the same panel:
+   - **DRIVE** gives a warm, rough tone. **MIX** blends the clean and filtered sound.
+   - **RATE** and **DEPTH** set how fast and how far the filter sweeps by itself.
+   - **SYNC** locks the sweep to the beat. The button beside it shows the wave, **SINE**, **TRI**, **SAW** or **SQR**. Click it for the next one.
 4. **AUX PUNCH.** Turns on the two punch buttons.
 5. **PUNCH.** Hold to send a short burst into the echo or reverb. Press `D` for echo and `F` for reverb.
 6. **DUB SIREN.** Turns the siren on or off.
@@ -212,4 +206,4 @@ The bottom line shows messages on the left, your MIDI and audio status, and the 
 - **REC.** Records your mix. Press `M` to start or stop.
 - **STOP AUDIO.** Stops every sound at once. SLKTR asks you to confirm.
 
-When you turn on **MIDI** in the top bar, or press `F6`, the MIDI Learn row appears in this bottom line, left of **REC**. The panels above stay where they are. The row has a controller preset list, **PICKUP**, **LED**, **CLEAR**, the buttons **DEF**, **SAV**, **LOD**, **EXP** and **IMP**, and **EXIT**. See [MIDI Controllers](midi-controllers.md).
+When you turn on **MIDI** in the top bar, or press `F6`, the MIDI Learn row appears in this bottom line, left of **REC**. The panels above stay where they are. The row has a controller preset list, **PICKUP**, **LED**, **CLEAR**, the buttons **Default**, **Save**, **Load**, **Export** and **Import**, and **EXIT**. See [MIDI Controllers](midi-controllers.md).

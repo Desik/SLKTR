@@ -482,296 +482,296 @@ mod tests {
     }
 
     #[test]
-    fn relink_resolves_from_origin_or_root_and_is_noop_without_either() {
-        let directory = temp_test_dir("relink-move");
-        let moved = directory.join("new").join("track.wav");
-        std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
-        std::fs::write(&moved, b"RIFFdata").unwrap();
+    fn relink_and_find_moved_tracks_never_guess() {
+        {
+            // Relink resolves from origin or root and is noop without either.
+            let directory = temp_test_dir("relink-move");
+            let moved = directory.join("new").join("track.wav");
+            std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+            std::fs::write(&moved, b"RIFFdata").unwrap();
 
-        let mut playlist = ImportedPlaylist::new("Set");
-        let mut track = ImportedTrack::new(directory.join("old").join("track.wav"));
-        track.missing = true;
-        playlist.tracks.push(track);
+            let mut playlist = ImportedPlaylist::new("Set");
+            let mut track = ImportedTrack::new(directory.join("old").join("track.wav"));
+            track.missing = true;
+            playlist.tracks.push(track);
 
-        let mut imported = ImportedCrate::new("set", ImportSource::M3u);
-        imported.origin = Some(directory.join("set.m3u"));
-        imported.playlists.push(playlist);
+            let mut imported = ImportedCrate::new("set", ImportSource::M3u);
+            imported.origin = Some(directory.join("set.m3u"));
+            imported.playlists.push(playlist);
 
-        assert_eq!(
-            relink_missing_tracks(&mut imported, None),
-            1,
-            "origin parent should be used to relink a moved track"
-        );
-        let track = &imported.playlists[0].tracks[0];
-        assert_eq!(track.path, moved, "relinked path should update");
-        assert!(!track.missing, "relinked track should no longer be missing");
-        assert_eq!(
-            track.analysis.fingerprint.size, 8,
-            "relink should refresh the fingerprint"
-        );
-        assert_eq!(
-            relink_missing_tracks(&mut imported, None),
-            0,
-            "second relink should be a no-op"
-        );
-        let _ = std::fs::remove_dir_all(directory);
+            assert_eq!(
+                relink_missing_tracks(&mut imported, None),
+                1,
+                "origin parent should be used to relink a moved track"
+            );
+            let track = &imported.playlists[0].tracks[0];
+            assert_eq!(track.path, moved, "relinked path should update");
+            assert!(!track.missing, "relinked track should no longer be missing");
+            assert_eq!(
+                track.analysis.fingerprint.size, 8,
+                "relink should refresh the fingerprint"
+            );
+            assert_eq!(
+                relink_missing_tracks(&mut imported, None),
+                0,
+                "second relink should be a no-op"
+            );
+            let _ = std::fs::remove_dir_all(directory);
 
-        let mut playlist = ImportedPlaylist::new("Set");
-        let mut track = ImportedTrack::new(PathBuf::from("gone/track.wav"));
-        track.missing = true;
-        playlist.tracks.push(track);
-        let mut imported = ImportedCrate::new("set", ImportSource::M3u);
-        imported.playlists.push(playlist);
+            let mut playlist = ImportedPlaylist::new("Set");
+            let mut track = ImportedTrack::new(PathBuf::from("gone/track.wav"));
+            track.missing = true;
+            playlist.tracks.push(track);
+            let mut imported = ImportedCrate::new("set", ImportSource::M3u);
+            imported.playlists.push(playlist);
 
-        assert_eq!(
-            relink_missing_tracks(&mut imported, None),
-            0,
-            "relink without root or origin should do nothing"
-        );
-        assert!(
-            imported.playlists[0].tracks[0].missing,
-            "track should remain missing without a lookup root"
-        );
-    }
+            assert_eq!(
+                relink_missing_tracks(&mut imported, None),
+                0,
+                "relink without root or origin should do nothing"
+            );
+            assert!(
+                imported.playlists[0].tracks[0].missing,
+                "track should remain missing without a lookup root"
+            );
+        }
+        {
+            // Relink handles duplicate filenames by duration or skips ambiguous.
+            let directory = temp_test_dir("relink-duration");
+            let short = directory.join("a").join("same.wav");
+            let long = directory.join("b").join("same.wav");
+            std::fs::create_dir_all(short.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(long.parent().unwrap()).unwrap();
+            std::fs::write(&short, b"short").unwrap();
+            std::fs::write(&long, b"longer").unwrap();
 
-    #[test]
-    fn relink_handles_duplicate_filenames_by_duration_or_skips_ambiguous() {
-        let directory = temp_test_dir("relink-duration");
-        let short = directory.join("a").join("same.wav");
-        let long = directory.join("b").join("same.wav");
-        std::fs::create_dir_all(short.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(long.parent().unwrap()).unwrap();
-        std::fs::write(&short, b"short").unwrap();
-        std::fs::write(&long, b"longer").unwrap();
+            let mut playlist = ImportedPlaylist::new("Set");
+            let mut first = ImportedTrack::new(short.clone());
+            first.duration = Some(10.0);
+            let mut second = ImportedTrack::new(long.clone());
+            second.duration = Some(20.0);
+            let mut missing = ImportedTrack::new(directory.join("elsewhere").join("same.wav"));
+            missing.missing = true;
+            missing.duration = Some(20.0);
+            playlist.tracks.extend([first, second, missing]);
 
-        let mut playlist = ImportedPlaylist::new("Set");
-        let mut first = ImportedTrack::new(short.clone());
-        first.duration = Some(10.0);
-        let mut second = ImportedTrack::new(long.clone());
-        second.duration = Some(20.0);
-        let mut missing = ImportedTrack::new(directory.join("elsewhere").join("same.wav"));
-        missing.missing = true;
-        missing.duration = Some(20.0);
-        playlist.tracks.extend([first, second, missing]);
+            let mut imported = ImportedCrate::new("set", ImportSource::M3u);
+            imported.playlists.push(playlist);
 
-        let mut imported = ImportedCrate::new("set", ImportSource::M3u);
-        imported.playlists.push(playlist);
+            assert_eq!(
+                relink_missing_tracks(&mut imported, Some(&directory)),
+                1,
+                "matching duration should disambiguate duplicate filenames"
+            );
+            assert_eq!(
+                imported.playlists[0].tracks[2].path, long,
+                "relink should choose the duration-matching duplicate"
+            );
+            assert!(
+                !imported.playlists[0].tracks[2].missing,
+                "duration-matched track should no longer be missing"
+            );
+            let _ = std::fs::remove_dir_all(directory);
 
-        assert_eq!(
-            relink_missing_tracks(&mut imported, Some(&directory)),
-            1,
-            "matching duration should disambiguate duplicate filenames"
-        );
-        assert_eq!(
-            imported.playlists[0].tracks[2].path, long,
-            "relink should choose the duration-matching duplicate"
-        );
-        assert!(
-            !imported.playlists[0].tracks[2].missing,
-            "duration-matched track should no longer be missing"
-        );
-        let _ = std::fs::remove_dir_all(directory);
+            let directory = temp_test_dir("relink-ambiguous");
+            let first = directory.join("a").join("duplicate.wav");
+            let second = directory.join("b").join("duplicate.wav");
+            std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+            std::fs::write(&first, b"a").unwrap();
+            std::fs::write(&second, b"b").unwrap();
 
-        let directory = temp_test_dir("relink-ambiguous");
-        let first = directory.join("a").join("duplicate.wav");
-        let second = directory.join("b").join("duplicate.wav");
-        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(second.parent().unwrap()).unwrap();
-        std::fs::write(&first, b"a").unwrap();
-        std::fs::write(&second, b"b").unwrap();
+            let mut playlist = ImportedPlaylist::new("Set");
+            let mut track = ImportedTrack::new(directory.join("elsewhere").join("duplicate.wav"));
+            track.missing = true;
+            playlist.tracks.push(track);
+            let mut imported = ImportedCrate::new("set", ImportSource::M3u);
+            imported.playlists.push(playlist);
 
-        let mut playlist = ImportedPlaylist::new("Set");
-        let mut track = ImportedTrack::new(directory.join("elsewhere").join("duplicate.wav"));
-        track.missing = true;
-        playlist.tracks.push(track);
-        let mut imported = ImportedCrate::new("set", ImportSource::M3u);
-        imported.playlists.push(playlist);
+            assert_eq!(
+                relink_missing_tracks(&mut imported, Some(&directory)),
+                0,
+                "ambiguous duplicate filenames without duration should be skipped"
+            );
+            assert!(
+                imported.playlists[0].tracks[0].missing,
+                "ambiguous track should remain missing"
+            );
+            let _ = std::fs::remove_dir_all(directory);
+        }
+        {
+            // Find moved tracks matches name and size or reports ambiguity.
+            let directory = temp_test_dir("find-moved");
+            let short = directory.join("a").join("song.flac");
+            let long = directory.join("b").join("song.flac");
+            std::fs::create_dir_all(short.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(long.parent().unwrap()).unwrap();
+            std::fs::write(&short, b"short").unwrap();
+            std::fs::write(&long, b"longer-audio").unwrap();
 
-        assert_eq!(
-            relink_missing_tracks(&mut imported, Some(&directory)),
-            0,
-            "ambiguous duplicate filenames without duration should be skipped"
-        );
-        assert!(
-            imported.playlists[0].tracks[0].missing,
-            "ambiguous track should remain missing"
-        );
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn find_moved_tracks_matches_name_and_size_or_reports_ambiguity() {
-        let directory = temp_test_dir("find-moved");
-        let short = directory.join("a").join("song.flac");
-        let long = directory.join("b").join("song.flac");
-        std::fs::create_dir_all(short.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(long.parent().unwrap()).unwrap();
-        std::fs::write(&short, b"short").unwrap();
-        std::fs::write(&long, b"longer-audio").unwrap();
-
-        let gone = directory.join("gone").join("absent.mp3");
-        let search = find_moved_tracks(
-            &[MissingTrack {
-                path: gone.clone(),
-                size: None,
-                duration: None,
-            }],
-            &FileIndex::below(&directory),
-        );
-        assert!(search.moves.is_empty());
-        assert_eq!((search.not_found, search.ambiguous), (1, 0));
-        assert!(!search.incomplete);
-
-        let unique = directory.join("c").join("unique.mp3");
-        std::fs::create_dir_all(unique.parent().unwrap()).unwrap();
-        std::fs::write(&unique, b"audio").unwrap();
-        std::fs::write(unique.with_extension("txt"), b"not audio").unwrap();
-        let search = find_moved_tracks(
-            &[MissingTrack {
-                path: directory.join("old").join("unique.mp3"),
-                size: None,
-                duration: None,
-            }],
-            &FileIndex::below(&directory),
-        );
-        assert_eq!(
-            search.moves,
-            vec![TrackMove {
-                old: directory.join("old").join("unique.mp3"),
-                new: unique.clone(),
-                fingerprint: FileFingerprint {
-                    size: 5,
-                    modified_unix_ms: FileFingerprint::from_path(&unique)
-                        .unwrap()
-                        .modified_unix_ms,
-                },
-            }]
-        );
-        assert_eq!((search.not_found, search.ambiguous), (0, 0));
-
-        let search = find_moved_tracks(
-            &[MissingTrack {
-                path: directory.join("old").join("song.flac"),
-                size: Some(12),
-                duration: None,
-            }],
-            &FileIndex::below(&directory),
-        );
-        assert_eq!(search.moves[0].new, long, "saved size picks the file");
-        assert_eq!((search.not_found, search.ambiguous), (0, 0));
-
-        let search = find_moved_tracks(
-            &[MissingTrack {
-                path: directory.join("old").join("song.flac"),
-                size: None,
-                duration: None,
-            }],
-            &FileIndex::below(&directory),
-        );
-        assert!(search.moves.is_empty());
-        assert_eq!((search.not_found, search.ambiguous), (0, 1));
-
-        let search = find_moved_tracks(
-            &[MissingTrack {
-                path: directory.join("old").join("song.flac"),
-                size: Some(99),
-                duration: None,
-            }],
-            &FileIndex::below(&directory),
-        );
-        assert!(
-            search.moves.is_empty(),
-            "a saved size that matches none is ambiguous"
-        );
-        assert_eq!((search.not_found, search.ambiguous), (0, 1));
-
-        // One file of that name, but not the one that was saved.
-        let search = find_moved_tracks(
-            &[MissingTrack {
-                path: directory.join("old").join("unique.mp3"),
-                size: Some(99),
-                duration: None,
-            }],
-            &FileIndex::below(&directory),
-        );
-        assert!(search.moves.is_empty(), "another track with the same name");
-        assert_eq!((search.not_found, search.ambiguous), (0, 1));
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn find_moved_tracks_never_gives_one_file_to_two_missing_tracks() {
-        let directory = temp_test_dir("find-moved-shared");
-        let moved = directory.join("moved").join("same.wav");
-        std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
-        std::fs::write(&moved, b"123456").unwrap();
-        let first = directory.join("old").join("a").join("same.wav");
-        let second = directory.join("old").join("b").join("same.wav");
-
-        let search = find_moved_tracks(
-            &[
-                MissingTrack {
-                    path: second.clone(),
+            let gone = directory.join("gone").join("absent.mp3");
+            let search = find_moved_tracks(
+                &[MissingTrack {
+                    path: gone.clone(),
                     size: None,
                     duration: None,
-                },
-                MissingTrack {
-                    path: first.clone(),
-                    size: Some(6),
-                    duration: None,
-                },
-            ],
-            &FileIndex::below(&directory),
-        );
-        assert_eq!(
-            search.moves,
-            vec![TrackMove {
-                old: first.clone(),
-                new: moved.clone(),
-                fingerprint: FileFingerprint::from_path(&moved).unwrap(),
-            }],
-            "the size match takes the file even when listed second"
-        );
-        assert_eq!((search.not_found, search.ambiguous), (0, 1));
+                }],
+                &FileIndex::below(&directory),
+            );
+            assert!(search.moves.is_empty());
+            assert_eq!((search.not_found, search.ambiguous), (1, 0));
+            assert!(!search.incomplete);
 
-        let search = find_moved_tracks(
-            &[
-                MissingTrack {
-                    path: second.clone(),
+            let unique = directory.join("c").join("unique.mp3");
+            std::fs::create_dir_all(unique.parent().unwrap()).unwrap();
+            std::fs::write(&unique, b"audio").unwrap();
+            std::fs::write(unique.with_extension("txt"), b"not audio").unwrap();
+            let search = find_moved_tracks(
+                &[MissingTrack {
+                    path: directory.join("old").join("unique.mp3"),
                     size: None,
                     duration: None,
-                },
-                MissingTrack {
-                    path: first.clone(),
+                }],
+                &FileIndex::below(&directory),
+            );
+            assert_eq!(
+                search.moves,
+                vec![TrackMove {
+                    old: directory.join("old").join("unique.mp3"),
+                    new: unique.clone(),
+                    fingerprint: FileFingerprint {
+                        size: 5,
+                        modified_unix_ms: FileFingerprint::from_path(&unique)
+                            .unwrap()
+                            .modified_unix_ms,
+                    },
+                }]
+            );
+            assert_eq!((search.not_found, search.ambiguous), (0, 0));
+
+            let search = find_moved_tracks(
+                &[MissingTrack {
+                    path: directory.join("old").join("song.flac"),
+                    size: Some(12),
+                    duration: None,
+                }],
+                &FileIndex::below(&directory),
+            );
+            assert_eq!(search.moves[0].new, long, "saved size picks the file");
+            assert_eq!((search.not_found, search.ambiguous), (0, 0));
+
+            let search = find_moved_tracks(
+                &[MissingTrack {
+                    path: directory.join("old").join("song.flac"),
                     size: None,
                     duration: None,
-                },
-            ],
-            &FileIndex::below(&directory),
-        );
-        assert!(search.moves.is_empty(), "neither track may guess");
-        assert_eq!((search.not_found, search.ambiguous), (0, 2));
+                }],
+                &FileIndex::below(&directory),
+            );
+            assert!(search.moves.is_empty());
+            assert_eq!((search.not_found, search.ambiguous), (0, 1));
 
-        let search = find_moved_tracks(
-            &[
-                MissingTrack {
-                    path: second,
-                    size: Some(6),
+            let search = find_moved_tracks(
+                &[MissingTrack {
+                    path: directory.join("old").join("song.flac"),
+                    size: Some(99),
                     duration: None,
-                },
-                MissingTrack {
-                    path: first,
-                    size: Some(6),
+                }],
+                &FileIndex::below(&directory),
+            );
+            assert!(
+                search.moves.is_empty(),
+                "a saved size that matches none is ambiguous"
+            );
+            assert_eq!((search.not_found, search.ambiguous), (0, 1));
+
+            // One file of that name, but not the one that was saved.
+            let search = find_moved_tracks(
+                &[MissingTrack {
+                    path: directory.join("old").join("unique.mp3"),
+                    size: Some(99),
                     duration: None,
-                },
-            ],
-            &FileIndex::below(&directory),
-        );
-        assert!(
-            search.moves.is_empty(),
-            "two equal size matches are still a tie"
-        );
-        assert_eq!((search.not_found, search.ambiguous), (0, 2));
-        let _ = std::fs::remove_dir_all(directory);
+                }],
+                &FileIndex::below(&directory),
+            );
+            assert!(search.moves.is_empty(), "another track with the same name");
+            assert_eq!((search.not_found, search.ambiguous), (0, 1));
+            let _ = std::fs::remove_dir_all(directory);
+        }
+        {
+            // Find moved tracks never gives one file to two missing tracks.
+            let directory = temp_test_dir("find-moved-shared");
+            let moved = directory.join("moved").join("same.wav");
+            std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+            std::fs::write(&moved, b"123456").unwrap();
+            let first = directory.join("old").join("a").join("same.wav");
+            let second = directory.join("old").join("b").join("same.wav");
+
+            let search = find_moved_tracks(
+                &[
+                    MissingTrack {
+                        path: second.clone(),
+                        size: None,
+                        duration: None,
+                    },
+                    MissingTrack {
+                        path: first.clone(),
+                        size: Some(6),
+                        duration: None,
+                    },
+                ],
+                &FileIndex::below(&directory),
+            );
+            assert_eq!(
+                search.moves,
+                vec![TrackMove {
+                    old: first.clone(),
+                    new: moved.clone(),
+                    fingerprint: FileFingerprint::from_path(&moved).unwrap(),
+                }],
+                "the size match takes the file even when listed second"
+            );
+            assert_eq!((search.not_found, search.ambiguous), (0, 1));
+
+            let search = find_moved_tracks(
+                &[
+                    MissingTrack {
+                        path: second.clone(),
+                        size: None,
+                        duration: None,
+                    },
+                    MissingTrack {
+                        path: first.clone(),
+                        size: None,
+                        duration: None,
+                    },
+                ],
+                &FileIndex::below(&directory),
+            );
+            assert!(search.moves.is_empty(), "neither track may guess");
+            assert_eq!((search.not_found, search.ambiguous), (0, 2));
+
+            let search = find_moved_tracks(
+                &[
+                    MissingTrack {
+                        path: second,
+                        size: Some(6),
+                        duration: None,
+                    },
+                    MissingTrack {
+                        path: first,
+                        size: Some(6),
+                        duration: None,
+                    },
+                ],
+                &FileIndex::below(&directory),
+            );
+            assert!(
+                search.moves.is_empty(),
+                "two equal size matches are still a tie"
+            );
+            assert_eq!((search.not_found, search.ambiguous), (0, 2));
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 }

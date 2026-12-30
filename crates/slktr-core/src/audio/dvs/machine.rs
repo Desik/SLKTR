@@ -997,552 +997,554 @@ mod tests {
     }
 
     #[test]
-    fn abs_seeks_once_to_the_needle_then_corrects_drift_without_seeking() {
-        for frames in [64, 256, 2_048] {
-            let mut rig = Rig::new(settings(DvsMode::Abs));
-            let armed = rig.step_frames(Some(block(1.0, None)), frames);
-            assert_eq!(armed.state, DvsMachineState::Armed);
-            assert_eq!(armed.drive, DeckDrive::Internal);
+    fn abs_rel_position_following() {
+        {
+            // Abs seeks once to the needle then corrects drift without seeking.
+            for frames in [64, 256, 2_048] {
+                let mut rig = Rig::new(settings(DvsMode::Abs));
+                let armed = rig.step_frames(Some(block(1.0, None)), frames);
+                assert_eq!(armed.state, DvsMachineState::Armed);
+                assert_eq!(armed.drive, DeckDrive::Internal);
 
-            // The record runs 0.2% fast against its own velocity reading, so it drifts.
-            let mut needle = 5.0;
-            let mut seeks = 0;
-            for _ in 0..(10.0 * RATE) as u32 / frames {
-                let action = rig.step_frames(Some(block(1.0, Some(needle))), frames);
-                assert_eq!(action.state, DvsMachineState::Locked);
-                assert!((0.97..=1.03).contains(&rate(action)), "{action:?}");
-                seeks += u32::from(action.seek_to_frame.is_some());
-                needle += f64::from(frames) / RATE * 1.002;
-            }
-            assert_eq!(seeks, 1, "{frames}-frame blocks");
-            let error = needle - rig.deck.position() / RATE;
-            assert!(error.abs() < 0.005, "{frames}-frame blocks: {error}");
-        }
-    }
-
-    #[test]
-    fn abs_follows_a_needle_drop_but_not_a_single_bad_position() {
-        let mut rig = Rig::new(settings(DvsMode::Abs));
-        let mut needle = 5.0;
-        let mut step = |rig: &mut Rig, offset: f64| {
-            let action = rig.step(Some(block(1.0, Some(needle + offset))));
-            needle += f64::from(FRAMES) / RATE;
-            action
-        };
-        for _ in 0..200 {
-            step(&mut rig, 0.0);
-        }
-        assert_eq!(step(&mut rig, 9.0).seek_to_frame, None);
-        assert_eq!(step(&mut rig, 0.0).seek_to_frame, None);
-        let seeks = (0..50)
-            .filter(|_| step(&mut rig, 9.0).seek_to_frame.is_some())
-            .count();
-        assert_eq!(seeks, 1);
-        assert!((rig.deck.position() / RATE - needle - 9.0).abs() < 0.01);
-
-        // Lead-in holds the deck at the start. Beyond the end the seek stops at the track length.
-        let mut rig = Rig::new(settings(DvsMode::Abs));
-        rig.run(block(1.0, Some(0.0)), 2.0);
-        assert!(rig.deck.position() < 0.01 * RATE, "{}", rig.deck.position());
-        let mut rig = Rig::new(settings(DvsMode::Abs));
-        let action = rig.step(Some(block(1.0, Some(500.0))));
-        assert_eq!(action.seek_to_frame, Some(rig.track.frames()));
-    }
-
-    #[test]
-    fn a_jump_in_abs_switches_to_rel_until_abs_is_chosen_again() {
-        let mut rig = Rig::new(settings(DvsMode::Abs));
-        rig.run(block(0.0, Some(5.0)), 0.2);
-        rig.machine.on_transport_jump();
-        rig.deck.set_position(20 * u64::from(ENGINE_RATE));
-        for _ in 0..100 {
-            rig.machine.configure(settings(DvsMode::Abs));
-            let action = rig.step(Some(block(0.0, Some(5.0))));
-            assert_eq!(action.effective_mode, DvsMode::Rel);
-            assert_eq!(action.seek_to_frame, None);
-        }
-        assert!((rig.deck.position() / RATE - 20.0).abs() < 0.01);
-
-        rig.machine.set_mode(DvsMode::Abs);
-        let action = rig.step(Some(block(0.0, Some(5.0))));
-        assert_eq!(action.state, DvsMachineState::Locked);
-        assert_eq!(action.seek_to_frame, Some(5 * u64::from(ENGINE_RATE)));
-    }
-
-    #[test]
-    fn each_loss_policy_applies_after_the_hold_time_and_relocks() {
-        for (policy, state) in [
-            (SignalLossPolicy::FallbackInt, DvsMachineState::FallbackInt),
-            (SignalLossPolicy::Hold, DvsMachineState::Stopped),
-            (SignalLossPolicy::Stop, DvsMachineState::Stopped),
-        ] {
-            for auto_relock in [true, false] {
-                let mut rig = Rig::new(DvsDeckSettings {
-                    on_signal_loss: policy,
-                    auto_relock,
-                    ..settings(DvsMode::Rel)
-                });
-                rig.internal_rate = 1.08;
-                rig.run(block(0.9, None), 0.5);
-
-                let lost = DvsBlock::default();
-                let mut coasted = 0;
-                let mut last = rate(rig.step(Some(lost)));
-                assert_eq!(rig.machine.state(), DvsMachineState::Coasting);
-                let mut action = rig.step(Some(lost));
-                while action.state == DvsMachineState::Coasting {
-                    assert!((rate(action) - 0.9).abs() < 0.001);
-                    coasted += FRAMES;
-                    action = rig.step(Some(lost));
+                // The record runs 0.2% fast against its own velocity reading, so it drifts.
+                let mut needle = 5.0;
+                let mut seeks = 0;
+                for _ in 0..(10.0 * RATE) as u32 / frames {
+                    let action = rig.step_frames(Some(block(1.0, Some(needle))), frames);
+                    assert_eq!(action.state, DvsMachineState::Locked);
+                    assert!((0.97..=1.03).contains(&rate(action)), "{action:?}");
+                    seeks += u32::from(action.seek_to_frame.is_some());
+                    needle += f64::from(frames) / RATE * 1.002;
                 }
-                let hold = ENGINE_RATE * 3 / 10;
-                assert!(coasted.abs_diff(hold) <= FRAMES * 2, "{coasted}");
-                assert_eq!(action.state, state);
-                assert_eq!(action.force_pause, policy == SignalLossPolicy::Stop);
+                assert_eq!(seeks, 1, "{frames}-frame blocks");
+                let error = needle - rig.deck.position() / RATE;
+                assert!(error.abs() < 0.005, "{frames}-frame blocks: {error}");
+            }
+        }
+        {
+            // Abs follows a needle drop but not a single bad position.
+            let mut rig = Rig::new(settings(DvsMode::Abs));
+            let mut needle = 5.0;
+            let mut step = |rig: &mut Rig, offset: f64| {
+                let action = rig.step(Some(block(1.0, Some(needle + offset))));
+                needle += f64::from(FRAMES) / RATE;
+                action
+            };
+            for _ in 0..200 {
+                step(&mut rig, 0.0);
+            }
+            assert_eq!(step(&mut rig, 9.0).seek_to_frame, None);
+            assert_eq!(step(&mut rig, 0.0).seek_to_frame, None);
+            let seeks = (0..50)
+                .filter(|_| step(&mut rig, 9.0).seek_to_frame.is_some())
+                .count();
+            assert_eq!(seeks, 1);
+            assert!((rig.deck.position() / RATE - needle - 9.0).abs() < 0.01);
 
-                if policy == SignalLossPolicy::FallbackInt {
-                    while let DeckDrive::Timecode { rate } = action.drive {
-                        assert!((rate - last).abs() < 0.01, "ramp step {last} to {rate}");
-                        assert_eq!(action.fallback_rate, Some(rate as f32));
-                        last = rate;
+            // Lead-in holds the deck at the start. Beyond the end the seek stops at the track length.
+            let mut rig = Rig::new(settings(DvsMode::Abs));
+            rig.run(block(1.0, Some(0.0)), 2.0);
+            assert!(rig.deck.position() < 0.01 * RATE, "{}", rig.deck.position());
+            let mut rig = Rig::new(settings(DvsMode::Abs));
+            let action = rig.step(Some(block(1.0, Some(500.0))));
+            assert_eq!(action.seek_to_frame, Some(rig.track.frames()));
+        }
+        {
+            // A jump in abs switches to rel until abs is chosen again.
+            let mut rig = Rig::new(settings(DvsMode::Abs));
+            rig.run(block(0.0, Some(5.0)), 0.2);
+            rig.machine.on_transport_jump();
+            rig.deck.set_position(20 * u64::from(ENGINE_RATE));
+            for _ in 0..100 {
+                rig.machine.configure(settings(DvsMode::Abs));
+                let action = rig.step(Some(block(0.0, Some(5.0))));
+                assert_eq!(action.effective_mode, DvsMode::Rel);
+                assert_eq!(action.seek_to_frame, None);
+            }
+            assert!((rig.deck.position() / RATE - 20.0).abs() < 0.01);
+
+            rig.machine.set_mode(DvsMode::Abs);
+            let action = rig.step(Some(block(0.0, Some(5.0))));
+            assert_eq!(action.state, DvsMachineState::Locked);
+            assert_eq!(action.seek_to_frame, Some(5 * u64::from(ENGINE_RATE)));
+        }
+        {
+            // Sticker lock anchors abs and leaves rel unaffected.
+            // Raw record position 25 s with a 10 s Sticker Lock plays from 15 s.
+            let mut rig = Rig::new(DvsDeckSettings {
+                mode: DvsMode::Abs,
+                lead_in_offset_secs: 10.0,
+                ..DvsDeckSettings::default()
+            });
+            let action = rig.step(Some(block(0.0, Some(25.0))));
+            assert_eq!(action.state, DvsMachineState::Locked);
+            assert_eq!(action.seek_to_frame, Some(15 * u64::from(ENGINE_RATE)));
+
+            // The raw position wins when the decoder supplies both raw and offset positions.
+            let mut rig = Rig::new(DvsDeckSettings {
+                mode: DvsMode::Abs,
+                lead_in_offset_secs: 10.0,
+                ..DvsDeckSettings::default()
+            });
+            let mut decoded = block(0.0, Some(5.0));
+            decoded.raw_position_seconds = Some(25.0);
+            let action = rig.step(Some(decoded));
+            assert_eq!(action.seek_to_frame, Some(15 * u64::from(ENGINE_RATE)));
+
+            // A needle behind the sticker resolves to the start of the track and pulls back to 0.
+            let mut rig = Rig::new(DvsDeckSettings {
+                mode: DvsMode::Abs,
+                lead_in_offset_secs: 30.0,
+                ..DvsDeckSettings::default()
+            });
+            rig.deck.set_position(5 * u64::from(ENGINE_RATE));
+            let action = rig.step(Some(block(0.0, Some(12.0))));
+            assert_eq!(action.seek_to_frame, Some(0));
+            assert_eq!(rate(action), 0.0);
+
+            // REL follows the same speed and never seeks because of the offset.
+            let mut rig = Rig::new(DvsDeckSettings {
+                mode: DvsMode::Rel,
+                lead_in_offset_secs: 10.0,
+                ..DvsDeckSettings::default()
+            });
+            let mut action = DvsDriveAction::default();
+            for _ in 0..100 {
+                action = rig.step(Some(block(1.0, Some(25.0))));
+                assert_eq!(action.effective_mode, DvsMode::Rel);
+                assert_eq!(action.state, DvsMachineState::Locked);
+                assert_eq!(action.seek_to_frame, None);
+            }
+            assert!((rate(action) - 1.0).abs() < 0.01);
+        }
+        {
+            // Thru and int ignore timecode.
+            let mut rig = Rig::new(settings(DvsMode::Rel));
+            rig.run(block(1.0, None), 0.2);
+            rig.machine.set_mode(DvsMode::Thru);
+            rig.step(Some(block(1.0, None)));
+            rig.run(block(1.0, None), 0.1);
+            let parked = rig.deck.position();
+            let action = rig.run(block(1.0, None), 0.2);
+            assert!(action.thru_active && action.state == DvsMachineState::Thru);
+            assert_eq!(rig.deck.position(), parked);
+            rig.machine.set_mode(DvsMode::Int);
+            let action = rig.step(Some(block(1.0, None)));
+            assert_eq!(action.drive, DeckDrive::Internal);
+            assert_eq!(action.state, DvsMachineState::Idle);
+        }
+    }
+
+    #[test]
+    fn signal_loss_policies_and_hand_stops() {
+        {
+            // Each loss policy applies after the hold time and relocks.
+            for (policy, state) in [
+                (SignalLossPolicy::FallbackInt, DvsMachineState::FallbackInt),
+                (SignalLossPolicy::Hold, DvsMachineState::Stopped),
+                (SignalLossPolicy::Stop, DvsMachineState::Stopped),
+            ] {
+                for auto_relock in [true, false] {
+                    let mut rig = Rig::new(DvsDeckSettings {
+                        on_signal_loss: policy,
+                        auto_relock,
+                        ..settings(DvsMode::Rel)
+                    });
+                    rig.internal_rate = 1.08;
+                    rig.run(block(0.9, None), 0.5);
+
+                    let lost = DvsBlock::default();
+                    let mut coasted = 0;
+                    let mut last = rate(rig.step(Some(lost)));
+                    assert_eq!(rig.machine.state(), DvsMachineState::Coasting);
+                    let mut action = rig.step(Some(lost));
+                    while action.state == DvsMachineState::Coasting {
+                        assert!((rate(action) - 0.9).abs() < 0.001);
+                        coasted += FRAMES;
                         action = rig.step(Some(lost));
                     }
-                    assert!((last - 1.08).abs() < 0.01);
-                    assert_eq!(action.fallback_rate, Some(1.08));
-                } else {
-                    assert_eq!(rate(action), 0.0);
-                }
+                    let hold = ENGINE_RATE * 3 / 10;
+                    assert!(coasted.abs_diff(hold) <= FRAMES * 2, "{coasted}");
+                    assert_eq!(action.state, state);
+                    assert_eq!(action.force_pause, policy == SignalLossPolicy::Stop);
 
-                let action = rig.run(block(0.9, None), 0.1);
-                let relocks = auto_relock || policy == SignalLossPolicy::Hold;
-                assert_eq!(action.state == DvsMachineState::Locked, relocks);
-                assert_eq!(
-                    action.force_pause,
-                    !relocks && action.fallback_rate.is_none()
-                );
+                    if policy == SignalLossPolicy::FallbackInt {
+                        while let DeckDrive::Timecode { rate } = action.drive {
+                            assert!((rate - last).abs() < 0.01, "ramp step {last} to {rate}");
+                            assert_eq!(action.fallback_rate, Some(rate as f32));
+                            last = rate;
+                            action = rig.step(Some(lost));
+                        }
+                        assert!((last - 1.08).abs() < 0.01);
+                        assert_eq!(action.fallback_rate, Some(1.08));
+                    } else {
+                        assert_eq!(rate(action), 0.0);
+                    }
+
+                    let action = rig.run(block(0.9, None), 0.1);
+                    let relocks = auto_relock || policy == SignalLossPolicy::Hold;
+                    assert_eq!(action.state == DvsMachineState::Locked, relocks);
+                    assert_eq!(
+                        action.force_pause,
+                        !relocks && action.fallback_rate.is_none()
+                    );
+                }
             }
         }
-    }
-
-    #[test]
-    fn missing_blocks_are_ridden_out_and_then_count_as_signal_loss() {
-        let mut rig = Rig::new(settings(DvsMode::Rel));
-        rig.run(block(1.0, None), 0.5);
-        for _ in 0..4 {
-            let action = rig.step(None);
-            assert_eq!(action.state, DvsMachineState::Locked);
-            assert!((rate(action) - 1.0).abs() < 0.001);
-        }
-        for _ in 0..10 {
-            rig.step(None);
-        }
-        assert_eq!(rig.machine.state(), DvsMachineState::Coasting);
-    }
-
-    #[test]
-    fn crackle_is_limited_while_a_scratch_is_followed_quickly() {
-        for frames in [64, 512] {
+        {
+            // Missing blocks are ridden out and then count as signal loss.
             let mut rig = Rig::new(settings(DvsMode::Rel));
-            for _ in 0..200 {
-                rig.step_frames(Some(block(1.0, None)), frames);
+            rig.run(block(1.0, None), 0.5);
+            for _ in 0..4 {
+                let action = rig.step(None);
+                assert_eq!(action.state, DvsMachineState::Locked);
+                assert!((rate(action) - 1.0).abs() < 0.001);
             }
-            for spike in [-3.0, 5.0] {
-                let action = rig.step_frames(Some(block(spike, None)), frames);
-                assert!((rate(action) - 1.0).abs() <= 0.16, "{action:?}");
-                for _ in 0..200 {
-                    rig.step_frames(Some(block(1.0, None)), frames);
-                }
+            for _ in 0..10 {
+                rig.step(None);
             }
-            let mut elapsed = 0;
-            while rate(rig.step_frames(Some(block(-3.0, None)), frames)) > -2.8 {
-                elapsed += frames;
-            }
-            assert!(elapsed <= ENGINE_RATE / 50, "{elapsed} frames to reverse");
+            assert_eq!(rig.machine.state(), DvsMachineState::Coasting);
         }
-        // Broken input never escapes.
-        let mut rig = Rig::new(settings(DvsMode::Abs));
-        for value in [f64::NAN, f64::INFINITY, -1.0e30, 1.0e30] {
-            for _ in 0..20 {
-                let action = rig.step(Some(block(value, Some(value))));
-                if let DeckDrive::Timecode { rate } = action.drive {
-                    assert!(rate.abs() <= RATE_LIMIT * 1.01, "{rate}");
+        {
+            // Runs the real decoder on a carrier whose level follows its speed, as a cartridge's does.
+            let format = TimecodeId::SeratoVinylA.format();
+            let table = LfsrTable::generate(&format);
+            for frames in [64_usize, 256, 1_024] {
+                for (lift, level) in [(true, 0.5), (false, 0.5), (false, 0.05)] {
+                    let mut decoder = DvsDecoder::new(ENGINE_RATE, &format, Arc::clone(&table));
+                    let mut rig = Rig::new(settings(DvsMode::Rel));
+                    let mut phase = 0.0_f64;
+                    let mut time = 0.0_f64;
+                    let mut audio = vec![0.0_f32; frames * 2];
+                    let mut coasted = false;
+                    while time < 1.5 {
+                        for frame in audio.as_chunks_mut::<2>().0 {
+                            let speed = if time < 0.5 || lift {
+                                1.0
+                            } else {
+                                // Stopped by hand in 60 ms.
+                                (1.0 - (time - 0.5) / 0.06).max(0.0)
+                            };
+                            let gain = if lift && time > 0.5 {
+                                0.0
+                            } else {
+                                level * speed
+                            };
+                            phase += std::f64::consts::TAU * 1_000.0 * speed / RATE;
+                            *frame = [(phase.cos() * gain) as f32, (phase.sin() * gain) as f32];
+                            time += 1.0 / RATE;
+                        }
+                        let decoded = decoder.process(&audio);
+                        let action = rig.step_frames(Some(decoded), frames as u32);
+                        if action.state == DvsMachineState::Coasting {
+                            coasted = true;
+                            assert!((rate(action) - 1.0).abs() < 0.06, "{action:?}");
+                        }
+                    }
+                    let context = format!("lift {lift}, level {level}, {frames}-frame blocks");
+                    assert_eq!(coasted, lift, "{context}");
+                    let expected = if lift {
+                        DvsMachineState::FallbackInt
+                    } else {
+                        DvsMachineState::Stopped
+                    };
+                    assert_eq!(rig.machine.state(), expected, "{context}");
                 }
-                assert!(rig.deck.position().is_finite());
             }
         }
     }
 
     #[test]
-    fn thru_and_int_ignore_timecode() {
-        let mut rig = Rig::new(settings(DvsMode::Rel));
-        rig.run(block(1.0, None), 0.2);
-        rig.machine.set_mode(DvsMode::Thru);
-        rig.step(Some(block(1.0, None)));
-        rig.run(block(1.0, None), 0.1);
-        let parked = rig.deck.position();
-        let action = rig.run(block(1.0, None), 0.2);
-        assert!(action.thru_active && action.state == DvsMachineState::Thru);
-        assert_eq!(rig.deck.position(), parked);
-        rig.machine.set_mode(DvsMode::Int);
-        let action = rig.step(Some(block(1.0, None)));
-        assert_eq!(action.drive, DeckDrive::Internal);
-        assert_eq!(action.state, DvsMachineState::Idle);
-    }
-
-    /// Runs the real decoder on a carrier whose level follows its speed, as a cartridge's does.
-    #[test]
-    fn decoder_signal_tells_a_hand_stop_from_a_needle_lift() {
-        let format = TimecodeId::SeratoVinylA.format();
-        let table = LfsrTable::generate(&format);
-        for frames in [64_usize, 256, 1_024] {
-            for (lift, level) in [(true, 0.5), (false, 0.5), (false, 0.05)] {
-                let mut decoder = DvsDecoder::new(ENGINE_RATE, &format, Arc::clone(&table));
-                let mut rig = Rig::new(settings(DvsMode::Rel));
-                let mut phase = 0.0_f64;
-                let mut time = 0.0_f64;
-                let mut audio = vec![0.0_f32; frames * 2];
-                let mut coasted = false;
-                while time < 1.5 {
-                    for frame in audio.as_chunks_mut::<2>().0 {
-                        let speed = if time < 0.5 || lift {
-                            1.0
-                        } else {
-                            // Stopped by hand in 60 ms.
-                            (1.0 - (time - 0.5) / 0.06).max(0.0)
-                        };
-                        let gain = if lift && time > 0.5 {
-                            0.0
-                        } else {
-                            level * speed
-                        };
-                        phase += std::f64::consts::TAU * 1_000.0 * speed / RATE;
-                        *frame = [(phase.cos() * gain) as f32, (phase.sin() * gain) as f32];
-                        time += 1.0 / RATE;
-                    }
-                    let decoded = decoder.process(&audio);
-                    let action = rig.step_frames(Some(decoded), frames as u32);
-                    if action.state == DvsMachineState::Coasting {
-                        coasted = true;
-                        assert!((rate(action) - 1.0).abs() < 0.06, "{action:?}");
-                    }
+    fn calibration_settings_and_crackle_are_bounded() {
+        {
+            // Calibration allows for gain already applied and rejects silence.
+            let mut measured = block(1.0, None);
+            measured.level_db = [-30.0, -31.0];
+            measured.phase_error = 0.1;
+            let mut calibrator = DvsCalibrator::new();
+            for (gain, expected) in [(0.0, 18.0), (6.0, 24.0)] {
+                calibrator.start_with_gain(gain);
+                while calibrator.is_measuring() {
+                    calibrator.feed(&measured, 512);
                 }
-                let context = format!("lift {lift}, level {level}, {frames}-frame blocks");
-                assert_eq!(coasted, lift, "{context}");
-                let expected = if lift {
-                    DvsMachineState::FallbackInt
-                } else {
-                    DvsMachineState::Stopped
+                let DvsCalibrationState::Complete {
+                    recommended_gain_db,
+                    recommended_threshold_db,
+                    phase_error_deg,
+                    signal_quality,
+                } = calibrator.state()
+                else {
+                    panic!("{:?}", calibrator.state());
                 };
-                assert_eq!(rig.machine.state(), expected, "{context}");
+                assert!((recommended_gain_db - expected).abs() < 0.01);
+                assert!((recommended_threshold_db + 42.0).abs() < 0.01);
+                assert!((phase_error_deg - 5.73).abs() < 0.01);
+                assert!((signal_quality - 1.0).abs() < 0.01);
             }
-        }
-    }
 
-    #[test]
-    fn calibration_allows_for_gain_already_applied_and_rejects_silence() {
-        let mut measured = block(1.0, None);
-        measured.level_db = [-30.0, -31.0];
-        measured.phase_error = 0.1;
-        let mut calibrator = DvsCalibrator::new();
-        for (gain, expected) in [(0.0, 18.0), (6.0, 24.0)] {
-            calibrator.start_with_gain(gain);
+            calibrator.start();
             while calibrator.is_measuring() {
-                calibrator.feed(&measured, 512);
+                calibrator.feed(&DvsBlock::default(), 512);
             }
-            let DvsCalibrationState::Complete {
-                recommended_gain_db,
-                recommended_threshold_db,
-                phase_error_deg,
-                signal_quality,
-            } = calibrator.state()
-            else {
-                panic!("{:?}", calibrator.state());
-            };
-            assert!((recommended_gain_db - expected).abs() < 0.01);
-            assert!((recommended_threshold_db + 42.0).abs() < 0.01);
-            assert!((phase_error_deg - 5.73).abs() < 0.01);
-            assert!((signal_quality - 1.0).abs() < 0.01);
+            assert_eq!(calibrator.state(), DvsCalibrationState::Failed);
+            calibrator.start();
+            calibrator.cancel();
+            assert_eq!(calibrator.state(), DvsCalibrationState::Idle);
         }
-
-        calibrator.start();
-        while calibrator.is_measuring() {
-            calibrator.feed(&DvsBlock::default(), 512);
-        }
-        assert_eq!(calibrator.state(), DvsCalibrationState::Failed);
-        calibrator.start();
-        calibrator.cancel();
-        assert_eq!(calibrator.state(), DvsCalibrationState::Idle);
-    }
-
-    #[test]
-    fn hand_edited_settings_stay_in_range() {
-        let settings: DvsDeckSettings = serde_json::from_str(
+        {
+            // Hand edited settings stay in range.
+            let settings: DvsDeckSettings = serde_json::from_str(
             r#"{"mode":"thru","format":"traktor_mk2","riaa":"riaa","on_signal_loss":"fallback_int",
                 "input_gain_tenths_db":32000,"threshold_tenths_db":0,"lead_in_tenths_sec":60000,
                 "hold_ms":60000,"lead_in_offset_secs":9999.0}"#,
         )
         .unwrap();
-        let config = settings.to_dvs_config();
-        assert_eq!(config.input_gain_db, 48.0);
-        assert_eq!(config.threshold_db, -12.0);
-        assert_eq!(config.lead_in_seconds, 120.0);
-        assert_eq!(config.lead_in_offset_secs, 3_600.0);
-        assert_eq!(settings.hold_frames(ENGINE_RATE), ENGINE_RATE * 2);
-        assert_eq!(settings.hold_frames(44_100), 88_200);
-        assert_eq!(
-            DvsDeckSettings::default().to_dvs_config(),
-            DvsConfig::default()
-        );
-
-        // Sticker Lock offsets clamp cleanly: negative, NaN, infinite and oversized values.
-        let mut offset = DvsDeckSettings::default();
-        assert_eq!(offset.lead_in_offset_secs, 0.0);
-        for (input, expected) in [
-            (-12.0, 0.0),
-            (f32::NAN, 0.0),
-            (f32::INFINITY, 0.0),
-            (f32::NEG_INFINITY, 0.0),
-            (12.5, 12.5),
-            (3_600.0, 3_600.0),
-            (99_999.0, 3_600.0),
-            (f32::MAX, 3_600.0),
-        ] {
-            offset.set_lead_in_offset_secs(input);
-            assert_eq!(offset.lead_in_offset_secs, expected, "{input}");
-            assert_eq!(offset.lead_in_offset_secs(), expected, "{input}");
-            assert_eq!(offset.sanitized().lead_in_offset_secs, expected, "{input}");
+            let config = settings.to_dvs_config();
+            assert_eq!(config.input_gain_db, 48.0);
+            assert_eq!(config.threshold_db, -12.0);
+            assert_eq!(config.lead_in_seconds, 120.0);
+            assert_eq!(config.lead_in_offset_secs, 3_600.0);
+            assert_eq!(settings.hold_frames(ENGINE_RATE), ENGINE_RATE * 2);
+            assert_eq!(settings.hold_frames(44_100), 88_200);
             assert_eq!(
-                offset.to_dvs_config().lead_in_offset_secs,
-                expected,
-                "{input}"
+                DvsDeckSettings::default().to_dvs_config(),
+                DvsConfig::default()
+            );
+
+            // Sticker Lock offsets clamp cleanly: negative, NaN, infinite and oversized values.
+            let mut offset = DvsDeckSettings::default();
+            assert_eq!(offset.lead_in_offset_secs, 0.0);
+            for (input, expected) in [
+                (-12.0, 0.0),
+                (f32::NAN, 0.0),
+                (f32::INFINITY, 0.0),
+                (f32::NEG_INFINITY, 0.0),
+                (12.5, 12.5),
+                (3_600.0, 3_600.0),
+                (99_999.0, 3_600.0),
+                (f32::MAX, 3_600.0),
+            ] {
+                offset.set_lead_in_offset_secs(input);
+                assert_eq!(offset.lead_in_offset_secs, expected, "{input}");
+                assert_eq!(offset.lead_in_offset_secs(), expected, "{input}");
+                assert_eq!(offset.sanitized().lead_in_offset_secs, expected, "{input}");
+                assert_eq!(
+                    offset.to_dvs_config().lead_in_offset_secs,
+                    expected,
+                    "{input}"
+                );
+            }
+            let hand_written = DvsDeckSettings {
+                lead_in_offset_secs: f32::NAN,
+                ..DvsDeckSettings::default()
+            };
+            assert_eq!(hand_written.sanitized().lead_in_offset_secs, 0.0);
+            // Older settings files without the field load as zero.
+            let legacy: DvsDeckSettings = serde_json::from_str(r#"{"mode":"abs"}"#).unwrap();
+            assert_eq!(legacy.lead_in_offset_secs, 0.0);
+        }
+        {
+            // Crackle is limited while a scratch is followed quickly.
+            for frames in [64, 512] {
+                let mut rig = Rig::new(settings(DvsMode::Rel));
+                for _ in 0..200 {
+                    rig.step_frames(Some(block(1.0, None)), frames);
+                }
+                for spike in [-3.0, 5.0] {
+                    let action = rig.step_frames(Some(block(spike, None)), frames);
+                    assert!((rate(action) - 1.0).abs() <= 0.16, "{action:?}");
+                    for _ in 0..200 {
+                        rig.step_frames(Some(block(1.0, None)), frames);
+                    }
+                }
+                let mut elapsed = 0;
+                while rate(rig.step_frames(Some(block(-3.0, None)), frames)) > -2.8 {
+                    elapsed += frames;
+                }
+                assert!(elapsed <= ENGINE_RATE / 50, "{elapsed} frames to reverse");
+            }
+            // Broken input never escapes.
+            let mut rig = Rig::new(settings(DvsMode::Abs));
+            for value in [f64::NAN, f64::INFINITY, -1.0e30, 1.0e30] {
+                for _ in 0..20 {
+                    let action = rig.step(Some(block(value, Some(value))));
+                    if let DeckDrive::Timecode { rate } = action.drive {
+                        assert!(rate.abs() <= RATE_LIMIT * 1.01, "{rate}");
+                    }
+                    assert!(rig.deck.position().is_finite());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn timing_in_seconds_survives_rate_changes() {
+        {
+            // Timing in seconds is the same at both engine rates.
+            const BLOCK: u32 = 16;
+            let mut hold_times = Vec::new();
+            let mut seek_times = Vec::new();
+            let mut drift_trims = Vec::new();
+            for engine_rate in [44_100u32, 48_000] {
+                let rate_f64 = f64::from(engine_rate);
+
+                // Hold time after the signal is lost.
+                let mut rig = Rig::with_rate(
+                    DvsDeckSettings {
+                        mode: DvsMode::Rel,
+                        on_signal_loss: SignalLossPolicy::Hold,
+                        ..DvsDeckSettings::default()
+                    },
+                    engine_rate,
+                );
+                for _ in 0..30 {
+                    rig.step_frames(Some(block(0.9, None)), BLOCK);
+                }
+                let lost = DvsBlock::default();
+                let action = rig.step_frames(Some(lost), BLOCK);
+                assert_eq!(action.state, DvsMachineState::Coasting);
+                let mut coasted = 0u32;
+                loop {
+                    let action = rig.step_frames(Some(lost), BLOCK);
+                    if action.state != DvsMachineState::Coasting {
+                        assert_eq!(action.state, DvsMachineState::Stopped);
+                        break;
+                    }
+                    coasted += BLOCK;
+                    assert!(coasted < engine_rate * 2);
+                }
+                hold_times.push(f64::from(coasted) / rate_f64);
+
+                // Time from a needle jump until the machine asks for a seek.
+                let mut rig = Rig::with_rate(settings(DvsMode::Abs), engine_rate);
+                let mut needle = 5.0;
+                for _ in 0..((0.1 * rate_f64) as u32 / BLOCK + 2) {
+                    rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
+                    needle += f64::from(BLOCK) / rate_f64;
+                }
+                needle += 9.0;
+                let mut waited = 0u32;
+                loop {
+                    let action = rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
+                    needle += f64::from(BLOCK) / rate_f64;
+                    if action.seek_to_frame.is_some() {
+                        break;
+                    }
+                    waited += BLOCK;
+                    assert!(
+                        waited < engine_rate / 10,
+                        "no seek after jump at {engine_rate}"
+                    );
+                }
+                seek_times.push(f64::from(waited) / rate_f64);
+
+                // Drift trim for the same 3 ms lag in seconds.
+                let mut rig = Rig::with_rate(settings(DvsMode::Abs), engine_rate);
+                let mut needle = 5.0;
+                for _ in 0..((0.1 * rate_f64) as u32 / BLOCK + 2) {
+                    rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
+                    needle += f64::from(BLOCK) / rate_f64;
+                }
+                let behind = ((needle - 0.003) * rate_f64).round().max(0.0) as u64;
+                rig.deck.set_position(behind);
+                let action = rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
+                drift_trims.push(rate(action) - 1.0);
+            }
+
+            for time in &hold_times {
+                assert!((time - 0.3).abs() < 0.001, "hold time {time}");
+            }
+            assert!(
+                (hold_times[0] - hold_times[1]).abs() < 0.001,
+                "{hold_times:?}"
+            );
+            for time in &seek_times {
+                assert!((time - 0.005).abs() < 0.001, "seek confirmation {time}");
+            }
+            assert!(
+                (seek_times[0] - seek_times[1]).abs() < 0.001,
+                "{seek_times:?}"
+            );
+            for trim in &drift_trims {
+                assert!((trim - 0.006).abs() < 0.0005, "drift trim {trim}");
+            }
+            assert!(
+                (drift_trims[0] - drift_trims[1]).abs() < 0.0005,
+                "{drift_trims:?}"
             );
         }
-        let hand_written = DvsDeckSettings {
-            lead_in_offset_secs: f32::NAN,
-            ..DvsDeckSettings::default()
-        };
-        assert_eq!(hand_written.sanitized().lead_in_offset_secs, 0.0);
-        // Older settings files without the field load as zero.
-        let legacy: DvsDeckSettings = serde_json::from_str(r#"{"mode":"abs"}"#).unwrap();
-        assert_eq!(legacy.lead_in_offset_secs, 0.0);
-    }
-
-    #[test]
-    fn sticker_lock_anchors_abs_and_leaves_rel_unaffected() {
-        // Raw record position 25 s with a 10 s Sticker Lock plays from 15 s.
-        let mut rig = Rig::new(DvsDeckSettings {
-            mode: DvsMode::Abs,
-            lead_in_offset_secs: 10.0,
-            ..DvsDeckSettings::default()
-        });
-        let action = rig.step(Some(block(0.0, Some(25.0))));
-        assert_eq!(action.state, DvsMachineState::Locked);
-        assert_eq!(action.seek_to_frame, Some(15 * u64::from(ENGINE_RATE)));
-
-        // The raw position wins when the decoder supplies both raw and offset positions.
-        let mut rig = Rig::new(DvsDeckSettings {
-            mode: DvsMode::Abs,
-            lead_in_offset_secs: 10.0,
-            ..DvsDeckSettings::default()
-        });
-        let mut decoded = block(0.0, Some(5.0));
-        decoded.raw_position_seconds = Some(25.0);
-        let action = rig.step(Some(decoded));
-        assert_eq!(action.seek_to_frame, Some(15 * u64::from(ENGINE_RATE)));
-
-        // A needle behind the sticker resolves to the start of the track and pulls back to 0.
-        let mut rig = Rig::new(DvsDeckSettings {
-            mode: DvsMode::Abs,
-            lead_in_offset_secs: 30.0,
-            ..DvsDeckSettings::default()
-        });
-        rig.deck.set_position(5 * u64::from(ENGINE_RATE));
-        let action = rig.step(Some(block(0.0, Some(12.0))));
-        assert_eq!(action.seek_to_frame, Some(0));
-        assert_eq!(rate(action), 0.0);
-
-        // REL follows the same speed and never seeks because of the offset.
-        let mut rig = Rig::new(DvsDeckSettings {
-            mode: DvsMode::Rel,
-            lead_in_offset_secs: 10.0,
-            ..DvsDeckSettings::default()
-        });
-        let mut action = DvsDriveAction::default();
-        for _ in 0..100 {
-            action = rig.step(Some(block(1.0, Some(25.0))));
-            assert_eq!(action.effective_mode, DvsMode::Rel);
-            assert_eq!(action.state, DvsMachineState::Locked);
-            assert_eq!(action.seek_to_frame, None);
-        }
-        assert!((rate(action) - 1.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn timing_in_seconds_is_the_same_at_both_engine_rates() {
-        const BLOCK: u32 = 16;
-        let mut hold_times = Vec::new();
-        let mut seek_times = Vec::new();
-        let mut drift_trims = Vec::new();
-        for engine_rate in [44_100u32, 48_000] {
-            let rate_f64 = f64::from(engine_rate);
-
-            // Hold time after the signal is lost.
-            let mut rig = Rig::with_rate(
+        {
+            // Set sample rate converts running frame counters.
+            let mut machine = DvsMachine::with_sample_rate(
                 DvsDeckSettings {
                     mode: DvsMode::Rel,
                     on_signal_loss: SignalLossPolicy::Hold,
                     ..DvsDeckSettings::default()
                 },
-                engine_rate,
+                48_000,
             );
-            for _ in 0..30 {
-                rig.step_frames(Some(block(0.9, None)), BLOCK);
+            let good = DvsStepInput {
+                block: Some(block(0.9, None)),
+                frames: 64,
+                playhead_frames: 0.0,
+                track_frames: 0,
+                internal_rate: 1.0,
+            };
+            assert_eq!(machine.step(&good).state, DvsMachineState::Locked);
+            let lost = DvsStepInput {
+                block: Some(DvsBlock::default()),
+                ..good
+            };
+            assert_eq!(machine.step(&lost).state, DvsMachineState::Coasting);
+            // 113 blocks of 64 frames at 48 kHz: 150.67 ms into the 300 ms hold.
+            for _ in 0..112 {
+                assert_eq!(machine.step(&lost).state, DvsMachineState::Coasting);
             }
-            let lost = DvsBlock::default();
-            let action = rig.step_frames(Some(lost), BLOCK);
-            assert_eq!(action.state, DvsMachineState::Coasting);
+            let before = 113.0 * 64.0 / 48_000.0;
+            machine.set_sample_rate(44_100);
             let mut coasted = 0u32;
             loop {
-                let action = rig.step_frames(Some(lost), BLOCK);
+                let action = machine.step(&lost);
                 if action.state != DvsMachineState::Coasting {
                     assert_eq!(action.state, DvsMachineState::Stopped);
                     break;
                 }
-                coasted += BLOCK;
-                assert!(coasted < engine_rate * 2);
+                coasted += 64;
+                assert!(coasted < 44_100);
             }
-            hold_times.push(f64::from(coasted) / rate_f64);
+            let total = before + f64::from(coasted) / 44_100.0;
+            assert!(
+                (total - 0.3).abs() < 0.001,
+                "hold after rate change {total}"
+            );
 
-            // Time from a needle jump until the machine asks for a seek.
-            let mut rig = Rig::with_rate(settings(DvsMode::Abs), engine_rate);
-            let mut needle = 5.0;
-            for _ in 0..((0.1 * rate_f64) as u32 / BLOCK + 2) {
-                rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
-                needle += f64::from(BLOCK) / rate_f64;
+            // A running calibration keeps its two-second duration too.
+            let mut measured = block(1.0, None);
+            measured.level_db = [-30.0, -31.0];
+            measured.phase_error = 0.1;
+            let mut calibrator = DvsCalibrator::with_sample_rate(48_000);
+            calibrator.start();
+            for _ in 0..40 {
+                calibrator.feed(&measured, 480);
             }
-            needle += 9.0;
-            let mut waited = 0u32;
-            loop {
-                let action = rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
-                needle += f64::from(BLOCK) / rate_f64;
-                if action.seek_to_frame.is_some() {
-                    break;
-                }
-                waited += BLOCK;
-                assert!(
-                    waited < engine_rate / 10,
-                    "no seek after jump at {engine_rate}"
-                );
+            calibrator.set_sample_rate(44_100);
+            let DvsCalibrationState::Measuring {
+                elapsed_frames,
+                target_frames,
+                ..
+            } = calibrator.state()
+            else {
+                panic!("{:?}", calibrator.state());
+            };
+            assert_eq!(target_frames, 88_200);
+            assert_eq!(elapsed_frames, 17_640);
+            for _ in 0..147 {
+                calibrator.feed(&measured, 480);
             }
-            seek_times.push(f64::from(waited) / rate_f64);
-
-            // Drift trim for the same 3 ms lag in seconds.
-            let mut rig = Rig::with_rate(settings(DvsMode::Abs), engine_rate);
-            let mut needle = 5.0;
-            for _ in 0..((0.1 * rate_f64) as u32 / BLOCK + 2) {
-                rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
-                needle += f64::from(BLOCK) / rate_f64;
-            }
-            let behind = ((needle - 0.003) * rate_f64).round().max(0.0) as u64;
-            rig.deck.set_position(behind);
-            let action = rig.step_frames(Some(block(1.0, Some(needle))), BLOCK);
-            drift_trims.push(rate(action) - 1.0);
+            assert!(matches!(
+                calibrator.state(),
+                DvsCalibrationState::Complete { .. }
+            ));
         }
-
-        for time in &hold_times {
-            assert!((time - 0.3).abs() < 0.001, "hold time {time}");
-        }
-        assert!(
-            (hold_times[0] - hold_times[1]).abs() < 0.001,
-            "{hold_times:?}"
-        );
-        for time in &seek_times {
-            assert!((time - 0.005).abs() < 0.001, "seek confirmation {time}");
-        }
-        assert!(
-            (seek_times[0] - seek_times[1]).abs() < 0.001,
-            "{seek_times:?}"
-        );
-        for trim in &drift_trims {
-            assert!((trim - 0.006).abs() < 0.0005, "drift trim {trim}");
-        }
-        assert!(
-            (drift_trims[0] - drift_trims[1]).abs() < 0.0005,
-            "{drift_trims:?}"
-        );
-    }
-
-    #[test]
-    fn set_sample_rate_converts_running_frame_counters() {
-        let mut machine = DvsMachine::with_sample_rate(
-            DvsDeckSettings {
-                mode: DvsMode::Rel,
-                on_signal_loss: SignalLossPolicy::Hold,
-                ..DvsDeckSettings::default()
-            },
-            48_000,
-        );
-        let good = DvsStepInput {
-            block: Some(block(0.9, None)),
-            frames: 64,
-            playhead_frames: 0.0,
-            track_frames: 0,
-            internal_rate: 1.0,
-        };
-        assert_eq!(machine.step(&good).state, DvsMachineState::Locked);
-        let lost = DvsStepInput {
-            block: Some(DvsBlock::default()),
-            ..good
-        };
-        assert_eq!(machine.step(&lost).state, DvsMachineState::Coasting);
-        // 113 blocks of 64 frames at 48 kHz: 150.67 ms into the 300 ms hold.
-        for _ in 0..112 {
-            assert_eq!(machine.step(&lost).state, DvsMachineState::Coasting);
-        }
-        let before = 113.0 * 64.0 / 48_000.0;
-        machine.set_sample_rate(44_100);
-        let mut coasted = 0u32;
-        loop {
-            let action = machine.step(&lost);
-            if action.state != DvsMachineState::Coasting {
-                assert_eq!(action.state, DvsMachineState::Stopped);
-                break;
-            }
-            coasted += 64;
-            assert!(coasted < 44_100);
-        }
-        let total = before + f64::from(coasted) / 44_100.0;
-        assert!(
-            (total - 0.3).abs() < 0.001,
-            "hold after rate change {total}"
-        );
-
-        // A running calibration keeps its two-second duration too.
-        let mut measured = block(1.0, None);
-        measured.level_db = [-30.0, -31.0];
-        measured.phase_error = 0.1;
-        let mut calibrator = DvsCalibrator::with_sample_rate(48_000);
-        calibrator.start();
-        for _ in 0..40 {
-            calibrator.feed(&measured, 480);
-        }
-        calibrator.set_sample_rate(44_100);
-        let DvsCalibrationState::Measuring {
-            elapsed_frames,
-            target_frames,
-            ..
-        } = calibrator.state()
-        else {
-            panic!("{:?}", calibrator.state());
-        };
-        assert_eq!(target_frames, 88_200);
-        assert_eq!(elapsed_frames, 17_640);
-        for _ in 0..147 {
-            calibrator.feed(&measured, 480);
-        }
-        assert!(matches!(
-            calibrator.state(),
-            DvsCalibrationState::Complete { .. }
-        ));
     }
 }

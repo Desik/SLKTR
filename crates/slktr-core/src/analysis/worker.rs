@@ -1124,499 +1124,506 @@ mod tests {
     }
 
     #[test]
-    fn worker_analyzes_a_synthetic_120_bpm_track() {
-        let mut worker = AnalysisWorker::new();
-        let path = temp_wav("synthetic-120-bpm");
-        let pcm: Arc<[f32]> = Arc::from(click_track(4.0, 120.0).into_boxed_slice());
-        enqueue(
-            &mut worker,
-            AnalysisRequest {
-                path: path.clone(),
-                fingerprint: fingerprint(),
-                pcm: Some(pcm),
-                pcm_sample_rate: ENGINE_RATE,
-            },
-            false,
-        );
+    fn audio_analysis_finds_the_same_grid_at_both_rates() {
+        {
+            // Worker analyzes a synthetic 120 bpm track.
+            let mut worker = AnalysisWorker::new();
+            let path = temp_wav("synthetic-120-bpm");
+            let pcm: Arc<[f32]> = Arc::from(click_track(4.0, 120.0).into_boxed_slice());
+            enqueue(
+                &mut worker,
+                AnalysisRequest {
+                    path: path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: Some(pcm),
+                    pcm_sample_rate: ENGINE_RATE,
+                },
+                false,
+            );
 
-        let outcome = recv_outcome(&worker, Duration::from_secs(120));
-        assert_eq!(outcome.path, path);
-        assert_eq!(outcome.fingerprint, fingerprint());
-        let analysis = outcome
-            .result
-            .expect("the synthetic click track should analyze");
-        assert_eq!(analysis.source, AnalysisSource::Audio);
-        assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Normal);
+            let outcome = recv_outcome(&worker, Duration::from_secs(120));
+            assert_eq!(outcome.path, path);
+            assert_eq!(outcome.fingerprint, fingerprint());
+            let analysis = outcome
+                .result
+                .expect("the synthetic click track should analyze");
+            assert_eq!(analysis.source, AnalysisSource::Audio);
+            assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Normal);
 
-        let bpm = analysis
-            .bpm
-            .expect("a 120 BPM click track should yield a tempo");
-        let plausible =
-            (bpm - 120.0).abs() <= 2.0 || (bpm - 240.0).abs() <= 2.0 || (bpm - 60.0).abs() <= 1.0;
-        assert!(
-            plausible,
-            "expected a 120 BPM octave, got {bpm:.2} BPM ({analysis:?})"
-        );
+            let bpm = analysis
+                .bpm
+                .expect("a 120 BPM click track should yield a tempo");
+            let plausible = (bpm - 120.0).abs() <= 2.0
+                || (bpm - 240.0).abs() <= 2.0
+                || (bpm - 60.0).abs() <= 1.0;
+            assert!(
+                plausible,
+                "expected a 120 BPM octave, got {bpm:.2} BPM ({analysis:?})"
+            );
 
-        // The synthetic pad is an A minor triad; C major (its relative major) is also a
-        // plausible reading, but no key at all would mean the tonal path never ran.
-        let key = analysis.key.expect("the A minor pad should yield a key");
-        assert!(
-            key == MusicalKey::minor(9) || key == MusicalKey::major(0),
-            "expected Am or C, got {key} ({analysis:?})"
-        );
-        assert!(analysis.key_confidence > 0.0);
+            // The synthetic pad is an A minor triad; C major (its relative major) is also a
+            // plausible reading, but no key at all would mean the tonal path never ran.
+            let key = analysis.key.expect("the A minor pad should yield a key");
+            assert!(
+                key == MusicalKey::minor(9) || key == MusicalKey::major(0),
+                "expected Am or C, got {key} ({analysis:?})"
+            );
+            assert!(analysis.key_confidence > 0.0);
 
-        let grid = analysis.beat_grid.expect("a tempo should come with a grid");
-        assert!(!grid.is_empty());
-        assert!(is_valid_bpm(grid.bpm));
-        assert_eq!(grid.bpm, bpm);
-        assert!(grid.first_beat_seconds.is_finite());
-        assert!(
-            (0.0..0.25).contains(&grid.first_beat_seconds),
-            "the click track starts at 0 s, got a first beat at {} s",
-            grid.first_beat_seconds
-        );
-        assert!(analysis.downbeat_offset.is_finite());
-        assert_eq!(worker.pending(), 0);
-        assert!(!worker.busy());
-        let _ = std::fs::remove_file(path);
+            let grid = analysis.beat_grid.expect("a tempo should come with a grid");
+            assert!(!grid.is_empty());
+            assert!(is_valid_bpm(grid.bpm));
+            assert_eq!(grid.bpm, bpm);
+            assert!(grid.first_beat_seconds.is_finite());
+            assert!(
+                (0.0..0.25).contains(&grid.first_beat_seconds),
+                "the click track starts at 0 s, got a first beat at {} s",
+                grid.first_beat_seconds
+            );
+            assert!(analysis.downbeat_offset.is_finite());
+            assert_eq!(worker.pending(), 0);
+            assert!(!worker.busy());
+            let _ = std::fs::remove_file(path);
+        }
+        {
+            // Deck pcm at 44 1 and 48 khz gives the same tempo and grid.
+            let mut worker = AnalysisWorker::new();
+            let mut results = Vec::new();
+            for rate in [44_100u32, 48_000] {
+                // No file on disk, so the length can only come from the deck PCM and its rate.
+                let path = PathBuf::from(format!("deck-rate-{rate}.wav"));
+                let pcm: Arc<[f32]> =
+                    Arc::from(click_track_at(4.0, 120.0, rate).into_boxed_slice());
+                enqueue(
+                    &mut worker,
+                    AnalysisRequest::new(path, fingerprint(), Some(pcm), rate),
+                    false,
+                );
+                let outcome = recv_outcome(&worker, Duration::from_secs(120));
+                assert!(
+                    outcome
+                        .duration
+                        .is_some_and(|seconds| (seconds - 4.0).abs() < 0.01),
+                    "{rate} Hz: duration {:?}",
+                    outcome.duration
+                );
+                let analysis = outcome
+                    .result
+                    .expect("the synthetic click track should analyze");
+                let bpm = analysis
+                    .bpm
+                    .expect("a 120 BPM click track should yield a tempo");
+                let grid = analysis.beat_grid.expect("a tempo should come with a grid");
+                assert!(
+                    (0.0..0.25).contains(&grid.first_beat_seconds),
+                    "{rate} Hz: first beat at {} s",
+                    grid.first_beat_seconds
+                );
+                results.push((bpm, grid.first_beat_seconds));
+            }
+            let (bpm_44, beat_44) = results[0];
+            let (bpm_48, beat_48) = results[1];
+            assert!(
+                (bpm_44 - bpm_48).abs() <= 2.0,
+                "BPM differs between sample rates: {bpm_44} vs {bpm_48}"
+            );
+            assert!(
+                (beat_44 - beat_48).abs() <= 0.02,
+                "grid offset differs between sample rates: {beat_44} vs {beat_48}"
+            );
+        }
     }
 
     #[test]
-    fn deck_pcm_at_44_1_and_48_khz_gives_the_same_tempo_and_grid() {
-        let mut worker = AnalysisWorker::new();
-        let mut results = Vec::new();
-        for rate in [44_100u32, 48_000] {
-            // No file on disk, so the length can only come from the deck PCM and its rate.
-            let path = PathBuf::from(format!("deck-rate-{rate}.wav"));
-            let pcm: Arc<[f32]> = Arc::from(click_track_at(4.0, 120.0, rate).into_boxed_slice());
+    fn tag_and_audio_results_merge_with_fast_path_and_fallback() {
+        {
+            // Merge keeps tag bpm key and cues and audio fills the grid.
+            let fingerprint = FileFingerprint {
+                size: 9,
+                modified_unix_ms: Some(42),
+            };
+            let mut tags = TrackAnalysis::new(fingerprint);
+            tags.set_bpm(128.0, 0.0);
+            tags.set_key(MusicalKey::minor(9), 0.0);
+            tags.hot_cues.push(HotCue {
+                index: 2,
+                position_seconds: 32.0,
+                label: Some("Drop".to_owned()),
+                color: Some(0x00cc44),
+            });
+            tags.source = AnalysisSource::Tags;
+
+            // The audio side has a grid and a downbeat but no BPM, key or cues of its own.
+            let beats: Vec<f32> = (0..16).map(|index| 0.25 + index as f32 * 0.46875).collect();
+            let downbeats = [0.25f32, 2.125, 4.0];
+            let bars = [0.25f32];
+            let audio =
+                analysis_from_parts(0.0, 0.0, None, 0.0, &beats, &downbeats, &bars, fingerprint);
+            assert_eq!(audio.bpm, None);
+            assert!(audio.beat_grid.is_some());
+
+            let merged = merge_tag_and_audio(&tags, audio);
+            assert_eq!(merged.bpm, Some(128.0));
+            assert_eq!(merged.key, Some(MusicalKey::minor(9)));
+            assert_eq!(merged.hot_cues.len(), 1);
+            assert_eq!(merged.hot_cues[0].label.as_deref(), Some("Drop"));
+            assert!(
+                merged
+                    .beat_grid
+                    .as_ref()
+                    .is_some_and(|grid| !grid.is_empty())
+            );
+            assert!((merged.downbeat_offset - 0.25).abs() < 1.0e-6);
+            assert_eq!(merged.fingerprint, fingerprint);
+            assert_eq!(merged.source, AnalysisSource::Audio);
+        }
+        {
+            // Complete tag analysis takes worker fast path.
+            let mut tags = TrackAnalysis::default();
+            assert!(
+                !tag_analysis_is_complete(&tags),
+                "empty tags should not be complete"
+            );
+            assert!(
+                !analysis_has_music_data(&tags),
+                "empty tags should have no music data"
+            );
+
+            tags.set_bpm(128.0, 0.0);
+            assert!(
+                !tag_analysis_is_complete(&tags),
+                "BPM alone should not be complete without key and grid"
+            );
+            tags.set_key(MusicalKey::minor(9), 0.0);
+            assert!(
+                !tag_analysis_is_complete(&tags),
+                "BPM and key should still require a grid"
+            );
+            tags.beat_grid = BeatGrid::constant(128.0, 0.0);
+            assert!(
+                tag_analysis_is_complete(&tags),
+                "BPM, key and grid should be complete"
+            );
+            assert!(
+                analysis_has_music_data(&tags),
+                "complete tags should report music data"
+            );
+            assert!(
+                !analysis_has_audio_fields(&TrackAnalysis::default()),
+                "default analysis should have no audio fields"
+            );
+
+            let path = temp_wav("complete-tags");
+            write_tagged_wav(&path, true);
+
+            let mut worker = AnalysisWorker::new();
+            // Valid 120 BPM PCM. If the worker incorrectly ran audio analysis, the measured BPM
+            // (and its confidence/source) would replace the tagged 128 BPM.
+            let pcm: Arc<[f32]> = Arc::from(click_track(4.0, 120.0).into_boxed_slice());
             enqueue(
                 &mut worker,
-                AnalysisRequest::new(path, fingerprint(), Some(pcm), rate),
+                AnalysisRequest {
+                    path: path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: Some(pcm),
+                    pcm_sample_rate: ENGINE_RATE,
+                },
                 false,
             );
-            let outcome = recv_outcome(&worker, Duration::from_secs(120));
+            let outcome = recv_outcome(&worker, Duration::from_secs(30));
             assert!(
-                outcome
-                    .duration
-                    .is_some_and(|seconds| (seconds - 4.0).abs() < 0.01),
-                "{rate} Hz: duration {:?}",
+                outcome.duration.is_some_and(|seconds| seconds < 1.0),
+                "the file's own length, without decoding or the 4 s of PCM: {:?}",
                 outcome.duration
             );
             let analysis = outcome
                 .result
-                .expect("the synthetic click track should analyze");
-            let bpm = analysis
-                .bpm
-                .expect("a 120 BPM click track should yield a tempo");
-            let grid = analysis.beat_grid.expect("a tempo should come with a grid");
-            assert!(
-                (0.0..0.25).contains(&grid.first_beat_seconds),
-                "{rate} Hz: first beat at {} s",
-                grid.first_beat_seconds
+                .expect("complete tags should skip audio analysis");
+            assert_eq!(
+                analysis.source,
+                AnalysisSource::Tags,
+                "complete tags should use the tag fast path"
             );
-            results.push((bpm, grid.first_beat_seconds));
+            assert_eq!(analysis.bpm, Some(128.0), "tagged BPM should be kept");
+            assert_eq!(
+                analysis.bpm_confidence, 0.0,
+                "audio BPM confidence should not be applied"
+            );
+            assert_eq!(
+                analysis.key,
+                Some(MusicalKey::minor(9)),
+                "tagged key should be kept"
+            );
+            assert!(
+                analysis
+                    .beat_grid
+                    .as_ref()
+                    .is_some_and(|grid| !grid.is_empty()),
+                "tagged grid should be preserved"
+            );
+            assert_eq!(analysis.fingerprint, fingerprint());
+            let _ = std::fs::remove_file(path);
         }
-        let (bpm_44, beat_44) = results[0];
-        let (bpm_48, beat_48) = results[1];
-        assert!(
-            (bpm_44 - bpm_48).abs() <= 2.0,
-            "BPM differs between sample rates: {bpm_44} vs {bpm_48}"
-        );
-        assert!(
-            (beat_44 - beat_48).abs() <= 0.02,
-            "grid offset differs between sample rates: {beat_44} vs {beat_48}"
-        );
-    }
+        {
+            // Worker falls back to tags when audio analysis fails.
+            let path = temp_wav("partial-tags");
+            // BPM and key, but no grid, so the audio pass runs. Empty PCM makes it fail.
+            write_tagged_wav(&path, false);
 
-    #[test]
-    fn merge_keeps_tag_bpm_key_and_cues_and_audio_fills_the_grid() {
-        let fingerprint = FileFingerprint {
-            size: 9,
-            modified_unix_ms: Some(42),
-        };
-        let mut tags = TrackAnalysis::new(fingerprint);
-        tags.set_bpm(128.0, 0.0);
-        tags.set_key(MusicalKey::minor(9), 0.0);
-        tags.hot_cues.push(HotCue {
-            index: 2,
-            position_seconds: 32.0,
-            label: Some("Drop".to_owned()),
-            color: Some(0x00cc44),
-        });
-        tags.source = AnalysisSource::Tags;
-
-        // The audio side has a grid and a downbeat but no BPM, key or cues of its own.
-        let beats: Vec<f32> = (0..16).map(|index| 0.25 + index as f32 * 0.46875).collect();
-        let downbeats = [0.25f32, 2.125, 4.0];
-        let bars = [0.25f32];
-        let audio =
-            analysis_from_parts(0.0, 0.0, None, 0.0, &beats, &downbeats, &bars, fingerprint);
-        assert_eq!(audio.bpm, None);
-        assert!(audio.beat_grid.is_some());
-
-        let merged = merge_tag_and_audio(&tags, audio);
-        assert_eq!(merged.bpm, Some(128.0));
-        assert_eq!(merged.key, Some(MusicalKey::minor(9)));
-        assert_eq!(merged.hot_cues.len(), 1);
-        assert_eq!(merged.hot_cues[0].label.as_deref(), Some("Drop"));
-        assert!(
-            merged
-                .beat_grid
-                .as_ref()
-                .is_some_and(|grid| !grid.is_empty())
-        );
-        assert!((merged.downbeat_offset - 0.25).abs() < 1.0e-6);
-        assert_eq!(merged.fingerprint, fingerprint);
-        assert_eq!(merged.source, AnalysisSource::Audio);
-    }
-
-    #[test]
-    fn complete_tag_analysis_takes_worker_fast_path() {
-        let mut tags = TrackAnalysis::default();
-        assert!(
-            !tag_analysis_is_complete(&tags),
-            "empty tags should not be complete"
-        );
-        assert!(
-            !analysis_has_music_data(&tags),
-            "empty tags should have no music data"
-        );
-
-        tags.set_bpm(128.0, 0.0);
-        assert!(
-            !tag_analysis_is_complete(&tags),
-            "BPM alone should not be complete without key and grid"
-        );
-        tags.set_key(MusicalKey::minor(9), 0.0);
-        assert!(
-            !tag_analysis_is_complete(&tags),
-            "BPM and key should still require a grid"
-        );
-        tags.beat_grid = BeatGrid::constant(128.0, 0.0);
-        assert!(
-            tag_analysis_is_complete(&tags),
-            "BPM, key and grid should be complete"
-        );
-        assert!(
-            analysis_has_music_data(&tags),
-            "complete tags should report music data"
-        );
-        assert!(
-            !analysis_has_audio_fields(&TrackAnalysis::default()),
-            "default analysis should have no audio fields"
-        );
-
-        let path = temp_wav("complete-tags");
-        write_tagged_wav(&path, true);
-
-        let mut worker = AnalysisWorker::new();
-        // Valid 120 BPM PCM. If the worker incorrectly ran audio analysis, the measured BPM
-        // (and its confidence/source) would replace the tagged 128 BPM.
-        let pcm: Arc<[f32]> = Arc::from(click_track(4.0, 120.0).into_boxed_slice());
-        enqueue(
-            &mut worker,
-            AnalysisRequest {
-                path: path.clone(),
-                fingerprint: fingerprint(),
-                pcm: Some(pcm),
-                pcm_sample_rate: ENGINE_RATE,
-            },
-            false,
-        );
-        let outcome = recv_outcome(&worker, Duration::from_secs(30));
-        assert!(
-            outcome.duration.is_some_and(|seconds| seconds < 1.0),
-            "the file's own length, without decoding or the 4 s of PCM: {:?}",
-            outcome.duration
-        );
-        let analysis = outcome
-            .result
-            .expect("complete tags should skip audio analysis");
-        assert_eq!(
-            analysis.source,
-            AnalysisSource::Tags,
-            "complete tags should use the tag fast path"
-        );
-        assert_eq!(analysis.bpm, Some(128.0), "tagged BPM should be kept");
-        assert_eq!(
-            analysis.bpm_confidence, 0.0,
-            "audio BPM confidence should not be applied"
-        );
-        assert_eq!(
-            analysis.key,
-            Some(MusicalKey::minor(9)),
-            "tagged key should be kept"
-        );
-        assert!(
-            analysis
-                .beat_grid
-                .as_ref()
-                .is_some_and(|grid| !grid.is_empty()),
-            "tagged grid should be preserved"
-        );
-        assert_eq!(analysis.fingerprint, fingerprint());
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn worker_falls_back_to_tags_when_audio_analysis_fails() {
-        let path = temp_wav("partial-tags");
-        // BPM and key, but no grid, so the audio pass runs. Empty PCM makes it fail.
-        write_tagged_wav(&path, false);
-
-        let mut worker = AnalysisWorker::new();
-        let pcm: Arc<[f32]> = Arc::from(Vec::<f32>::new().into_boxed_slice());
-        enqueue(
-            &mut worker,
-            AnalysisRequest {
-                path: path.clone(),
-                fingerprint: fingerprint(),
-                pcm: Some(pcm),
-                pcm_sample_rate: ENGINE_RATE,
-            },
-            false,
-        );
-        let outcome = recv_outcome(&worker, Duration::from_secs(30));
-        let analysis = outcome
-            .result
-            .expect("tag metadata should survive an audio failure");
-        assert_eq!(analysis.source, AnalysisSource::Tags);
-        assert_eq!(analysis.bpm, Some(128.0));
-        assert_eq!(analysis.key, Some(MusicalKey::minor(9)));
-        assert_eq!(analysis.beat_grid, None);
-        assert_eq!(analysis.fingerprint, fingerprint());
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn downmix_averages_pairs_sanitizes_and_caps_length() {
-        let pcm = [0.5f32, -0.5, 1.0, 0.0, f32::NAN, 1.0, 0.25, 0.25];
-        assert_eq!(downmix_stereo(&pcm), vec![0.0, 0.5, 0.5, 0.25]);
-
-        let long = vec![1.0f32; (MAX_MONO_SAMPLES + 100) * 2];
-        assert_eq!(downmix_stereo(&long).len(), MAX_MONO_SAMPLES);
-        assert!(downmix_stereo(&[]).is_empty());
-        assert_eq!(downmix_stereo(&[1.0]), Vec::<f32>::new());
-
-        // A length is only known from a decode that reached the end.
-        assert_eq!(decoded_seconds(96_000, 48_000, false), Some(2.0));
-        assert_eq!(decoded_seconds(28_800_000, 48_000, true), None);
-    }
-
-    #[test]
-    fn conversion_maps_bpm_key_grid_and_drops_invalid_values() {
-        let beats: Vec<f32> = (0..16).map(|index| 0.1 + index as f32 * 0.5).collect();
-        let downbeats = vec![0.1, 2.1, 4.1, 6.1];
-        let bars = downbeats.clone();
-        let analysis = analysis_from_parts(
-            120.0,
-            0.9,
-            Some(stratum_dsp::Key::Minor(9)),
-            0.8,
-            &beats,
-            &downbeats,
-            &bars,
-            fingerprint(),
-        );
-        assert_eq!(analysis.bpm, Some(120.0), "measured BPM should map");
-        assert!((analysis.bpm_confidence - 0.9).abs() < 1.0e-6);
-        assert_eq!(
-            analysis.key,
-            Some(MusicalKey::minor(9)),
-            "stratum key should map"
-        );
-        assert!((analysis.key_confidence - 0.8).abs() < 1.0e-6);
-        assert_eq!(analysis.source, AnalysisSource::Audio);
-        assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Normal);
-        assert!((analysis.downbeat_offset - 0.1).abs() < 1.0e-6);
-
-        let grid = analysis.beat_grid.expect("constant grid");
-        assert_eq!(grid.kind, BeatGridKind::Constant);
-        assert_eq!(grid.bpm, 120.0);
-        assert!((grid.first_beat_seconds - 0.1).abs() < 1.0e-6);
-
-        let beats = [0.0f32, 0.5, 1.0, 1.7, 2.2, 2.8];
-        let downbeats = [0.0f32, 1.7];
-        let bars = [0.0f32];
-        let analysis = analysis_from_parts(
-            118.0,
-            0.5,
-            None,
-            0.0,
-            &beats,
-            &downbeats,
-            &bars,
-            fingerprint(),
-        );
-        let grid = analysis.beat_grid.expect("variable grid");
-        assert_eq!(
-            grid.kind,
-            BeatGridKind::Variable,
-            "drifting beats should produce a variable grid"
-        );
-        assert_eq!(grid.beats.len(), beats.len());
-        assert_eq!(grid.downbeats.len(), 2);
-        assert_eq!(grid.bars.len(), 1);
-        assert_eq!(analysis.key, None);
-        assert_eq!(analysis.key_confidence, 0.0);
-
-        let analysis = analysis_from_parts(5.0, 0.9, None, 0.4, &[], &[], &[], fingerprint());
-        assert_eq!(analysis.bpm, None, "invalid measured BPM should be dropped");
-        assert_eq!(
-            analysis.bpm_confidence, 0.0,
-            "invalid BPM confidence should be cleared"
-        );
-        assert_eq!(analysis.beat_grid, None, "invalid BPM should yield no grid");
-
-        let (key, confidence) = key_from_stratum(Some(stratum_dsp::Key::Major(0)), 0.6);
-        assert_eq!(key, Some(MusicalKey::major(0)));
-        assert!((confidence - 0.6).abs() < 1.0e-6);
-        assert_eq!(
-            key_from_stratum(Some(stratum_dsp::Key::Minor(9)), 0.7).0,
-            Some(MusicalKey::minor(9))
-        );
-        assert_eq!(key_from_stratum(None, 0.7), (None, 0.0));
-    }
-
-    #[test]
-    fn cancel_bulk_discards_stale_bulk_results_and_preserves_regular_requests() {
-        let mut worker = AnalysisWorker::new();
-        let bulk_path = temp_wav("bulk-cancel");
-        let regular_path = temp_wav("regular-kept");
-        let pcm: Arc<[f32]> = Arc::from(vec![0.0f32; 2_048].into_boxed_slice());
-
-        enqueue(
-            &mut worker,
-            AnalysisRequest {
-                path: bulk_path.clone(),
-                fingerprint: fingerprint(),
-                pcm: Some(Arc::clone(&pcm)),
-                pcm_sample_rate: ENGINE_RATE,
-            },
-            true,
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while worker.pending() > 0 {
-            assert!(std::time::Instant::now() < deadline);
-            thread::yield_now();
+            let mut worker = AnalysisWorker::new();
+            let pcm: Arc<[f32]> = Arc::from(Vec::<f32>::new().into_boxed_slice());
+            enqueue(
+                &mut worker,
+                AnalysisRequest {
+                    path: path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: Some(pcm),
+                    pcm_sample_rate: ENGINE_RATE,
+                },
+                false,
+            );
+            let outcome = recv_outcome(&worker, Duration::from_secs(30));
+            let analysis = outcome
+                .result
+                .expect("tag metadata should survive an audio failure");
+            assert_eq!(analysis.source, AnalysisSource::Tags);
+            assert_eq!(analysis.bpm, Some(128.0));
+            assert_eq!(analysis.key, Some(MusicalKey::minor(9)));
+            assert_eq!(analysis.beat_grid, None);
+            assert_eq!(analysis.fingerprint, fingerprint());
+            let _ = std::fs::remove_file(path);
         }
-        worker.cancel_bulk();
-        assert!(
-            worker.try_recv().is_none(),
-            "a completed result from the canceled bulk generation must be dropped"
-        );
-        assert_eq!(worker.pending(), 0);
-
-        enqueue(
-            &mut worker,
-            AnalysisRequest {
-                path: bulk_path.clone(),
-                fingerprint: fingerprint(),
-                pcm: Some(Arc::clone(&pcm)),
-                pcm_sample_rate: ENGINE_RATE,
-            },
-            true,
-        );
-        enqueue(
-            &mut worker,
-            AnalysisRequest {
-                path: regular_path.clone(),
-                fingerprint: fingerprint(),
-                pcm: Some(pcm),
-                pcm_sample_rate: ENGINE_RATE,
-            },
-            false,
-        );
-        worker.cancel_bulk();
-
-        let outcome = recv_outcome(&worker, Duration::from_secs(30));
-        assert_eq!(
-            outcome.path, regular_path,
-            "canceling bulk analysis must not drop regular requests"
-        );
-        assert!(worker.try_recv().is_none());
-        assert_eq!(worker.pending(), 0);
-        let _ = std::fs::remove_file(bulk_path);
-        let _ = std::fs::remove_file(regular_path);
     }
 
     #[test]
-    fn contended_queue_returns_bulk_request_and_accepts_cancellation() {
-        let mut worker = AnalysisWorker::new();
-        let shared = worker.shared.clone();
-        let _guard = lock_queues(&shared);
-        let request = AnalysisRequest {
-            path: "busy.wav".into(),
-            fingerprint: fingerprint(),
-            pcm: None,
-            pcm_sample_rate: ENGINE_RATE,
-        };
-        assert!(worker.submit_bulk(request).is_err());
-        worker.cancel_bulk();
-        assert_eq!(shared.bulk_generation.load(Ordering::SeqCst), 1);
+    fn analysis_conversion_sanitizes_inputs() {
+        {
+            // Downmix averages pairs sanitizes and caps length.
+            let pcm = [0.5f32, -0.5, 1.0, 0.0, f32::NAN, 1.0, 0.25, 0.25];
+            assert_eq!(downmix_stereo(&pcm), vec![0.0, 0.5, 0.5, 0.25]);
+
+            let long = vec![1.0f32; (MAX_MONO_SAMPLES + 100) * 2];
+            assert_eq!(downmix_stereo(&long).len(), MAX_MONO_SAMPLES);
+            assert!(downmix_stereo(&[]).is_empty());
+            assert_eq!(downmix_stereo(&[1.0]), Vec::<f32>::new());
+
+            // A length is only known from a decode that reached the end.
+            assert_eq!(decoded_seconds(96_000, 48_000, false), Some(2.0));
+            assert_eq!(decoded_seconds(28_800_000, 48_000, true), None);
+        }
+        {
+            // Conversion maps bpm key grid and drops invalid values.
+            let beats: Vec<f32> = (0..16).map(|index| 0.1 + index as f32 * 0.5).collect();
+            let downbeats = vec![0.1, 2.1, 4.1, 6.1];
+            let bars = downbeats.clone();
+            let analysis = analysis_from_parts(
+                120.0,
+                0.9,
+                Some(stratum_dsp::Key::Minor(9)),
+                0.8,
+                &beats,
+                &downbeats,
+                &bars,
+                fingerprint(),
+            );
+            assert_eq!(analysis.bpm, Some(120.0), "measured BPM should map");
+            assert!((analysis.bpm_confidence - 0.9).abs() < 1.0e-6);
+            assert_eq!(
+                analysis.key,
+                Some(MusicalKey::minor(9)),
+                "stratum key should map"
+            );
+            assert!((analysis.key_confidence - 0.8).abs() < 1.0e-6);
+            assert_eq!(analysis.source, AnalysisSource::Audio);
+            assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Normal);
+            assert!((analysis.downbeat_offset - 0.1).abs() < 1.0e-6);
+
+            let grid = analysis.beat_grid.expect("constant grid");
+            assert_eq!(grid.kind, BeatGridKind::Constant);
+            assert_eq!(grid.bpm, 120.0);
+            assert!((grid.first_beat_seconds - 0.1).abs() < 1.0e-6);
+
+            let beats = [0.0f32, 0.5, 1.0, 1.7, 2.2, 2.8];
+            let downbeats = [0.0f32, 1.7];
+            let bars = [0.0f32];
+            let analysis = analysis_from_parts(
+                118.0,
+                0.5,
+                None,
+                0.0,
+                &beats,
+                &downbeats,
+                &bars,
+                fingerprint(),
+            );
+            let grid = analysis.beat_grid.expect("variable grid");
+            assert_eq!(
+                grid.kind,
+                BeatGridKind::Variable,
+                "drifting beats should produce a variable grid"
+            );
+            assert_eq!(grid.beats.len(), beats.len());
+            assert_eq!(grid.downbeats.len(), 2);
+            assert_eq!(grid.bars.len(), 1);
+            assert_eq!(analysis.key, None);
+            assert_eq!(analysis.key_confidence, 0.0);
+
+            let analysis = analysis_from_parts(5.0, 0.9, None, 0.4, &[], &[], &[], fingerprint());
+            assert_eq!(analysis.bpm, None, "invalid measured BPM should be dropped");
+            assert_eq!(
+                analysis.bpm_confidence, 0.0,
+                "invalid BPM confidence should be cleared"
+            );
+            assert_eq!(analysis.beat_grid, None, "invalid BPM should yield no grid");
+
+            let (key, confidence) = key_from_stratum(Some(stratum_dsp::Key::Major(0)), 0.6);
+            assert_eq!(key, Some(MusicalKey::major(0)));
+            assert!((confidence - 0.6).abs() < 1.0e-6);
+            assert_eq!(
+                key_from_stratum(Some(stratum_dsp::Key::Minor(9)), 0.7).0,
+                Some(MusicalKey::minor(9))
+            );
+            assert_eq!(key_from_stratum(None, 0.7), (None, 0.0));
+        }
+        {
+            // Median bpm discards bad intervals.
+            assert_eq!(median_bpm(&[]), None);
+            assert_eq!(median_bpm(&[1.0]), None);
+            let beats = [0.0, 0.5, 1.0, 1.5, 2.0];
+            let bpm = median_bpm(&beats).unwrap();
+            assert!((bpm - 120.0).abs() < 1.0e-6);
+            // A non-finite or backwards interval is ignored.
+            let messy = [0.0, 0.5, 0.5, 0.7, 1.2];
+            assert!((median_bpm(&messy).unwrap() - 120.0).abs() < 1.0e-6);
+        }
     }
 
     #[test]
-    fn queue_serves_regular_before_bulk_and_defers_bulk_during_playback_decode() {
-        let pending = AtomicUsize::new(2);
-        let regular_path = PathBuf::from("regular.wav");
-        let bulk_path = PathBuf::from("bulk.wav");
-        let mut state = QueueState {
-            regular: VecDeque::from([AnalysisRequest {
-                path: regular_path.clone(),
-                fingerprint: fingerprint(),
-                pcm: None,
-                pcm_sample_rate: ENGINE_RATE,
-            }]),
-            bulk: VecDeque::from([BulkRequest {
-                generation: 0,
-                request: AnalysisRequest {
-                    path: bulk_path.clone(),
+    fn queue_priority_cancellation_and_contention() {
+        {
+            // Queue serves regular before bulk and defers bulk during playback decode.
+            let pending = AtomicUsize::new(2);
+            let regular_path = PathBuf::from("regular.wav");
+            let bulk_path = PathBuf::from("bulk.wav");
+            let mut state = QueueState {
+                regular: VecDeque::from([AnalysisRequest {
+                    path: regular_path.clone(),
                     fingerprint: fingerprint(),
                     pcm: None,
                     pcm_sample_rate: ENGINE_RATE,
+                }]),
+                bulk: VecDeque::from([BulkRequest {
+                    generation: 0,
+                    request: AnalysisRequest {
+                        path: bulk_path.clone(),
+                        fingerprint: fingerprint(),
+                        pcm: None,
+                        pcm_sample_rate: ENGINE_RATE,
+                    },
+                }]),
+                generation: 0,
+                in_flight_bulk: 0,
+                closed: false,
+            };
+
+            match take_next_job(&mut state, true, &pending) {
+                QueueDecision::Job(WorkerJob::Regular(request)) => {
+                    assert_eq!(request.path, regular_path);
+                }
+                _ => panic!("regular work should be served while playback decode is active"),
+            }
+            match take_next_job(&mut state, true, &pending) {
+                QueueDecision::Wait { poll_bulk: true } => {}
+                _ => panic!("bulk work should wait while playback decode is active"),
+            }
+            assert_eq!(state.bulk.len(), 1);
+            assert_eq!(pending.load(Ordering::SeqCst), 2);
+
+            match take_next_job(&mut state, false, &pending) {
+                QueueDecision::Job(WorkerJob::Bulk(bulk)) => {
+                    assert_eq!(bulk.request.path, bulk_path);
+                    assert_eq!(state.in_flight_bulk, 1);
+                }
+                _ => panic!("bulk work should resume once playback decode is idle"),
+            }
+            assert_eq!(pending.load(Ordering::SeqCst), 2);
+        }
+        {
+            // Cancel bulk discards stale bulk results and preserves regular requests.
+            let mut worker = AnalysisWorker::new();
+            let bulk_path = temp_wav("bulk-cancel");
+            let regular_path = temp_wav("regular-kept");
+            let pcm: Arc<[f32]> = Arc::from(vec![0.0f32; 2_048].into_boxed_slice());
+
+            enqueue(
+                &mut worker,
+                AnalysisRequest {
+                    path: bulk_path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: Some(Arc::clone(&pcm)),
+                    pcm_sample_rate: ENGINE_RATE,
                 },
-            }]),
-            generation: 0,
-            in_flight_bulk: 0,
-            closed: false,
-        };
-
-        match take_next_job(&mut state, true, &pending) {
-            QueueDecision::Job(WorkerJob::Regular(request)) => {
-                assert_eq!(request.path, regular_path);
+                true,
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while worker.pending() > 0 {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
             }
-            _ => panic!("regular work should be served while playback decode is active"),
-        }
-        match take_next_job(&mut state, true, &pending) {
-            QueueDecision::Wait { poll_bulk: true } => {}
-            _ => panic!("bulk work should wait while playback decode is active"),
-        }
-        assert_eq!(state.bulk.len(), 1);
-        assert_eq!(pending.load(Ordering::SeqCst), 2);
+            worker.cancel_bulk();
+            assert!(
+                worker.try_recv().is_none(),
+                "a completed result from the canceled bulk generation must be dropped"
+            );
+            assert_eq!(worker.pending(), 0);
 
-        match take_next_job(&mut state, false, &pending) {
-            QueueDecision::Job(WorkerJob::Bulk(bulk)) => {
-                assert_eq!(bulk.request.path, bulk_path);
-                assert_eq!(state.in_flight_bulk, 1);
-            }
-            _ => panic!("bulk work should resume once playback decode is idle"),
-        }
-        assert_eq!(pending.load(Ordering::SeqCst), 2);
-    }
+            enqueue(
+                &mut worker,
+                AnalysisRequest {
+                    path: bulk_path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: Some(Arc::clone(&pcm)),
+                    pcm_sample_rate: ENGINE_RATE,
+                },
+                true,
+            );
+            enqueue(
+                &mut worker,
+                AnalysisRequest {
+                    path: regular_path.clone(),
+                    fingerprint: fingerprint(),
+                    pcm: Some(pcm),
+                    pcm_sample_rate: ENGINE_RATE,
+                },
+                false,
+            );
+            worker.cancel_bulk();
 
-    #[test]
-    fn median_bpm_discards_bad_intervals() {
-        assert_eq!(median_bpm(&[]), None);
-        assert_eq!(median_bpm(&[1.0]), None);
-        let beats = [0.0, 0.5, 1.0, 1.5, 2.0];
-        let bpm = median_bpm(&beats).unwrap();
-        assert!((bpm - 120.0).abs() < 1.0e-6);
-        // A non-finite or backwards interval is ignored.
-        let messy = [0.0, 0.5, 0.5, 0.7, 1.2];
-        assert!((median_bpm(&messy).unwrap() - 120.0).abs() < 1.0e-6);
+            let outcome = recv_outcome(&worker, Duration::from_secs(30));
+            assert_eq!(
+                outcome.path, regular_path,
+                "canceling bulk analysis must not drop regular requests"
+            );
+            assert!(worker.try_recv().is_none());
+            assert_eq!(worker.pending(), 0);
+            let _ = std::fs::remove_file(bulk_path);
+            let _ = std::fs::remove_file(regular_path);
+        }
+        {
+            // Contended queue returns bulk request and accepts cancellation.
+            let mut worker = AnalysisWorker::new();
+            let shared = worker.shared.clone();
+            let _guard = lock_queues(&shared);
+            let request = AnalysisRequest {
+                path: "busy.wav".into(),
+                fingerprint: fingerprint(),
+                pcm: None,
+                pcm_sample_rate: ENGINE_RATE,
+            };
+            assert!(worker.submit_bulk(request).is_err());
+            worker.cancel_bulk();
+            assert_eq!(shared.bulk_generation.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]

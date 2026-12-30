@@ -6,11 +6,40 @@ order: 14
 
 # Test Your Equipment
 
-SLKTR can check itself with your own interface, controller, headphones and turntables. It tells you what to do, one step at a time. It measures what it can and asks you about the rest. You can stop at any time and continue later.
+SLKTR can check itself with your own interface, controller, headphones and turntables. It tells you what to do, one step at a time. It measures what it can and asks you about the rest. You can stop at any time and continue later. Run the tests [inside SLKTR](#test-inside-slktr) or from [the command line](#test-from-the-command-line). Both save the same results, so you can stop in one and continue in the other.
 
 **Do not run these tests during a set.** Some of them stop the sound or make loud changes.
 
-## Start
+## Test inside SLKTR
+
+1. Turn your speakers and booth monitors down.
+2. Click **SETTINGS** (`≡`), choose **Diagnostics**, then **Assisted Test**.
+
+![The Assisted Test page with six numbered parts](images/settings-assisted.webp)
+
+1. **Safety warning.** Read it before you start.
+2. **What to test.** **All**, **Audio**, **MIDI**, **Vinyl**, **Library** or **Platform**.
+3. **Start.** Makes a safety copy of your settings, then runs the chosen tests. **Resume** appears beside it when a test was stopped.
+4. **Open reports folder.** Shows the saved results and reports.
+5. **Refresh.** Reads the results again.
+6. **Tests.** Each shows its last result. Click one to run only that test.
+
+Then follow each step. The buttons change with the step:
+
+| Button | What it does |
+| --- | --- |
+| **Done** | You did what the step asks. |
+| **Yes, change it** | Lets SLKTR change a setting for the test. It puts it back afterwards. |
+| **Pass** / **Fail** | Answers a question about what you see or hear. |
+| **Not sure** | Use it when you cannot tell. The test then cannot pass. |
+| **Retry** | Tries the step again. |
+| **Skip** | Leaves the step out. |
+| **Stop & Resume later** | Puts back what the test changed and keeps your place. |
+| **Go to console** | Closes Settings so you can use the decks. The test keeps running. The status bar shows the next step. |
+
+At the end of a test you can write a note for the report. Do not put names or folder paths in it.
+
+## Test from the command line
 
 1. Turn your speakers down.
 2. Start SLKTR and wait until you see the decks.
@@ -38,7 +67,7 @@ First, a safety copy of your settings and MIDI mapping: done.
 
 Step 1 of 8
 Load a track on Deck A. Set Deck A to ABS (in the mode list at the top of the
-deck; first turn on ENABLE DVS in the menu) and play the control record.
+deck; first turn on Enable DVS in Settings -> DVS) and play the control record.
 SLKTR is checking. Press Enter to stop waiting.
   Waiting for Deck A to follow the record in ABS. 45 seconds left
   Deck A follows the record in ABS after 4 seconds.
@@ -83,10 +112,12 @@ Some tests change a setting, such as the sound buffer or the isolator mode.
 - SLKTR asks before each change and puts your own setting back.
 - Before a test, it makes a safety copy of your settings, sound preset, MIDI mapping and presets, and library. It keeps the last five safety copies.
 - If SLKTR or the terminal closes during a test, SLKTR offers to put your settings back the next time. You can also type `.\slktr-cli test restore`.
-- If your sound buffer was on automatic, SLKTR puts it back as a fixed size. To change it, choose **BUFFER** in **AUDIO I/O & CHANNEL MATRIX**.
+- If your sound buffer was on automatic, SLKTR puts it back as a fixed size. To change it, choose the buffer in **Settings**, then **Audio Routing**.
 - The **RELINK** test adds three short tracks of its own to your library, and removes them at the end. It does not move or change your own files.
 
 ## Results
+
+You can see the results in **Settings**, then **Diagnostics**, then **Assisted Test**, or with `.\slktr-cli test list`. Both ways of testing save them in `equipment-tests/results.json` in [your settings folder](settings-and-files.md#where-slktr-keeps-its-files).
 
 | Result | Meaning |
 | --- | --- |

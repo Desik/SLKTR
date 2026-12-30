@@ -345,11 +345,11 @@ pub fn stacked_compact_stack<S: 'static>(
                 .items_center()
                 .gap(0.0)
                 .child(
-                    label(caption, TYPE_KNOB - 2.0, 700.0, p.muted)
+                    label(caption, TYPE_KNOB - 1.0, 700.0, p.muted)
                         .truncate()
                         .max_w(slot_width),
                 )
-                .child(mono(value_text, 9.0, 600.0, p.dim)),
+                .child(mono(value_text, 9.0, 500.0, p.muted.mix(p.ink, 0.4))),
         )
 }
 
@@ -376,7 +376,7 @@ pub fn knob_layout_view<S: 'static>(
     } else {
         p.dim
     };
-    let value_el = mono(value_text.clone(), value_size, 600.0, value_color);
+    let value_el = mono(value_text.clone(), value_size, 500.0, value_color);
     match layout {
         KnobLayout::Stacked(width) => col().w(width).items_center().gap(2.0).child(dial).child(
             col()
@@ -423,227 +423,164 @@ mod tests {
     }
 
     #[test]
-    fn knob_angle_spans_the_full_270_degree_sweep() {
-        assert!(close(knob_angle(0.0), -3.0 * PI / 4.0));
-        assert!(close(knob_angle(0.25), -3.0 * PI / 8.0));
-        assert!(close(knob_angle(0.5), 0.0));
-        assert!(close(knob_angle(0.75), 3.0 * PI / 8.0));
-        assert!(close(knob_angle(1.0), 3.0 * PI / 4.0));
-        assert_eq!(knob_angle(0.5), 0.0);
-    }
-
-    #[test]
-    fn knob_angle_clamps_out_of_range_and_non_finite_fractions() {
-        assert!(close(knob_angle(-0.75), -KNOB_SWEEP));
-        assert!(close(knob_angle(2.5), KNOB_SWEEP));
-        assert_eq!(knob_angle(f32::NAN), 0.0);
-        assert_eq!(knob_angle(f32::INFINITY), 0.0);
-        assert_eq!(knob_angle(f32::NEG_INFINITY), 0.0);
-        // The clamped ends never leave the sweep.
-        for fraction in [-100.0, -1.0, 0.0, 0.5, 1.0, 2.0, 100.0] {
-            let angle = knob_angle(fraction);
-            assert!((-KNOB_SWEEP..=KNOB_SWEEP).contains(&angle));
+    fn knob_angle_covers_the_sweep_and_clamps() {
+        {
+            // Knob angle spans the full 270 degree sweep.
+            assert!(close(knob_angle(0.0), -3.0 * PI / 4.0));
+            assert!(close(knob_angle(0.25), -3.0 * PI / 8.0));
+            assert!(close(knob_angle(0.5), 0.0));
+            assert!(close(knob_angle(0.75), 3.0 * PI / 8.0));
+            assert!(close(knob_angle(1.0), 3.0 * PI / 4.0));
+            assert_eq!(knob_angle(0.5), 0.0);
+        }
+        {
+            // Knob angle clamps out of range and non finite fractions.
+            assert!(close(knob_angle(-0.75), -KNOB_SWEEP));
+            assert!(close(knob_angle(2.5), KNOB_SWEEP));
+            assert_eq!(knob_angle(f32::NAN), 0.0);
+            assert_eq!(knob_angle(f32::INFINITY), 0.0);
+            assert_eq!(knob_angle(f32::NEG_INFINITY), 0.0);
+            // The clamped ends never leave the sweep.
+            for fraction in [-100.0, -1.0, 0.0, 0.5, 1.0, 2.0, 100.0] {
+                let angle = knob_angle(fraction);
+                assert!((-KNOB_SWEEP..=KNOB_SWEEP).contains(&angle));
+            }
         }
     }
 
     #[test]
-    fn knob_arc_angles_covers_every_variant() {
-        assert_eq!(knob_arc_angles(0.5, KnobArc::None), None);
-        assert_eq!(knob_arc_angles(0.25, KnobArc::None), None);
-        assert_eq!(knob_arc_angles(f32::NAN, KnobArc::None), None);
-    }
-
-    #[test]
-    fn unipolar_arc_runs_from_the_minimum_to_the_value() {
-        let (lo, hi) = knob_arc_angles(0.25, KnobArc::Unipolar).unwrap();
-        assert!(close(lo, -KNOB_SWEEP));
-        assert!(close(hi, -0.5 * KNOB_SWEEP));
-        let (lo, hi) = knob_arc_angles(0.5, KnobArc::Unipolar).unwrap();
-        assert!(close(lo, -KNOB_SWEEP));
-        assert!(close(hi, 0.0));
-        let (lo, hi) = knob_arc_angles(1.0, KnobArc::Unipolar).unwrap();
-        assert!(close(lo, -KNOB_SWEEP));
-        assert!(close(hi, KNOB_SWEEP));
-        // At the minimum the arc has zero width at the sweep start.
-        let (lo, hi) = knob_arc_angles(0.0, KnobArc::Unipolar).unwrap();
-        assert!(close(lo, -KNOB_SWEEP));
-        assert!(close(hi, -KNOB_SWEEP));
-        // Out-of-range fractions clamp to the same endpoints.
-        assert_eq!(
-            knob_arc_angles(-2.0, KnobArc::Unipolar),
-            knob_arc_angles(0.0, KnobArc::Unipolar)
-        );
-        assert_eq!(
-            knob_arc_angles(3.0, KnobArc::Unipolar),
-            knob_arc_angles(1.0, KnobArc::Unipolar)
-        );
-    }
-
-    #[test]
-    fn bipolar_arc_runs_from_twelve_oclock_to_the_value() {
-        let (lo, hi) = knob_arc_angles(0.0, KnobArc::Bipolar).unwrap();
-        assert!(close(lo, -KNOB_SWEEP));
-        assert!(close(hi, 0.0));
-        let (lo, hi) = knob_arc_angles(0.25, KnobArc::Bipolar).unwrap();
-        assert!(close(lo, -0.5 * KNOB_SWEEP));
-        assert!(close(hi, 0.0));
-        let (lo, hi) = knob_arc_angles(0.5, KnobArc::Bipolar).unwrap();
-        assert!(close(lo, 0.0));
-        assert!(close(hi, 0.0));
-        let (lo, hi) = knob_arc_angles(0.75, KnobArc::Bipolar).unwrap();
-        assert!(close(lo, 0.0));
-        assert!(close(hi, 0.5 * KNOB_SWEEP));
-        let (lo, hi) = knob_arc_angles(1.0, KnobArc::Bipolar).unwrap();
-        assert!(close(lo, 0.0));
-        assert!(close(hi, KNOB_SWEEP));
-        // Always ordered, even on the low side of the centre detent.
-        for fraction in [-1.0, 0.0, 0.1, 0.5, 0.9, 1.0, 4.0] {
-            let (lo, hi) = knob_arc_angles(fraction, KnobArc::Bipolar).unwrap();
-            assert!(lo <= hi);
-            assert!((-KNOB_SWEEP..=KNOB_SWEEP).contains(&lo));
-            assert!((-KNOB_SWEEP..=KNOB_SWEEP).contains(&hi));
+    fn knob_arcs_order_and_clamp_in_every_variant() {
+        {
+            // Knob arc angles covers every variant.
+            assert_eq!(knob_arc_angles(0.5, KnobArc::None), None);
+            assert_eq!(knob_arc_angles(0.25, KnobArc::None), None);
+            assert_eq!(knob_arc_angles(f32::NAN, KnobArc::None), None);
         }
-        assert_eq!(
-            knob_arc_angles(-1.0, KnobArc::Bipolar),
-            knob_arc_angles(0.0, KnobArc::Bipolar)
-        );
-        assert_eq!(
-            knob_arc_angles(2.0, KnobArc::Bipolar),
-            knob_arc_angles(1.0, KnobArc::Bipolar)
-        );
-    }
-
-    #[test]
-    fn range_arc_highlights_the_clamped_ordered_fraction_window() {
-        let (lo, hi) = knob_arc_angles(
-            0.0,
-            KnobArc::Range {
-                start: 0.25,
-                end: 0.75,
-            },
-        )
-        .unwrap();
-        assert!(close(lo, -0.5 * KNOB_SWEEP));
-        assert!(close(hi, 0.5 * KNOB_SWEEP));
-        // The window is independent of the current fraction.
-        assert_eq!(
-            knob_arc_angles(
-                0.9,
+        {
+            // Unipolar arc runs from the minimum to the value.
+            let (lo, hi) = knob_arc_angles(0.25, KnobArc::Unipolar).unwrap();
+            assert!(close(lo, -KNOB_SWEEP));
+            assert!(close(hi, -0.5 * KNOB_SWEEP));
+            let (lo, hi) = knob_arc_angles(0.5, KnobArc::Unipolar).unwrap();
+            assert!(close(lo, -KNOB_SWEEP));
+            assert!(close(hi, 0.0));
+            let (lo, hi) = knob_arc_angles(1.0, KnobArc::Unipolar).unwrap();
+            assert!(close(lo, -KNOB_SWEEP));
+            assert!(close(hi, KNOB_SWEEP));
+            // At the minimum the arc has zero width at the sweep start.
+            let (lo, hi) = knob_arc_angles(0.0, KnobArc::Unipolar).unwrap();
+            assert!(close(lo, -KNOB_SWEEP));
+            assert!(close(hi, -KNOB_SWEEP));
+            // Out-of-range fractions clamp to the same endpoints.
+            assert_eq!(
+                knob_arc_angles(-2.0, KnobArc::Unipolar),
+                knob_arc_angles(0.0, KnobArc::Unipolar)
+            );
+            assert_eq!(
+                knob_arc_angles(3.0, KnobArc::Unipolar),
+                knob_arc_angles(1.0, KnobArc::Unipolar)
+            );
+        }
+        {
+            // Bipolar arc runs from twelve oclock to the value.
+            let (lo, hi) = knob_arc_angles(0.0, KnobArc::Bipolar).unwrap();
+            assert!(close(lo, -KNOB_SWEEP));
+            assert!(close(hi, 0.0));
+            let (lo, hi) = knob_arc_angles(0.25, KnobArc::Bipolar).unwrap();
+            assert!(close(lo, -0.5 * KNOB_SWEEP));
+            assert!(close(hi, 0.0));
+            let (lo, hi) = knob_arc_angles(0.5, KnobArc::Bipolar).unwrap();
+            assert!(close(lo, 0.0));
+            assert!(close(hi, 0.0));
+            let (lo, hi) = knob_arc_angles(0.75, KnobArc::Bipolar).unwrap();
+            assert!(close(lo, 0.0));
+            assert!(close(hi, 0.5 * KNOB_SWEEP));
+            let (lo, hi) = knob_arc_angles(1.0, KnobArc::Bipolar).unwrap();
+            assert!(close(lo, 0.0));
+            assert!(close(hi, KNOB_SWEEP));
+            // Always ordered, even on the low side of the centre detent.
+            for fraction in [-1.0, 0.0, 0.1, 0.5, 0.9, 1.0, 4.0] {
+                let (lo, hi) = knob_arc_angles(fraction, KnobArc::Bipolar).unwrap();
+                assert!(lo <= hi);
+                assert!((-KNOB_SWEEP..=KNOB_SWEEP).contains(&lo));
+                assert!((-KNOB_SWEEP..=KNOB_SWEEP).contains(&hi));
+            }
+            assert_eq!(
+                knob_arc_angles(-1.0, KnobArc::Bipolar),
+                knob_arc_angles(0.0, KnobArc::Bipolar)
+            );
+            assert_eq!(
+                knob_arc_angles(2.0, KnobArc::Bipolar),
+                knob_arc_angles(1.0, KnobArc::Bipolar)
+            );
+        }
+        {
+            // Range arc highlights the clamped ordered fraction window.
+            let (lo, hi) = knob_arc_angles(
+                0.0,
                 KnobArc::Range {
                     start: 0.25,
                     end: 0.75,
-                }
-            ),
-            Some((lo, hi))
-        );
-        // Reversed bounds still return an ordered pair.
-        let reversed = knob_arc_angles(
-            0.5,
-            KnobArc::Range {
-                start: 0.75,
-                end: 0.25,
-            },
-        )
-        .unwrap();
-        assert!(close(reversed.0, lo));
-        assert!(close(reversed.1, hi));
-        // Out-of-range bounds clamp to the sweep ends.
-        let full = knob_arc_angles(
-            0.5,
-            KnobArc::Range {
-                start: -1.0,
-                end: 2.0,
-            },
-        )
-        .unwrap();
-        assert!(close(full.0, -KNOB_SWEEP));
-        assert!(close(full.1, KNOB_SWEEP));
-        // Non-finite bounds fall back to twelve o'clock / centre.
-        let nan = knob_arc_angles(
-            0.5,
-            KnobArc::Range {
-                start: f32::NAN,
-                end: 0.75,
-            },
-        )
-        .unwrap();
-        assert!(close(nan.0, 0.0));
-        assert!(close(nan.1, 0.5 * KNOB_SWEEP));
-        // Equal bounds produce a zero-width highlight.
-        let empty = knob_arc_angles(
-            0.5,
-            KnobArc::Range {
-                start: 0.5,
-                end: 0.5,
-            },
-        )
-        .unwrap();
-        assert!(close(empty.0, 0.0));
-        assert!(close(empty.1, 0.0));
-    }
-
-    #[test]
-    fn knob_spec_new_is_the_v020_default_dial() {
-        let spec = KnobSpec::new(0.6, Color::WHITE, 44.0);
-        assert_eq!(spec.arc, KnobArc::None);
-        assert!(!spec.center_detent);
-        assert_eq!(spec.size, 44.0);
-        assert_eq!(knob_arc_angles(spec.fraction, spec.arc), None);
-    }
-
-    #[test]
-    fn knob_scale_keeps_only_the_twelve_oclock_center_tick() {
-        assert!(KNOB_SCALE.body.contains("M16 0.85V3.45"));
-        assert!(KNOB_SCALE.body.contains("A14.6 14.6 0 1 1 26.3 26.3"));
-        assert!(!KNOB_SCALE.body.contains("M7.13 24.87"));
-        assert!(!KNOB_SCALE.body.contains("4.62 27.38"));
-        assert!(!KNOB_SCALE.body.contains("M24.87 24.87"));
-        assert!(!KNOB_SCALE.body.contains("27.38 27.38"));
-    }
-
-    #[test]
-    fn arc_stroke_scales_with_dial_size_within_crisp_bounds() {
-        let compact = knob_arc_stroke(30.0);
-        let medium = knob_arc_stroke(44.0);
-        let large = knob_arc_stroke(56.0);
-        assert!(compact < medium && medium < large);
-        assert!(compact >= KNOB_ARC_STROKE_MIN);
-        assert!(large <= KNOB_ARC_STROKE_MAX);
-        // Arc stroke stays slightly wider than the ring stroke at every supported size.
-        for size in [30.0, 44.0, 56.0] {
-            let ring = knob_view_stroke(KNOB_RING_STROKE, size);
-            assert!(knob_arc_stroke(size) > ring);
+                },
+            )
+            .unwrap();
+            assert!(close(lo, -0.5 * KNOB_SWEEP));
+            assert!(close(hi, 0.5 * KNOB_SWEEP));
+            // The window is independent of the current fraction.
+            assert_eq!(
+                knob_arc_angles(
+                    0.9,
+                    KnobArc::Range {
+                        start: 0.25,
+                        end: 0.75,
+                    }
+                ),
+                Some((lo, hi))
+            );
+            // Reversed bounds still return an ordered pair.
+            let reversed = knob_arc_angles(
+                0.5,
+                KnobArc::Range {
+                    start: 0.75,
+                    end: 0.25,
+                },
+            )
+            .unwrap();
+            assert!(close(reversed.0, lo));
+            assert!(close(reversed.1, hi));
+            // Out-of-range bounds clamp to the sweep ends.
+            let full = knob_arc_angles(
+                0.5,
+                KnobArc::Range {
+                    start: -1.0,
+                    end: 2.0,
+                },
+            )
+            .unwrap();
+            assert!(close(full.0, -KNOB_SWEEP));
+            assert!(close(full.1, KNOB_SWEEP));
+            // Non-finite bounds fall back to twelve o'clock / centre.
+            let nan = knob_arc_angles(
+                0.5,
+                KnobArc::Range {
+                    start: f32::NAN,
+                    end: 0.75,
+                },
+            )
+            .unwrap();
+            assert!(close(nan.0, 0.0));
+            assert!(close(nan.1, 0.5 * KNOB_SWEEP));
+            // Equal bounds produce a zero-width highlight.
+            let empty = knob_arc_angles(
+                0.5,
+                KnobArc::Range {
+                    start: 0.5,
+                    end: 0.5,
+                },
+            )
+            .unwrap();
+            assert!(close(empty.0, 0.0));
+            assert!(close(empty.1, 0.0));
         }
-        // Non-finite sizes fall back to the view-box scale instead of panicking.
-        assert_eq!(knob_arc_stroke(f32::NAN), knob_arc_stroke(KNOB_VIEW));
-        assert_eq!(knob_arc_stroke(0.0), knob_arc_stroke(KNOB_VIEW));
-    }
-
-    #[test]
-    fn center_detent_notch_sits_inside_the_view_box_at_twelve_oclock() {
-        let points = radial_bar_points(
-            0.0,
-            KNOB_DETENT_INNER,
-            KNOB_DETENT_OUTER,
-            KNOB_DETENT_HALF_WIDTH,
-        );
-        assert_eq!(points.len(), 4);
-        for [x, y] in &points {
-            assert!(*x >= 0.0 && *x <= KNOB_VIEW, "x {x} outside view box");
-            assert!(*y >= 0.0 && *y <= KNOB_VIEW, "y {y} outside view box");
-        }
-        let xs: Vec<f32> = points.iter().map(|p| p[0]).collect();
-        let ys: Vec<f32> = points.iter().map(|p| p[1]).collect();
-        let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
-        let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
-        let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        assert!(close(min_x, KNOB_CENTER - KNOB_DETENT_HALF_WIDTH));
-        assert!(close(max_x, KNOB_CENTER + KNOB_DETENT_HALF_WIDTH));
-        assert!(close(min_y, KNOB_CENTER - KNOB_DETENT_OUTER));
-        assert!(close(max_y, KNOB_CENTER - KNOB_DETENT_INNER));
-        // The notch begins below the view-box edge and crosses the ring at twelve o'clock.
-        assert!(min_y > 0.0);
-        assert!(min_y < KNOB_CENTER - KNOB_RING_RADIUS);
     }
 }

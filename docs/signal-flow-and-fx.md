@@ -62,7 +62,7 @@ SLKTR smooths every change you make to a control, so nothing clicks. When you ch
 ## Decks A/B and LIVE inputs
 
 - Each deck runs either decoded file audio (**FILE**) or a dedicated live capture stream (**LIVE**) through **GAIN** (trim, `-12` to `+12 dB`, 0 dB at 12 o'clock), a 4-way Linkwitz-Riley (LR4) isolator with latching kills and momentary holds, a per-deck filter, and **A VOL** or **B VOL** (silent to `0 dB`). **GAIN** is before the isolator and your headphones. **A VOL** and **B VOL** are after the isolator and your headphones, with the crossfader. A closed volume fader also silences that deck's FX sends and punch taps.
-- The isolator follows the [isolator mode](decks-and-mixing.md#choose-the-isolator-mode). **SYSTEM** splits at 90, 300 and 3000 Hz, **CLUB** at 250, 1000 and 3500 Hz, and **STANDARD** at 300 and 3000 Hz. Band gain stops at `+12 dB` in **SYSTEM** and `+6 dB` in **CLUB** and **STANDARD**. In **STANDARD**, **LOW** joins the first two bands (the 90 Hz split stays inside it) and the fourth knob in the mixer is **FILTER**.
+- The isolator follows the [isolator mode](decks-and-mixing.md#choose-the-isolator-mode). **Sound System** splits at 90, 300 and 3000 Hz, **Club** at 250, 1000 and 3500 Hz, and **Standard** at 300 and 3000 Hz. You can set your own splits. Band gain stops at `+12 dB` in **Sound System** and `+6 dB` in **Club** and **Standard**. In **Standard**, **LOW** joins the first two bands (the 90 Hz split stays inside it) and the fourth knob in the mixer is **FILTER**.
 - Turning **FX OFF** on a deck routes that deck straight to **Clean Bypass**: it stays audible through the crossfader and still ducks under Mic Talkover, while its echo/reverb sends, punch taps, Dub Filter, and Color Filter are bypassed.
 - **Headphone Cue** taps each deck post-isolator, before the deck filter, channel fader, crossfader and FX gate, mixed with headphone-only sampler pad cue audition.
 
@@ -114,9 +114,13 @@ Decks A and B, Aux Punch (bandpass-filtered), Sampler pads, Dub Siren, and the M
 
 ## Dub Filter
 
-- **Start state:** SLKTR starts with **DUB FILTER** on at its neutral setting: **LP** mode, **CUT** at `20 kHz`, **RES** at `0.7` and **MUSIC** routing. It does not change the sound until you turn **CUT**.
+- **Start state:** SLKTR starts with **DUB FILTER** on at its neutral setting: **LP** mode, **CUT** at `20 kHz`, **RES** at `0.7` and **MUSIC** routing. It does not change the sound until you turn **CUT**, **DRIVE** or **DEPTH**.
 - **Cutoff and resonance:** **CUT** goes from `40 Hz` to `20 kHz`; **RES** goes from `0.2` to `12`.
 - **Modes:** **LP** (low-pass), **HP** (high-pass) and **BP** (band-pass).
+- **Drive:** **DRIVE** (`0%–100%`, default `0%`) adds warm saturation before the filter.
+- **Sweep:** A low-frequency oscillator (LFO) moves the cutoff around **CUT**. **DEPTH** (`0%–100%`, default `0%`) sets how far, up to 2.5 octaves each way. **RATE** goes from `0.05` to `12 Hz` (default `0.5 Hz`). The wave is **SINE** (default), **TRI**, **SAW** or **SQR**.
+- **Sync:** With **SYNC** on, **RATE** picks a sweep length of `4`, `2`, `1`, `1/2`, `1/4`, `1/8` or `1/16` beats. The tempo comes from the **MASTER** deck clock. If there is none, SLKTR uses the tapped tempo.
+- **Mix:** **MIX** (`0%–100%`, default `100%`) blends the clean sound with the driven and filtered sound.
 - **Routing:** **MUSIC** filters the dry music bus (decks with **FX** on, sampler and siren) and leaves the wet FX returns alone. **MASTER** filters the dry music bus and the wet FX returns together. With either routing, Clean Bypass (deck **FX** off) and Mic Direct stay unfiltered.
 
 ## Color, glue and the limiter

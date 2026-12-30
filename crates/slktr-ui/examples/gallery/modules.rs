@@ -2433,6 +2433,7 @@ impl Gallery {
                 let rev = LiveRev::new();
                 let angle = Live::new(0.35);
                 marker = marker.child(classic_platter_face(
+                    p,
                     "module-deck-platter-face".to_owned(),
                     &rev,
                     &angle,
@@ -2446,6 +2447,7 @@ impl Gallery {
                 let cue_color = accent.alpha(if props.playing { 0.95 } else { 0.55 });
                 marker = marker
                     .child(dvs_platter_face(
+                        p,
                         "module-deck-platter-face".to_owned(),
                         &rev,
                         &angle,
@@ -2473,7 +2475,7 @@ impl Gallery {
                 } else {
                     p.amber
                 };
-                for child in sonar_face("module-deck-platter", color, &self.play_pulse) {
+                for child in sonar_face(p, "module-deck-platter", color, &self.play_pulse) {
                     marker = marker.child(child);
                 }
             }
@@ -2560,7 +2562,13 @@ impl Gallery {
             .fill(p.well)
             .border(1.0, p.line)
             .shrink_by(0.0)
-            .child(signal_meter("module-deck", props.loaded, &quality, accent));
+            .child(signal_meter(
+                p,
+                "module-deck",
+                props.loaded,
+                &quality,
+                accent,
+            ));
         let beat_phase = Live::new(props.beat_phase.clamp(0.0, 1.0));
         let (beat_border, beat_bar, beat_lamp, beat_aria) = if props.beat_locked {
             (

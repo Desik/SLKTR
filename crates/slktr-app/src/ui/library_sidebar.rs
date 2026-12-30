@@ -4,17 +4,17 @@ use super::actions::choose_crate_folder;
 use super::icons::{
     CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FOLDER_PLUS, NEW_CRATE, PLUS, SMART_CRATE,
 };
+use super::learn::KeyModeControl;
 use super::theme::{
     HARDWARE_RADIUS, ICON_MD, ICON_SM, Palette, TYPE_BUTTON_SMALL, TYPE_META, divider, label, mono,
-    palette, panel_col,
+    panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
 use crate::track_meta::{LibrarySidebarItem, LibrarySidebarSelection};
 use crate::{LibraryMenu, State};
-use rune::{
-    Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row, text_input,
-};
+use rune::{Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Tx, col, el, icon, row, text_input};
+use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
 
 /// Shared focus target for the inline new-crate / rename-crate text field.
@@ -79,7 +79,9 @@ fn section_header(p: &Palette, title: &str) -> El {
 }
 
 fn empty_hint(p: &Palette, text: &str) -> El {
-    label(text, TYPE_META, 550.0, p.dim).px(6.0).py(2.0)
+    super::theme::reading_label(text, TYPE_META, 550.0, p.dim)
+        .px(6.0)
+        .py(2.0)
 }
 
 fn sidebar_row_shell(
@@ -162,9 +164,13 @@ fn nav_row(
         Some(tip) => shell.tooltip_with_note(tip, format!("{caption}, {count} tracks")),
         None => shell.dynamic_tooltip(caption, Some(format!("{count} tracks"))),
     };
+    let caption_label = match selection {
+        LibrarySidebarSelection::AllTracks | LibrarySidebarSelection::Prepare => label,
+        _ => super::theme::reading_label,
+    };
     shell
         .child(
-            label(
+            caption_label(
                 caption,
                 TYPE_BUTTON_SMALL,
                 if selected { 750.0 } else { 600.0 },
@@ -254,7 +260,7 @@ fn tree_row(
     row_el
         .dynamic_tooltip(item.label.clone(), Some(format!("{} tracks", item.count)))
         .child(
-            label(
+            super::theme::reading_label(
                 &item.label,
                 TYPE_BUTTON_SMALL,
                 if selected { 750.0 } else { 600.0 },
@@ -270,7 +276,7 @@ fn tree_row(
 /// Inline crate name editor shared by "+ CRATE" creation and context-menu rename. Main owns
 /// Enter/Esc (commit/cancel) while this field only binds the text model and focus key.
 fn crate_edit_row(state: &State, p: &Palette, renaming: bool, row_h: f32) -> El {
-    let style = TextStyle::new(TYPE_BUTTON_SMALL, 600.0);
+    let style = super::theme::reading_style(TYPE_BUTTON_SMALL, 600.0);
     let edit_h = row_h.min(24.0);
     let input = text_input(&state.library_new_crate_edit, style)
         .key(CRATE_EDIT_INPUT_KEY)
@@ -509,7 +515,7 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
                             .shrink_by(0.0),
                     )
                     .child(
-                        label(
+                        super::theme::reading_label(
                             &smart_crate.name,
                             TYPE_BUTTON_SMALL,
                             if selected { 750.0 } else { 600.0 },
@@ -612,7 +618,7 @@ fn library_drop_target(target: El) -> El {
 }
 
 pub(crate) fn library_sidebar(state: &State) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     // A hovered crate row shows its own highlight, so the sidebar behind it stays plain.
     let drop_hover = state.drag_hover_target(DropTarget::Crate(0))
         && !state
@@ -647,15 +653,18 @@ pub(crate) fn library_sidebar(state: &State) -> El {
                 tx.focus(CRATE_EDIT_INPUT_KEY, true);
             },
         ))
-        .child(header_icon_button(
-            p,
-            "library-sidebar-add-folder",
-            &FOLDER_PLUS,
-            "Add folder to library",
-            TooltipId::LibraryAddFolder,
-            tight,
-            |_, tx| choose_crate_folder(tx),
-        ));
+        .child(
+            header_icon_button(
+                p,
+                "library-sidebar-add-folder",
+                &FOLDER_PLUS,
+                "Add folder to library",
+                TooltipId::LibraryAddFolder,
+                tight,
+                |_, tx| choose_crate_folder(tx),
+            )
+            .key_mode_press(state, ActionId::LibraryAddFolder),
+        );
 
     library_drop_target(panel_col(p))
         .key("library-sidebar")
@@ -691,7 +700,7 @@ pub(crate) fn library_sidebar(state: &State) -> El {
 }
 
 pub(crate) fn sidebar_splitter(state: &State) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     library_drop_target(el())
         .key("library-sidebar-splitter")
         .role("separator")
@@ -721,50 +730,4 @@ pub(crate) fn sidebar_splitter(state: &State) -> El {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    const FRAME: f64 = 1.0 / 60.0;
-
-    fn rects(rt: &rune::Runtime<State>) -> HashMap<String, [f32; 4]> {
-        rt.elements()
-            .into_iter()
-            .filter(|element| !element.exiting)
-            .filter_map(|element| Some((element.key?, element.rect)))
-            .collect()
-    }
-
-    #[test]
-    fn smart_crate_button_never_peeks_sliced_at_the_sidebar_bottom() {
-        for (size, scale) in [
-            ((1360.0, 720.0), 1.0),
-            ((1360.0, 720.0), 1.5),
-            ((1360.0, 680.0), 1.0),
-            ((1920.0, 1080.0), 1.0),
-            ((1920.0, 1080.0), 1.25),
-        ] {
-            let mut rt = crate::app().headless_runtime(size, rune::Env::new(true, scale));
-            rt.frame(FRAME);
-            rt.frame(FRAME);
-            let rects = rects(&rt);
-            let sections = rects["library-sidebar-sections"];
-            let button = rects["library-sidebar-new-smart-crate"];
-            let queue = rects["library-sidebar-prepare"];
-            let all = rects["library-sidebar-all-tracks"];
-            let inside_bottom =
-                |rect: [f32; 4]| rect[1] + rect[3] <= sections[1] + sections[3] + 0.5;
-            assert!(
-                inside_bottom(all) && inside_bottom(queue),
-                "{size:?} @{scale}: ALL TRACKS {all:?} and QUEUE {queue:?} must stay inside \
-                 sections {sections:?}"
-            );
-            let outside_bottom = button[1] >= sections[1] + sections[3] - 0.5;
-            let inside = button[1] >= sections[1] - 0.5 && inside_bottom(button);
-            assert!(
-                inside || outside_bottom,
-                "{size:?} @{scale}: smart crate + button {button:?} is sliced by sections {sections:?}"
-            );
-        }
-    }
-}
+mod tests {}

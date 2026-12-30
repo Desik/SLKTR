@@ -439,85 +439,142 @@ fn snapshot_round_trips_and_runtime_state_starts_fresh() {
 // ── 2. Incremental sync ───────────────────────────────────────────────────────────────────
 
 #[test]
-fn sync_writes_only_the_difference() {
-    let dir = TempDir::new("incremental");
-    let mut db = open(&dir);
-    db.sync(&empty(), &fixture()).unwrap();
-    let prev = db.load().unwrap();
-
-    let mut next = prev.clone();
-    // ALPHA is still used by a crate and deck B; BARE is referenced by nothing.
-    next.library
-        .entries
-        .retain(|e| e.path != p(BARE) && e.path != p(ALPHA));
-    next.library
-        .entries
-        .push(entry("/music/newcomer.mp3", "Newcomer"));
-    next.library.custom_crates[1].name = "PEAK".into();
-    next.library.prepare.reverse();
-    next.analysis.set_track_tags(
-        &p(ZULU),
-        Some("Dancehall".into()),
-        Some("Fever".into()),
-        vec!["dub".into(), "wobble".into()],
-    );
-    assert!(next.analysis.remove(&p(ALPHA)).is_some());
-    next.library.smart_crates.retain(|s| s.id != "s-any");
-    next.library.invalidate_indexes();
-
-    // Another process edits a track this process never touched.
-    let other = raw(&dir);
-    other
-        .execute(
-            "UPDATE tracks SET play_count = 7, title = 'Renamed elsewhere' WHERE path_key = ?1",
-            [key(MID)],
-        )
-        .unwrap();
-    let mut expected = next.clone();
-    for e in expected
-        .library
-        .entries
-        .iter_mut()
-        .chain(expected.decks[0].entries.iter_mut())
-        .filter(|e| e.path == p(MID))
+fn sync_is_atomic_and_incremental() {
     {
-        e.title = "Renamed elsewhere".into();
-    }
+        // Sync writes only the difference.
+        let dir = TempDir::new("incremental");
+        let mut db = open(&dir);
+        db.sync(&empty(), &fixture()).unwrap();
+        let prev = db.load().unwrap();
 
-    assert!(db.sync(&prev, &next).unwrap() > 0);
-    let loaded = db.load().unwrap();
-    assert_same(&loaded, &expected);
-    assert_eq!(db.sync(&loaded, &expected).unwrap(), 0);
+        let mut next = prev.clone();
+        // ALPHA is still used by a crate and deck B; BARE is referenced by nothing.
+        next.library
+            .entries
+            .retain(|e| e.path != p(BARE) && e.path != p(ALPHA));
+        next.library
+            .entries
+            .push(entry("/music/newcomer.mp3", "Newcomer"));
+        next.library.custom_crates[1].name = "PEAK".into();
+        next.library.prepare.reverse();
+        next.analysis.set_track_tags(
+            &p(ZULU),
+            Some("Dancehall".into()),
+            Some("Fever".into()),
+            vec!["dub".into(), "wobble".into()],
+        );
+        assert!(next.analysis.remove(&p(ALPHA)).is_some());
+        next.library.smart_crates.retain(|s| s.id != "s-any");
+        next.library.invalidate_indexes();
 
-    assert_eq!(rows_of(&other, "tracks", BARE), 0, "unreferenced row gone");
-    let (in_library, bpm_set, json_set): (bool, bool, bool) = other
-        .query_row(
-            "SELECT in_library, bpm IS NOT NULL, analysis_json IS NOT NULL
+        // Another process edits a track this process never touched.
+        let other = raw(&dir);
+        other
+            .execute(
+                "UPDATE tracks SET play_count = 7, title = 'Renamed elsewhere' WHERE path_key = ?1",
+                [key(MID)],
+            )
+            .unwrap();
+        let mut expected = next.clone();
+        for e in expected
+            .library
+            .entries
+            .iter_mut()
+            .chain(expected.decks[0].entries.iter_mut())
+            .filter(|e| e.path == p(MID))
+        {
+            e.title = "Renamed elsewhere".into();
+        }
+
+        assert!(db.sync(&prev, &next).unwrap() > 0);
+        let loaded = db.load().unwrap();
+        assert_same(&loaded, &expected);
+        assert_eq!(db.sync(&loaded, &expected).unwrap(), 0);
+
+        assert_eq!(rows_of(&other, "tracks", BARE), 0, "unreferenced row gone");
+        let (in_library, bpm_set, json_set): (bool, bool, bool) = other
+            .query_row(
+                "SELECT in_library, bpm IS NOT NULL, analysis_json IS NOT NULL
              FROM tracks WHERE path_key = ?1",
-            [key(ALPHA)],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert!(!in_library && !bpm_set && !json_set, "kept as a plain row");
-    let play_count: i64 = other
-        .query_row(
-            "SELECT play_count FROM tracks WHERE path_key = ?1",
-            [key(MID)],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        play_count, 7,
-        "untouched row keeps the other writer's value"
-    );
-    let names: Vec<String> = other
-        .prepare("SELECT name FROM crates ORDER BY sort_order")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(names, ["Warm-up", "PEAK"]);
+                [key(ALPHA)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(!in_library && !bpm_set && !json_set, "kept as a plain row");
+        let play_count: i64 = other
+            .query_row(
+                "SELECT play_count FROM tracks WHERE path_key = ?1",
+                [key(MID)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            play_count, 7,
+            "untouched row keeps the other writer's value"
+        );
+        let names: Vec<String> = other
+            .prepare("SELECT name FROM crates ORDER BY sort_order")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(names, ["Warm-up", "PEAK"]);
+    }
+    {
+        // Failed sync persists nothing and can be retried.
+        let dir = TempDir::new("atomic");
+        let mut db = open(&dir);
+        db.sync(&empty(), &fixture()).unwrap();
+        let prev = db.load().unwrap();
+
+        let mut next = prev.clone();
+        next.library
+            .entries
+            .push(entry("/music/new1.mp3", "New One"));
+        next.library.custom_crates.push(CustomCrate {
+            name: "Fresh".into(),
+            tracks: vec![p("/music/new1.mp3"), p(ZULU)],
+        });
+        next.library.prepare.push(p("/music/new1.mp3"));
+        next.library.smart_crates.push(SmartCrate {
+            id: "s-new".into(),
+            name: "New".into(),
+            match_mode: MatchMode::All,
+            rules: vec![],
+        });
+        next.analysis
+            .set_track_tags(&p(ZULU), None, Some("Other".into()), vec!["z".into()]);
+        next.decks[1].auto_next = true;
+        next.library.invalidate_indexes();
+
+        // Earlier tables are written before the smart crate insert hits the trigger.
+        let other = raw(&dir);
+        other
+            .execute_batch(
+                "CREATE TRIGGER boom BEFORE INSERT ON smart_crates
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        let error = db.sync(&prev, &next).expect_err("sync must fail");
+        assert!(error.contains("boom"), "{error}");
+        assert_same(&db.load().unwrap(), &prev);
+        assert_eq!(rows_of(&other, "tracks", "/music/new1.mp3"), 0);
+        assert_eq!(
+            count(
+                &other,
+                "SELECT COUNT(*) FROM crates WHERE name = ?1",
+                "Fresh"
+            ),
+            0
+        );
+
+        other.execute_batch("DROP TRIGGER boom;").unwrap();
+        assert!(db.sync(&prev, &next).unwrap() > 0);
+        let loaded = db.load().unwrap();
+        assert_same(&loaded, &next);
+        assert_eq!(db.sync(&loaded, &next).unwrap(), 0);
+    }
 }
 
 // ── 3. Targeted analysis merge ────────────────────────────────────────────────────────────
@@ -626,250 +683,289 @@ fn merge_analysis_keeps_user_tags_and_matches_the_in_memory_cache() {
 // ── 4. Static crates and PREPARE ──────────────────────────────────────────────────────────
 
 #[test]
-fn crate_and_prepare_setters_keep_order_dedupe_and_cascade() {
-    let dir = TempDir::new("crates");
-    let mut db = open(&dir);
-    let (a, b, c) = ("/m/x/a.mp3", "/m/x/b.mp3", "/m/x/c.mp3");
+fn crates_and_smart_crates_persist_in_order() {
+    {
+        // Crate and prepare setters keep order dedupe and cascade.
+        let dir = TempDir::new("crates");
+        let mut db = open(&dir);
+        let (a, b, c) = ("/m/x/a.mp3", "/m/x/b.mp3", "/m/x/c.mp3");
 
-    let mut variants = vec![p(a), p("\\m\\x\\a.mp3"), p(b)];
-    if cfg!(windows) {
-        variants.push(p("/M/X/A.MP3"));
+        let mut variants = vec![p(a), p("\\m\\x\\a.mp3"), p(b)];
+        if cfg!(windows) {
+            variants.push(p("/M/X/A.MP3"));
+        }
+        db.set_crate_tracks("Warm", &variants).unwrap();
+        db.set_crate_tracks("Cool", &[p(c)]).unwrap();
+        let loaded = db.load().unwrap();
+        let crates: Vec<_> = loaded
+            .library
+            .custom_crates
+            .iter()
+            .map(|c| (c.name.as_str(), c.tracks.clone()))
+            .collect();
+        assert_eq!(
+            crates,
+            [("Warm", vec![p(a), p(b)]), ("Cool", vec![p(c)])],
+            "first spelling wins, creation order kept"
+        );
+
+        // Names are case-insensitive: the existing crate is replaced in place.
+        db.set_crate_tracks("warm", &[p(b), p(a), p(c)]).unwrap();
+        let loaded = db.load().unwrap();
+        assert_eq!(loaded.library.custom_crates[0].name, "Warm");
+        assert_eq!(loaded.library.custom_crates[0].tracks, [p(b), p(a), p(c)]);
+
+        db.set_prepare(&[p(c), p(a), p("\\m\\x\\a.mp3"), p(b)])
+            .unwrap();
+        assert_eq!(db.load().unwrap().library.prepare, [p(c), p(a), p(b)]);
+
+        assert!(!db.rename_crate("Warm", "cool").unwrap(), "name taken");
+        assert!(!db.rename_crate("missing", "x").unwrap());
+        assert!(db.rename_crate("Warm", "WARM").unwrap(), "case-only rename");
+        assert_eq!(db.load().unwrap().library.custom_crates[0].name, "WARM");
+
+        // Put the track on a deck and tag it, then delete it everywhere.
+        let mut snapshot = db.load().unwrap();
+        snapshot.decks[0].entries.push(entry(a, "A"));
+        let before = db.load().unwrap();
+        db.sync(&before, &snapshot).unwrap();
+        db.set_track_tags(&p(a), None, Some("Riddim"), &["t".into()])
+            .unwrap();
+
+        let conn = raw(&dir);
+        for table in [
+            "tracks",
+            "track_tags",
+            "crate_tracks",
+            "prepare_tracks",
+            "deck_tracks",
+        ] {
+            assert_eq!(rows_of(&conn, table, a), 1, "{table} before remove");
+        }
+        assert!(db.remove_track(&p(a)).unwrap());
+        for table in [
+            "tracks",
+            "track_tags",
+            "crate_tracks",
+            "prepare_tracks",
+            "deck_tracks",
+        ] {
+            assert_eq!(rows_of(&conn, table, a), 0, "{table} after remove");
+        }
+        assert!(!db.remove_track(&p(a)).unwrap());
+        assert!(!db.remove_track(Path::new("")).unwrap());
+        let loaded = db.load().unwrap();
+        assert_eq!(loaded.library.custom_crates[0].tracks, [p(b), p(c)]);
+        assert_eq!(loaded.library.prepare, [p(c), p(b)]);
+        assert!(loaded.decks[0].entries.is_empty());
+
+        // Removing a crate keeps its tracks.
+        assert!(db.remove_crate("COOL").unwrap());
+        assert!(!db.remove_crate("cool").unwrap());
+        assert_eq!(rows_of(&conn, "tracks", c), 1);
+        assert_eq!(db.load().unwrap().library.custom_crates.len(), 1);
     }
-    db.set_crate_tracks("Warm", &variants).unwrap();
-    db.set_crate_tracks("Cool", &[p(c)]).unwrap();
-    let loaded = db.load().unwrap();
-    let crates: Vec<_> = loaded
-        .library
-        .custom_crates
-        .iter()
-        .map(|c| (c.name.as_str(), c.tracks.clone()))
-        .collect();
-    assert_eq!(
-        crates,
-        [("Warm", vec![p(a), p(b)]), ("Cool", vec![p(c)])],
-        "first spelling wins, creation order kept"
-    );
+    {
+        // Smart crates persist in order and evaluate identically.
+        let dir = TempDir::new("smart");
+        let mut db = open(&dir);
 
-    // Names are case-insensitive: the existing crate is replaced in place.
-    db.set_crate_tracks("warm", &[p(b), p(a), p(c)]).unwrap();
-    let loaded = db.load().unwrap();
-    assert_eq!(loaded.library.custom_crates[0].name, "Warm");
-    assert_eq!(loaded.library.custom_crates[0].tracks, [p(b), p(a), p(c)]);
+        type Row = (
+            &'static str,
+            f64,
+            MusicalKey,
+            Option<&'static str>,
+            Option<&'static str>,
+            &'static [&'static str],
+        );
+        let rows: [Row; 4] = [
+            (
+                "t0",
+                90.0,
+                MusicalKey::minor(9),
+                Some("Dancehall"),
+                Some("Fever"),
+                &[],
+            ),
+            (
+                "t1",
+                128.0,
+                MusicalKey::minor(9),
+                Some("House"),
+                None,
+                &["peak"],
+            ),
+            (
+                "t2",
+                64.0,
+                MusicalKey::major(0),
+                Some("dancehall"),
+                Some("Zinc"),
+                &["Dub"],
+            ),
+            (
+                "t3",
+                140.0,
+                MusicalKey::minor(4),
+                None,
+                None,
+                &["dub", "peak"],
+            ),
+        ];
+        let mut base = LibrarySnapshot::default();
+        for (name, bpm, key, genre, riddim, tags) in rows {
+            let path = format!("/smart/{name}.mp3");
+            base.library.entries.push(entry(&path, name));
+            let mut analysis = TrackAnalysis::new(FileFingerprint::default());
+            analysis.bpm = Some(bpm);
+            analysis.key = Some(key);
+            analysis.genre = genre.map(Into::into);
+            analysis.riddim = riddim.map(Into::into);
+            analysis.tags = tags.iter().map(|t| (*t).to_owned()).collect();
+            base.analysis
+                .insert(p(&path), FileFingerprint::default(), analysis);
+        }
+        base.library
+            .entries
+            .push(entry("/smart/t4-unanalyzed.mp3", "t4"));
+        db.sync(&empty(), &base).unwrap();
 
-    db.set_prepare(&[p(c), p(a), p("\\m\\x\\a.mp3"), p(b)])
-        .unwrap();
-    assert_eq!(db.load().unwrap().library.prepare, [p(c), p(a), p(b)]);
+        let crates = vec![
+            SmartCrate {
+                id: "bpm".into(),
+                name: "Tempo".into(),
+                match_mode: MatchMode::All,
+                rules: vec![SmartCrateRule::Bpm {
+                    min: Some(120.0),
+                    max: Some(135.0),
+                    half_double: true,
+                }],
+            },
+            SmartCrate {
+                id: "any".into(),
+                name: "Any".into(),
+                match_mode: MatchMode::Any,
+                rules: vec![
+                    SmartCrateRule::Genre {
+                        op: TextMatchOp::Equals,
+                        value: "DANCEHALL".into(),
+                    },
+                    SmartCrateRule::RiddimTag {
+                        op: TextMatchOp::Contains,
+                        value: "peak".into(),
+                    },
+                ],
+            },
+            SmartCrate {
+                id: "key".into(),
+                name: "Key".into(),
+                match_mode: MatchMode::All,
+                rules: vec![
+                    SmartCrateRule::Key {
+                        key: MusicalKey::minor(9).camelot(),
+                        harmonic: true,
+                    },
+                    SmartCrateRule::RiddimTag {
+                        op: TextMatchOp::NotEquals,
+                        value: "zinc".into(),
+                    },
+                ],
+            },
+        ];
+        for smart in &crates {
+            db.upsert_smart_crate(smart).unwrap();
+        }
 
-    assert!(!db.rename_crate("Warm", "cool").unwrap(), "name taken");
-    assert!(!db.rename_crate("missing", "x").unwrap());
-    assert!(db.rename_crate("Warm", "WARM").unwrap(), "case-only rename");
-    assert_eq!(db.load().unwrap().library.custom_crates[0].name, "WARM");
+        let evaluate = |snapshot: &LibrarySnapshot, smart: &SmartCrate| {
+            evaluate_smart_crate(&snapshot.library, &snapshot.analysis, smart)
+        };
+        let mut in_memory = base.clone();
+        in_memory.library.smart_crates = crates.clone();
+        let loaded = db.load().unwrap();
+        assert_eq!(
+            loaded.library.smart_crates, crates,
+            "order and content kept"
+        );
+        let before: Vec<_> = crates.iter().map(|s| evaluate(&in_memory, s)).collect();
+        let after: Vec<_> = loaded
+            .library
+            .smart_crates
+            .iter()
+            .map(|s| evaluate(&loaded, s))
+            .collect();
+        assert_eq!(before, after);
+        assert!(before.iter().all(|matches| !matches.is_empty()));
+        assert_ne!(before[0], before[1], "the rules actually differ");
 
-    // Put the track on a deck and tag it, then delete it everywhere.
-    let mut snapshot = db.load().unwrap();
-    snapshot.decks[0].entries.push(entry(a, "A"));
-    let before = db.load().unwrap();
-    db.sync(&before, &snapshot).unwrap();
-    db.set_track_tags(&p(a), None, Some("Riddim"), &["t".into()])
-        .unwrap();
+        // Update keeps the slot; removal closes the gap.
+        let updated = SmartCrate {
+            name: "Renamed".into(),
+            match_mode: MatchMode::Any,
+            rules: vec![SmartCrateRule::Genre {
+                op: TextMatchOp::NotContains,
+                value: "house".into(),
+            }],
+            ..crates[0].clone()
+        };
+        db.upsert_smart_crate(&updated).unwrap();
+        let loaded = db.load().unwrap();
+        assert_eq!(loaded.library.smart_crates[0], updated);
+        assert_eq!(loaded.library.smart_crates.len(), 3);
+        in_memory.library.smart_crates[0] = updated.clone();
+        assert_eq!(evaluate(&loaded, &updated), evaluate(&in_memory, &updated));
 
-    let conn = raw(&dir);
-    for table in [
-        "tracks",
-        "track_tags",
-        "crate_tracks",
-        "prepare_tracks",
-        "deck_tracks",
-    ] {
-        assert_eq!(rows_of(&conn, table, a), 1, "{table} before remove");
+        assert!(db.remove_smart_crate("any").unwrap());
+        assert!(!db.remove_smart_crate("any").unwrap());
+        let ids: Vec<_> = db
+            .load()
+            .unwrap()
+            .library
+            .smart_crates
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["bpm", "key"]);
     }
-    assert!(db.remove_track(&p(a)).unwrap());
-    for table in [
-        "tracks",
-        "track_tags",
-        "crate_tracks",
-        "prepare_tracks",
-        "deck_tracks",
-    ] {
-        assert_eq!(rows_of(&conn, table, a), 0, "{table} after remove");
+    {
+        // Saving a smart crate creates updates and renames.
+        let dir = TempDir::new("save-smart");
+        let mut db = open(&dir);
+        let bpm = |min| SmartCrateRule::Bpm {
+            min: Some(min),
+            max: None,
+            half_double: false,
+        };
+        let any = MatchMode::Any;
+        let (first, created) = db
+            .save_smart_crate(None, " Fast ", MatchMode::All, vec![bpm(160.0)])
+            .unwrap();
+        assert!(created && first.name == "Fast" && !first.id.is_empty());
+        let (other, _) = db.save_smart_crate(None, "Slow", any, vec![]).unwrap();
+        // The same name updates in place; an ID also allows renaming.
+        let (updated, created) = db
+            .save_smart_crate(None, "FAST", any, vec![bpm(170.0)])
+            .unwrap();
+        assert!(!created && updated.id == first.id);
+        let (renamed, created) = db
+            .save_smart_crate(Some(&first.id), "Jungle", any, vec![bpm(170.0)])
+            .unwrap();
+        assert!(!created);
+        assert_eq!(db.load().unwrap().library.smart_crates, [renamed, other]);
+        // Neither a taken name nor an unknown ID changes anything.
+        let before = db.load().unwrap().library.smart_crates;
+        assert!(
+            db.save_smart_crate(Some(&first.id), "slow", any, vec![])
+                .is_err()
+        );
+        assert!(
+            db.save_smart_crate(Some("nope"), "New", any, vec![])
+                .is_err()
+        );
+        assert_eq!(db.load().unwrap().library.smart_crates, before);
     }
-    assert!(!db.remove_track(&p(a)).unwrap());
-    assert!(!db.remove_track(Path::new("")).unwrap());
-    let loaded = db.load().unwrap();
-    assert_eq!(loaded.library.custom_crates[0].tracks, [p(b), p(c)]);
-    assert_eq!(loaded.library.prepare, [p(c), p(b)]);
-    assert!(loaded.decks[0].entries.is_empty());
-
-    // Removing a crate keeps its tracks.
-    assert!(db.remove_crate("COOL").unwrap());
-    assert!(!db.remove_crate("cool").unwrap());
-    assert_eq!(rows_of(&conn, "tracks", c), 1);
-    assert_eq!(db.load().unwrap().library.custom_crates.len(), 1);
 }
 
 // ── 5. Smart Crate CRUD and evaluation ────────────────────────────────────────────────────
-
-#[test]
-fn smart_crates_persist_in_order_and_evaluate_identically() {
-    let dir = TempDir::new("smart");
-    let mut db = open(&dir);
-
-    type Row = (
-        &'static str,
-        f64,
-        MusicalKey,
-        Option<&'static str>,
-        Option<&'static str>,
-        &'static [&'static str],
-    );
-    let rows: [Row; 4] = [
-        (
-            "t0",
-            90.0,
-            MusicalKey::minor(9),
-            Some("Dancehall"),
-            Some("Fever"),
-            &[],
-        ),
-        (
-            "t1",
-            128.0,
-            MusicalKey::minor(9),
-            Some("House"),
-            None,
-            &["peak"],
-        ),
-        (
-            "t2",
-            64.0,
-            MusicalKey::major(0),
-            Some("dancehall"),
-            Some("Zinc"),
-            &["Dub"],
-        ),
-        (
-            "t3",
-            140.0,
-            MusicalKey::minor(4),
-            None,
-            None,
-            &["dub", "peak"],
-        ),
-    ];
-    let mut base = LibrarySnapshot::default();
-    for (name, bpm, key, genre, riddim, tags) in rows {
-        let path = format!("/smart/{name}.mp3");
-        base.library.entries.push(entry(&path, name));
-        let mut analysis = TrackAnalysis::new(FileFingerprint::default());
-        analysis.bpm = Some(bpm);
-        analysis.key = Some(key);
-        analysis.genre = genre.map(Into::into);
-        analysis.riddim = riddim.map(Into::into);
-        analysis.tags = tags.iter().map(|t| (*t).to_owned()).collect();
-        base.analysis
-            .insert(p(&path), FileFingerprint::default(), analysis);
-    }
-    base.library
-        .entries
-        .push(entry("/smart/t4-unanalyzed.mp3", "t4"));
-    db.sync(&empty(), &base).unwrap();
-
-    let crates = vec![
-        SmartCrate {
-            id: "bpm".into(),
-            name: "Tempo".into(),
-            match_mode: MatchMode::All,
-            rules: vec![SmartCrateRule::Bpm {
-                min: Some(120.0),
-                max: Some(135.0),
-                half_double: true,
-            }],
-        },
-        SmartCrate {
-            id: "any".into(),
-            name: "Any".into(),
-            match_mode: MatchMode::Any,
-            rules: vec![
-                SmartCrateRule::Genre {
-                    op: TextMatchOp::Equals,
-                    value: "DANCEHALL".into(),
-                },
-                SmartCrateRule::RiddimTag {
-                    op: TextMatchOp::Contains,
-                    value: "peak".into(),
-                },
-            ],
-        },
-        SmartCrate {
-            id: "key".into(),
-            name: "Key".into(),
-            match_mode: MatchMode::All,
-            rules: vec![
-                SmartCrateRule::Key {
-                    key: MusicalKey::minor(9).camelot(),
-                    harmonic: true,
-                },
-                SmartCrateRule::RiddimTag {
-                    op: TextMatchOp::NotEquals,
-                    value: "zinc".into(),
-                },
-            ],
-        },
-    ];
-    for smart in &crates {
-        db.upsert_smart_crate(smart).unwrap();
-    }
-
-    let evaluate = |snapshot: &LibrarySnapshot, smart: &SmartCrate| {
-        evaluate_smart_crate(&snapshot.library, &snapshot.analysis, smart)
-    };
-    let mut in_memory = base.clone();
-    in_memory.library.smart_crates = crates.clone();
-    let loaded = db.load().unwrap();
-    assert_eq!(
-        loaded.library.smart_crates, crates,
-        "order and content kept"
-    );
-    let before: Vec<_> = crates.iter().map(|s| evaluate(&in_memory, s)).collect();
-    let after: Vec<_> = loaded
-        .library
-        .smart_crates
-        .iter()
-        .map(|s| evaluate(&loaded, s))
-        .collect();
-    assert_eq!(before, after);
-    assert!(before.iter().all(|matches| !matches.is_empty()));
-    assert_ne!(before[0], before[1], "the rules actually differ");
-
-    // Update keeps the slot; removal closes the gap.
-    let updated = SmartCrate {
-        name: "Renamed".into(),
-        match_mode: MatchMode::Any,
-        rules: vec![SmartCrateRule::Genre {
-            op: TextMatchOp::NotContains,
-            value: "house".into(),
-        }],
-        ..crates[0].clone()
-    };
-    db.upsert_smart_crate(&updated).unwrap();
-    let loaded = db.load().unwrap();
-    assert_eq!(loaded.library.smart_crates[0], updated);
-    assert_eq!(loaded.library.smart_crates.len(), 3);
-    in_memory.library.smart_crates[0] = updated.clone();
-    assert_eq!(evaluate(&loaded, &updated), evaluate(&in_memory, &updated));
-
-    assert!(db.remove_smart_crate("any").unwrap());
-    assert!(!db.remove_smart_crate("any").unwrap());
-    let ids: Vec<_> = db
-        .load()
-        .unwrap()
-        .library
-        .smart_crates
-        .into_iter()
-        .map(|s| s.id)
-        .collect();
-    assert_eq!(ids, ["bpm", "key"]);
-}
 
 // ── 6. Bulk import ────────────────────────────────────────────────────────────────────────
 
@@ -942,61 +1038,6 @@ fn bulk_import_counts_new_tracks_and_preserves_stored_data() {
 
 // ── 7. Failure atomicity ──────────────────────────────────────────────────────────────────
 
-#[test]
-fn failed_sync_persists_nothing_and_can_be_retried() {
-    let dir = TempDir::new("atomic");
-    let mut db = open(&dir);
-    db.sync(&empty(), &fixture()).unwrap();
-    let prev = db.load().unwrap();
-
-    let mut next = prev.clone();
-    next.library
-        .entries
-        .push(entry("/music/new1.mp3", "New One"));
-    next.library.custom_crates.push(CustomCrate {
-        name: "Fresh".into(),
-        tracks: vec![p("/music/new1.mp3"), p(ZULU)],
-    });
-    next.library.prepare.push(p("/music/new1.mp3"));
-    next.library.smart_crates.push(SmartCrate {
-        id: "s-new".into(),
-        name: "New".into(),
-        match_mode: MatchMode::All,
-        rules: vec![],
-    });
-    next.analysis
-        .set_track_tags(&p(ZULU), None, Some("Other".into()), vec!["z".into()]);
-    next.decks[1].auto_next = true;
-    next.library.invalidate_indexes();
-
-    // Earlier tables are written before the smart crate insert hits the trigger.
-    let other = raw(&dir);
-    other
-        .execute_batch(
-            "CREATE TRIGGER boom BEFORE INSERT ON smart_crates
-             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
-        )
-        .unwrap();
-    let error = db.sync(&prev, &next).expect_err("sync must fail");
-    assert!(error.contains("boom"), "{error}");
-    assert_same(&db.load().unwrap(), &prev);
-    assert_eq!(rows_of(&other, "tracks", "/music/new1.mp3"), 0);
-    assert_eq!(
-        count(
-            &other,
-            "SELECT COUNT(*) FROM crates WHERE name = ?1",
-            "Fresh"
-        ),
-        0
-    );
-
-    other.execute_batch("DROP TRIGGER boom;").unwrap();
-    assert!(db.sync(&prev, &next).unwrap() > 0);
-    let loaded = db.load().unwrap();
-    assert_same(&loaded, &next);
-    assert_eq!(db.sync(&loaded, &next).unwrap(), 0);
-}
-
 // ── 8. WAL concurrency ────────────────────────────────────────────────────────────────────
 
 fn live_snapshot(generation: usize) -> LibrarySnapshot {
@@ -1035,114 +1076,155 @@ fn check_live_invariant(snapshot: &LibrarySnapshot) -> Option<usize> {
 }
 
 #[test]
-fn readers_always_see_a_consistent_snapshot_while_a_writer_commits() {
-    const GENERATIONS: usize = 120;
-    let dir = TempDir::new("wal-reader");
-    let mut writer = open(&dir);
-    let reader = open(&dir);
-    let start = Barrier::new(2);
-    let done = AtomicBool::new(false);
-    let loads = AtomicUsize::new(0);
+fn concurrent_readers_writers_and_openers_are_safe() {
+    {
+        // Readers always see a consistent snapshot while a writer commits.
+        const GENERATIONS: usize = 120;
+        let dir = TempDir::new("wal-reader");
+        let mut writer = open(&dir);
+        let reader = open(&dir);
+        let start = Barrier::new(2);
+        let done = AtomicBool::new(false);
+        let loads = AtomicUsize::new(0);
 
-    let (seen, reader) = thread::scope(|scope| {
-        let (start, done, loads) = (&start, &done, &loads);
-        let handle = scope.spawn(move || {
-            let mut seen = HashSet::new();
-            start.wait();
-            loop {
-                let finished = done.load(Ordering::Acquire);
-                let snapshot = reader.load().expect("reader must never fail");
-                seen.extend(check_live_invariant(&snapshot));
-                loads.fetch_add(1, Ordering::Release);
-                if finished {
-                    return (seen, reader);
-                }
-            }
-        });
-        start.wait();
-        let mut previous = empty();
-        for generation in 1..=GENERATIONS {
-            let next = live_snapshot(generation);
-            writer
-                .sync(&previous, &next)
-                .expect("writer must never fail");
-            previous = next;
-            if generation % 10 == 0 {
-                // Let the reader complete two loads that began after this commit.
-                let base = loads.load(Ordering::Acquire);
-                while loads.load(Ordering::Acquire) < base + 2 && !handle.is_finished() {
-                    thread::yield_now();
-                }
-            }
-        }
-        done.store(true, Ordering::Release);
-        handle.join().unwrap()
-    });
-
-    assert!(seen.len() >= 2, "reader overlapped the writer: {seen:?}");
-    assert_eq!(
-        check_live_invariant(&reader.load().unwrap()),
-        Some(GENERATIONS)
-    );
-}
-
-#[test]
-fn open_read_transaction_and_other_writers_never_block_a_writer() {
-    let dir = TempDir::new("wal-writers");
-    let mut db = open(&dir);
-    let path = dir.file("library.db");
-
-    // A reader holding a snapshot does not block commits and keeps its old view.
-    let reader = raw(&dir);
-    reader.execute_batch("BEGIN").unwrap();
-    assert_eq!(crate_count(&reader), 0);
-    db.set_crate_tracks("While reading", &[p("/w/a.mp3")])
-        .unwrap();
-    assert_eq!(crate_count(&reader), 0);
-
-    // Two writers hammering the same file succeed thanks to busy_timeout.
-    let start = Barrier::new(2);
-    thread::scope(|scope| {
-        for id in 0..2 {
-            let (start, path) = (&start, &path);
-            scope.spawn(move || {
-                let mut db = LibraryDb::open(path).unwrap();
+        let (seen, reader) = thread::scope(|scope| {
+            let (start, done, loads) = (&start, &done, &loads);
+            let handle = scope.spawn(move || {
+                let mut seen = HashSet::new();
                 start.wait();
-                for i in 0..25 {
-                    let track = p(&format!("/w/{id}_{i}.mp3"));
-                    db.set_crate_tracks(&format!("w{id}-{i}"), std::slice::from_ref(&track))
-                        .unwrap();
-                    db.set_track_tags(&track, None, Some("r"), &[format!("t{i}")])
-                        .unwrap();
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    let snapshot = reader.load().expect("reader must never fail");
+                    seen.extend(check_live_invariant(&snapshot));
+                    loads.fetch_add(1, Ordering::Release);
+                    if finished {
+                        return (seen, reader);
+                    }
                 }
             });
-        }
-    });
-    assert_eq!(crate_count(&reader), 0);
-    reader.execute_batch("COMMIT").unwrap();
-    assert_eq!(crate_count(&reader), 51);
-    assert_eq!(db.load().unwrap().analysis.len(), 50);
-}
+            start.wait();
+            let mut previous = empty();
+            for generation in 1..=GENERATIONS {
+                let next = live_snapshot(generation);
+                writer
+                    .sync(&previous, &next)
+                    .expect("writer must never fail");
+                previous = next;
+                if generation % 10 == 0 {
+                    // Let the reader complete two loads that began after this commit.
+                    let base = loads.load(Ordering::Acquire);
+                    while loads.load(Ordering::Acquire) < base + 2 && !handle.is_finished() {
+                        thread::yield_now();
+                    }
+                }
+            }
+            done.store(true, Ordering::Release);
+            handle.join().unwrap()
+        });
 
-#[test]
-fn two_threads_opening_a_brand_new_file_both_succeed() {
-    let dir = TempDir::new("wal-open");
-    for round in 0..6 {
-        let fresh = dir.file(&format!("fresh{round}.db"));
+        assert!(seen.len() >= 2, "reader overlapped the writer: {seen:?}");
+        assert_eq!(
+            check_live_invariant(&reader.load().unwrap()),
+            Some(GENERATIONS)
+        );
+    }
+    {
+        // Open read transaction and other writers never block a writer.
+        let dir = TempDir::new("wal-writers");
+        let mut db = open(&dir);
+        let path = dir.file("library.db");
+
+        // A reader holding a snapshot does not block commits and keeps its old view.
+        let reader = raw(&dir);
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(crate_count(&reader), 0);
+        db.set_crate_tracks("While reading", &[p("/w/a.mp3")])
+            .unwrap();
+        assert_eq!(crate_count(&reader), 0);
+
+        // Two writers hammering the same file succeed thanks to busy_timeout.
         let start = Barrier::new(2);
         thread::scope(|scope| {
             for id in 0..2 {
-                let (start, fresh) = (&start, &fresh);
+                let (start, path) = (&start, &path);
                 scope.spawn(move || {
+                    let mut db = LibraryDb::open(path).unwrap();
                     start.wait();
-                    let mut db = LibraryDb::open(fresh).unwrap();
-                    db.set_crate_tracks(&format!("c{id}"), &[p("/f/a.mp3")])
-                        .unwrap();
+                    for i in 0..25 {
+                        let track = p(&format!("/w/{id}_{i}.mp3"));
+                        db.set_crate_tracks(&format!("w{id}-{i}"), std::slice::from_ref(&track))
+                            .unwrap();
+                        db.set_track_tags(&track, None, Some("r"), &[format!("t{i}")])
+                            .unwrap();
+                    }
                 });
             }
         });
-        let loaded = LibraryDb::open(&fresh).unwrap().load().unwrap();
-        assert_eq!(loaded.library.custom_crates.len(), 2);
+        assert_eq!(crate_count(&reader), 0);
+        reader.execute_batch("COMMIT").unwrap();
+        assert_eq!(crate_count(&reader), 51);
+        assert_eq!(db.load().unwrap().analysis.len(), 50);
+    }
+    {
+        // Two threads opening a brand new file both succeed.
+        let dir = TempDir::new("wal-open");
+        for round in 0..6 {
+            let fresh = dir.file(&format!("fresh{round}.db"));
+            let start = Barrier::new(2);
+            thread::scope(|scope| {
+                for id in 0..2 {
+                    let (start, fresh) = (&start, &fresh);
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut db = LibraryDb::open(fresh).unwrap();
+                        db.set_crate_tracks(&format!("c{id}"), &[p("/f/a.mp3")])
+                            .unwrap();
+                    });
+                }
+            });
+            let loaded = LibraryDb::open(&fresh).unwrap().load().unwrap();
+            assert_eq!(loaded.library.custom_crates.len(), 2);
+        }
+    }
+    {
+        // Scans add roots and tag edits never lose concurrent changes.
+        let dir = TempDir::new("scan-edit");
+        let mut db = open(&dir);
+        let (music, dub, track) = (p("/music"), p("/music/dub"), "/music/dub/one.wav");
+        db.set_library_roots(&[p("/old")], &[dub.clone(), p("/old/skip")])
+            .unwrap();
+        let scan = [entry(track, "One")];
+        assert_eq!(db.import_scan(&[dub.clone(), music.clone()], &scan), Ok(1));
+        assert_eq!(db.import_scan(std::slice::from_ref(&music), &scan), Ok(0));
+        let library = db.load().unwrap().library;
+        assert_eq!(library.folders, [p("/old"), dub.clone(), music]);
+        assert!(library.folder_includes(&dub, &p(track)), "exclusion lifted");
+        assert!(!library.folder_includes(&p("/old"), &p("/old/skip/x.wav")));
+
+        // Two processes each add tags to the same track: every edit must survive.
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            for writer in 0..2 {
+                let (dir, start) = (&dir, &start);
+                scope.spawn(move || {
+                    let mut db = open(dir);
+                    start.wait();
+                    for n in 0..25 {
+                        let tag = format!("w{writer}-{n}");
+                        db.edit_track_tags(&p(track), |tags| tags.tags.push(tag))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let edited = db
+            .edit_track_tags(&p(track), |tags| tags.riddim = Some("  Stalag ".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.tags.len(), 50);
+        assert_eq!(edited.riddim.as_deref(), Some("Stalag"), "normalized");
+        let unknown = db.edit_track_tags(&p("/music/none.wav"), |_| panic!("no such track"));
+        assert_eq!(unknown, Ok(None));
     }
 }
 
@@ -1211,341 +1293,262 @@ fn schema_is_versioned_indexed_and_newer_files_are_left_untouched() {
     assert_eq!(dir.listing(), listing, "no -wal or -shm files appeared");
 }
 
-#[test]
-fn scans_add_roots_and_tag_edits_never_lose_concurrent_changes() {
-    let dir = TempDir::new("scan-edit");
-    let mut db = open(&dir);
-    let (music, dub, track) = (p("/music"), p("/music/dub"), "/music/dub/one.wav");
-    db.set_library_roots(&[p("/old")], &[dub.clone(), p("/old/skip")])
-        .unwrap();
-    let scan = [entry(track, "One")];
-    assert_eq!(db.import_scan(&[dub.clone(), music.clone()], &scan), Ok(1));
-    assert_eq!(db.import_scan(std::slice::from_ref(&music), &scan), Ok(0));
-    let library = db.load().unwrap().library;
-    assert_eq!(library.folders, [p("/old"), dub.clone(), music]);
-    assert!(library.folder_includes(&dub, &p(track)), "exclusion lifted");
-    assert!(!library.folder_includes(&p("/old"), &p("/old/skip/x.wav")));
-
-    // Two processes each add tags to the same track: every edit must survive.
-    let start = Barrier::new(2);
-    thread::scope(|scope| {
-        for writer in 0..2 {
-            let (dir, start) = (&dir, &start);
-            scope.spawn(move || {
-                let mut db = open(dir);
-                start.wait();
-                for n in 0..25 {
-                    let tag = format!("w{writer}-{n}");
-                    db.edit_track_tags(&p(track), |tags| tags.tags.push(tag))
-                        .unwrap();
-                }
-            });
-        }
-    });
-    let edited = db
-        .edit_track_tags(&p(track), |tags| tags.riddim = Some("  Stalag ".into()))
-        .unwrap()
-        .unwrap();
-    assert_eq!(edited.tags.len(), 50);
-    assert_eq!(edited.riddim.as_deref(), Some("Stalag"), "normalized");
-    let unknown = db.edit_track_tags(&p("/music/none.wav"), |_| panic!("no such track"));
-    assert_eq!(unknown, Ok(None));
-}
-
-#[test]
-fn saving_a_smart_crate_creates_updates_and_renames() {
-    let dir = TempDir::new("save-smart");
-    let mut db = open(&dir);
-    let bpm = |min| SmartCrateRule::Bpm {
-        min: Some(min),
-        max: None,
-        half_double: false,
-    };
-    let any = MatchMode::Any;
-    let (first, created) = db
-        .save_smart_crate(None, " Fast ", MatchMode::All, vec![bpm(160.0)])
-        .unwrap();
-    assert!(created && first.name == "Fast" && !first.id.is_empty());
-    let (other, _) = db.save_smart_crate(None, "Slow", any, vec![]).unwrap();
-    // The same name updates in place; an ID also allows renaming.
-    let (updated, created) = db
-        .save_smart_crate(None, "FAST", any, vec![bpm(170.0)])
-        .unwrap();
-    assert!(!created && updated.id == first.id);
-    let (renamed, created) = db
-        .save_smart_crate(Some(&first.id), "Jungle", any, vec![bpm(170.0)])
-        .unwrap();
-    assert!(!created);
-    assert_eq!(db.load().unwrap().library.smart_crates, [renamed, other]);
-    // Neither a taken name nor an unknown ID changes anything.
-    let before = db.load().unwrap().library.smart_crates;
-    assert!(
-        db.save_smart_crate(Some(&first.id), "slow", any, vec![])
-            .is_err()
-    );
-    assert!(
-        db.save_smart_crate(Some("nope"), "New", any, vec![])
-            .is_err()
-    );
-    assert_eq!(db.load().unwrap().library.smart_crates, before);
-}
-
 // ── Decks and relink moves ────────────────────────────────────────────────────────────────
 
 #[test]
-fn move_tracks_keeps_row_data_children_and_order_across_reload() {
-    let dir = TempDir::new("move-keeps");
-    let mut db = open(&dir);
-    db.sync(&empty(), &fixture()).unwrap();
-    let raw = raw(&dir);
-    raw.execute(
-        "UPDATE tracks SET play_count = 4, last_played_at = 1700, added_at = 123
+fn move_tracks_keeps_data_and_rolls_back_safely() {
+    {
+        // Move tracks keeps row data children and order across reload.
+        let dir = TempDir::new("move-keeps");
+        let mut db = open(&dir);
+        db.sync(&empty(), &fixture()).unwrap();
+        let raw = raw(&dir);
+        raw.execute(
+            "UPDATE tracks SET play_count = 4, last_played_at = 1700, added_at = 123
          WHERE path_key = ?1",
-        [key(ZULU)],
-    )
-    .unwrap();
-    let old_rowid: i64 = raw
-        .query_row(
-            "SELECT rowid FROM tracks WHERE path_key = ?1",
             [key(ZULU)],
-            |row| row.get(0),
         )
         .unwrap();
+        let old_rowid: i64 = raw
+            .query_row(
+                "SELECT rowid FROM tracks WHERE path_key = ?1",
+                [key(ZULU)],
+                |row| row.get(0),
+            )
+            .unwrap();
 
-    let moved_path = "/moved/zulu.mp3";
-    let fingerprint = FileFingerprint {
-        size: 9_000_000,
-        modified_unix_ms: Some(1_800_000_000_000),
-    };
-    let moves = [TrackMove {
-        old: p(ZULU),
-        new: p(moved_path),
-        fingerprint,
-    }];
-    assert_eq!(db.move_tracks(&moves).unwrap(), 1);
+        let moved_path = "/moved/zulu.mp3";
+        let fingerprint = FileFingerprint {
+            size: 9_000_000,
+            modified_unix_ms: Some(1_800_000_000_000),
+        };
+        let moves = [TrackMove {
+            old: p(ZULU),
+            new: p(moved_path),
+            fingerprint,
+        }];
+        assert_eq!(db.move_tracks(&moves).unwrap(), 1);
 
-    assert_eq!(rows_of(&raw, "tracks", ZULU), 0);
-    let row: (i64, i64, i64, i64, i64, i64, String) = raw
-        .query_row(
-            "SELECT rowid, added_at, play_count, last_played_at, file_size, file_mtime, path
+        assert_eq!(rows_of(&raw, "tracks", ZULU), 0);
+        let row: (i64, i64, i64, i64, i64, i64, String) = raw
+            .query_row(
+                "SELECT rowid, added_at, play_count, last_played_at, file_size, file_mtime, path
              FROM tracks WHERE path_key = ?1",
-            [key(moved_path)],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(row.0, old_rowid, "the row is updated in place");
-    assert_eq!((row.1, row.2, row.3), (123, 4, 1700));
-    assert_eq!(row.4, 9_000_000);
-    assert_eq!(row.5, 1_800_000_000_000);
-    assert_eq!(row.6, moved_path);
-    assert_eq!(rows_of(&raw, "track_tags", moved_path), 2);
-    assert_eq!(rows_of(&raw, "crate_tracks", moved_path), 1);
-    assert_eq!(rows_of(&raw, "prepare_tracks", moved_path), 1);
-    assert_eq!(rows_of(&raw, "deck_tracks", moved_path), 1);
-    drop(raw);
+                [key(moved_path)],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, old_rowid, "the row is updated in place");
+        assert_eq!((row.1, row.2, row.3), (123, 4, 1700));
+        assert_eq!(row.4, 9_000_000);
+        assert_eq!(row.5, 1_800_000_000_000);
+        assert_eq!(row.6, moved_path);
+        assert_eq!(rows_of(&raw, "track_tags", moved_path), 2);
+        assert_eq!(rows_of(&raw, "crate_tracks", moved_path), 1);
+        assert_eq!(rows_of(&raw, "prepare_tracks", moved_path), 1);
+        assert_eq!(rows_of(&raw, "deck_tracks", moved_path), 1);
+        drop(raw);
 
-    let loaded = db.load().unwrap();
-    let paths: Vec<_> = loaded.library.entries.iter().map(|e| &e.path).collect();
-    assert_eq!(
-        paths,
-        [&p(moved_path), &p(ALPHA), &p(CLIP), &p(MID), &p(BARE)]
-    );
-    let entry = &loaded.library.entries[0];
-    assert_eq!(entry.title, "Zulu");
-    assert_eq!(entry.artist.as_deref(), Some("Z Artist"));
-    assert_eq!(entry.format, "MP3");
-    assert_eq!(entry.duration, Some(201.5));
-    assert_eq!(entry.thumb_hash.as_deref(), Some("abc123"));
-    assert_eq!(
-        loaded.library.custom_crates[0].tracks,
-        [p(moved_path), p(ALPHA), p(GHOST)]
-    );
-    assert_eq!(loaded.library.prepare, [p(CLIP), p(moved_path), p(GHOST)]);
-    assert_eq!(
-        loaded.decks[0].selected_entry().unwrap().path,
-        p(moved_path)
-    );
-    assert_eq!(
-        loaded.decks[0]
-            .loaded
-            .map(|index| loaded.decks[0].entries[index].path.clone()),
-        Some(p(MID))
-    );
-    assert!(loaded.analysis.get(&p(ZULU)).is_none());
-    let analysis = loaded.analysis.get(&p(moved_path)).unwrap();
-    assert_eq!(analysis.hot_cues.len(), 2);
-    assert!(analysis.beat_grid.is_some());
-    assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Double);
-    assert_eq!(analysis.genre.as_deref(), Some("Dancehall"));
-    assert_eq!(analysis.riddim.as_deref(), Some("Fever"));
-    assert_eq!(analysis.tags, ["dub", "heavy"]);
-    assert_eq!(
-        loaded.analysis.fingerprint(&p(moved_path)),
-        Some(fingerprint)
-    );
+        let loaded = db.load().unwrap();
+        let paths: Vec<_> = loaded.library.entries.iter().map(|e| &e.path).collect();
+        assert_eq!(
+            paths,
+            [&p(moved_path), &p(ALPHA), &p(CLIP), &p(MID), &p(BARE)]
+        );
+        let entry = &loaded.library.entries[0];
+        assert_eq!(entry.title, "Zulu");
+        assert_eq!(entry.artist.as_deref(), Some("Z Artist"));
+        assert_eq!(entry.format, "MP3");
+        assert_eq!(entry.duration, Some(201.5));
+        assert_eq!(entry.thumb_hash.as_deref(), Some("abc123"));
+        assert_eq!(
+            loaded.library.custom_crates[0].tracks,
+            [p(moved_path), p(ALPHA), p(GHOST)]
+        );
+        assert_eq!(loaded.library.prepare, [p(CLIP), p(moved_path), p(GHOST)]);
+        assert_eq!(
+            loaded.decks[0].selected_entry().unwrap().path,
+            p(moved_path)
+        );
+        assert_eq!(
+            loaded.decks[0]
+                .loaded
+                .map(|index| loaded.decks[0].entries[index].path.clone()),
+            Some(p(MID))
+        );
+        assert!(loaded.analysis.get(&p(ZULU)).is_none());
+        let analysis = loaded.analysis.get(&p(moved_path)).unwrap();
+        assert_eq!(analysis.hot_cues.len(), 2);
+        assert!(analysis.beat_grid.is_some());
+        assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Double);
+        assert_eq!(analysis.genre.as_deref(), Some("Dancehall"));
+        assert_eq!(analysis.riddim.as_deref(), Some("Fever"));
+        assert_eq!(analysis.tags, ["dub", "heavy"]);
+        assert_eq!(
+            loaded.analysis.fingerprint(&p(moved_path)),
+            Some(fingerprint)
+        );
 
-    drop(db);
-    let reopened = open(&dir).load().unwrap();
-    assert_same(&reopened, &loaded);
-}
+        drop(db);
+        let reopened = open(&dir).load().unwrap();
+        assert_same(&reopened, &loaded);
+    }
+    {
+        // Failed move persists nothing and missing old rows are skipped.
+        let dir = TempDir::new("move-failed");
+        let mut db = open(&dir);
+        db.sync(&empty(), &fixture()).unwrap();
+        let before = db.load().unwrap();
+        let skipped = [TrackMove {
+            old: p("/gone/old.wav"),
+            new: p("/moved/new.wav"),
+            fingerprint: FileFingerprint::default(),
+        }];
+        assert_eq!(db.move_tracks(&skipped).unwrap(), 0);
+        assert_same(&db.load().unwrap(), &before);
 
-#[test]
-fn failed_move_persists_nothing_and_missing_old_rows_are_skipped() {
-    let dir = TempDir::new("move-failed");
-    let mut db = open(&dir);
-    db.sync(&empty(), &fixture()).unwrap();
-    let before = db.load().unwrap();
-    let skipped = [TrackMove {
-        old: p("/gone/old.wav"),
-        new: p("/moved/new.wav"),
-        fingerprint: FileFingerprint::default(),
-    }];
-    assert_eq!(db.move_tracks(&skipped).unwrap(), 0);
-    assert_same(&db.load().unwrap(), &before);
-
-    let raw = raw(&dir);
-    raw.execute_batch(
-        "CREATE TRIGGER fail_move BEFORE UPDATE OF path_key ON tracks
+        let raw = raw(&dir);
+        raw.execute_batch(
+            "CREATE TRIGGER fail_move BEFORE UPDATE OF path_key ON tracks
          WHEN NEW.path_key = '/boom.mp3'
          BEGIN SELECT RAISE(ABORT, 'boom'); END;",
-    )
-    .unwrap();
-    let fingerprint = FileFingerprint {
-        size: 77,
-        modified_unix_ms: Some(88),
-    };
-    let moves = [
-        TrackMove {
-            old: p(ZULU),
-            new: p("/moved/zulu.mp3"),
-            fingerprint,
-        },
-        TrackMove {
-            old: p(ALPHA),
-            new: p("/boom.mp3"),
-            fingerprint,
-        },
-    ];
-    assert!(db.move_tracks(&moves).is_err());
-    assert_same(&db.load().unwrap(), &before);
-    assert_eq!(rows_of(&raw, "tracks", "/moved/zulu.mp3"), 0);
-    assert_eq!(rows_of(&raw, "tracks", ZULU), 1);
-    assert_eq!(rows_of(&raw, "track_tags", ZULU), 2);
-    assert_eq!(rows_of(&raw, "crate_tracks", ZULU), 1);
-    assert_eq!(rows_of(&raw, "prepare_tracks", ZULU), 1);
-    assert_eq!(rows_of(&raw, "deck_tracks", ZULU), 1);
-}
-
-#[test]
-fn move_onto_an_existing_row_keeps_the_old_track_and_collapses_references() {
-    let dir = TempDir::new("move-existing");
-    let mut db = open(&dir);
-    let duplicate = "/music/zulu-duplicate.mp3";
-    let mut saved = fixture();
-    saved
-        .library
-        .entries
-        .insert(1, entry(duplicate, "Duplicate"));
-    saved.library.custom_crates[0].tracks.push(p(duplicate));
-    saved.library.prepare.push(p(duplicate));
-    let bare_fingerprint = FileFingerprint {
-        size: 11,
-        modified_unix_ms: Some(22),
-    };
-    let mut bare = TrackAnalysis::new(bare_fingerprint);
-    bare.bpm = Some(90.0);
-    saved.analysis.insert(p(duplicate), bare_fingerprint, bare);
-    db.sync(&empty(), &saved).unwrap();
-    let raw = raw(&dir);
-    raw.execute(
-        "UPDATE tracks SET play_count = 6, added_at = 55 WHERE path_key = ?1",
-        [key(ZULU)],
-    )
-    .unwrap();
-    let fingerprint = FileFingerprint {
-        size: 6_000_000,
-        modified_unix_ms: Some(1_900_000_000_000),
-    };
-    let moves = [TrackMove {
-        old: p(ZULU),
-        new: p(duplicate),
-        fingerprint,
-    }];
-    assert_eq!(db.move_tracks(&moves).unwrap(), 1);
-
-    let loaded = db.load().unwrap();
-    let paths: Vec<_> = loaded.library.entries.iter().map(|e| &e.path).collect();
-    assert_eq!(
-        paths,
-        [&p(duplicate), &p(ALPHA), &p(CLIP), &p(MID), &p(BARE)]
-    );
-    assert_eq!(loaded.library.entries[0].title, "Zulu");
-    assert_eq!(loaded.library.entries[0].duration, Some(201.5));
-    assert_eq!(
-        loaded.library.custom_crates[0].tracks,
-        [p(duplicate), p(ALPHA), p(GHOST)]
-    );
-    assert_eq!(loaded.library.prepare, [p(CLIP), p(duplicate), p(GHOST)]);
-    assert_eq!(rows_of(&raw, "tracks", ZULU), 0);
-    assert_eq!(rows_of(&raw, "track_tags", duplicate), 2);
-    assert_eq!(rows_of(&raw, "crate_tracks", duplicate), 1);
-    assert_eq!(rows_of(&raw, "prepare_tracks", duplicate), 1);
-    let row: (i64, i64) = raw
-        .query_row(
-            "SELECT added_at, play_count FROM tracks WHERE path_key = ?1",
-            [key(duplicate)],
-            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(row, (55, 6));
-    let analysis = loaded.analysis.get(&p(duplicate)).unwrap();
-    assert_eq!(analysis.hot_cues.len(), 2, "old analysis is kept");
-    assert_eq!(analysis.bpm, Some(128.0), "bare new analysis is dropped");
-    assert_eq!(analysis.tags, ["dub", "heavy"]);
-    assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Double);
-    assert_eq!(analysis.genre.as_deref(), Some("Dancehall"));
-    assert_eq!(analysis.riddim.as_deref(), Some("Fever"));
+        let fingerprint = FileFingerprint {
+            size: 77,
+            modified_unix_ms: Some(88),
+        };
+        let moves = [
+            TrackMove {
+                old: p(ZULU),
+                new: p("/moved/zulu.mp3"),
+                fingerprint,
+            },
+            TrackMove {
+                old: p(ALPHA),
+                new: p("/boom.mp3"),
+                fingerprint,
+            },
+        ];
+        assert!(db.move_tracks(&moves).is_err());
+        assert_same(&db.load().unwrap(), &before);
+        assert_eq!(rows_of(&raw, "tracks", "/moved/zulu.mp3"), 0);
+        assert_eq!(rows_of(&raw, "tracks", ZULU), 1);
+        assert_eq!(rows_of(&raw, "track_tags", ZULU), 2);
+        assert_eq!(rows_of(&raw, "crate_tracks", ZULU), 1);
+        assert_eq!(rows_of(&raw, "prepare_tracks", ZULU), 1);
+        assert_eq!(rows_of(&raw, "deck_tracks", ZULU), 1);
+    }
+    {
+        // Move onto an existing row keeps the old track and collapses references.
+        let dir = TempDir::new("move-existing");
+        let mut db = open(&dir);
+        let duplicate = "/music/zulu-duplicate.mp3";
+        let mut saved = fixture();
+        saved
+            .library
+            .entries
+            .insert(1, entry(duplicate, "Duplicate"));
+        saved.library.custom_crates[0].tracks.push(p(duplicate));
+        saved.library.prepare.push(p(duplicate));
+        let bare_fingerprint = FileFingerprint {
+            size: 11,
+            modified_unix_ms: Some(22),
+        };
+        let mut bare = TrackAnalysis::new(bare_fingerprint);
+        bare.bpm = Some(90.0);
+        saved.analysis.insert(p(duplicate), bare_fingerprint, bare);
+        db.sync(&empty(), &saved).unwrap();
+        let raw = raw(&dir);
+        raw.execute(
+            "UPDATE tracks SET play_count = 6, added_at = 55 WHERE path_key = ?1",
+            [key(ZULU)],
+        )
+        .unwrap();
+        let fingerprint = FileFingerprint {
+            size: 6_000_000,
+            modified_unix_ms: Some(1_900_000_000_000),
+        };
+        let moves = [TrackMove {
+            old: p(ZULU),
+            new: p(duplicate),
+            fingerprint,
+        }];
+        assert_eq!(db.move_tracks(&moves).unwrap(), 1);
 
-    let mut expected = saved.clone();
-    apply_moves(&mut expected, &moves);
-    assert_same(&loaded, &expected);
-}
+        let loaded = db.load().unwrap();
+        let paths: Vec<_> = loaded.library.entries.iter().map(|e| &e.path).collect();
+        assert_eq!(
+            paths,
+            [&p(duplicate), &p(ALPHA), &p(CLIP), &p(MID), &p(BARE)]
+        );
+        assert_eq!(loaded.library.entries[0].title, "Zulu");
+        assert_eq!(loaded.library.entries[0].duration, Some(201.5));
+        assert_eq!(
+            loaded.library.custom_crates[0].tracks,
+            [p(duplicate), p(ALPHA), p(GHOST)]
+        );
+        assert_eq!(loaded.library.prepare, [p(CLIP), p(duplicate), p(GHOST)]);
+        assert_eq!(rows_of(&raw, "tracks", ZULU), 0);
+        assert_eq!(rows_of(&raw, "track_tags", duplicate), 2);
+        assert_eq!(rows_of(&raw, "crate_tracks", duplicate), 1);
+        assert_eq!(rows_of(&raw, "prepare_tracks", duplicate), 1);
+        let row: (i64, i64) = raw
+            .query_row(
+                "SELECT added_at, play_count FROM tracks WHERE path_key = ?1",
+                [key(duplicate)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (55, 6));
+        let analysis = loaded.analysis.get(&p(duplicate)).unwrap();
+        assert_eq!(analysis.hot_cues.len(), 2, "old analysis is kept");
+        assert_eq!(analysis.bpm, Some(128.0), "bare new analysis is dropped");
+        assert_eq!(analysis.tags, ["dub", "heavy"]);
+        assert_eq!(analysis.bpm_multiplier, BpmMultiplier::Double);
+        assert_eq!(analysis.genre.as_deref(), Some("Dancehall"));
+        assert_eq!(analysis.riddim.as_deref(), Some("Fever"));
 
-#[test]
-fn sync_after_a_move_writes_nothing_extra_and_moves_are_repeatable() {
-    let dir = TempDir::new("move-sync");
-    let mut db = open(&dir);
-    db.sync(&empty(), &fixture()).unwrap();
-    let before = db.load().unwrap();
-    let moves = [TrackMove {
-        old: p(ZULU),
-        new: p("/moved/zulu.mp3"),
-        fingerprint: FileFingerprint {
-            size: 4_000_000,
-            modified_unix_ms: Some(1_700_000_000_999),
-        },
-    }];
-    let mut moved_baseline = before.clone();
-    apply_moves(&mut moved_baseline, &moves);
-    let mut moved_memory = before.clone();
-    apply_moves(&mut moved_memory, &moves);
+        let mut expected = saved.clone();
+        apply_moves(&mut expected, &moves);
+        assert_same(&loaded, &expected);
+    }
+    {
+        // Sync after a move writes nothing extra and moves are repeatable.
+        let dir = TempDir::new("move-sync");
+        let mut db = open(&dir);
+        db.sync(&empty(), &fixture()).unwrap();
+        let before = db.load().unwrap();
+        let moves = [TrackMove {
+            old: p(ZULU),
+            new: p("/moved/zulu.mp3"),
+            fingerprint: FileFingerprint {
+                size: 4_000_000,
+                modified_unix_ms: Some(1_700_000_000_999),
+            },
+        }];
+        let mut moved_baseline = before.clone();
+        apply_moves(&mut moved_baseline, &moves);
+        let mut moved_memory = before.clone();
+        apply_moves(&mut moved_memory, &moves);
 
-    assert_eq!(db.move_tracks(&moves).unwrap(), 1);
-    assert_eq!(db.sync(&moved_baseline, &moved_memory).unwrap(), 0);
-    assert_same(&db.load().unwrap(), &moved_memory);
+        assert_eq!(db.move_tracks(&moves).unwrap(), 1);
+        assert_eq!(db.sync(&moved_baseline, &moved_memory).unwrap(), 0);
+        assert_same(&db.load().unwrap(), &moved_memory);
 
-    apply_moves(&mut moved_memory, &moves);
-    apply_moves(&mut moved_baseline, &moves);
-    assert_eq!(db.sync(&moved_baseline, &moved_memory).unwrap(), 0);
-    assert_same(&db.load().unwrap(), &moved_memory);
+        apply_moves(&mut moved_memory, &moves);
+        apply_moves(&mut moved_baseline, &moves);
+        assert_eq!(db.sync(&moved_baseline, &moved_memory).unwrap(), 0);
+        assert_same(&db.load().unwrap(), &moved_memory);
+    }
 }

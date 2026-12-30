@@ -17,7 +17,7 @@ use super::devices::{DeviceLister, DeviceScan};
 use super::dvs_bus::{
     DVS_DECKS, DvsBusControl, DvsCalibrateCmd, DvsDeckSlot, DvsReadHandles, dvs_bus,
 };
-use super::filter::{DubFilter, FilterMode, SendBandpass};
+use super::filter::{DubFilter, FilterLfo, FilterMode, LfoWave, SendBandpass, lfo_synced_hz};
 use super::fx_rack::SoundSystemFxRack;
 use super::input::{
     CAPTURE_MIC, DEFAULT_LIVE_BUFFER_MS, DEFAULT_LIVE_HPF_HZ, DEFAULT_LIVE_WIDTH_PCT,
@@ -44,6 +44,7 @@ use slktr_core::audio::dvs::{
     DvsCalibrationState, DvsDeckSettings, DvsDriveAction, DvsMachineState, DvsMode,
     DvsTelemetrySnapshot,
 };
+use slktr_core::audio::output_matrix::BUS_CHANNELS;
 use slktr_core::audio::routing::{AudioRoutingConfig, DeviceCapabilities, InputMode};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -281,6 +282,31 @@ pub(crate) fn crossfader_gains(position: f32, curve: CrossfaderCurve) -> [f32; 2
         gains[1] = 0.0;
     }
     gains
+}
+
+/// Applies symmetric edge cut-in lag (`0.0..=25.0` percent of total travel on each side) before
+/// evaluating [`crossfader_gains`]. Zero cut-in reproduces [`crossfader_gains`] exactly.
+#[inline]
+pub(crate) fn crossfader_gains_with_cut_in(
+    position: f32,
+    curve: CrossfaderCurve,
+    cut_in_pct: f32,
+) -> [f32; 2] {
+    let position = position.clamp(-1.0, 1.0);
+    let dead = (cut_in_pct.clamp(0.0, 25.0) * 0.01) * 2.0;
+    let effective = if dead <= 0.0 {
+        position
+    } else {
+        let edge = 1.0 - dead;
+        if position >= edge {
+            1.0
+        } else if position <= -edge {
+            -1.0
+        } else {
+            position / edge
+        }
+    };
+    crossfader_gains(effective, curve)
 }
 
 /// A smooth, monotonic headphone safety ceiling. Quiet signals pass untouched; the top of the
@@ -2627,9 +2653,11 @@ impl Engine {
         }
         input.sync();
         // A FILE deck keeps playing when its DVS input fails; `deck_input_state` tells why.
+        // A LIVE deck that lost a running stream stays LIVE and waits for its device.
         let failures = [0, 1].map(|deck| {
             let state = input.state(deck);
-            (live[deck] && state.is_failure()).then(|| state.clone())
+            (live[deck] && state.is_failure() && !input.is_reconnecting(deck))
+                .then(|| state.clone())
         });
         for deck in 0..DECK_COUNT {
             if failures[deck].is_some() {
@@ -2650,8 +2678,8 @@ impl Engine {
         input.set_live(deck, false);
     }
 
-    /// Polls stream health. A lost deck is returned to FILE without touching the other deck or
-    /// the Mic; a lost Mic stream disables `MIC_ENABLED` without touching either deck.
+    /// Polls stream health and reports lost deck streams. A lost deck keeps its source and waits
+    /// for its device; a lost Mic stream disables `MIC_ENABLED` without touching either deck.
     pub fn poll_live_inputs(&self) -> [Option<CaptureState>; 2] {
         let (ended, needs_scan, waited) = {
             let mut input = self.lock_input();
@@ -2660,7 +2688,6 @@ impl Engine {
             let [lost_a, lost_b, lost_mic] = input.poll();
             for (deck, lost) in [lost_a, lost_b].into_iter().enumerate() {
                 if lost.is_some() {
-                    self.return_to_file(&mut input, deck);
                     ended[deck] = lost;
                 }
             }
@@ -2703,7 +2730,7 @@ impl Engine {
         self.request_device_scan();
     }
 
-    /// True while a turntable deck is waiting for its input device to come back.
+    /// True while a LIVE or turntable deck is waiting for its input device to come back.
     pub fn deck_input_waiting(&self, deck: usize) -> bool {
         self.lock_input().waiting_for_turntable(deck)
     }
@@ -3506,6 +3533,75 @@ impl Crossover {
     }
 }
 
+/// Test entry point for the live mixer: the same `Dsp::new_with_dvs` / `Dsp::render` path as the
+/// output callback, with no audio device. `tests/rt_no_alloc.rs` uses it to count allocations.
+#[allow(dead_code)]
+pub struct LiveMixerProbe {
+    params: Arc<ParamStore>,
+    shared: Shared,
+    dsp: Dsp,
+    /// Keeps the capture rings' other ends alive, as a running capture stream would.
+    _inputs: [Producer<f32>; DECK_COUNT + 1],
+}
+
+#[allow(dead_code)]
+impl LiveMixerProbe {
+    /// A mixer running at `sample_rate`, with empty decks and silent inputs.
+    #[must_use]
+    pub fn new(sample_rate: u32) -> Self {
+        let params = Arc::new(ParamStore::new());
+        let shared = Shared::new(params.clone());
+        let (producer_a, consumer_a) = super::input::input_ring();
+        let (producer_b, consumer_b) = super::input::input_ring();
+        let (producer_mic, consumer_mic) = super::input::input_ring();
+        let bus = |consumer| InputBus::new(consumer, Arc::default());
+        let (dvs_slots, _control) = dvs_bus();
+        let mut dsp = Dsp::new_with_dvs(
+            [bus(consumer_a), bus(consumer_b)],
+            bus(consumer_mic),
+            dvs_slots,
+        );
+        dsp.set_sample_rate(sample_rate);
+        shared.publish_sample_rate(sample_rate);
+        Self {
+            params,
+            shared,
+            dsp,
+            _inputs: [producer_a, producer_b, producer_mic],
+        }
+    }
+
+    #[must_use]
+    pub fn params(&self) -> &Arc<ParamStore> {
+        &self.params
+    }
+
+    /// Puts a track on a deck, rewound and playing. Call between blocks.
+    pub fn load_track(&mut self, deck: usize, track: Track) {
+        let state = &self.shared.decks[deck];
+        state.track.store(Some(Arc::new(track)));
+        state.position.store(0, ORDER);
+        state.playing.store(true, ORDER);
+    }
+
+    /// Sends the cue bus to channels 3/4, as a phones route does. Off, the cue reaches only the
+    /// split-mono right ear.
+    pub fn set_dedicated_cue(&mut self, dedicated: bool) {
+        let route = if dedicated {
+            CUE_ROUTE_MAIN_CH34
+        } else {
+            CUE_ROUTE_OFF
+        };
+        self.dsp.cue_route.store(route, ORDER);
+    }
+
+    /// Renders one block of `out.len() / BUS_CHANNELS` frames: master on 1/2, cue on 3/4.
+    /// Does not allocate or lock.
+    pub fn render_block(&mut self, out: &mut [f32]) {
+        self.dsp.render(&self.shared, out, BUS_CHANNELS);
+    }
+}
+
 pub(crate) type CueCmdTx = Producer<Option<Producer<f32>>>;
 pub(crate) type CueRetireRx = Consumer<Producer<f32>>;
 
@@ -3535,6 +3631,7 @@ pub(crate) struct Dsp {
     wash: [DubFilter; DECK_COUNT],
     dub_filter_music: DubFilter,
     dub_filter_master: DubFilter,
+    filter_lfo: FilterLfo,
     filter_routing: Smoothed,
     inserts: Inserts,
     echo_send: Smoothed,
@@ -3594,6 +3691,8 @@ struct KeylockDeckState {
     varispeed_bypass: bool,
     loop_region: Option<(u64, u64)>,
     generation: u64,
+    /// Set while a PLAY or PAUSE ramp runs on varispeed, until the adapter is re-anchored.
+    transport_ramp: bool,
 }
 
 impl Dsp {
@@ -3651,6 +3750,7 @@ impl Dsp {
             wash: std::array::from_fn(|_| DubFilter::new(rate)),
             dub_filter_music: DubFilter::new(rate),
             dub_filter_master: DubFilter::new(rate),
+            filter_lfo: FilterLfo::new(rate),
             filter_routing: Smoothed::with_coeff(0.0, 0.002),
             inserts: Inserts::new(),
             echo_send: Smoothed::with_coeff(1.0, 0.002),
@@ -3707,6 +3807,7 @@ impl Dsp {
         self.wash = std::array::from_fn(|_| DubFilter::new(rate));
         self.dub_filter_music = DubFilter::new(rate);
         self.dub_filter_master = DubFilter::new(rate);
+        self.filter_lfo = FilterLfo::new(rate);
         self.inserts = Inserts::with_sample_rate(sample_rate);
         self.echo_punch_bp = SendBandpass::new(rate);
         self.reverb_punch_bp = SendBandpass::new(rate);
@@ -3839,6 +3940,8 @@ impl Dsp {
         let mut smoothed_seek = [None; DECK_COUNT];
         let mut cue_seek_override = [false; DECK_COUNT];
         for (deck, transport) in transports.iter().enumerate() {
+            // Before any seek: a jump on a paused deck must not play a brake tail from the cue.
+            self.decks[deck].set_transport(transport.playing);
             let request = shared.decks[deck].seek.load();
             match request.frame() {
                 None => self.applied_seek[deck] = SeekRequest::EMPTY,
@@ -3871,6 +3974,10 @@ impl Dsp {
             let deck_shared = &shared.decks[deck];
             let pitch_percent = params.get(ParamId::DECK_PITCHES[deck]);
             self.decks[deck].set_pitch_percent(pitch_percent);
+            self.decks[deck].set_vinyl_ramps_ms(
+                params.get(ParamId::VINYL_START_MS),
+                params.get(ParamId::VINYL_BRAKE_MS),
+            );
             if deck_shared.snap_pitch.swap(false, ORDER) {
                 self.decks[deck].snap_pitch_percent(pitch_percent);
             }
@@ -4081,7 +4188,28 @@ impl Dsp {
                     }
                     state.varispeed_bypass = out_of_range;
                 }
-                if key_lock && !backspinning && !out_of_range {
+                // Key-lock would hold the pitch through a PLAY or PAUSE ramp, so varispeed plays
+                // it. The adapter stands still meanwhile: re-anchor it before it is pulled again,
+                // or the playhead jumps back to where the ramp began.
+                if !backspinning && self.decks[deck].is_transport_ramping() {
+                    state.transport_ramp = true;
+                } else if state.transport_ramp
+                    && !backspinning
+                    && !self.decks[deck].is_seek_ramping()
+                {
+                    // The loop goes first: the session rejects a target past an old loop's end.
+                    if adapter.set_loop(loop_region) {
+                        state.loop_region = loop_region;
+                    }
+                    // A refused position is tried again next block.
+                    if adapter.set_position(self.decks[deck].position_frames()) {
+                        adapter.set_rate(speed);
+                        state.transport_ramp = false;
+                    }
+                }
+                if state.transport_ramp {
+                    // Varispeed owns the deck and its loop.
+                } else if key_lock && !backspinning && !out_of_range {
                     let mut reanchor_ok = true;
                     let target = clock_seek[deck]
                         .or(smoothed_seek[deck])
@@ -4160,9 +4288,10 @@ impl Dsp {
         }
 
         // A single-deck layout hides the crossfader and locks whichever deck is currently visible.
-        let mut crossfade = crossfader_gains(
+        let mut crossfade = crossfader_gains_with_cut_in(
             params.get(ParamId::CROSSFADER),
             CrossfaderCurve::from_choice(params.get_choice(ParamId::CROSSFADER_CURVE)),
+            params.get(ParamId::CROSSFADER_CUT_IN_PCT),
         );
         if params.get_bool(ParamId::SINGLE_DECK_MODE) {
             crossfade = if shared.single_deck_side.load(ORDER) == 1 {
@@ -4294,6 +4423,29 @@ impl Dsp {
             filter_mode,
             filter_enabled,
         );
+        let lfo_rate = if params.get_bool(ParamId::FILTER_LFO_SYNC) {
+            let frame = &clock_output.frame;
+            let bpm = if frame.available && frame.master_bpm > 0.0 {
+                frame.master_bpm
+            } else {
+                params.get(ParamId::TEMPO_BPM)
+            };
+            let id = ParamId::FILTER_LFO_RATE_HZ;
+            lfo_synced_hz(id.spec().normalize(params.get(id)), bpm)
+        } else {
+            params.get(ParamId::FILTER_LFO_RATE_HZ)
+        };
+        self.filter_lfo.set(
+            lfo_rate,
+            LfoWave::from_choice(params.get_choice(ParamId::FILTER_LFO_WAVE)),
+        );
+        for filter in [&mut self.dub_filter_music, &mut self.dub_filter_master] {
+            filter.set_dub_targets(
+                params.get(ParamId::FILTER_DRIVE),
+                params.get(ParamId::FILTER_LFO_DEPTH),
+                params.get(ParamId::FILTER_MIX),
+            );
+        }
         self.filter_routing
             .set(if filter_routing == 0 { 0.0 } else { 1.0 });
         let aux_enabled = params.get_bool(ParamId::AUX_PUNCH_ENABLED);
@@ -4417,7 +4569,14 @@ impl Dsp {
                             | DvsMachineState::FallbackInt
                             | DvsMachineState::Stopped
                     );
-                if (!transport.playing && !dvs_active_drive) || ended[deck] || backspin_landed[deck]
+                // A paused deck keeps rendering while its platter brakes.
+                let braking = self.decks[deck].is_braking()
+                    && transport
+                        .track
+                        .is_some_and(|track| !self.decks[deck].at_or_past_end(track));
+                if (!transport.playing && !dvs_active_drive && !braking)
+                    || ended[deck]
+                    || backspin_landed[deck]
                 {
                     if thru_weight > 1.0e-5 {
                         deck_output[deck] =
@@ -4447,10 +4606,19 @@ impl Dsp {
                 let past_loop_end =
                     transport.loop_ab && self.decks[deck].position() >= transport.loop_end;
                 if self.decks[deck].at_or_past_end(track) || past_loop_end {
-                    if transport.loop_ab {
-                        self.decks[deck].set_position(transport.loop_start as u64);
-                    } else if transport.looping {
-                        self.decks[deck].set_position(0);
+                    if transport.loop_ab || transport.looping {
+                        let start = if transport.loop_ab {
+                            transport.loop_start as u64
+                        } else {
+                            0
+                        };
+                        if self.decks[deck].is_braking() {
+                            // `set_position` would stop a braking platter dead. This moves the
+                            // playhead and leaves the brake running.
+                            self.decks[deck].land_backspin(start);
+                        } else {
+                            self.decks[deck].set_position(start);
+                        }
                     } else if self.decks[deck].seek_jump_pending() {
                         // Fall through and render, so the seek ramp runs and the jump lands. This
                         // wins over ending the track and over a record that keeps turning.
@@ -4699,19 +4867,20 @@ impl Dsp {
             // Music-only filters the dry bus and adds the wet returns afterwards. Master filters
             // the full post-FX sum. Outside a routing crossfade, only the active path runs.
             let routing = self.filter_routing.next();
+            let sweep = self.filter_lfo.advance();
             let [left, right] = if routing <= 1.0e-5 {
                 self.dub_filter_master.reset_if_active();
-                let filtered_music = self.dub_filter_music.process(dry);
+                let filtered_music = self.dub_filter_music.process_swept(dry, sweep);
                 [filtered_music[0] + wet[0], filtered_music[1] + wet[1]]
             } else if routing >= 1.0 - 1.0e-5 {
                 self.dub_filter_music.reset_if_active();
                 self.dub_filter_master
-                    .process([dry[0] + wet[0], dry[1] + wet[1]])
+                    .process_swept([dry[0] + wet[0], dry[1] + wet[1]], sweep)
             } else {
-                let filtered_music = self.dub_filter_music.process(dry);
+                let filtered_music = self.dub_filter_music.process_swept(dry, sweep);
                 let filtered_master = self
                     .dub_filter_master
-                    .process([dry[0] + wet[0], dry[1] + wet[1]]);
+                    .process_swept([dry[0] + wet[0], dry[1] + wet[1]], sweep);
                 [
                     filtered_music[0]
                         + wet[0]
@@ -4990,29 +5159,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn crossfader_extremes_are_hard_zero_for_both_curves() {
-        assert_eq!(
-            crossfader_gains(0.0, CrossfaderCurve::from_choice(2)),
-            [0.5, 0.5]
-        );
-        for curve in [
-            CrossfaderCurve::Blend,
-            CrossfaderCurve::Cut,
-            CrossfaderCurve::Linear,
-        ] {
-            let [a, b] = crossfader_gains(1.0, curve);
-            assert_eq!(a, 0.0, "{curve:?} at full B must mute Deck A exactly");
-            assert!(b > 0.99, "{curve:?} at full B must keep Deck B open");
-            let [a, b] = crossfader_gains(-1.0, curve);
-            assert_eq!(b, 0.0, "{curve:?} at full A must mute Deck B exactly");
-            assert!(a > 0.99, "{curve:?} at full A must keep Deck A open");
-            // Just inside the gate, the curve still supplies a smooth, non-zero edge value.
-            let [inside_a, _] = crossfader_gains(0.998, curve);
-            assert!(inside_a > 0.0);
-        }
-    }
-
     fn test_sine_track(seconds: usize) -> Track {
         let frames = ENGINE_RATE as usize * seconds;
         let mut pcm = Vec::with_capacity(frames * 2);
@@ -5112,196 +5258,514 @@ mod tests {
     }
 
     #[test]
-    fn superseded_preload_cannot_replace_a_newer_track_or_start_playback() {
-        let shared = test_shared();
-        let begin = |name: &str| {
-            let load = DeckLoad::skip(name.into());
-            shared.decks[1].load_slot().begin(load).unwrap().0
-        };
-        let stale = begin("stale.wav");
-        let newest = begin("newest.wav");
-        shared.decks[1].load_slot().cancel_autoplay();
-        Engine::land_requested_track(&shared, 1, test_sine_track(1), false, newest).unwrap();
-        let landed = shared.decks[1].load_slot().take_landed().unwrap();
-        assert_eq!(landed.load.path, std::path::Path::new("newest.wav"));
-        let generation = shared.decks[1].load_generation.load(ORDER);
-        assert!(!shared.deck_is_playing(1));
-        assert!(
-            Engine::land_requested_track(&shared, 1, test_sine_track(2), false, stale).is_err()
-        );
-        assert_eq!(generation, shared.decks[1].load_generation.load(ORDER));
-        assert!(!shared.deck_is_playing(1));
+    fn loads_reject_stale_and_broken_tracks_and_clone_cleanly() {
+        // Superseded preload cannot replace a newer track or start playback.
+        {
+            let shared = test_shared();
+            let begin = |name: &str| {
+                let load = DeckLoad::skip(name.into());
+                shared.decks[1].load_slot().begin(load).unwrap().0
+            };
+            let stale = begin("stale.wav");
+            let newest = begin("newest.wav");
+            shared.decks[1].load_slot().cancel_autoplay();
+            Engine::land_requested_track(&shared, 1, test_sine_track(1), false, newest).unwrap();
+            let landed = shared.decks[1].load_slot().take_landed().unwrap();
+            assert_eq!(landed.load.path, std::path::Path::new("newest.wav"));
+            let generation = shared.decks[1].load_generation.load(ORDER);
+            assert!(!shared.deck_is_playing(1));
+            assert!(
+                Engine::land_requested_track(&shared, 1, test_sine_track(2), false, stale).is_err()
+            );
+            assert_eq!(generation, shared.decks[1].load_generation.load(ORDER));
+            assert!(!shared.deck_is_playing(1));
+        }
+
+        // Decode failures clear deck state and retry on both decks.
+        {
+            let shared = Arc::new(test_shared());
+            let dir = std::env::temp_dir().join(format!("slktr-deck-retry-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let good = dir.join("good.wav");
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: ENGINE_RATE,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&good, spec).unwrap();
+            for frame in 0..4_800i16 {
+                let sample = (frame % 100) * 64;
+                writer.write_sample(sample).unwrap();
+                writer.write_sample(-sample).unwrap();
+            }
+            writer.finalize().unwrap();
+            let bad = dir.join("bad.wav");
+            std::fs::write(&bad, b"not an audio file").unwrap();
+
+            for deck in 0..DECK_COUNT {
+                Engine::request_deck_load_shared(&shared, deck, DeckLoad::skip(bad.clone()))
+                    .unwrap();
+                wait_deck_decode_idle(&shared, deck);
+                assert!(
+                    shared.decks[deck].load_slot().take_error().is_some(),
+                    "deck {deck} decode failure was not reported"
+                );
+                assert!(shared.decks[deck].track.load().is_none());
+
+                Engine::request_deck_load_shared(&shared, deck, DeckLoad::skip(good.clone()))
+                    .unwrap();
+                wait_deck_decode_idle(&shared, deck);
+                assert!(
+                    shared.decks[deck].load_slot().take_error().is_none(),
+                    "deck {deck} retry reported an error"
+                );
+                let track = shared.decks[deck].track.load_full().expect("retry track");
+                assert_eq!(track.frames(), 4_800);
+                assert!(shared.decks[deck].playing.load(ORDER));
+                let landed = shared.decks[deck].load_slot().take_landed().unwrap();
+                assert_eq!((landed.load.request, &landed.load.path), (2, &good));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Instant double clones shared track playhead and rate without clicks.
+        {
+            let shared = test_shared();
+            set_clean_chain(&shared, 1.0);
+            let track_frames = 4 * ENGINE_RATE as usize;
+            Engine::publish_track(&shared, 0, test_dc(track_frames, 0.5), true, false).unwrap();
+            shared.params.set(ParamId::DECK_A_PITCH, 6.0);
+            let mut analysis = TrackAnalysis::default();
+            analysis.set_bpm(120.0, 1.0);
+            assert!(shared.publish_deck_analysis(0, Some(Arc::new(analysis))));
+
+            let mut dsp = test_dsp();
+            let mut block = vec![0.0f32; 480 * 2];
+            for _ in 0..100 {
+                dsp.render(&shared, &mut block, 2);
+            }
+            let source = shared.deck_transport_snapshot(0);
+            assert!(source.is_playing && source.direction == 1);
+            assert!((source.playback_rate - 1.06).abs() < 1.0e-4);
+            assert!(source.playhead_samples > 50_000);
+
+            let summary = shared.instant_double(0).unwrap();
+            assert_eq!(summary.name, "test-dc");
+            let source_track = shared.decks[0].track.load_full().unwrap();
+            let target_track = shared.decks[1].track.load_full().unwrap();
+            assert!(
+                Arc::ptr_eq(&source_track, &target_track),
+                "Instant Doubles must share the decoded PCM Arc without re-decoding"
+            );
+            assert_eq!(shared.params.get(ParamId::DECK_B_PITCH), 6.0);
+            assert_eq!(
+                shared.decks[1].position.load(ORDER),
+                source.playhead_samples
+            );
+            assert_eq!(
+                shared.decks[1].seek.load().frame(),
+                Some(source.playhead_samples)
+            );
+            assert!(shared.decks[1].playing.load(ORDER));
+            assert!(shared.decks[1].snap_pitch.load(ORDER));
+            assert!(shared.decks[1].micro_fade_in.load(ORDER));
+            let source_analysis = shared.decks[0].analysis.load_full().unwrap();
+            let target_analysis = shared.decks[1].analysis.load_full().unwrap();
+            assert!(Arc::ptr_eq(&source_analysis, &target_analysis));
+
+            let mut output = vec![0.0f32; 4096 * 2];
+            dsp.render(&shared, &mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+            assert!(!shared.decks[1].snap_pitch.load(ORDER));
+            assert!(!shared.decks[1].micro_fade_in.load(ORDER));
+
+            // The 3 ms limiter lookahead delays the master by 144 frames.
+            let lookahead = 144usize;
+            assert!(
+                output[lookahead * 2].abs() < 1.0e-5,
+                "the first Instant Doubles frame should start at zero gain, got {}",
+                output[lookahead * 2]
+            );
+            let at_ramp_end = output[(lookahead + 192) * 2];
+            assert!(
+                at_ramp_end > 0.4 && at_ramp_end < 0.51,
+                "micro fade should reach full amplitude after 4 ms, got {at_ramp_end}"
+            );
+            let settled = output[(lookahead + 192 + 240) * 2];
+            assert!(
+                (settled - 0.5).abs() < 0.02,
+                "settled Instant Doubles level should match the DC track, got {settled}"
+            );
+            let max_step = output
+                .as_chunks::<2>()
+                .0
+                .windows(2)
+                .take(2048)
+                .map(|frames| (frames[1][0] - frames[0][0]).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_step < 0.01,
+                "the 4 ms micro fade should have no click, max step {max_step}"
+            );
+
+            let target = shared.deck_transport_snapshot(1);
+            let expected_playhead = source.playhead_samples + (4096.0 * f64::from(1.06f32)) as u64;
+            assert!(target.is_playing && target.direction == 1);
+            assert!((target.playback_rate - 1.06).abs() < 1.0e-4);
+            assert!(
+                target.playhead_samples.abs_diff(expected_playhead) <= 2,
+                "Deck B playhead {} should track source {expected_playhead}",
+                target.playhead_samples
+            );
+            assert_eq!(
+                target.playhead_samples,
+                shared.decks[1].position.load(ORDER)
+            );
+        }
     }
 
     #[test]
-    fn wash_and_deck_filter_attenuate_only_the_selected_deck() {
-        fn level(deck: usize, wash: bool, filtered: Option<usize>) -> f32 {
+    fn deck_filter_and_closed_fader_reach_silence() {
+        // Wash and deck filter attenuate only the selected deck.
+        {
+            fn level(deck: usize, wash: bool, filtered: Option<usize>) -> f32 {
+                let shared = test_shared();
+                let mut dsp = test_dsp();
+                shared.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+                shared
+                    .params
+                    .set(ParamId::CROSSFADER, if deck == 0 { -1.0 } else { 1.0 });
+                Engine::publish_track(&shared, deck, test_sine_track(1), true, false).unwrap();
+                if let Some(target) = filtered {
+                    shared.params.set(ParamId::DECK_FILTERS[target], 40.);
+                    shared.params.set(ParamId::DECK_RESONANCES[target], 1.2);
+                }
+                if wash {
+                    shared.wash_hz[0].store(4000.0f32.to_bits(), ORDER);
+                }
+                let mut output = [0.0; 1024];
+                for _ in 0..24 {
+                    dsp.render(&shared, &mut output, 2);
+                }
+                assert_eq!(shared.rendered_frames.load(ORDER), 24 * 512);
+                assert!(shared.fader_muted[1 - deck].load(ORDER));
+                output.iter().map(|v| v * v).sum::<f32>().sqrt()
+            }
+            let dry = level(0, false, None);
+            assert!(dry > 0.01 && level(0, true, None) < dry * 0.1);
+            for deck in 0..2 {
+                let baseline = level(deck, false, None);
+                assert!(level(deck, false, Some(deck)) < baseline * 0.5);
+                assert_eq!(level(deck, false, Some(1 - deck)), baseline);
+            }
+            let incoming = level(1, false, None);
+            assert!(incoming > 0.01 && (level(1, true, None) - incoming).abs() < 0.001);
+        }
+
+        // Closed deck fader snaps to zero without setting the crossfader muted flag.
+        {
             let shared = test_shared();
             let mut dsp = test_dsp();
             shared.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
-            shared
-                .params
-                .set(ParamId::CROSSFADER, if deck == 0 { -1.0 } else { 1.0 });
-            Engine::publish_track(&shared, deck, test_sine_track(1), true, false).unwrap();
-            if let Some(target) = filtered {
-                shared.params.set(ParamId::DECK_FILTERS[target], 40.);
-                shared.params.set(ParamId::DECK_RESONANCES[target], 1.2);
-            }
-            if wash {
-                shared.wash_hz[0].store(4000.0f32.to_bits(), ORDER);
-            }
-            let mut output = [0.0; 1024];
+            shared.params.set(ParamId::CROSSFADER, 0.0);
+            shared.params.set(ParamId::DECK_FADERS[0], -60.0);
+            Engine::publish_track(&shared, 0, test_sine_track(1), true, false).unwrap();
+            let mut output = vec![0.0f32; 512 * 2];
             for _ in 0..24 {
                 dsp.render(&shared, &mut output, 2);
             }
-            assert_eq!(shared.rendered_frames.load(ORDER), 24 * 512);
-            assert!(shared.fader_muted[1 - deck].load(ORDER));
-            output.iter().map(|v| v * v).sum::<f32>().sqrt()
+            assert_eq!(
+                dsp.deck_faders[0].current(),
+                0.0,
+                "a closed fader must finish at exact zero"
+            );
+            assert!(
+                !shared.fader_muted[0].load(ORDER) && !shared.fader_muted[1].load(ORDER),
+                "only the crossfader sets fader_muted"
+            );
         }
-        let dry = level(0, false, None);
-        assert!(dry > 0.01 && level(0, true, None) < dry * 0.1);
-        for deck in 0..2 {
-            let baseline = level(deck, false, None);
-            assert!(level(deck, false, Some(deck)) < baseline * 0.5);
-            assert_eq!(level(deck, false, Some(1 - deck)), baseline);
-        }
-        let incoming = level(1, false, None);
-        assert!(incoming > 0.01 && (level(1, true, None) - incoming).abs() < 0.001);
     }
 
     #[test]
-    fn closed_deck_fader_snaps_to_zero_without_setting_the_crossfader_muted_flag() {
-        let shared = test_shared();
-        let mut dsp = test_dsp();
-        shared.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
-        shared.params.set(ParamId::CROSSFADER, 0.0);
-        shared.params.set(ParamId::DECK_FADERS[0], -60.0);
-        Engine::publish_track(&shared, 0, test_sine_track(1), true, false).unwrap();
-        let mut output = vec![0.0f32; 512 * 2];
-        for _ in 0..24 {
+    fn seeks_jumps_and_keylock_stay_consistent() {
+        // Smoothed cue seek uses ramp while playing and lands directly while paused.
+        {
+            let shared = test_shared();
+            Engine::publish_track(&shared, 0, test_sine_track(6), true, false).unwrap();
+            shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+            let mut dsp = test_dsp();
+            let mut output = vec![0.0f32; 256 * 2];
             dsp.render(&shared, &mut output, 2);
-        }
-        assert_eq!(
-            dsp.deck_faders[0].current(),
-            0.0,
-            "a closed fader must finish at exact zero"
-        );
-        assert!(
-            !shared.fader_muted[0].load(ORDER) && !shared.fader_muted[1].load(ORDER),
-            "only the crossfader sets fader_muted"
-        );
-    }
+            assert!(!dsp.decks[0].is_seek_ramping());
 
-    #[test]
-    fn smoothed_cue_seek_uses_ramp_while_playing_and_lands_directly_while_paused() {
-        let shared = test_shared();
-        Engine::publish_track(&shared, 0, test_sine_track(6), true, false).unwrap();
-        shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
-        let mut dsp = test_dsp();
-        let mut output = vec![0.0f32; 256 * 2];
-        dsp.render(&shared, &mut output, 2);
-        assert!(!dsp.decks[0].is_seek_ramping());
-
-        let target = 3 * u64::from(ENGINE_RATE);
-        shared.decks[0].seek.post(SeekKind::Smoothed, target);
-        dsp.render(&shared, &mut output, 2);
-        assert!(
-            shared.decks[0].playing.load(ORDER),
-            "cue jump must keep playing"
-        );
-        assert!(
-            dsp.decks[0].is_seek_ramping(),
-            "a playing cue jump must use the anti-click seek ramp"
-        );
-        assert!(output.iter().all(|sample| sample.is_finite()));
-
-        let mut settle = vec![0.0f32; 512 * 2];
-        dsp.render(&shared, &mut settle, 2);
-        assert!(settle.iter().all(|sample| sample.is_finite()));
-        assert!(!dsp.decks[0].is_seek_ramping());
-        let playing_position = shared.position_frames();
-        assert!(
-            playing_position >= target && playing_position < target + 2_000,
-            "playing seek landed at {playing_position}, expected near {target}"
-        );
-
-        // Paused: no samples are rendered, so the cue lands directly and stays paused.
-        shared.set_deck_playing(0, false);
-        let paused_target = 4 * u64::from(ENGINE_RATE);
-        shared.decks[0].seek.post(SeekKind::Smoothed, paused_target);
-        dsp.render(&shared, &mut output, 2);
-        assert!(
-            !shared.decks[0].playing.load(ORDER),
-            "cue jump must keep paused"
-        );
-        assert!(
-            !dsp.decks[0].is_seek_ramping(),
-            "a paused cue jump should land without leaving a ramp pending"
-        );
-        assert_eq!(shared.position_frames(), paused_target);
-        assert!(output.iter().all(|sample| sample.is_finite()));
-    }
-
-    #[test]
-    fn keylock_engages_reanchors_on_a_cue_seek_and_fades_back_to_varispeed() {
-        let shared = test_shared();
-        Engine::publish_track(&shared, 0, test_sine_track(8), true, true).unwrap();
-        shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, true);
-        shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
-        let mix = || {
-            let adapter = shared.keylock[0].lock().unwrap();
-            adapter.as_ref().map_or(0.0, |adapter| adapter.mix())
-        };
-        let mut dsp = test_dsp();
-        let mut output = vec![0.0f32; 512 * 2];
-        for _ in 0..200 {
+            let target = 3 * u64::from(ENGINE_RATE);
+            shared.decks[0].seek.post(SeekKind::Smoothed, target);
             dsp.render(&shared, &mut output, 2);
+            assert!(
+                shared.decks[0].playing.load(ORDER),
+                "cue jump must keep playing"
+            );
+            assert!(
+                dsp.decks[0].is_seek_ramping(),
+                "a playing cue jump must use the anti-click seek ramp"
+            );
+            assert!(output.iter().all(|sample| sample.is_finite()));
+
+            let mut settle = vec![0.0f32; 512 * 2];
+            dsp.render(&shared, &mut settle, 2);
+            assert!(settle.iter().all(|sample| sample.is_finite()));
+            assert!(!dsp.decks[0].is_seek_ramping());
+            let playing_position = shared.position_frames();
+            assert!(
+                playing_position >= target && playing_position < target + 2_000,
+                "playing seek landed at {playing_position}, expected near {target}"
+            );
+
+            // Paused: no samples are rendered, so the cue lands directly and stays paused.
+            shared.set_deck_playing(0, false);
+            let paused_target = 4 * u64::from(ENGINE_RATE);
+            shared.decks[0].seek.post(SeekKind::Smoothed, paused_target);
+            dsp.render(&shared, &mut output, 2);
+            assert!(
+                !shared.decks[0].playing.load(ORDER),
+                "cue jump must keep paused"
+            );
+            assert!(
+                !dsp.decks[0].is_seek_ramping(),
+                "a paused cue jump should land without leaving a ramp pending"
+            );
+            assert_eq!(shared.position_frames(), paused_target);
             assert!(output.iter().all(|sample| sample.is_finite()));
         }
-        let initial_mix = mix();
-        assert!(
-            initial_mix > 0.9,
-            "key-lock should be engaged before the cue jump"
-        );
 
-        let target = 5 * u64::from(ENGINE_RATE);
-        shared.decks[0].seek.post(SeekKind::Smoothed, target);
-        let mut probe = vec![0.0f32; 64 * 2];
-        dsp.render(&shared, &mut probe, 2);
-        assert!(dsp.decks[0].is_seek_ramping());
-        assert!(shared.decks[0].playing.load(ORDER));
-        let anchored = shared.keylock[0]
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or(u64::MAX, |adapter| adapter.position_frame());
-        assert!(
-            anchored.abs_diff(target) < 512,
-            "key-lock re-anchor landed at {anchored}, expected near {target}"
-        );
+        // Keylock engages reanchors on a cue seek and fades back to varispeed.
+        {
+            let shared = test_shared();
+            Engine::publish_track(&shared, 0, test_sine_track(8), true, true).unwrap();
+            shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, true);
+            shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+            let mix = || {
+                let adapter = shared.keylock[0].lock().unwrap();
+                adapter.as_ref().map_or(0.0, |adapter| adapter.mix())
+            };
+            let mut dsp = test_dsp();
+            let mut output = vec![0.0f32; 512 * 2];
+            for _ in 0..200 {
+                dsp.render(&shared, &mut output, 2);
+                assert!(output.iter().all(|sample| sample.is_finite()));
+            }
+            let initial_mix = mix();
+            assert!(
+                initial_mix > 0.9,
+                "key-lock should be engaged before the cue jump"
+            );
 
-        for _ in 0..60 {
-            dsp.render(&shared, &mut output, 2);
-            assert!(output.iter().all(|sample| sample.is_finite()));
+            let target = 5 * u64::from(ENGINE_RATE);
+            shared.decks[0].seek.post(SeekKind::Smoothed, target);
+            let mut probe = vec![0.0f32; 64 * 2];
+            dsp.render(&shared, &mut probe, 2);
+            assert!(dsp.decks[0].is_seek_ramping());
+            assert!(shared.decks[0].playing.load(ORDER));
+            let anchored = shared.keylock[0]
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(u64::MAX, |adapter| adapter.position_frame());
+            assert!(
+                anchored.abs_diff(target) < 512,
+                "key-lock re-anchor landed at {anchored}, expected near {target}"
+            );
+
+            for _ in 0..60 {
+                dsp.render(&shared, &mut output, 2);
+                assert!(output.iter().all(|sample| sample.is_finite()));
+            }
+            assert!(!dsp.decks[0].is_seek_ramping());
+            let mix_after = mix();
+            assert!(
+                mix_after > 0.85,
+                "key-lock should re-engage after the cue jump, got {mix_after}"
+            );
+            let position = shared.position_frames();
+            assert!(
+                position > target && position < target + 40_000,
+                "deck position after keylocked cue jump was {position}, target {target}"
+            );
+
+            shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, false);
+            for _ in 0..40 {
+                dsp.render(&shared, &mut output, 2);
+                assert!(output.iter().all(|sample| sample.is_finite()));
+            }
+            assert!(mix() < 0.01, "key-lock should fade back to varispeed");
         }
-        assert!(!dsp.decks[0].is_seek_ramping());
-        let mix_after = mix();
-        assert!(
-            mix_after > 0.85,
-            "key-lock should re-engage after the cue jump, got {mix_after}"
-        );
-        let position = shared.position_frames();
-        assert!(
-            position > target && position < target + 40_000,
-            "deck position after keylocked cue jump was {position}, target {target}"
-        );
 
-        shared.params.set_bool(ParamId::DECK_A_KEY_LOCK, false);
-        for _ in 0..40 {
-            dsp.render(&shared, &mut output, 2);
-            assert!(output.iter().all(|sample| sample.is_finite()));
+        // Chained seeks accumulate before and after the audio thread sees them.
+        {
+            #[derive(Clone, Copy, Debug)]
+            enum Step {
+                Cue,
+                Jump(i32),
+            }
+            use Step::{Cue, Jump};
+
+            let second = u64::from(ENGINE_RATE);
+            let (start, cue, beat) = (10 * second, 2 * second, second / 2);
+            let cases: [(&[Step], u64); 4] = [
+                (&[Cue, Jump(4)], cue + 4 * beat),
+                (&[Jump(4), Jump(4), Jump(4)], start + 12 * beat),
+                (&[Jump(4), Cue], cue),
+                (&[Jump(4), Jump(-4)], start),
+            ];
+            // Frames rendered between requests: none, or a block shorter than the ramp midpoint.
+            for (steps, expected) in cases {
+                for (playing, between) in [(true, 0), (true, 64), (false, 0), (false, 64)] {
+                    let shared = test_shared();
+                    let track = test_dc(20 * second as usize, 0.25);
+                    Engine::publish_track(&shared, 0, track, true, false).unwrap();
+                    shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+                    shared.set_deck_playing(0, playing);
+                    shared.set_deck_position(0, start);
+                    let mut dsp = test_dsp();
+
+                    for &step in steps {
+                        match step {
+                            Cue => shared.decks[0].seek.post(SeekKind::Hard, cue),
+                            Jump(beats) => assert!(shared.beat_jump_deck(0, beats, Some(120.0))),
+                        }
+                        if between > 0 {
+                            dsp.render(&shared, &mut vec![0.0; between * 2], 2);
+                        }
+                    }
+                    let mut settle = [0.0; 1024 * 2];
+                    dsp.render(&shared, &mut settle, 2);
+                    assert_eq!(shared.decks[0].seek.load(), SeekRequest::EMPTY);
+                    let position = shared.position_frames();
+                    // A playing deck keeps advancing by at most what was rendered.
+                    let slack = if playing { 1024 + 3 * 64 } else { 0 };
+                    assert!(
+                        (expected..=expected + slack).contains(&position),
+                        "{steps:?} playing={playing} between={between}: {position} != {expected}"
+                    );
+                }
+            }
+
+            // Cue then play on an ended deck resumes at the cue instead of restarting at zero.
+            let params = Arc::new(ParamStore::new());
+            let (engine, _) = Engine::new_with_output(params, AudioRoutingConfig::default(), true);
+            let track = test_dc(4 * second as usize, 0.25);
+            Engine::publish_track(&engine.shared, 0, track, false, false).unwrap();
+            engine.shared.set_deck_position(0, 4 * second);
+            engine.shared.decks[0].seek.clear();
+            engine.seek_deck_seconds(0, 2.0);
+            engine.play_deck(0);
+            assert_eq!(engine.position_deck_seconds(0), 2.0);
         }
-        assert!(mix() < 0.01, "key-lock should fade back to varispeed");
+
+        // Beat jump shifts playhead by 4 8 16 beats and clamps bounds.
+        {
+            let shared = test_shared();
+            set_clean_chain(&shared, -1.0);
+            let second = u64::from(ENGINE_RATE);
+            let track_len = 12 * second;
+            Engine::publish_track(&shared, 0, test_dc(track_len as usize, 0.25), true, false)
+                .unwrap();
+            let mut analysis = TrackAnalysis::default();
+            analysis.set_bpm(120.0, 1.0);
+            assert!(shared.publish_deck_analysis(0, Some(Arc::new(analysis))));
+            let mut dsp = test_dsp();
+            let mut probe = vec![0.0f32; 32 * 2];
+            let mut ramp = vec![0.0f32; 480 * 2];
+            // 120 BPM at 48 kHz = 24,000 samples per beat.
+            let beat = 24_000_i64;
+            let cases = [
+                (4, 6 * second),
+                (8, 6 * second),
+                (16, 2 * second),
+                (-4, 6 * second),
+                (-8, 6 * second),
+                (-16, 10 * second),
+                (-4, second / 2),
+                (4, 11 * second + second / 2),
+            ];
+            for (beats, start) in cases {
+                shared.set_deck_position(0, start);
+                shared.set_deck_playing(0, true);
+                shared.decks[0].track_ended.store(false, ORDER);
+                dsp.render(&shared, &mut probe, 2);
+                let before = shared.deck_transport_snapshot(0).playhead_samples;
+                assert_eq!(
+                    before,
+                    start + 32,
+                    "probe should advance from the hard seek at {start}"
+                );
+                assert!(
+                    shared.beat_jump_deck(0, beats, None),
+                    "beat jump {beats} from {start} should succeed"
+                );
+                let expected =
+                    (before as i64 + i64::from(beats) * beat).clamp(0, track_len as i64) as u64;
+                assert_eq!(
+                    shared.decks[0].seek.load().frame(),
+                    Some(expected),
+                    "queued target for {beats} beats from {before}"
+                );
+                assert!(!shared.decks[0].track_ended.load(ORDER));
+
+                dsp.render(&shared, &mut ramp, 2);
+                assert!(ramp.iter().all(|sample| sample.is_finite()));
+                let position = shared.decks[0].position.load(ORDER);
+                if expected == track_len {
+                    assert_eq!(position, track_len, "upper clamp for {beats} beats");
+                    assert!(shared.decks[0].track_ended.load(ORDER));
+                    assert!(!shared.decks[0].playing.load(ORDER));
+                } else {
+                    // The 20 ms seek crossfade jumps at its midpoint (240 frames) and keeps
+                    // advancing for the remaining 240 frames.
+                    let landing = if expected == 0 { 240 } else { expected + 240 };
+                    assert!(
+                        position.abs_diff(landing) <= 1,
+                        "playhead after {beats} beat jump from {start}: {position}, expected {landing}"
+                    );
+                }
+                let transport = shared.deck_transport_snapshot(0);
+                assert_eq!(transport.playhead_samples, position);
+            }
+
+            assert!(shared.publish_deck_analysis(0, None));
+            shared.decks[0].seek.clear();
+            assert!(!shared.beat_jump_deck(0, 4, None));
+            assert_eq!(shared.decks[0].seek.load(), SeekRequest::EMPTY);
+            assert!(shared.publish_deck_analysis(0, Some(Arc::new(TrackAnalysis::default()))));
+            assert!(!shared.beat_jump_deck(0, 4, None));
+            assert!(shared.beat_jump_deck(0, 4, Some(120.0)));
+            assert_eq!(shared.decks[0].seek.load().frame(), Some(track_len));
+            assert!(!shared.beat_jump_deck(1, 4, Some(120.0)));
+        }
+
+        // A deck parked at the end of its track by a turning record skipped its own seek ramp, so a
+        // cue or needle drop could never bring it back.
+        {
+            let mut rig = DvsRig::new(DvsMode::Rel);
+            let end = u64::from(ENGINE_RATE);
+            Engine::publish_track(&rig.shared, 0, test_dc(end as usize, 0.25), true, false)
+                .unwrap();
+            rig.shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+            rig.shared.set_deck_playing(0, true);
+            for _ in 0..400 {
+                rig.render(256, 0.5);
+            }
+            assert_eq!(rig.shared.deck_position_frames(0), end, "parked at the end");
+
+            rig.shared.decks[0].seek.post(SeekKind::Smoothed, 4_800);
+            for _ in 0..8 {
+                rig.render(256, 0.5);
+            }
+            let position = rig.shared.decks[0].position.load(ORDER);
+            assert!((4_800..9_600).contains(&position), "stuck at {position}");
+            assert_eq!(rig.shared.decks[0].seek.load(), SeekRequest::EMPTY);
+        }
     }
 
     #[test]
@@ -5346,364 +5810,362 @@ mod tests {
     }
 
     #[test]
-    fn kill_and_sends_are_safe_at_extremes() {
-        let shared = test_shared();
-        let track = demo::make().unwrap();
-        shared.set_track(track);
-        shared.set_playing(true);
-        for band in 0..BAND_COUNT {
-            shared.params.set(ParamId::BAND_GAIN[band], 1.5);
-            shared.params.set(ParamId::BAND_GAIN_B[band], 1.5);
-        }
-        for deck in 0..DECK_COUNT {
-            shared.params.set(ParamId::DECK_ECHO_SENDS[deck], 1.0);
-            shared.params.set(ParamId::DECK_REVERB_SENDS[deck], 1.0);
-        }
-        shared.params.set(ParamId::ECHO_FEEDBACK, 1.05);
-        shared.params.set(ParamId::FILTER_CUTOFF_HZ, 30.0);
-        shared.params.set(ParamId::FILTER_RESONANCE, 12.0);
-        shared.params.set_bool(ParamId::FILTER_ENABLED, true);
-        let mut dsp = test_dsp();
-        let mut output = vec![0.0f32; 4096 * 2];
-        dsp.render(&shared, &mut output, 2);
-        assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(output.iter().all(|sample| sample.abs() <= 1.0));
-    }
-
-    #[test]
-    fn main_ch34_keeps_master_clean_and_sends_stereo_cue_to_channels_three_four() {
-        let shared = test_shared();
-        let mut samples = Vec::with_capacity(4_096 * 2);
-        for _ in 0..4_096 {
-            samples.push(0.5);
-            samples.push(0.0);
-        }
-        let track = Track::from_pcm("stereo", ENGINE_RATE, 2, &samples).unwrap();
-        shared.set_deck_track(0, track);
-        shared.set_deck_playing(0, true);
-        shared.params.set_bool(ParamId::DECK_A_CUE, true);
-        shared.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
-        shared.params.set(ParamId::CUE_MIX, 0.0);
-        shared.params.set(ParamId::PHONES_LEVEL, 0.8);
-
-        let mut dsp = test_dsp();
-        dsp.cue_route_handle()
-            .store(CUE_ROUTE_MAIN_CH34, Ordering::Relaxed);
-        let mut output = vec![0.0f32; 2_048 * 4];
-        dsp.render(&shared, &mut output, 4);
-
-        let mut peaks = [0.0f32; 4];
-        for frame in output.as_chunks::<4>().0 {
-            for (channel, value) in frame.iter().enumerate() {
-                peaks[channel] = peaks[channel].max(value.abs());
+    fn cue_routing_keeps_the_master_clean() {
+        // Main ch34 keeps master clean and sends stereo cue to channels three four.
+        {
+            let shared = test_shared();
+            let mut samples = Vec::with_capacity(4_096 * 2);
+            for _ in 0..4_096 {
+                samples.push(0.5);
+                samples.push(0.0);
             }
+            let track = Track::from_pcm("stereo", ENGINE_RATE, 2, &samples).unwrap();
+            shared.set_deck_track(0, track);
+            shared.set_deck_playing(0, true);
+            shared.params.set_bool(ParamId::DECK_A_CUE, true);
+            shared.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+            shared.params.set(ParamId::CUE_MIX, 0.0);
+            shared.params.set(ParamId::PHONES_LEVEL, 0.8);
+
+            let mut dsp = test_dsp();
+            dsp.cue_route_handle()
+                .store(CUE_ROUTE_MAIN_CH34, Ordering::Relaxed);
+            let mut output = vec![0.0f32; 2_048 * 4];
+            dsp.render(&shared, &mut output, 4);
+
+            let mut peaks = [0.0f32; 4];
+            for frame in output.as_chunks::<4>().0 {
+                for (channel, value) in frame.iter().enumerate() {
+                    peaks[channel] = peaks[channel].max(value.abs());
+                }
+            }
+            assert!(peaks[0] > 0.1, "master left is missing: {peaks:?}");
+            assert!(
+                peaks[0] > peaks[1] * 4.0,
+                "dedicated routing must ignore CUE SPLIT on the master: {peaks:?}"
+            );
+            assert!(peaks[2] > 0.1, "stereo cue left is missing: {peaks:?}");
+            assert!(
+                peaks[3] < 0.01,
+                "the silent cue channel must stay silent: {peaks:?}"
+            );
         }
-        assert!(peaks[0] > 0.1, "master left is missing: {peaks:?}");
-        assert!(
-            peaks[0] > peaks[1] * 4.0,
-            "dedicated routing must ignore CUE SPLIT on the master: {peaks:?}"
-        );
-        assert!(peaks[2] > 0.1, "stereo cue left is missing: {peaks:?}");
-        assert!(
-            peaks[3] < 0.01,
-            "the silent cue channel must stay silent: {peaks:?}"
-        );
+
+        // Separate cue ring receives cue while main carries clean master.
+        {
+            let shared = test_shared();
+            let mut samples = Vec::with_capacity(4_096 * 2);
+            for _ in 0..4_096 {
+                samples.push(0.5);
+                samples.push(0.0);
+            }
+            let track = Track::from_pcm("stereo", ENGINE_RATE, 2, &samples).unwrap();
+            shared.set_deck_track(0, track);
+            shared.set_deck_playing(0, true);
+            shared.params.set_bool(ParamId::DECK_A_CUE, true);
+            shared.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+            shared.params.set(ParamId::CUE_MIX, 0.0);
+            shared.params.set(ParamId::PHONES_LEVEL, 0.8);
+
+            let (producer, mut consumer) = super::super::graph::cue_ring();
+            let mut dsp = test_dsp();
+            dsp.set_cue_producer(Some(producer));
+            dsp.cue_route_handle()
+                .store(CUE_ROUTE_SEPARATE, Ordering::Relaxed);
+            let mut output = vec![0.0f32; 1_024 * 2];
+            dsp.render(&shared, &mut output, 2);
+
+            assert!(
+                output
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|frame| frame[0] > 0.1 && frame[1].abs() < 0.01),
+                "the main stream must stay clean stereo master with CUE SPLIT on"
+            );
+
+            let mut cue = Vec::new();
+            while let Ok(sample) = consumer.pop() {
+                cue.push(sample);
+            }
+            let mut cue_peaks = [0.0f32; 2];
+            for frame in cue.as_chunks::<2>().0 {
+                cue_peaks[0] = cue_peaks[0].max(frame[0].abs());
+                cue_peaks[1] = cue_peaks[1].max(frame[1].abs());
+            }
+            assert!(
+                cue_peaks[0] > 0.1,
+                "the separate cue ring stayed empty: {cue_peaks:?}"
+            );
+            assert!(
+                cue_peaks[1] < 0.01,
+                "the separate cue ring must preserve stereo: {cue_peaks:?}"
+            );
+        }
     }
 
     #[test]
-    fn separate_cue_ring_receives_cue_while_main_carries_clean_master() {
-        let shared = test_shared();
-        let mut samples = Vec::with_capacity(4_096 * 2);
-        for _ in 0..4_096 {
-            samples.push(0.5);
-            samples.push(0.0);
-        }
-        let track = Track::from_pcm("stereo", ENGINE_RATE, 2, &samples).unwrap();
-        shared.set_deck_track(0, track);
-        shared.set_deck_playing(0, true);
-        shared.params.set_bool(ParamId::DECK_A_CUE, true);
-        shared.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
-        shared.params.set(ParamId::CUE_MIX, 0.0);
-        shared.params.set(ParamId::PHONES_LEVEL, 0.8);
+    fn sampler_pcm_is_retired_safely_under_load() {
+        // Pcm retirement preserves outstanding guards and rejects overload.
+        {
+            let shared = test_shared();
+            let make = || Track::from_pcm("pin", ENGINE_RATE, 2, &[0.5, -0.5]).unwrap();
+            let mut retained = Vec::new();
+            for _ in 0..PCM_SLOTS {
+                Engine::publish_track(&shared, 0, make(), false, false).unwrap();
+                retained.push(shared.decks[0].track.load_full().unwrap());
+            }
+            let active = shared.decks[0].track.load_full().unwrap();
+            assert!(Engine::publish_track(&shared, 0, make(), false, false).is_err());
+            assert!(Arc::ptr_eq(
+                &shared.decks[0].track.load_full().unwrap(),
+                &active
+            ));
+            assert_eq!(shared.pcm.pinned_len(), PCM_SLOTS);
 
-        let (producer, mut consumer) = super::super::graph::cue_ring();
-        let mut dsp = test_dsp();
-        dsp.set_cue_producer(Some(producer));
-        dsp.cue_route_handle()
-            .store(CUE_ROUTE_SEPARATE, Ordering::Relaxed);
-        let mut output = vec![0.0f32; 1_024 * 2];
-        dsp.render(&shared, &mut output, 2);
-
-        assert!(
-            output
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .any(|frame| frame[0] > 0.1 && frame[1].abs() < 0.01),
-            "the main stream must stay clean stereo master with CUE SPLIT on"
-        );
-
-        let mut cue = Vec::new();
-        while let Ok(sample) = consumer.pop() {
-            cue.push(sample);
-        }
-        let mut cue_peaks = [0.0f32; 2];
-        for frame in cue.as_chunks::<2>().0 {
-            cue_peaks[0] = cue_peaks[0].max(frame[0].abs());
-            cue_peaks[1] = cue_peaks[1].max(frame[1].abs());
-        }
-        assert!(
-            cue_peaks[0] > 0.1,
-            "the separate cue ring stayed empty: {cue_peaks:?}"
-        );
-        assert!(
-            cue_peaks[1] < 0.01,
-            "the separate cue ring must preserve stereo: {cue_peaks:?}"
-        );
-    }
-
-    #[test]
-    fn pcm_retirement_preserves_outstanding_guards_and_rejects_overload() {
-        let shared = test_shared();
-        let make = || Track::from_pcm("pin", ENGINE_RATE, 2, &[0.5, -0.5]).unwrap();
-        let mut retained = Vec::new();
-        for _ in 0..PCM_SLOTS {
+            // Keep one reader guard alive; release the rest so saturated pins can retire off-thread.
+            let guard = retained.remove(0);
+            let first = Arc::downgrade(&guard);
+            drop(retained);
+            shared.pcm.drain();
+            assert_eq!(shared.pcm.pinned_len(), 2);
+            std::thread::spawn(move || drop(guard)).join().unwrap();
+            assert!(
+                first.upgrade().is_some(),
+                "retiring the render guard must not free PCM"
+            );
+            assert_eq!(shared.pcm.pinned_len(), 2);
+            shared.pcm.drain();
+            assert_eq!(shared.pcm.pinned_len(), 1);
+            assert!(first.upgrade().is_none());
             Engine::publish_track(&shared, 0, make(), false, false).unwrap();
-            retained.push(shared.decks[0].track.load_full().unwrap());
         }
-        let active = shared.decks[0].track.load_full().unwrap();
-        assert!(Engine::publish_track(&shared, 0, make(), false, false).is_err());
-        assert!(Arc::ptr_eq(
-            &shared.decks[0].track.load_full().unwrap(),
-            &active
-        ));
-        assert_eq!(shared.pcm.pinned_len(), PCM_SLOTS);
 
-        // Keep one reader guard alive; release the rest so saturated pins can retire off-thread.
-        let guard = retained.remove(0);
-        let first = Arc::downgrade(&guard);
-        drop(retained);
-        shared.pcm.drain();
-        assert_eq!(shared.pcm.pinned_len(), 2);
-        std::thread::spawn(move || drop(guard)).join().unwrap();
-        assert!(
-            first.upgrade().is_some(),
-            "retiring the render guard must not free PCM"
-        );
-        assert_eq!(shared.pcm.pinned_len(), 2);
-        shared.pcm.drain();
-        assert_eq!(shared.pcm.pinned_len(), 1);
-        assert!(first.upgrade().is_none());
-        Engine::publish_track(&shared, 0, make(), false, false).unwrap();
-    }
+        // Cleared pad keeps pcm until the last voice finishes.
+        {
+            let shared = test_shared();
+            let mut dsp = test_dsp();
+            let sample = Track::from_pcm("voice", ENGINE_RATE, 2, &[0.5; 1024]).unwrap();
+            shared.set_sample(0, sample);
+            shared.trigger_sample_now(0);
+            dsp.render(&shared, &mut [0.0; 128], 2);
+            shared.replace_sample(0, None).unwrap();
+            shared.pcm.drain();
+            shared.pcm.drain();
+            // The active (empty) bank pin and the voice's Track pin remain shared.
+            let counts = shared.pcm.pinned_strong_counts();
+            assert_eq!(counts.len(), 2);
+            assert!(counts.iter().all(|&count| count > 1));
+            dsp.render(&shared, &mut [0.0; 8_192], 2);
+            shared.pcm.drain();
+            // Only the active empty bank pin remains; the freed voice track was reclaimed.
+            let counts = shared.pcm.pinned_strong_counts();
+            assert_eq!(counts.len(), 1);
+            assert!(counts.iter().all(|&count| count > 1));
+        }
 
-    #[test]
-    fn cleared_pad_keeps_pcm_until_the_last_voice_finishes() {
-        let shared = test_shared();
-        let mut dsp = test_dsp();
-        let sample = Track::from_pcm("voice", ENGINE_RATE, 2, &[0.5; 1024]).unwrap();
-        shared.set_sample(0, sample);
-        shared.trigger_sample_now(0);
-        dsp.render(&shared, &mut [0.0; 128], 2);
-        shared.replace_sample(0, None).unwrap();
-        shared.pcm.drain();
-        shared.pcm.drain();
-        // The active (empty) bank pin and the voice's Track pin remain shared.
-        let counts = shared.pcm.pinned_strong_counts();
-        assert_eq!(counts.len(), 2);
-        assert!(counts.iter().all(|&count| count > 1));
-        dsp.render(&shared, &mut [0.0; 8_192], 2);
-        shared.pcm.drain();
-        // Only the active empty bank pin remains; the freed voice track was reclaimed.
-        let counts = shared.pcm.pinned_strong_counts();
-        assert_eq!(counts.len(), 1);
-        assert!(counts.iter().all(|&count| count > 1));
-    }
-
-    #[test]
-    fn concurrent_pad_commits_merge_all_pads() {
-        let shared = test_shared();
-        for slot in 0..PAD_COUNT {
-            shared
-                .replace_sample(
-                    slot,
-                    Some(
-                        Track::from_pcm(&format!("base-{slot:02}"), ENGINE_RATE, 2, &[0.1, -0.1])
+        // Pcm retention budget survives a sixteen pad swap.
+        {
+            let shared = test_shared();
+            let mut dsp = test_dsp();
+            for slot in 0..PAD_COUNT {
+                shared
+                    .replace_sample(
+                        slot,
+                        Some(
+                            Track::from_pcm(
+                                &format!("pcm-{slot:02}"),
+                                ENGINE_RATE,
+                                2,
+                                &[0.5; 1_024],
+                            )
                             .unwrap(),
-                    ),
-                )
-                .unwrap();
+                        ),
+                    )
+                    .unwrap();
+            }
+            shared.trigger_sample_now(0);
+            dsp.render(&shared, &mut [0.0; 128], 2);
+            let guard = shared.samples.load_full();
+
+            for slot in 0..PAD_COUNT {
+                shared.replace_sample(slot, None).unwrap();
+            }
+            shared.pcm.drain();
+            shared.pcm.drain();
+            {
+                let pinned = shared.pcm.pinned_len();
+                assert!(pinned <= PCM_SLOTS);
+                assert!(pinned >= PAD_COUNT + 2);
+                assert!(
+                    shared
+                        .pcm
+                        .pinned_strong_counts()
+                        .iter()
+                        .all(|&count| count > 1),
+                    "a still-guarded bank must keep every pad's Track and SampleBank alive"
+                );
+            }
+
+            drop(guard);
+            shared.pcm.drain();
+            // Only pad 1's voice and the active empty bank remain alive.
+            let counts = shared.pcm.pinned_strong_counts();
+            assert_eq!(counts.len(), 2);
+            assert!(counts.iter().all(|&count| count > 1));
+            dsp.render(&shared, &mut [0.0; 8_192], 2);
+            shared.pcm.drain();
+            let counts = shared.pcm.pinned_strong_counts();
+            assert_eq!(counts.len(), 1);
+            assert!(counts.iter().all(|&count| count > 1));
         }
 
-        // 15 pad commits + 1 concurrent clear + this thread.
-        let gate = std::sync::Barrier::new(PAD_COUNT + 1);
-        std::thread::scope(|scope| {
-            for slot in 1..PAD_COUNT {
+        // Sampler bank saturation retires off reader and recovers.
+        {
+            let shared = test_shared();
+            let make = |name: &str| Track::from_pcm(name, ENGINE_RATE, 2, &[0.5, -0.5]).unwrap();
+            shared.replace_sample(0, Some(make("old"))).unwrap();
+            let reader = shared.samples.load_full();
+            let old_bank = Arc::downgrade(&reader);
+            shared.replace_sample(0, Some(make("new"))).unwrap();
+            std::thread::spawn(move || drop(reader)).join().unwrap();
+            assert!(
+                old_bank.upgrade().is_some(),
+                "reader drop must not free a pinned replaced bank"
+            );
+            shared.pcm.drain();
+            assert!(old_bank.upgrade().is_none());
+
+            let mut retained = Vec::new();
+            let mut overflow = None;
+            for index in 0..PCM_SLOTS * 2 {
+                match shared.replace_sample(0, Some(make(&format!("fill-{index}")))) {
+                    Ok(()) => retained.push(shared.samples.load_full()),
+                    Err(error) => {
+                        overflow = Some(error);
+                        break;
+                    }
+                }
+            }
+            assert!(
+                overflow.is_some(),
+                "saturated retirement capacity must reject before publication"
+            );
+            assert!(shared.pcm.pinned_len() <= PCM_SLOTS);
+            let current = shared.samples.load_full();
+            assert!(shared.replace_sample(0, Some(make("blocked"))).is_err());
+            assert!(Arc::ptr_eq(&shared.samples.load_full(), &current));
+            drop(retained);
+            shared.pcm.drain();
+            shared.pcm.drain();
+            assert!(shared.pcm.pinned_len() <= 4);
+            shared.replace_sample(0, Some(make("after"))).unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_publishes_keep_the_newest_data() {
+        // Concurrent pad commits merge all pads.
+        {
+            let shared = test_shared();
+            for slot in 0..PAD_COUNT {
+                shared
+                    .replace_sample(
+                        slot,
+                        Some(
+                            Track::from_pcm(
+                                &format!("base-{slot:02}"),
+                                ENGINE_RATE,
+                                2,
+                                &[0.1, -0.1],
+                            )
+                            .unwrap(),
+                        ),
+                    )
+                    .unwrap();
+            }
+
+            // 15 pad commits + 1 concurrent clear + this thread.
+            let gate = std::sync::Barrier::new(PAD_COUNT + 1);
+            std::thread::scope(|scope| {
+                for slot in 1..PAD_COUNT {
+                    let shared = &shared;
+                    let gate = &gate;
+                    scope.spawn(move || {
+                        gate.wait();
+                        let track = Track::from_pcm(
+                            &format!("pad-{slot:02}"),
+                            ENGINE_RATE,
+                            2,
+                            &[0.2, -0.2],
+                        )
+                        .unwrap();
+                        shared.replace_sample(slot, Some(track)).unwrap();
+                    });
+                }
                 let shared = &shared;
                 let gate = &gate;
                 scope.spawn(move || {
                     gate.wait();
-                    let track =
-                        Track::from_pcm(&format!("pad-{slot:02}"), ENGINE_RATE, 2, &[0.2, -0.2])
-                            .unwrap();
-                    shared.replace_sample(slot, Some(track)).unwrap();
+                    shared.replace_sample(0, None).unwrap();
                 });
-            }
-            let shared = &shared;
-            let gate = &gate;
-            scope.spawn(move || {
                 gate.wait();
-                shared.replace_sample(0, None).unwrap();
             });
-            gate.wait();
-        });
 
-        let bank = shared.samples.load();
-        assert_eq!(bank.name(0), None);
-        for slot in 1..PAD_COUNT {
-            let expected = format!("pad-{slot:02}");
-            assert_eq!(bank.name(slot), Some(expected.as_str()), "slot {slot}");
-        }
-    }
-
-    #[test]
-    fn pcm_retention_budget_survives_a_sixteen_pad_swap() {
-        let shared = test_shared();
-        let mut dsp = test_dsp();
-        for slot in 0..PAD_COUNT {
-            shared
-                .replace_sample(
-                    slot,
-                    Some(
-                        Track::from_pcm(&format!("pcm-{slot:02}"), ENGINE_RATE, 2, &[0.5; 1_024])
-                            .unwrap(),
-                    ),
-                )
-                .unwrap();
-        }
-        shared.trigger_sample_now(0);
-        dsp.render(&shared, &mut [0.0; 128], 2);
-        let guard = shared.samples.load_full();
-
-        for slot in 0..PAD_COUNT {
-            shared.replace_sample(slot, None).unwrap();
-        }
-        shared.pcm.drain();
-        shared.pcm.drain();
-        {
-            let pinned = shared.pcm.pinned_len();
-            assert!(pinned <= PCM_SLOTS);
-            assert!(pinned >= PAD_COUNT + 2);
-            assert!(
-                shared
-                    .pcm
-                    .pinned_strong_counts()
-                    .iter()
-                    .all(|&count| count > 1),
-                "a still-guarded bank must keep every pad's Track and SampleBank alive"
-            );
-        }
-
-        drop(guard);
-        shared.pcm.drain();
-        // Only pad 1's voice and the active empty bank remain alive.
-        let counts = shared.pcm.pinned_strong_counts();
-        assert_eq!(counts.len(), 2);
-        assert!(counts.iter().all(|&count| count > 1));
-        dsp.render(&shared, &mut [0.0; 8_192], 2);
-        shared.pcm.drain();
-        let counts = shared.pcm.pinned_strong_counts();
-        assert_eq!(counts.len(), 1);
-        assert!(counts.iter().all(|&count| count > 1));
-    }
-
-    #[test]
-    fn replaced_analysis_retires_off_the_reader_and_saturation_keeps_the_current_one() {
-        let shared = test_shared();
-        let old = Arc::new(TrackAnalysis::default());
-        let new = Arc::new(TrackAnalysis::default());
-        assert!(shared.publish_deck_analysis(0, Some(old.clone())));
-        let reader = shared.decks[0].analysis.load_full().unwrap();
-        let weak = Arc::downgrade(&old);
-        assert!(shared.publish_deck_analysis(0, Some(new.clone())));
-        drop(old);
-        std::thread::spawn(move || drop(reader)).join().unwrap();
-        assert!(
-            weak.upgrade().is_some(),
-            "reader thread must not free a replaced analysis"
-        );
-        assert!(
-            shared.decks[0]
-                .analysis
-                .load_full()
-                .is_some_and(|current| Arc::ptr_eq(&current, &new))
-        );
-        shared.pcm.drain();
-        assert!(
-            weak.upgrade().is_none(),
-            "off-thread drain should release the retired analysis"
-        );
-
-        // A full retirement list rejects before publication and keeps the current analysis.
-        let shared = test_shared();
-        let mut retained = Vec::new();
-        for _ in 0..PCM_SLOTS {
-            let analysis = Arc::new(TrackAnalysis::default());
-            assert!(shared.publish_deck_analysis(0, Some(analysis.clone())));
-            retained.push(analysis);
-        }
-        let current = shared.decks[0].analysis.load_full().unwrap();
-        assert!(!shared.publish_deck_analysis(0, Some(Arc::new(TrackAnalysis::default()))));
-        assert!(Arc::ptr_eq(
-            &shared.decks[0].analysis.load_full().unwrap(),
-            &current
-        ));
-        assert!(shared.pcm.pinned_len() <= PCM_SLOTS);
-        drop(retained);
-        shared.pcm.drain();
-        assert!(shared.publish_deck_analysis(0, Some(Arc::new(TrackAnalysis::default()))));
-    }
-
-    #[test]
-    fn sampler_bank_saturation_retires_off_reader_and_recovers() {
-        let shared = test_shared();
-        let make = |name: &str| Track::from_pcm(name, ENGINE_RATE, 2, &[0.5, -0.5]).unwrap();
-        shared.replace_sample(0, Some(make("old"))).unwrap();
-        let reader = shared.samples.load_full();
-        let old_bank = Arc::downgrade(&reader);
-        shared.replace_sample(0, Some(make("new"))).unwrap();
-        std::thread::spawn(move || drop(reader)).join().unwrap();
-        assert!(
-            old_bank.upgrade().is_some(),
-            "reader drop must not free a pinned replaced bank"
-        );
-        shared.pcm.drain();
-        assert!(old_bank.upgrade().is_none());
-
-        let mut retained = Vec::new();
-        let mut overflow = None;
-        for index in 0..PCM_SLOTS * 2 {
-            match shared.replace_sample(0, Some(make(&format!("fill-{index}")))) {
-                Ok(()) => retained.push(shared.samples.load_full()),
-                Err(error) => {
-                    overflow = Some(error);
-                    break;
-                }
+            let bank = shared.samples.load();
+            assert_eq!(bank.name(0), None);
+            for slot in 1..PAD_COUNT {
+                let expected = format!("pad-{slot:02}");
+                assert_eq!(bank.name(slot), Some(expected.as_str()), "slot {slot}");
             }
         }
-        assert!(
-            overflow.is_some(),
-            "saturated retirement capacity must reject before publication"
-        );
-        assert!(shared.pcm.pinned_len() <= PCM_SLOTS);
-        let current = shared.samples.load_full();
-        assert!(shared.replace_sample(0, Some(make("blocked"))).is_err());
-        assert!(Arc::ptr_eq(&shared.samples.load_full(), &current));
-        drop(retained);
-        shared.pcm.drain();
-        shared.pcm.drain();
-        assert!(shared.pcm.pinned_len() <= 4);
-        shared.replace_sample(0, Some(make("after"))).unwrap();
+
+        // Replaced analysis retires off the reader and saturation keeps the current one.
+        {
+            let shared = test_shared();
+            let old = Arc::new(TrackAnalysis::default());
+            let new = Arc::new(TrackAnalysis::default());
+            assert!(shared.publish_deck_analysis(0, Some(old.clone())));
+            let reader = shared.decks[0].analysis.load_full().unwrap();
+            let weak = Arc::downgrade(&old);
+            assert!(shared.publish_deck_analysis(0, Some(new.clone())));
+            drop(old);
+            std::thread::spawn(move || drop(reader)).join().unwrap();
+            assert!(
+                weak.upgrade().is_some(),
+                "reader thread must not free a replaced analysis"
+            );
+            assert!(
+                shared.decks[0]
+                    .analysis
+                    .load_full()
+                    .is_some_and(|current| Arc::ptr_eq(&current, &new))
+            );
+            shared.pcm.drain();
+            assert!(
+                weak.upgrade().is_none(),
+                "off-thread drain should release the retired analysis"
+            );
+
+            // A full retirement list rejects before publication and keeps the current analysis.
+            let shared = test_shared();
+            let mut retained = Vec::new();
+            for _ in 0..PCM_SLOTS {
+                let analysis = Arc::new(TrackAnalysis::default());
+                assert!(shared.publish_deck_analysis(0, Some(analysis.clone())));
+                retained.push(analysis);
+            }
+            let current = shared.decks[0].analysis.load_full().unwrap();
+            assert!(!shared.publish_deck_analysis(0, Some(Arc::new(TrackAnalysis::default()))));
+            assert!(Arc::ptr_eq(
+                &shared.decks[0].analysis.load_full().unwrap(),
+                &current
+            ));
+            assert!(shared.pcm.pinned_len() <= PCM_SLOTS);
+            drop(retained);
+            shared.pcm.drain();
+            assert!(shared.publish_deck_analysis(0, Some(Arc::new(TrackAnalysis::default()))));
+        }
     }
 
     fn test_dc(frames: usize, value: f32) -> Track {
@@ -5775,136 +6237,153 @@ mod tests {
     }
 
     #[test]
-    fn aux_punch_throws_sampler_pad_into_echo_and_reverb() {
-        let shared = test_shared();
-        let mut dsp = test_dsp();
-        // Pad 16 proves the second row is inside the shared punch tap.
-        shared.set_sample(15, test_dc(4_800, 0.5));
-        shared.trigger_sample_now(15);
-        shared.params.set(ParamId::SAMPLE_GAIN[15], 1.0);
-        shared.params.set(ParamId::SAMPLE_ECHO_SEND[15], 0.0);
-        shared.params.set(ParamId::SAMPLE_REVERB_SEND[15], 0.0);
-        shared.params.set_bool(ParamId::AUX_PUNCH_ENABLED, true);
-        shared.params.set_bool(ParamId::ECHO_PUNCH, true);
-        shared.params.set_bool(ParamId::ECHO_ENABLED, true);
-        shared.params.set(ParamId::ECHO_RETURN, 1.0);
-        shared.params.set(ParamId::ECHO_SEND, 1.0);
-        shared.params.set(ParamId::ECHO_TIME_MS, 20.0);
-        shared.params.set(ParamId::ECHO_FEEDBACK, 0.0);
-        shared.params.set_bool(ParamId::ECHO_SYNC, false);
+    fn sampler_bus_reaches_fx_filters_and_kills() {
+        // Aux punch throws sampler pad into echo and reverb.
+        {
+            let shared = test_shared();
+            let mut dsp = test_dsp();
+            // Pad 16 proves the second row is inside the shared punch tap.
+            shared.set_sample(15, test_dc(4_800, 0.5));
+            shared.trigger_sample_now(15);
+            shared.params.set(ParamId::SAMPLE_GAIN[15], 1.0);
+            shared.params.set(ParamId::SAMPLE_ECHO_SEND[15], 0.0);
+            shared.params.set(ParamId::SAMPLE_REVERB_SEND[15], 0.0);
+            shared.params.set_bool(ParamId::AUX_PUNCH_ENABLED, true);
+            shared.params.set_bool(ParamId::ECHO_PUNCH, true);
+            shared.params.set_bool(ParamId::ECHO_ENABLED, true);
+            shared.params.set(ParamId::ECHO_RETURN, 1.0);
+            shared.params.set(ParamId::ECHO_SEND, 1.0);
+            shared.params.set(ParamId::ECHO_TIME_MS, 20.0);
+            shared.params.set(ParamId::ECHO_FEEDBACK, 0.0);
+            shared.params.set_bool(ParamId::ECHO_SYNC, false);
 
-        let mut output = vec![0.0f32; 24_000 * 2];
-        dsp.render(&shared, &mut output, 2);
-        let meters = shared.meters.take();
-        assert!(meters.pads[15] > 0.1, "pad 16 did not trigger");
-        assert!(
-            meters.echo_return > 0.01,
-            "AUX PUNCH echo missed the sampler bus: {}",
-            meters.echo_return
-        );
+            let mut output = vec![0.0f32; 24_000 * 2];
+            dsp.render(&shared, &mut output, 2);
+            let meters = shared.meters.take();
+            assert!(meters.pads[15] > 0.1, "pad 16 did not trigger");
+            assert!(
+                meters.echo_return > 0.01,
+                "AUX PUNCH echo missed the sampler bus: {}",
+                meters.echo_return
+            );
 
-        let shared = test_shared();
-        let mut dsp = test_dsp();
-        // Pad 9 covers the start of the second row.
-        shared.set_sample(8, test_sine(4_800, 200.0, 0.5));
-        shared.trigger_sample_now(8);
-        shared.params.set(ParamId::SAMPLE_GAIN[8], 1.0);
-        shared.params.set(ParamId::SAMPLE_ECHO_SEND[8], 0.0);
-        shared.params.set(ParamId::SAMPLE_REVERB_SEND[8], 0.0);
-        shared.params.set_bool(ParamId::AUX_PUNCH_ENABLED, true);
-        shared.params.set_bool(ParamId::REVERB_PUNCH, true);
-        shared.params.set_bool(ParamId::REVERB_ENABLED, true);
-        shared.params.set(ParamId::REVERB_RETURN, 1.0);
-        shared.params.set(ParamId::REVERB_SEND, 1.0);
+            let shared = test_shared();
+            let mut dsp = test_dsp();
+            // Pad 9 covers the start of the second row.
+            shared.set_sample(8, test_sine(4_800, 200.0, 0.5));
+            shared.trigger_sample_now(8);
+            shared.params.set(ParamId::SAMPLE_GAIN[8], 1.0);
+            shared.params.set(ParamId::SAMPLE_ECHO_SEND[8], 0.0);
+            shared.params.set(ParamId::SAMPLE_REVERB_SEND[8], 0.0);
+            shared.params.set_bool(ParamId::AUX_PUNCH_ENABLED, true);
+            shared.params.set_bool(ParamId::REVERB_PUNCH, true);
+            shared.params.set_bool(ParamId::REVERB_ENABLED, true);
+            shared.params.set(ParamId::REVERB_RETURN, 1.0);
+            shared.params.set(ParamId::REVERB_SEND, 1.0);
 
-        let mut output = vec![0.0f32; 48_000 * 2];
-        dsp.render(&shared, &mut output, 2);
-        let meters = shared.meters.take();
-        assert!(meters.pads[8] > 0.1, "pad 9 did not trigger");
-        assert!(
-            meters.reverb_return > 0.001,
-            "AUX PUNCH reverb missed the sampler bus: {}",
-            meters.reverb_return
-        );
-    }
+            let mut output = vec![0.0f32; 48_000 * 2];
+            dsp.render(&shared, &mut output, 2);
+            let meters = shared.meters.take();
+            assert!(meters.pads[8] > 0.1, "pad 9 did not trigger");
+            assert!(
+                meters.reverb_return > 0.001,
+                "AUX PUNCH reverb missed the sampler bus: {}",
+                meters.reverb_return
+            );
+        }
 
-    #[test]
-    fn second_pad_row_sends_reach_the_fx_buses() {
-        let shared = test_shared();
-        let mut dsp = test_dsp();
-        shared.set_sample(15, test_sine(4_800, 200.0, 0.5));
-        shared.trigger_sample_now(15);
-        shared.params.set(ParamId::SAMPLE_GAIN[15], 1.0);
-        shared.params.set(ParamId::SAMPLE_ECHO_SEND[15], 1.0);
-        shared.params.set(ParamId::SAMPLE_REVERB_SEND[15], 1.0);
-        shared.params.set_bool(ParamId::AUX_PUNCH_ENABLED, false);
-        shared.params.set_bool(ParamId::ECHO_ENABLED, true);
-        shared.params.set_bool(ParamId::REVERB_ENABLED, true);
-        shared.params.set(ParamId::ECHO_RETURN, 1.0);
-        shared.params.set(ParamId::REVERB_RETURN, 1.0);
-        shared.params.set(ParamId::ECHO_SEND, 1.0);
-        shared.params.set(ParamId::REVERB_SEND, 1.0);
-        shared.params.set(ParamId::ECHO_TIME_MS, 20.0);
-        shared.params.set(ParamId::ECHO_FEEDBACK, 0.0);
-        shared.params.set_bool(ParamId::ECHO_SYNC, false);
+        // Second pad row sends reach the fx buses.
+        {
+            let shared = test_shared();
+            let mut dsp = test_dsp();
+            shared.set_sample(15, test_sine(4_800, 200.0, 0.5));
+            shared.trigger_sample_now(15);
+            shared.params.set(ParamId::SAMPLE_GAIN[15], 1.0);
+            shared.params.set(ParamId::SAMPLE_ECHO_SEND[15], 1.0);
+            shared.params.set(ParamId::SAMPLE_REVERB_SEND[15], 1.0);
+            shared.params.set_bool(ParamId::AUX_PUNCH_ENABLED, false);
+            shared.params.set_bool(ParamId::ECHO_ENABLED, true);
+            shared.params.set_bool(ParamId::REVERB_ENABLED, true);
+            shared.params.set(ParamId::ECHO_RETURN, 1.0);
+            shared.params.set(ParamId::REVERB_RETURN, 1.0);
+            shared.params.set(ParamId::ECHO_SEND, 1.0);
+            shared.params.set(ParamId::REVERB_SEND, 1.0);
+            shared.params.set(ParamId::ECHO_TIME_MS, 20.0);
+            shared.params.set(ParamId::ECHO_FEEDBACK, 0.0);
+            shared.params.set_bool(ParamId::ECHO_SYNC, false);
 
-        let mut output = vec![0.0f32; 48_000 * 2];
-        dsp.render(&shared, &mut output, 2);
-        let meters = shared.meters.take();
-        assert!(
-            meters.echo_return > 0.001,
-            "pad 16 echo send did not reach Tape Echo: {}",
-            meters.echo_return
-        );
-        assert!(
-            meters.reverb_return > 0.001,
-            "pad 16 reverb send did not reach Reverb: {}",
-            meters.reverb_return
-        );
-    }
+            let mut output = vec![0.0f32; 48_000 * 2];
+            dsp.render(&shared, &mut output, 2);
+            let meters = shared.meters.take();
+            assert!(
+                meters.echo_return > 0.001,
+                "pad 16 echo send did not reach Tape Echo: {}",
+                meters.echo_return
+            );
+            assert!(
+                meters.reverb_return > 0.001,
+                "pad 16 reverb send did not reach Reverb: {}",
+                meters.reverb_return
+            );
+        }
 
-    #[test]
-    fn dub_filter_processes_the_sampler_bus() {
-        let bypassed = sampler_hf_rms(false, false);
-        let filtered_dir = sampler_hf_rms(true, false);
-        let filtered_thru = sampler_hf_rms(true, true);
-        assert!(
-            filtered_dir < bypassed * 0.5,
-            "Dub Filter did not process the DIR sampler bus: {filtered_dir} vs {bypassed}"
-        );
-        assert!(
-            filtered_thru < bypassed * 0.5,
-            "Dub Filter did not process the THRU sampler bus: {filtered_thru} vs {bypassed}"
-        );
-    }
+        // Dub filter processes the sampler bus.
+        {
+            let bypassed = sampler_hf_rms(false, false);
+            let filtered_dir = sampler_hf_rms(true, false);
+            let filtered_thru = sampler_hf_rms(true, true);
+            assert!(
+                filtered_dir < bypassed * 0.5,
+                "Dub Filter did not process the DIR sampler bus: {filtered_dir} vs {bypassed}"
+            );
+            assert!(
+                filtered_thru < bypassed * 0.5,
+                "Dub Filter did not process the THRU sampler bus: {filtered_thru} vs {bypassed}"
+            );
+        }
 
-    #[test]
-    fn master_color_and_glue_process_the_sampler_bus() {
-        let bypassed = sampler_hf_rms_with_color(false);
-        let colored = sampler_hf_rms_with_color(true);
-        assert!(
-            colored < bypassed * 0.5,
-            "Master Color did not process the sampler: {colored} vs {bypassed}"
-        );
+        // Master color and glue process the sampler bus.
+        {
+            let bypassed = sampler_hf_rms_with_color(false);
+            let colored = sampler_hf_rms_with_color(true);
+            assert!(
+                colored < bypassed * 0.5,
+                "Master Color did not process the sampler: {colored} vs {bypassed}"
+            );
 
-        let shared = test_shared();
-        let mut dsp = test_dsp();
-        shared.set_sample(15, test_dc(9_600, 0.8));
-        shared.trigger_sample_now(15);
-        shared.params.set(ParamId::SAMPLE_GAIN[15], 1.0);
-        shared.params.set(ParamId::SAMPLE_ECHO_SEND[15], 0.0);
-        shared.params.set(ParamId::SAMPLE_REVERB_SEND[15], 0.0);
-        shared.params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
-        shared.params.set(ParamId::BUS_GLUE_MIX, 1.0);
-        shared.params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -40.0);
-        let mut output = vec![0.0f32; 12_000 * 2];
-        dsp.render(&shared, &mut output, 2);
-        let meters = shared.meters.take();
-        assert!(
-            meters.glue_gain_reduction_db > 0.1,
-            "Bus Glue did not see the sampler: {} dB",
-            meters.glue_gain_reduction_db
-        );
+            let shared = test_shared();
+            let mut dsp = test_dsp();
+            shared.set_sample(15, test_dc(9_600, 0.8));
+            shared.trigger_sample_now(15);
+            shared.params.set(ParamId::SAMPLE_GAIN[15], 1.0);
+            shared.params.set(ParamId::SAMPLE_ECHO_SEND[15], 0.0);
+            shared.params.set(ParamId::SAMPLE_REVERB_SEND[15], 0.0);
+            shared.params.set_bool(ParamId::BUS_GLUE_ENABLED, true);
+            shared.params.set(ParamId::BUS_GLUE_MIX, 1.0);
+            shared.params.set(ParamId::BUS_GLUE_THRESHOLD_DB, -40.0);
+            let mut output = vec![0.0f32; 12_000 * 2];
+            dsp.render(&shared, &mut output, 2);
+            let meters = shared.meters.take();
+            assert!(
+                meters.glue_gain_reduction_db > 0.1,
+                "Bus Glue did not see the sampler: {} dB",
+                meters.glue_gain_reduction_db
+            );
+        }
+
+        // Dir punch bypasses kills while thru follows them.
+        {
+            let direct = sampler_punch_echo_with_kills(false);
+            let through = sampler_punch_echo_with_kills(true);
+            assert!(
+                direct > 0.01,
+                "DIR punch was muted by the isolator: {direct}"
+            );
+            assert!(
+                through < direct * 0.1,
+                "THRU punch ignored the isolator kills: {through} vs {direct}"
+            );
+        }
     }
 
     fn sampler_punch_echo_with_kills(through: bool) -> f32 {
@@ -5934,125 +6413,114 @@ mod tests {
     }
 
     #[test]
-    fn dir_punch_bypasses_kills_while_thru_follows_them() {
-        let direct = sampler_punch_echo_with_kills(false);
-        let through = sampler_punch_echo_with_kills(true);
-        assert!(
-            direct > 0.01,
-            "DIR punch was muted by the isolator: {direct}"
-        );
-        assert!(
-            through < direct * 0.1,
-            "THRU punch ignored the isolator kills: {through} vs {direct}"
-        );
-    }
+    fn recording_limit_discard_and_recovery() {
+        // Recording limit retains exact stereo prefix and recovers after write error.
+        {
+            let shared = test_shared();
+            let mut dsp = test_dsp();
+            let dir = std::env::temp_dir().join(format!("slktr-take-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for frames in [31, 32, 33] {
+                shared
+                    .recording
+                    .lock()
+                    .unwrap()
+                    .start(RamTake::reserve(32).unwrap())
+                    .unwrap();
+                dsp.render(&shared, &mut vec![0.0; frames * 2], 2);
+                assert_eq!(shared.recorded_frames.load(ORDER), frames.min(32) as u64);
+                let mut recording = shared.recording.lock().unwrap();
+                let info = recording.stop().unwrap();
+                assert_eq!(info.full, frames >= 32);
+                assert!(recording.start(RamTake::reserve(32).unwrap()).is_err());
+                assert!(recording.write(info.id - 1, dir.join("stale.wav")).is_err());
+                // The destination is a directory: final rename fails after WAV encoding.
+                recording.write(info.id, dir.clone()).unwrap();
+                assert!(recording.discard(info.id).is_none());
+                assert!(recording.finish_write(true).unwrap().is_err());
+                assert_eq!(recording.stop().unwrap().id, info.id);
+                let path = recording.recover(&dir).unwrap().unwrap();
+                let reader = hound::WavReader::open(path).unwrap();
+                assert_eq!(reader.duration() as usize, frames.min(32));
+                assert_eq!(reader.spec().channels, 2);
+                assert!(recording.recover(&dir).is_none());
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
 
-    #[test]
-    fn recording_limit_retains_exact_stereo_prefix_and_recovers_after_write_error() {
-        let shared = test_shared();
-        let mut dsp = test_dsp();
-        let dir = std::env::temp_dir().join(format!("slktr-take-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for frames in [31, 32, 33] {
-            shared
-                .recording
-                .lock()
-                .unwrap()
-                .start(RamTake::reserve(32).unwrap())
-                .unwrap();
-            dsp.render(&shared, &mut vec![0.0; frames * 2], 2);
-            assert_eq!(shared.recorded_frames.load(ORDER), frames.min(32) as u64);
-            let mut recording = shared.recording.lock().unwrap();
+        // Recording discard requires pending take and close does not duplicate.
+        {
+            let mut recording = Recording::new();
+            for id in 1..=2 {
+                let mut store = RamTake::reserve(2).unwrap();
+                store.push([0.5, -0.5]);
+                recording.start(store).unwrap();
+                assert!(recording.discard(id).is_none());
+                assert_eq!(recording.stop().unwrap().id, id);
+                assert!(recording.discard(id - 1).is_none());
+                assert!(recording.discard(id).is_some());
+                assert!(recording.stop().is_none());
+            }
+
+            let mut recording = Recording::new();
+            let mut take = RamTake::reserve(2).unwrap();
+            take.push([0.25, -0.5]);
+            recording.start(take).unwrap();
             let info = recording.stop().unwrap();
-            assert_eq!(info.full, frames >= 32);
-            assert!(recording.start(RamTake::reserve(32).unwrap()).is_err());
-            assert!(recording.write(info.id - 1, dir.join("stale.wav")).is_err());
-            // The destination is a directory: final rename fails after WAV encoding.
-            recording.write(info.id, dir.clone()).unwrap();
-            assert!(recording.discard(info.id).is_none());
-            assert!(recording.finish_write(true).unwrap().is_err());
-            assert_eq!(recording.stop().unwrap().id, info.id);
-            let path = recording.recover(&dir).unwrap().unwrap();
-            let reader = hound::WavReader::open(path).unwrap();
-            assert_eq!(reader.duration() as usize, frames.min(32));
-            assert_eq!(reader.spec().channels, 2);
+            let dir = std::env::temp_dir().join(format!("slktr-writing-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("saved.wav");
+            recording.write(info.id, path.clone()).unwrap();
             assert!(recording.recover(&dir).is_none());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            let samples = hound::WavReader::open(path)
+                .unwrap()
+                .into_samples::<f32>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(samples, [0.25, -0.5]);
+            std::fs::remove_dir_all(dir).unwrap();
         }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
-    #[test]
-    fn recording_discard_requires_pending_take_and_close_does_not_duplicate() {
-        let mut recording = Recording::new();
-        for id in 1..=2 {
-            let mut store = RamTake::reserve(2).unwrap();
-            store.push([0.5, -0.5]);
-            recording.start(store).unwrap();
-            assert!(recording.discard(id).is_none());
-            assert_eq!(recording.stop().unwrap().id, id);
-            assert!(recording.discard(id - 1).is_none());
-            assert!(recording.discard(id).is_some());
+        // A full take saves and an interrupted one is recovered.
+        {
+            let dir = std::env::temp_dir().join(format!("slktr-recording-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let frames = |path: &std::path::Path| {
+                let reader = hound::WavReader::open(path).unwrap();
+                assert_eq!(reader.spec().channels, 2);
+                assert_eq!(reader.spec().sample_rate, ENGINE_RATE);
+                reader.duration()
+            };
+
+            // The render thread fills the take, which then waits to be saved.
+            let shared = test_shared();
+            shared.set_track(test_dc(4_096, 0.25));
+            shared.set_playing(true);
+            let take = RamTake::reserve(1_024).unwrap();
+            shared.recording.lock().unwrap().start(take).unwrap();
+            test_dsp().render(&shared, &mut vec![0.0; 1_024 * 2], 2);
+            let mut recording = shared.recording.lock().unwrap();
+            assert!(matches!(recording.state, TakeState::PendingSave(_)));
+            let take = recording.stop().unwrap();
+            assert!(take.full);
+            let path = dir.join("saved.wav");
+            recording.write(take.id, path.clone()).unwrap();
+            assert_eq!(recording.finish_write(true).unwrap().unwrap(), path);
             assert!(recording.stop().is_none());
+            assert_eq!(frames(&path), 1_024);
+
+            // Still capturing when the app stops.
+            let mut recording = Recording::new();
+            let mut take = RamTake::reserve(2_401).unwrap();
+            for _ in 0..2_400 {
+                take.push([0.25, 0.25]);
+            }
+            recording.start(take).unwrap();
+            let path = recording.recover(&dir.join("recovered")).unwrap().unwrap();
+            assert_eq!(frames(&path), 2_400);
+            std::fs::remove_dir_all(dir).unwrap();
         }
-
-        let mut recording = Recording::new();
-        let mut take = RamTake::reserve(2).unwrap();
-        take.push([0.25, -0.5]);
-        recording.start(take).unwrap();
-        let info = recording.stop().unwrap();
-        let dir = std::env::temp_dir().join(format!("slktr-writing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("saved.wav");
-        recording.write(info.id, path.clone()).unwrap();
-        assert!(recording.recover(&dir).is_none());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        let samples = hound::WavReader::open(path)
-            .unwrap()
-            .into_samples::<f32>()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(samples, [0.25, -0.5]);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_full_take_saves_and_an_interrupted_one_is_recovered() {
-        let dir = std::env::temp_dir().join(format!("slktr-recording-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let frames = |path: &std::path::Path| {
-            let reader = hound::WavReader::open(path).unwrap();
-            assert_eq!(reader.spec().channels, 2);
-            assert_eq!(reader.spec().sample_rate, ENGINE_RATE);
-            reader.duration()
-        };
-
-        // The render thread fills the take, which then waits to be saved.
-        let shared = test_shared();
-        shared.set_track(test_dc(4_096, 0.25));
-        shared.set_playing(true);
-        let take = RamTake::reserve(1_024).unwrap();
-        shared.recording.lock().unwrap().start(take).unwrap();
-        test_dsp().render(&shared, &mut vec![0.0; 1_024 * 2], 2);
-        let mut recording = shared.recording.lock().unwrap();
-        assert!(matches!(recording.state, TakeState::PendingSave(_)));
-        let take = recording.stop().unwrap();
-        assert!(take.full);
-        let path = dir.join("saved.wav");
-        recording.write(take.id, path.clone()).unwrap();
-        assert_eq!(recording.finish_write(true).unwrap().unwrap(), path);
-        assert!(recording.stop().is_none());
-        assert_eq!(frames(&path), 1_024);
-
-        // Still capturing when the app stops.
-        let mut recording = Recording::new();
-        let mut take = RamTake::reserve(2_401).unwrap();
-        for _ in 0..2_400 {
-            take.push([0.25, 0.25]);
-        }
-        recording.start(take).unwrap();
-        let path = recording.recover(&dir.join("recovered")).unwrap().unwrap();
-        assert_eq!(frames(&path), 2_400);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -6226,52 +6694,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decode_failures_clear_deck_state_and_retry_on_both_decks() {
-        let shared = Arc::new(test_shared());
-        let dir = std::env::temp_dir().join(format!("slktr-deck-retry-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let good = dir.join("good.wav");
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate: ENGINE_RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = hound::WavWriter::create(&good, spec).unwrap();
-        for frame in 0..4_800i16 {
-            let sample = (frame % 100) * 64;
-            writer.write_sample(sample).unwrap();
-            writer.write_sample(-sample).unwrap();
-        }
-        writer.finalize().unwrap();
-        let bad = dir.join("bad.wav");
-        std::fs::write(&bad, b"not an audio file").unwrap();
-
-        for deck in 0..DECK_COUNT {
-            Engine::request_deck_load_shared(&shared, deck, DeckLoad::skip(bad.clone())).unwrap();
-            wait_deck_decode_idle(&shared, deck);
-            assert!(
-                shared.decks[deck].load_slot().take_error().is_some(),
-                "deck {deck} decode failure was not reported"
-            );
-            assert!(shared.decks[deck].track.load().is_none());
-
-            Engine::request_deck_load_shared(&shared, deck, DeckLoad::skip(good.clone())).unwrap();
-            wait_deck_decode_idle(&shared, deck);
-            assert!(
-                shared.decks[deck].load_slot().take_error().is_none(),
-                "deck {deck} retry reported an error"
-            );
-            let track = shared.decks[deck].track.load_full().expect("retry track");
-            assert_eq!(track.frames(), 4_800);
-            assert!(shared.decks[deck].playing.load(ORDER));
-            let landed = shared.decks[deck].load_slot().take_landed().unwrap();
-            assert_eq!((landed.load.request, &landed.load.path), (2, &good));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     fn set_clean_chain(shared: &Shared, crossfader: f32) {
         shared.params.set(ParamId::MASTER_GAIN, 0.0);
         shared.params.set(ParamId::CROSSFADER, crossfader);
@@ -6313,340 +6735,151 @@ mod tests {
     }
 
     #[test]
-    fn instant_double_clones_shared_track_playhead_and_rate_without_clicks() {
-        let shared = test_shared();
-        set_clean_chain(&shared, 1.0);
-        let track_frames = 4 * ENGINE_RATE as usize;
-        Engine::publish_track(&shared, 0, test_dc(track_frames, 0.5), true, false).unwrap();
-        shared.params.set(ParamId::DECK_A_PITCH, 6.0);
-        let mut analysis = TrackAnalysis::default();
-        analysis.set_bpm(120.0, 1.0);
-        assert!(shared.publish_deck_analysis(0, Some(Arc::new(analysis))));
-
-        let mut dsp = test_dsp();
-        let mut block = vec![0.0f32; 480 * 2];
-        for _ in 0..100 {
-            dsp.render(&shared, &mut block, 2);
-        }
-        let source = shared.deck_transport_snapshot(0);
-        assert!(source.is_playing && source.direction == 1);
-        assert!((source.playback_rate - 1.06).abs() < 1.0e-4);
-        assert!(source.playhead_samples > 50_000);
-
-        let summary = shared.instant_double(0).unwrap();
-        assert_eq!(summary.name, "test-dc");
-        let source_track = shared.decks[0].track.load_full().unwrap();
-        let target_track = shared.decks[1].track.load_full().unwrap();
-        assert!(
-            Arc::ptr_eq(&source_track, &target_track),
-            "Instant Doubles must share the decoded PCM Arc without re-decoding"
-        );
-        assert_eq!(shared.params.get(ParamId::DECK_B_PITCH), 6.0);
-        assert_eq!(
-            shared.decks[1].position.load(ORDER),
-            source.playhead_samples
-        );
-        assert_eq!(
-            shared.decks[1].seek.load().frame(),
-            Some(source.playhead_samples)
-        );
-        assert!(shared.decks[1].playing.load(ORDER));
-        assert!(shared.decks[1].snap_pitch.load(ORDER));
-        assert!(shared.decks[1].micro_fade_in.load(ORDER));
-        let source_analysis = shared.decks[0].analysis.load_full().unwrap();
-        let target_analysis = shared.decks[1].analysis.load_full().unwrap();
-        assert!(Arc::ptr_eq(&source_analysis, &target_analysis));
-
-        let mut output = vec![0.0f32; 4096 * 2];
-        dsp.render(&shared, &mut output, 2);
-        assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(!shared.decks[1].snap_pitch.load(ORDER));
-        assert!(!shared.decks[1].micro_fade_in.load(ORDER));
-
-        // The 3 ms limiter lookahead delays the master by 144 frames.
-        let lookahead = 144usize;
-        assert!(
-            output[lookahead * 2].abs() < 1.0e-5,
-            "the first Instant Doubles frame should start at zero gain, got {}",
-            output[lookahead * 2]
-        );
-        let at_ramp_end = output[(lookahead + 192) * 2];
-        assert!(
-            at_ramp_end > 0.4 && at_ramp_end < 0.51,
-            "micro fade should reach full amplitude after 4 ms, got {at_ramp_end}"
-        );
-        let settled = output[(lookahead + 192 + 240) * 2];
-        assert!(
-            (settled - 0.5).abs() < 0.02,
-            "settled Instant Doubles level should match the DC track, got {settled}"
-        );
-        let max_step = output
-            .as_chunks::<2>()
-            .0
-            .windows(2)
-            .take(2048)
-            .map(|frames| (frames[1][0] - frames[0][0]).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_step < 0.01,
-            "the 4 ms micro fade should have no click, max step {max_step}"
-        );
-
-        let target = shared.deck_transport_snapshot(1);
-        let expected_playhead = source.playhead_samples + (4096.0 * f64::from(1.06f32)) as u64;
-        assert!(target.is_playing && target.direction == 1);
-        assert!((target.playback_rate - 1.06).abs() < 1.0e-4);
-        assert!(
-            target.playhead_samples.abs_diff(expected_playhead) <= 2,
-            "Deck B playhead {} should track source {expected_playhead}",
-            target.playhead_samples
-        );
-        assert_eq!(
-            target.playhead_samples,
-            shared.decks[1].position.load(ORDER)
-        );
-    }
-
-    #[test]
-    fn beat_jump_shifts_playhead_by_4_8_16_beats_and_clamps_bounds() {
-        let shared = test_shared();
-        set_clean_chain(&shared, -1.0);
-        let second = u64::from(ENGINE_RATE);
-        let track_len = 12 * second;
-        Engine::publish_track(&shared, 0, test_dc(track_len as usize, 0.25), true, false).unwrap();
-        let mut analysis = TrackAnalysis::default();
-        analysis.set_bpm(120.0, 1.0);
-        assert!(shared.publish_deck_analysis(0, Some(Arc::new(analysis))));
-        let mut dsp = test_dsp();
-        let mut probe = vec![0.0f32; 32 * 2];
-        let mut ramp = vec![0.0f32; 480 * 2];
-        // 120 BPM at 48 kHz = 24,000 samples per beat.
-        let beat = 24_000_i64;
-        let cases = [
-            (4, 6 * second),
-            (8, 6 * second),
-            (16, 2 * second),
-            (-4, 6 * second),
-            (-8, 6 * second),
-            (-16, 10 * second),
-            (-4, second / 2),
-            (4, 11 * second + second / 2),
-        ];
-        for (beats, start) in cases {
-            shared.set_deck_position(0, start);
-            shared.set_deck_playing(0, true);
-            shared.decks[0].track_ended.store(false, ORDER);
-            dsp.render(&shared, &mut probe, 2);
-            let before = shared.deck_transport_snapshot(0).playhead_samples;
-            assert_eq!(
-                before,
-                start + 32,
-                "probe should advance from the hard seek at {start}"
-            );
-            assert!(
-                shared.beat_jump_deck(0, beats, None),
-                "beat jump {beats} from {start} should succeed"
-            );
-            let expected =
-                (before as i64 + i64::from(beats) * beat).clamp(0, track_len as i64) as u64;
-            assert_eq!(
-                shared.decks[0].seek.load().frame(),
-                Some(expected),
-                "queued target for {beats} beats from {before}"
-            );
-            assert!(!shared.decks[0].track_ended.load(ORDER));
-
-            dsp.render(&shared, &mut ramp, 2);
-            assert!(ramp.iter().all(|sample| sample.is_finite()));
-            let position = shared.decks[0].position.load(ORDER);
-            if expected == track_len {
-                assert_eq!(position, track_len, "upper clamp for {beats} beats");
-                assert!(shared.decks[0].track_ended.load(ORDER));
-                assert!(!shared.decks[0].playing.load(ORDER));
-            } else {
-                // The 20 ms seek crossfade jumps at its midpoint (240 frames) and keeps
-                // advancing for the remaining 240 frames.
-                let landing = if expected == 0 { 240 } else { expected + 240 };
-                assert!(
-                    position.abs_diff(landing) <= 1,
-                    "playhead after {beats} beat jump from {start}: {position}, expected {landing}"
-                );
-            }
-            let transport = shared.deck_transport_snapshot(0);
-            assert_eq!(transport.playhead_samples, position);
-        }
-
-        assert!(shared.publish_deck_analysis(0, None));
-        shared.decks[0].seek.clear();
-        assert!(!shared.beat_jump_deck(0, 4, None));
-        assert_eq!(shared.decks[0].seek.load(), SeekRequest::EMPTY);
-        assert!(shared.publish_deck_analysis(0, Some(Arc::new(TrackAnalysis::default()))));
-        assert!(!shared.beat_jump_deck(0, 4, None));
-        assert!(shared.beat_jump_deck(0, 4, Some(120.0)));
-        assert_eq!(shared.decks[0].seek.load().frame(), Some(track_len));
-        assert!(!shared.beat_jump_deck(1, 4, Some(120.0)));
-    }
-
-    #[test]
-    fn chained_seeks_accumulate_before_and_after_the_audio_thread_sees_them() {
-        #[derive(Clone, Copy, Debug)]
-        enum Step {
-            Cue,
-            Jump(i32),
-        }
-        use Step::{Cue, Jump};
-
-        let second = u64::from(ENGINE_RATE);
-        let (start, cue, beat) = (10 * second, 2 * second, second / 2);
-        let cases: [(&[Step], u64); 4] = [
-            (&[Cue, Jump(4)], cue + 4 * beat),
-            (&[Jump(4), Jump(4), Jump(4)], start + 12 * beat),
-            (&[Jump(4), Cue], cue),
-            (&[Jump(4), Jump(-4)], start),
-        ];
-        // Frames rendered between requests: none, or a block shorter than the ramp midpoint.
-        for (steps, expected) in cases {
-            for (playing, between) in [(true, 0), (true, 64), (false, 0), (false, 64)] {
-                let shared = test_shared();
-                let track = test_dc(20 * second as usize, 0.25);
-                Engine::publish_track(&shared, 0, track, true, false).unwrap();
-                shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
-                shared.set_deck_playing(0, playing);
-                shared.set_deck_position(0, start);
-                let mut dsp = test_dsp();
-
-                for &step in steps {
-                    match step {
-                        Cue => shared.decks[0].seek.post(SeekKind::Hard, cue),
-                        Jump(beats) => assert!(shared.beat_jump_deck(0, beats, Some(120.0))),
-                    }
-                    if between > 0 {
-                        dsp.render(&shared, &mut vec![0.0; between * 2], 2);
-                    }
-                }
-                let mut settle = [0.0; 1024 * 2];
-                dsp.render(&shared, &mut settle, 2);
-                assert_eq!(shared.decks[0].seek.load(), SeekRequest::EMPTY);
-                let position = shared.position_frames();
-                // A playing deck keeps advancing by at most what was rendered.
-                let slack = if playing { 1024 + 3 * 64 } else { 0 };
-                assert!(
-                    (expected..=expected + slack).contains(&position),
-                    "{steps:?} playing={playing} between={between}: {position} != {expected}"
-                );
-            }
-        }
-
-        // Cue then play on an ended deck resumes at the cue instead of restarting at zero.
-        let params = Arc::new(ParamStore::new());
-        let (engine, _) = Engine::new_with_output(params, AudioRoutingConfig::default(), true);
-        let track = test_dc(4 * second as usize, 0.25);
-        Engine::publish_track(&engine.shared, 0, track, false, false).unwrap();
-        engine.shared.set_deck_position(0, 4 * second);
-        engine.shared.decks[0].seek.clear();
-        engine.seek_deck_seconds(0, 2.0);
-        engine.play_deck(0);
-        assert_eq!(engine.position_deck_seconds(0), 2.0);
-    }
-
-    #[test]
-    fn dvs_mode_transitions_and_thru_passthrough_render() {
-        use crate::audio::cpal_input::{
-            CaptureCommand, CaptureFormat, CaptureProcessor, CaptureSink, dvs_ring,
-            process_capture_block,
-        };
-        use crate::audio::input::{InputStats, input_ring};
-        use slktr_core::audio::dvs::PhonoEq;
-        use slktr_core::audio::routing::ChannelPair;
-
-        let shared = test_shared();
-        let track = test_dc(4 * ENGINE_RATE as usize, 0.25);
-        Engine::publish_track(&shared, 0, track, true, false).unwrap();
-        shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
-        shared.set_deck_playing(0, true);
-        shared.set_deck_position(0, ENGINE_RATE as u64);
-
-        let (_, consumer_a) = input_ring();
-        let (_, consumer_b) = input_ring();
-        let (_, consumer_mic) = input_ring();
-        let (dvs_slots, mut dvs_control) = dvs_bus();
-        let handles = dvs_control.read_handles();
-        let mut dsp = Dsp::new_with_dvs(
-            [
-                InputBus::new(consumer_a, Arc::new(InputStats::default())),
-                InputBus::new(consumer_b, Arc::new(InputStats::default())),
-            ],
-            InputBus::new(consumer_mic, Arc::new(InputStats::default())),
-            dvs_slots,
-        );
-
-        // Attach a raw 48 kHz capture ring to Deck A through the real CaptureProcessor.
-        let (mut processor, mut cap_control) = CaptureProcessor::new(CaptureFormat {
-            channels: 2,
-            sample_rate: ENGINE_RATE,
-        });
-        let (feed, capture) = dvs_ring(ENGINE_RATE);
-        assert!(
-            cap_control
-                .send(CaptureCommand::Attach {
-                    slot: 0,
-                    pair: ChannelPair::CH_1_2,
-                    sink: CaptureSink::Dvs(feed),
-                })
-                .is_ok()
-        );
-        assert!(dvs_control.attach_capture(0, capture).is_ok());
-
-        // Transition INT -> ABS -> REL -> THRU and verify mode reporting.
-        let mut settings = DvsDeckSettings::default();
-        for mode in [DvsMode::Int, DvsMode::Abs, DvsMode::Rel, DvsMode::Thru] {
-            settings.mode = mode;
-            settings.riaa = if mode == DvsMode::Thru {
-                PhonoEq::Riaa
-            } else {
-                PhonoEq::Line
+    fn dvs_mode_changes_never_repeat_or_replace_thru_audio() {
+        // Dvs mode transitions and thru passthrough render.
+        {
+            use crate::audio::cpal_input::{
+                CaptureCommand, CaptureFormat, CaptureProcessor, CaptureSink, dvs_ring,
+                process_capture_block,
             };
+            use crate::audio::input::{InputStats, input_ring};
+            use slktr_core::audio::dvs::PhonoEq;
+            use slktr_core::audio::routing::ChannelPair;
+
+            let shared = test_shared();
+            let track = test_dc(4 * ENGINE_RATE as usize, 0.25);
+            Engine::publish_track(&shared, 0, track, true, false).unwrap();
+            shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
+            shared.set_deck_playing(0, true);
+            shared.set_deck_position(0, ENGINE_RATE as u64);
+
+            let (_, consumer_a) = input_ring();
+            let (_, consumer_b) = input_ring();
+            let (_, consumer_mic) = input_ring();
+            let (dvs_slots, mut dvs_control) = dvs_bus();
+            let handles = dvs_control.read_handles();
+            let mut dsp = Dsp::new_with_dvs(
+                [
+                    InputBus::new(consumer_a, Arc::new(InputStats::default())),
+                    InputBus::new(consumer_b, Arc::new(InputStats::default())),
+                ],
+                InputBus::new(consumer_mic, Arc::new(InputStats::default())),
+                dvs_slots,
+            );
+
+            // Attach a raw 48 kHz capture ring to Deck A through the real CaptureProcessor.
+            let (mut processor, mut cap_control) = CaptureProcessor::new(CaptureFormat {
+                channels: 2,
+                sample_rate: ENGINE_RATE,
+            });
+            let (feed, capture) = dvs_ring(ENGINE_RATE);
+            assert!(
+                cap_control
+                    .send(CaptureCommand::Attach {
+                        slot: 0,
+                        pair: ChannelPair::CH_1_2,
+                        sink: CaptureSink::Dvs(feed),
+                    })
+                    .is_ok()
+            );
+            assert!(dvs_control.attach_capture(0, capture).is_ok());
+
+            // Transition INT -> ABS -> REL -> THRU and verify mode reporting.
+            let mut settings = DvsDeckSettings::default();
+            for mode in [DvsMode::Int, DvsMode::Abs, DvsMode::Rel, DvsMode::Thru] {
+                settings.mode = mode;
+                settings.riaa = if mode == DvsMode::Thru {
+                    PhonoEq::Riaa
+                } else {
+                    PhonoEq::Line
+                };
+                assert!(dvs_control.configure_machine(0, settings).is_ok());
+                let mut out = vec![0.0_f32; 512 * 2];
+                dsp.render(&shared, &mut out, 2);
+                assert_eq!(handles.status[0].effective_mode(), mode);
+            }
+
+            // In THRU mode, push a stereo 440 Hz tone into the raw DVS ring and verify it reaches
+            // the master output while the deck playhead stays frozen.
+            let frozen_pos = shared.position_frames();
+            let mut tone = Vec::with_capacity(1024 * 2);
+            for i in 0..1024 {
+                let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / ENGINE_RATE as f32).sin()
+                    * 0.4;
+                tone.push(s);
+                tone.push(s);
+            }
+            process_capture_block(&mut processor, &tone);
+            let mut thru_out = vec![0.0_f32; 1024 * 2];
+            dsp.render(&shared, &mut thru_out, 2);
+            let peak = thru_out
+                .iter()
+                .copied()
+                .map(f32::abs)
+                .fold(0.0_f32, f32::max);
+            assert!(
+                peak > 0.01,
+                "expected THRU signal on master output, peak={peak}"
+            );
+            assert_eq!(
+                shared.position_frames(),
+                frozen_pos,
+                "playhead must stay frozen in THRU mode"
+            );
+
+            // Switch back to INT and drain retired resources cleanly.
+            settings.mode = DvsMode::Int;
             assert!(dvs_control.configure_machine(0, settings).is_ok());
-            let mut out = vec![0.0_f32; 512 * 2];
-            dsp.render(&shared, &mut out, 2);
-            assert_eq!(handles.status[0].effective_mode(), mode);
+            let mut back = vec![0.0_f32; 512 * 2];
+            dsp.render(&shared, &mut back, 2);
+            assert_eq!(handles.status[0].effective_mode(), DvsMode::Int);
+            let _ = dvs_control.drain_retired();
         }
 
-        // In THRU mode, push a stereo 440 Hz tone into the raw DVS ring and verify it reaches
-        // the master output while the deck playhead stays frozen.
-        let frozen_pos = shared.position_frames();
-        let mut tone = Vec::with_capacity(1024 * 2);
-        for i in 0..1024 {
-            let s =
-                (2.0 * std::f32::consts::PI * 440.0 * i as f32 / ENGINE_RATE as f32).sin() * 0.4;
-            tone.push(s);
-            tone.push(s);
-        }
-        process_capture_block(&mut processor, &tone);
-        let mut thru_out = vec![0.0_f32; 1024 * 2];
-        dsp.render(&shared, &mut thru_out, 2);
-        let peak = thru_out
-            .iter()
-            .copied()
-            .map(f32::abs)
-            .fold(0.0_f32, f32::max);
-        assert!(
-            peak > 0.01,
-            "expected THRU signal on master output, peak={peak}"
-        );
-        assert_eq!(
-            shared.position_frames(),
-            frozen_pos,
-            "playhead must stay frozen in THRU mode"
-        );
+        // The fade out of THRU used to replay the last captured block until it was inaudible.
+        {
+            let mut rig = DvsRig::new(DvsMode::Thru);
+            for _ in 0..100 {
+                rig.render(128, 0.5);
+            }
+            let peak = |rig: &DvsRig, from: usize| {
+                rig.dsp.dvs_thru_buf[0][from..128]
+                    .iter()
+                    .flatten()
+                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+            };
+            assert!(peak(&rig, 0) > 0.4);
 
-        // Switch back to INT and drain retired resources cleanly.
-        settings.mode = DvsMode::Int;
-        assert!(dvs_control.configure_machine(0, settings).is_ok());
-        let mut back = vec![0.0_f32; 512 * 2];
-        dsp.render(&shared, &mut back, 2);
-        assert_eq!(handles.status[0].effective_mode(), DvsMode::Int);
-        let _ = dvs_control.drain_retired();
+            // The record is lifted as the deck leaves THRU.
+            assert!(
+                rig.control
+                    .configure_machine(0, DvsDeckSettings::default())
+                    .is_ok()
+            );
+            rig.render(128, 0.0);
+            assert!(rig.dsp.dvs_thru_fade[0].current() > 1.0e-5);
+            assert!(peak(&rig, 32) < 0.05, "stale audio: {}", peak(&rig, 32));
+        }
+
+        // THRU has its own phono correction. The switch for LIVE must never add a second one.
+        {
+            let level = |live_riaa: bool| {
+                let mut rig = DvsRig::new(DvsMode::Thru);
+                rig.shared.params.set_bool(ParamId::DECK_A_SOURCE, true);
+                rig.shared.live_riaa[0].store(live_riaa, ORDER);
+                for _ in 0..200 {
+                    rig.render(128, 0.1);
+                }
+                rig.shared.meters.take();
+                for _ in 0..20 {
+                    rig.render(128, 0.1);
+                }
+                rig.shared.meters.take().peak_l
+            };
+            let plain = level(false);
+            assert!(plain > 0.01, "THRU is silent: {plain}");
+            assert_eq!(level(true), plain);
+        }
     }
 
     /// An engine whose Deck A hears a quadrature tone, which a DVS decoder reads as a record
@@ -6717,75 +6950,5 @@ mod tests {
             self.dsp.render(&self.shared, &mut out, 2);
             assert!(out.iter().all(|sample| sample.is_finite()));
         }
-    }
-
-    /// The fade out of THRU used to replay the last captured block until it was inaudible.
-    #[test]
-    fn leaving_thru_fades_live_input_instead_of_repeating_the_last_block() {
-        let mut rig = DvsRig::new(DvsMode::Thru);
-        for _ in 0..100 {
-            rig.render(128, 0.5);
-        }
-        let peak = |rig: &DvsRig, from: usize| {
-            rig.dsp.dvs_thru_buf[0][from..128]
-                .iter()
-                .flatten()
-                .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
-        };
-        assert!(peak(&rig, 0) > 0.4);
-
-        // The record is lifted as the deck leaves THRU.
-        assert!(
-            rig.control
-                .configure_machine(0, DvsDeckSettings::default())
-                .is_ok()
-        );
-        rig.render(128, 0.0);
-        assert!(rig.dsp.dvs_thru_fade[0].current() > 1.0e-5);
-        assert!(peak(&rig, 32) < 0.05, "stale audio: {}", peak(&rig, 32));
-    }
-
-    /// THRU has its own phono correction. The switch for LIVE must never add a second one.
-    #[test]
-    fn the_live_riaa_switch_leaves_thru_alone() {
-        let level = |live_riaa: bool| {
-            let mut rig = DvsRig::new(DvsMode::Thru);
-            rig.shared.params.set_bool(ParamId::DECK_A_SOURCE, true);
-            rig.shared.live_riaa[0].store(live_riaa, ORDER);
-            for _ in 0..200 {
-                rig.render(128, 0.1);
-            }
-            rig.shared.meters.take();
-            for _ in 0..20 {
-                rig.render(128, 0.1);
-            }
-            rig.shared.meters.take().peak_l
-        };
-        let plain = level(false);
-        assert!(plain > 0.01, "THRU is silent: {plain}");
-        assert_eq!(level(true), plain);
-    }
-
-    /// A deck parked at the end of its track by a turning record skipped its own seek ramp, so a
-    /// cue or needle drop could never bring it back.
-    #[test]
-    fn a_timecode_deck_at_the_track_end_still_lands_a_seek() {
-        let mut rig = DvsRig::new(DvsMode::Rel);
-        let end = u64::from(ENGINE_RATE);
-        Engine::publish_track(&rig.shared, 0, test_dc(end as usize, 0.25), true, false).unwrap();
-        rig.shared.params.set_bool(ParamId::DECK_A_SOURCE, false);
-        rig.shared.set_deck_playing(0, true);
-        for _ in 0..400 {
-            rig.render(256, 0.5);
-        }
-        assert_eq!(rig.shared.deck_position_frames(0), end, "parked at the end");
-
-        rig.shared.decks[0].seek.post(SeekKind::Smoothed, 4_800);
-        for _ in 0..8 {
-            rig.render(256, 0.5);
-        }
-        let position = rig.shared.decks[0].position.load(ORDER);
-        assert!((4_800..9_600).contains(&position), "stuck at {position}");
-        assert_eq!(rig.shared.decks[0].seek.load(), SeekRequest::EMPTY);
     }
 }

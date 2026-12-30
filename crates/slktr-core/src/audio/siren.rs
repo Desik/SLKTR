@@ -259,106 +259,139 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_waveform_and_lfo_shape_stays_finite_and_bounded() {
-        for waveform in [
-            SirenWaveform::Sine,
-            SirenWaveform::Square,
-            SirenWaveform::Sawtooth,
-            SirenWaveform::Triangle,
-            SirenWaveform::Reed,
-        ] {
-            for choice in 0..=5 {
-                let shape = SirenLfoShape::from_choice(choice);
-                // A slow held note, then fast full-depth modulation under a rapid gate.
-                for (pitch, rate, depth, gate_frames) in
-                    [(330.0, 0.55, 0.45, 12_000), (480.0, 12.0, 1.0, 4_800)]
-                {
-                    let mut siren = Siren::new(48_000.0);
-                    siren.set_waveform(waveform);
-                    siren.set_lfo_shape(shape);
-                    let mut peak = 0.0f32;
-                    for index in 0..24_000 {
-                        let on = (index / gate_frames) % 2 == 0;
-                        let output = siren.process(on, pitch, rate, depth);
-                        assert!(output.is_finite(), "{waveform:?} {shape:?}");
-                        peak = peak.max(output.abs());
+    fn siren_is_bounded_and_transitions_smoothly() {
+        {
+            // Every waveform and lfo shape stays finite and bounded.
+            for waveform in [
+                SirenWaveform::Sine,
+                SirenWaveform::Square,
+                SirenWaveform::Sawtooth,
+                SirenWaveform::Triangle,
+                SirenWaveform::Reed,
+            ] {
+                for choice in 0..=5 {
+                    let shape = SirenLfoShape::from_choice(choice);
+                    // A slow held note, then fast full-depth modulation under a rapid gate.
+                    for (pitch, rate, depth, gate_frames) in
+                        [(330.0, 0.55, 0.45, 12_000), (480.0, 12.0, 1.0, 4_800)]
+                    {
+                        let mut siren = Siren::new(48_000.0);
+                        siren.set_waveform(waveform);
+                        siren.set_lfo_shape(shape);
+                        let mut peak = 0.0f32;
+                        for index in 0..24_000 {
+                            let on = (index / gate_frames) % 2 == 0;
+                            let output = siren.process(on, pitch, rate, depth);
+                            assert!(output.is_finite(), "{waveform:?} {shape:?}");
+                            peak = peak.max(output.abs());
+                        }
+                        assert!(
+                            (0.01..0.35).contains(&peak),
+                            "{waveform:?} {shape:?} peaked at {peak}"
+                        );
                     }
-                    assert!(
-                        (0.01..0.35).contains(&peak),
-                        "{waveform:?} {shape:?} peaked at {peak}"
-                    );
                 }
             }
         }
-    }
-
-    #[test]
-    fn clash_rises_then_mutes_before_each_reset() {
-        for sample_rate in [44_100.0, 48_000.0] {
-            let mut siren = Siren::new(sample_rate);
-            siren.set_waveform(SirenWaveform::Reed);
-            siren.set_lfo_shape(SirenLfoShape::Clash);
-            let period = sample_rate / 2.8;
-            for i in 0..(period * 3.0) as usize {
-                let output = siren.process(true, 655.0, 2.8, 1.0);
-                let ms = (i as f32 % period) * 1000.0 / sample_rate;
-                if (69.0..71.0).contains(&ms) {
-                    assert!((450.0..490.0).contains(&siren.last_pitch_hz()));
-                }
-                if (255.0..275.0).contains(&ms) {
-                    assert!((625.0..650.0).contains(&siren.last_pitch_hz()));
-                }
-                if ms > 335.0 {
-                    assert!(output.abs() < 0.001);
+        {
+            // Clash rises then mutes before each reset.
+            for sample_rate in [44_100.0, 48_000.0] {
+                let mut siren = Siren::new(sample_rate);
+                siren.set_waveform(SirenWaveform::Reed);
+                siren.set_lfo_shape(SirenLfoShape::Clash);
+                let period = sample_rate / 2.8;
+                for i in 0..(period * 3.0) as usize {
+                    let output = siren.process(true, 655.0, 2.8, 1.0);
+                    let ms = (i as f32 % period) * 1000.0 / sample_rate;
+                    if (69.0..71.0).contains(&ms) {
+                        assert!((450.0..490.0).contains(&siren.last_pitch_hz()));
+                    }
+                    if (255.0..275.0).contains(&ms) {
+                        assert!((625.0..650.0).contains(&siren.last_pitch_hz()));
+                    }
+                    if ms > 335.0 {
+                        assert!(output.abs() < 0.001);
+                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn momentary_release_is_smooth() {
-        let mut siren = Siren::new(48_000.0);
-        siren.set_waveform(SirenWaveform::Sine);
-        for _ in 0..4_800 {
-            let _ = siren.process(true, 220.0, 0.0, 0.0);
+        {
+            // Momentary release is smooth.
+            let mut siren = Siren::new(48_000.0);
+            siren.set_waveform(SirenWaveform::Sine);
+            for _ in 0..4_800 {
+                let _ = siren.process(true, 220.0, 0.0, 0.0);
+            }
+            let mut previous = siren.process(true, 220.0, 0.0, 0.0);
+            let mut peak_step = 0.0f32;
+            for _ in 0..4_800 {
+                let output = siren.process(false, 220.0, 0.0, 0.0);
+                peak_step = peak_step.max((output - previous).abs());
+                previous = output;
+            }
+            assert!(peak_step < 0.03, "release stepped by {peak_step}");
         }
-        let mut previous = siren.process(true, 220.0, 0.0, 0.0);
-        let mut peak_step = 0.0f32;
-        for _ in 0..4_800 {
-            let output = siren.process(false, 220.0, 0.0, 0.0);
-            peak_step = peak_step.max((output - previous).abs());
-            previous = output;
-        }
-        assert!(peak_step < 0.03, "release stepped by {peak_step}");
-    }
-
-    #[test]
-    fn lfo_shape_change_glides_instead_of_reseeding_mid_note() {
-        let mut siren = Siren::new(48_000.0);
-        siren.set_waveform(SirenWaveform::Sine);
-        siren.set_lfo_shape(SirenLfoShape::Sine);
-        // Hold a latched note at phase 0, where sine is centred and square is high.
-        for _ in 0..4_800 {
+        {
+            // Lfo shape change glides instead of reseeding mid note.
+            let mut siren = Siren::new(48_000.0);
+            siren.set_waveform(SirenWaveform::Sine);
+            siren.set_lfo_shape(SirenLfoShape::Sine);
+            // Hold a latched note at phase 0, where sine is centred and square is high.
+            for _ in 0..4_800 {
+                let _ = siren.process(true, 330.0, 0.0, 0.8);
+            }
+            let before = siren.last_pitch_hz();
+            siren.set_lfo_shape(SirenLfoShape::Square);
             let _ = siren.process(true, 330.0, 0.0, 0.8);
-        }
-        let before = siren.last_pitch_hz();
-        siren.set_lfo_shape(SirenLfoShape::Square);
-        let _ = siren.process(true, 330.0, 0.0, 0.8);
-        let after = siren.last_pitch_hz();
-        assert!(
-            after / before < 1.05,
-            "live shape change stepped the pitch: {before} -> {after}"
-        );
+            let after = siren.last_pitch_hz();
+            assert!(
+                after / before < 1.05,
+                "live shape change stepped the pitch: {before} -> {after}"
+            );
 
-        // The one-pole still reaches the new shape, so this is a glide rather than a freeze.
-        for _ in 0..4_800 {
-            let _ = siren.process(true, 330.0, 0.0, 0.8);
+            // The one-pole still reaches the new shape, so this is a glide rather than a freeze.
+            for _ in 0..4_800 {
+                let _ = siren.process(true, 330.0, 0.0, 0.8);
+            }
+            assert!(
+                siren.last_pitch_hz() / before > 2.0,
+                "glide never arrived at the square target: {}",
+                siren.last_pitch_hz()
+            );
         }
-        assert!(
-            siren.last_pitch_hz() / before > 2.0,
-            "glide never arrived at the square target: {}",
-            siren.last_pitch_hz()
-        );
+        {
+            // Switching to chopper glides pitch and amplitude.
+            let mut siren = Siren::new(48_000.0);
+            siren.set_waveform(SirenWaveform::Sine);
+            siren.set_lfo_shape(SirenLfoShape::Sine);
+            // A second of sweep lands in the second half of the cycle, where the chopper closes.
+            for _ in 0..36_000 {
+                let _ = siren.process(true, 330.0, 1.0, 0.8);
+            }
+            let before_pitch = siren.last_pitch_hz();
+            let before_chop = siren.chop_slew;
+            siren.set_lfo_shape(SirenLfoShape::Chopper);
+            let _ = siren.process(true, 330.0, 1.0, 0.8);
+            let after_pitch = siren.last_pitch_hz();
+            assert!(
+                after_pitch / before_pitch < 1.05,
+                "chopper entry stepped the pitch: {before_pitch} -> {after_pitch}"
+            );
+            assert!(
+                (before_chop - siren.chop_slew).abs() < 0.03,
+                "chopper entry stepped the VCA: {before_chop} -> {}",
+                siren.chop_slew
+            );
+
+            for _ in 0..4_800 {
+                let _ = siren.process(true, 330.0, 1.0, 0.8);
+            }
+            assert!(
+                (siren.last_pitch_hz() - 330.0).abs() < 1.0,
+                "chopper should settle on the base pitch: {}",
+                siren.last_pitch_hz()
+            );
+        }
     }
 
     #[test]
@@ -425,40 +458,6 @@ mod tests {
             (lfo_hz[1] - 2.0).abs() / 2.0 < 0.005,
             "LFO rate at 48 kHz was {} Hz",
             lfo_hz[1]
-        );
-    }
-
-    #[test]
-    fn switching_to_chopper_glides_pitch_and_amplitude() {
-        let mut siren = Siren::new(48_000.0);
-        siren.set_waveform(SirenWaveform::Sine);
-        siren.set_lfo_shape(SirenLfoShape::Sine);
-        // A second of sweep lands in the second half of the cycle, where the chopper closes.
-        for _ in 0..36_000 {
-            let _ = siren.process(true, 330.0, 1.0, 0.8);
-        }
-        let before_pitch = siren.last_pitch_hz();
-        let before_chop = siren.chop_slew;
-        siren.set_lfo_shape(SirenLfoShape::Chopper);
-        let _ = siren.process(true, 330.0, 1.0, 0.8);
-        let after_pitch = siren.last_pitch_hz();
-        assert!(
-            after_pitch / before_pitch < 1.05,
-            "chopper entry stepped the pitch: {before_pitch} -> {after_pitch}"
-        );
-        assert!(
-            (before_chop - siren.chop_slew).abs() < 0.03,
-            "chopper entry stepped the VCA: {before_chop} -> {}",
-            siren.chop_slew
-        );
-
-        for _ in 0..4_800 {
-            let _ = siren.process(true, 330.0, 1.0, 0.8);
-        }
-        assert!(
-            (siren.last_pitch_hz() - 330.0).abs() < 1.0,
-            "chopper should settle on the base pitch: {}",
-            siren.last_pitch_hz()
         );
     }
 }

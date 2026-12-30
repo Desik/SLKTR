@@ -839,380 +839,390 @@ mod tests {
     }
 
     #[test]
-    fn supported_rates_play_audibly_without_changing_owned_memory() {
-        let frames = 96_000usize;
-        let track = sine_track(frames, 220.0);
-        let mut adapter =
-            KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
-        let baseline = adapter.owned_memory_bytes();
-        assert!(
-            baseline > 1_000_000,
-            "the engine buffers must be counted: {baseline}"
-        );
-        assert!(adapter.is_primed() && !adapter.is_idle());
-        assert!(adapter.set_rate(1.0), "redundant rate must be accepted");
-
-        let mut peak = 0.0f32;
-        for index in 0..4_096 {
-            let output = adapter.next_frame(track.interpolated_frame(index as f64));
-            assert_finite(output, &format!("unity frame {index}"));
-            peak = peak.max(output[0].abs()).max(output[1].abs());
-        }
-        assert!(peak > 0.1, "keylocked output is silent: {peak}");
-        let position = adapter.position_frame();
-        assert!((4_000..=4_200).contains(&position), "position {position}");
-
-        let rates = [0.5f32, 0.75, 1.25, 2.0, 0.25, 1.0];
-        let mut offset = 4_096usize;
-        for rate in rates {
-            assert!(adapter.set_rate(rate), "rate {rate} rejected");
-            for index in 0..1_024 {
-                let normal = track.interpolated_frame((offset + index) as f64);
-                let output = adapter.next_frame(normal);
-                assert_finite(output, &format!("rate {rate} frame {index}"));
-            }
-            offset += 1_024;
-            assert_eq!(
-                adapter.owned_memory_bytes(),
-                baseline,
-                "allocation while changing to {rate}"
-            );
-        }
-
-        for _ in 0..512 {
-            assert!(adapter.set_rate(1.0));
-        }
-        assert!(!adapter.set_rate(0.0));
-        assert!(!adapter.set_rate(f32::NAN));
-        assert!(!adapter.set_rate(f32::INFINITY));
-        assert!(!adapter.set_rate(4.5));
-        assert!(!adapter.set_rate(0.2));
-        assert_eq!(adapter.owned_memory_bytes(), baseline);
-        assert!(adapter.mix() > 0.999);
-        assert!(adapter.fault().is_none());
-    }
-
-    #[test]
-    fn disable_and_backspin_crossfade_without_clicks_and_resume() {
-        type Bypass = fn(&mut KeylockAdapter, bool);
-        let controls: [(&str, Bypass); 2] = [
-            ("disable", |adapter, bypass| adapter.set_enabled(!bypass)),
-            ("backspin", |adapter, bypass| adapter.set_backspin(bypass)),
-        ];
-        let frames = 96_000usize;
-        let track = sine_track(frames, 220.0);
-        for (name, bypass) in controls {
+    fn keylock_handles_every_rate_and_odd_tracks() {
+        {
+            // Supported rates play audibly without changing owned memory.
+            let frames = 96_000usize;
+            let track = sine_track(frames, 220.0);
             let mut adapter =
                 KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
-            let mut index = 0usize;
-            let mut previous = [0.0f32; 2];
-            // Plays on and returns the largest step between neighbouring samples.
-            let mut play = |adapter: &mut KeylockAdapter, count: usize| {
-                let mut max_delta = 0.0f32;
-                for _ in 0..count {
-                    let output = adapter.next_frame(track.interpolated_frame(index as f64));
-                    assert_finite(output, &format!("{name} frame {index}"));
-                    for channel in 0..2 {
-                        max_delta = max_delta.max((output[channel] - previous[channel]).abs());
-                    }
-                    previous = output;
-                    index += 1;
-                }
-                max_delta
-            };
-            play(&mut adapter, 1_024);
-            assert!(adapter.mix() > 0.999, "{name}");
-
-            bypass(&mut adapter, true);
-            let delta = play(&mut adapter, 480);
-            assert!(delta < 0.25, "{name} click: {delta}");
-            assert_eq!(adapter.mix(), 0.0, "{name}");
-            assert!(adapter.is_idle(), "{name}");
-            assert_eq!(
-                adapter.next_frame([0.25, -0.125]),
-                [0.25, -0.125],
-                "{name}: a bypassed adapter must pass the normal frame through"
+            let baseline = adapter.owned_memory_bytes();
+            assert!(
+                baseline > 1_000_000,
+                "the engine buffers must be counted: {baseline}"
             );
+            assert!(adapter.is_primed() && !adapter.is_idle());
+            assert!(adapter.set_rate(1.0), "redundant rate must be accepted");
 
-            bypass(&mut adapter, false);
-            let delta = play(&mut adapter, 480);
-            assert!(delta < 0.25, "{name} release click: {delta}");
-            assert!(adapter.mix() > 0.999, "{name}: mix {}", adapter.mix());
-            assert!(!adapter.is_idle(), "{name}");
-
-            // A landing moves the playhead and stays key-locked.
-            assert!(adapter.set_position(48_000));
-            assert_eq!(adapter.position_frame(), 48_000);
+            let mut peak = 0.0f32;
             for index in 0..4_096 {
-                let output = adapter.next_frame(track.interpolated_frame(48_000.0 + index as f64));
-                assert_finite(output, &format!("{name} post-landing frame {index}"));
+                let output = adapter.next_frame(track.interpolated_frame(index as f64));
+                assert_finite(output, &format!("unity frame {index}"));
+                peak = peak.max(output[0].abs()).max(output[1].abs());
             }
+            assert!(peak > 0.1, "keylocked output is silent: {peak}");
             let position = adapter.position_frame();
-            assert!(
-                (48_000..=53_000).contains(&position),
-                "{name}: post-landing position {position}"
-            );
-            assert!(adapter.mix() > 0.9, "{name}: mix {}", adapter.mix());
-        }
-    }
+            assert!((4_000..=4_200).contains(&position), "position {position}");
 
-    #[test]
-    fn varispeed_bypass_is_click_free_and_needs_a_new_position_to_resume() {
-        for rate in [0.0, -1.0, 0.249, 4.001, f32::NAN, f32::NEG_INFINITY] {
-            assert!(!KeylockAdapter::supports_rate(rate), "{rate}");
-        }
-        assert!(KeylockAdapter::supports_rate(0.25) && KeylockAdapter::supports_rate(4.0));
-
-        let frames = 96_000usize;
-        let track = sine_track(frames, 220.0);
-        let mut adapter =
-            KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
-        let mut previous = [0.0; 2];
-        for index in 0..1_024 {
-            previous = adapter.next_frame(track.interpolated_frame(index as f64));
-        }
-        assert!(adapter.mix() > 0.999);
-
-        // A scratch sends unsupported rates; none of them may fault the session.
-        assert!(!adapter.set_rate(-3.0));
-        adapter.set_varispeed_bypass(true);
-        let mut max_delta = 0.0f32;
-        for index in 0..600 {
-            assert!(!adapter.set_rate(0.0));
-            let output = adapter.next_frame(track.interpolated_frame((1_024 + index) as f64));
-            max_delta = max_delta.max((output[0] - previous[0]).abs());
-            previous = output;
-        }
-        assert!(max_delta < 0.25, "bypass click: {max_delta}");
-        assert!(adapter.is_idle() && adapter.fault().is_none());
-
-        // Ending the bypass alone must not bring back the old playhead.
-        adapter.set_varispeed_bypass(false);
-        for index in 0..600 {
-            let normal = track.interpolated_frame((40_000 + index) as f64);
-            assert_eq!(adapter.next_frame(normal), normal);
-        }
-
-        adapter.set_varispeed_bypass(true);
-        assert!(adapter.set_position(48_000));
-        assert!(adapter.set_rate(1.0));
-        adapter.set_varispeed_bypass(false);
-        for index in 0..4_096 {
-            let _ = adapter.next_frame(track.interpolated_frame((48_000 + index) as f64));
-        }
-        assert!(adapter.mix() > 0.999, "mix {}", adapter.mix());
-        assert!((48_000..=53_000).contains(&adapter.position_frame()));
-    }
-
-    #[test]
-    fn position_audit_after_seek_is_finite_and_compensated() {
-        let frames = 96_000usize;
-        let track = sine_track(frames, 220.0);
-        let mut adapter =
-            KeylockAdapter::new(track.clone(), config(frames as u64, 12_345, 1.0, true)).unwrap();
-        assert_eq!(adapter.position_frame(), 12_345);
-        assert!(adapter.latency_frames() > 0);
-
-        assert!(adapter.set_position(0));
-        assert_eq!(adapter.position_frame(), 0);
-        assert!(adapter.set_position(123));
-        // The session aligns startup/seek history itself; subtracting `latency_frames` again
-        // would double-compensate and wrap a small position to zero.
-        assert_eq!(adapter.position_frame(), 123);
-        assert!(adapter.position_frame() <= 123 + adapter.latency_frames() as u64);
-
-        for index in 0..4_096 {
-            let normal = track.interpolated_frame((123 + index) as f64);
-            let output = adapter.next_frame(normal);
-            assert_finite(output, &format!("audit frame {index}"));
-        }
-        let position = adapter.position_frame();
-        assert!(
-            (123..=4_219).contains(&position),
-            "audited position {position}"
-        );
-
-        let near_end = frames as u64 - 100;
-        assert!(adapter.set_position(near_end));
-        assert_eq!(adapter.position_frame(), near_end);
-        assert!(adapter.set_position(u64::MAX));
-        assert_eq!(adapter.position_frame(), frames as u64);
-
-        assert!(adapter.set_loop(Some((10_000, 30_000))));
-        assert_eq!(adapter.position_frame(), 10_000);
-        for index in 0..40_000 {
-            let normal = track.interpolated_frame((10_000 + index) as f64);
-            let output = adapter.next_frame(normal);
-            assert_finite(output, &format!("loop frame {index}"));
-            let position = adapter.position_frame();
-            assert!(
-                (10_000..=30_000).contains(&position),
-                "loop position {position}"
-            );
-        }
-        assert!(adapter.set_loop(None));
-        assert!(adapter.position_frame() <= frames as u64);
-    }
-
-    #[test]
-    fn truncated_short_and_empty_tracks_do_not_panic() {
-        for frames in [1usize, 16, 2_400] {
-            let samples = vec![0.25f32; frames * 2];
-            let track = Arc::new(Track::from_pcm("tiny", ENGINE_RATE, 2, &samples).unwrap());
-            for source_frames in [0u64, 1, u64::MAX] {
-                let mut adapter =
-                    KeylockAdapter::new(track.clone(), config(source_frames, u64::MAX, 0.25, true))
-                        .unwrap();
-                assert!(adapter.position_frame() <= track.frames());
-                for index in 0..2_048 {
-                    let normal = track.interpolated_frame(index as f64);
+            let rates = [0.5f32, 0.75, 1.25, 2.0, 0.25, 1.0];
+            let mut offset = 4_096usize;
+            for rate in rates {
+                assert!(adapter.set_rate(rate), "rate {rate} rejected");
+                for index in 0..1_024 {
+                    let normal = track.interpolated_frame((offset + index) as f64);
                     let output = adapter.next_frame(normal);
-                    assert_finite(output, &format!("{frames} frames, index {index}"));
+                    assert_finite(output, &format!("rate {rate} frame {index}"));
                 }
-                assert!(adapter.position_frame() <= track.frames());
-                assert!(adapter.mix().is_finite());
-                assert!((0.0..=1.0).contains(&adapter.mix()));
+                offset += 1_024;
+                assert_eq!(
+                    adapter.owned_memory_bytes(),
+                    baseline,
+                    "allocation while changing to {rate}"
+                );
             }
-        }
 
-        // Invalid initial controls are sanitized instead of panicking.
-        let track = Arc::new(Track::from_pcm("short", ENGINE_RATE, 2, &[0.5, -0.5]).unwrap());
-        let mut adapter =
-            KeylockAdapter::new(track.clone(), config(0, u64::MAX, f32::NAN, true)).unwrap();
-        for index in 0..512 {
-            let output = adapter.next_frame(track.interpolated_frame(index as f64));
-            assert_finite(output, &format!("sanitized frame {index}"));
+            for _ in 0..512 {
+                assert!(adapter.set_rate(1.0));
+            }
+            assert!(!adapter.set_rate(0.0));
+            assert!(!adapter.set_rate(f32::NAN));
+            assert!(!adapter.set_rate(f32::INFINITY));
+            assert!(!adapter.set_rate(4.5));
+            assert!(!adapter.set_rate(0.2));
+            assert_eq!(adapter.owned_memory_bytes(), baseline);
+            assert!(adapter.mix() > 0.999);
+            assert!(adapter.fault().is_none());
         }
-        assert!(adapter.position_frame() <= 1);
+        {
+            // Truncated short and empty tracks do not panic.
+            for frames in [1usize, 16, 2_400] {
+                let samples = vec![0.25f32; frames * 2];
+                let track = Arc::new(Track::from_pcm("tiny", ENGINE_RATE, 2, &samples).unwrap());
+                for source_frames in [0u64, 1, u64::MAX] {
+                    let mut adapter = KeylockAdapter::new(
+                        track.clone(),
+                        config(source_frames, u64::MAX, 0.25, true),
+                    )
+                    .unwrap();
+                    assert!(adapter.position_frame() <= track.frames());
+                    for index in 0..2_048 {
+                        let normal = track.interpolated_frame(index as f64);
+                        let output = adapter.next_frame(normal);
+                        assert_finite(output, &format!("{frames} frames, index {index}"));
+                    }
+                    assert!(adapter.position_frame() <= track.frames());
+                    assert!(adapter.mix().is_finite());
+                    assert!((0.0..=1.0).contains(&adapter.mix()));
+                }
+            }
+
+            // Invalid initial controls are sanitized instead of panicking.
+            let track = Arc::new(Track::from_pcm("short", ENGINE_RATE, 2, &[0.5, -0.5]).unwrap());
+            let mut adapter =
+                KeylockAdapter::new(track.clone(), config(0, u64::MAX, f32::NAN, true)).unwrap();
+            for index in 0..512 {
+                let output = adapter.next_frame(track.interpolated_frame(index as f64));
+                assert_finite(output, &format!("sanitized frame {index}"));
+            }
+            assert!(adapter.position_frame() <= 1);
+        }
     }
 
     #[test]
-    fn long_playback_keeps_its_reserve_at_extreme_rates() {
-        let frames = 192_000usize;
-        let track = sine_track(frames, 110.0);
-        let mut adapter =
-            KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
-        let baseline = adapter.owned_memory_bytes();
-        for index in 0..512 {
-            let _ = adapter.next_frame(track.interpolated_frame(index as f64));
-        }
-        assert!(adapter.mix() > 0.999);
+    fn keylock_transitions_are_click_free() {
+        {
+            // Disable and backspin crossfade without clicks and resume.
+            type Bypass = fn(&mut KeylockAdapter, bool);
+            let controls: [(&str, Bypass); 2] = [
+                ("disable", |adapter, bypass| adapter.set_enabled(!bypass)),
+                ("backspin", |adapter, bypass| adapter.set_backspin(bypass)),
+            ];
+            let frames = 96_000usize;
+            let track = sine_track(frames, 220.0);
+            for (name, bypass) in controls {
+                let mut adapter =
+                    KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true))
+                        .unwrap();
+                let mut index = 0usize;
+                let mut previous = [0.0f32; 2];
+                // Plays on and returns the largest step between neighbouring samples.
+                let mut play = |adapter: &mut KeylockAdapter, count: usize| {
+                    let mut max_delta = 0.0f32;
+                    for _ in 0..count {
+                        let output = adapter.next_frame(track.interpolated_frame(index as f64));
+                        assert_finite(output, &format!("{name} frame {index}"));
+                        for channel in 0..2 {
+                            max_delta = max_delta.max((output[channel] - previous[channel]).abs());
+                        }
+                        previous = output;
+                        index += 1;
+                    }
+                    max_delta
+                };
+                play(&mut adapter, 1_024);
+                assert!(adapter.mix() > 0.999, "{name}");
 
-        let mut offset = 512usize;
-        for rate in [0.5f32, 2.0, 0.25, 4.0] {
-            assert!(adapter.set_rate(rate), "rate {rate} rejected");
-            let block = 24_000usize;
-            for index in 0..block {
-                let normal = track.interpolated_frame((offset + index) as f64);
+                bypass(&mut adapter, true);
+                let delta = play(&mut adapter, 480);
+                assert!(delta < 0.25, "{name} click: {delta}");
+                assert_eq!(adapter.mix(), 0.0, "{name}");
+                assert!(adapter.is_idle(), "{name}");
+                assert_eq!(
+                    adapter.next_frame([0.25, -0.125]),
+                    [0.25, -0.125],
+                    "{name}: a bypassed adapter must pass the normal frame through"
+                );
+
+                bypass(&mut adapter, false);
+                let delta = play(&mut adapter, 480);
+                assert!(delta < 0.25, "{name} release click: {delta}");
+                assert!(adapter.mix() > 0.999, "{name}: mix {}", adapter.mix());
+                assert!(!adapter.is_idle(), "{name}");
+
+                // A landing moves the playhead and stays key-locked.
+                assert!(adapter.set_position(48_000));
+                assert_eq!(adapter.position_frame(), 48_000);
+                for index in 0..4_096 {
+                    let output =
+                        adapter.next_frame(track.interpolated_frame(48_000.0 + index as f64));
+                    assert_finite(output, &format!("{name} post-landing frame {index}"));
+                }
+                let position = adapter.position_frame();
+                assert!(
+                    (48_000..=53_000).contains(&position),
+                    "{name}: post-landing position {position}"
+                );
+                assert!(adapter.mix() > 0.9, "{name}: mix {}", adapter.mix());
+            }
+        }
+        {
+            // Varispeed bypass is click free and needs a new position to resume.
+            for rate in [0.0, -1.0, 0.249, 4.001, f32::NAN, f32::NEG_INFINITY] {
+                assert!(!KeylockAdapter::supports_rate(rate), "{rate}");
+            }
+            assert!(KeylockAdapter::supports_rate(0.25) && KeylockAdapter::supports_rate(4.0));
+
+            let frames = 96_000usize;
+            let track = sine_track(frames, 220.0);
+            let mut adapter =
+                KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
+            let mut previous = [0.0; 2];
+            for index in 0..1_024 {
+                previous = adapter.next_frame(track.interpolated_frame(index as f64));
+            }
+            assert!(adapter.mix() > 0.999);
+
+            // A scratch sends unsupported rates; none of them may fault the session.
+            assert!(!adapter.set_rate(-3.0));
+            adapter.set_varispeed_bypass(true);
+            let mut max_delta = 0.0f32;
+            for index in 0..600 {
+                assert!(!adapter.set_rate(0.0));
+                let output = adapter.next_frame(track.interpolated_frame((1_024 + index) as f64));
+                max_delta = max_delta.max((output[0] - previous[0]).abs());
+                previous = output;
+            }
+            assert!(max_delta < 0.25, "bypass click: {max_delta}");
+            assert!(adapter.is_idle() && adapter.fault().is_none());
+
+            // Ending the bypass alone must not bring back the old playhead.
+            adapter.set_varispeed_bypass(false);
+            for index in 0..600 {
+                let normal = track.interpolated_frame((40_000 + index) as f64);
+                assert_eq!(adapter.next_frame(normal), normal);
+            }
+
+            adapter.set_varispeed_bypass(true);
+            assert!(adapter.set_position(48_000));
+            assert!(adapter.set_rate(1.0));
+            adapter.set_varispeed_bypass(false);
+            for index in 0..4_096 {
+                let _ = adapter.next_frame(track.interpolated_frame((48_000 + index) as f64));
+            }
+            assert!(adapter.mix() > 0.999, "mix {}", adapter.mix());
+            assert!((48_000..=53_000).contains(&adapter.position_frame()));
+        }
+        {
+            // Set rate reports back pressure when idle.
+            let frames = 48_000usize;
+            let track = sine_track(frames, 220.0);
+            let mut adapter =
+                KeylockAdapter::new(track, config(frames as u64, 0, 1.0, false)).unwrap();
+            assert!(adapter.is_idle());
+            assert_eq!(adapter.mix(), 0.0);
+
+            // Without pumping, applied acknowledgements never drain; the adapter must report the
+            // preallocated queue as full instead of growing it.
+            let rates = [0.5f32, 0.6, 0.7, 0.8, 0.9, 1.1, 1.2, 1.3, 1.4, 1.5];
+            let accepted = rates
+                .into_iter()
+                .filter(|rate| adapter.set_rate(*rate))
+                .count();
+            assert_eq!(accepted, MAX_OUTSTANDING_COMMANDS);
+        }
+    }
+
+    #[test]
+    fn keylock_position_and_tempo_stay_tight() {
+        {
+            // Position audit after seek is finite and compensated.
+            let frames = 96_000usize;
+            let track = sine_track(frames, 220.0);
+            let mut adapter =
+                KeylockAdapter::new(track.clone(), config(frames as u64, 12_345, 1.0, true))
+                    .unwrap();
+            assert_eq!(adapter.position_frame(), 12_345);
+            assert!(adapter.latency_frames() > 0);
+
+            assert!(adapter.set_position(0));
+            assert_eq!(adapter.position_frame(), 0);
+            assert!(adapter.set_position(123));
+            // The session aligns startup/seek history itself; subtracting `latency_frames` again
+            // would double-compensate and wrap a small position to zero.
+            assert_eq!(adapter.position_frame(), 123);
+            assert!(adapter.position_frame() <= 123 + adapter.latency_frames() as u64);
+
+            for index in 0..4_096 {
+                let normal = track.interpolated_frame((123 + index) as f64);
                 let output = adapter.next_frame(normal);
-                assert_finite(output, &format!("stress rate {rate} frame {index}"));
-                if index > 2_048 {
+                assert_finite(output, &format!("audit frame {index}"));
+            }
+            let position = adapter.position_frame();
+            assert!(
+                (123..=4_219).contains(&position),
+                "audited position {position}"
+            );
+
+            let near_end = frames as u64 - 100;
+            assert!(adapter.set_position(near_end));
+            assert_eq!(adapter.position_frame(), near_end);
+            assert!(adapter.set_position(u64::MAX));
+            assert_eq!(adapter.position_frame(), frames as u64);
+
+            assert!(adapter.set_loop(Some((10_000, 30_000))));
+            assert_eq!(adapter.position_frame(), 10_000);
+            for index in 0..40_000 {
+                let normal = track.interpolated_frame((10_000 + index) as f64);
+                let output = adapter.next_frame(normal);
+                assert_finite(output, &format!("loop frame {index}"));
+                let position = adapter.position_frame();
+                assert!(
+                    (10_000..=30_000).contains(&position),
+                    "loop position {position}"
+                );
+            }
+            assert!(adapter.set_loop(None));
+            assert!(adapter.position_frame() <= frames as u64);
+        }
+        {
+            // Keylocked position stays phase tight with varispeed.
+            use crate::audio::deck::Deck;
+
+            let frames = 96_000usize;
+            let track = sine_track(frames, 220.0);
+            for rate in [0.5f32, 0.75, 1.25, 2.0] {
+                let mut deck = Deck::new();
+                deck.set_pitch_percent((rate - 1.0) * 100.0);
+                for _ in 0..20_000 {
+                    let _ = deck.next_sample(&track);
+                }
+                let anchor = deck.position_frames();
+                let mut adapter =
+                    KeylockAdapter::new(track.clone(), config(frames as u64, anchor, rate, true))
+                        .unwrap();
+                assert_eq!(adapter.position_frame(), anchor);
+
+                for _ in 0..4_096 {
+                    let normal = deck.next_sample(&track);
+                    let output = adapter.next_frame(normal);
+                    assert_finite(output, "phase alignment");
+                }
+                let drift = adapter.position_frame() as i64 - deck.position_frames() as i64;
+                assert!(
+                    drift.abs() <= 8,
+                    "rate {rate}: keylocked {} vs varispeed {} (drift {drift})",
+                    adapter.position_frame(),
+                    deck.position_frames()
+                );
+            }
+        }
+        {
+            // Tempo advances source seconds and keeps pitch at every rate.
+            for (track_rate, engine_rate) in [(44_100u32, 44_100u32), (48_000, 44_100)] {
+                let track = sine_track_at(track_rate as usize * 4, 440.0, track_rate);
+                for target_rate in [1.0_f32, 1.08] {
+                    let context = format!(
+                        "{track_rate} Hz track on {engine_rate} Hz engine at {target_rate}"
+                    );
+                    let mut adapter = KeylockAdapter::new(
+                        Arc::clone(&track),
+                        KeylockConfig {
+                            source_frames: track.frames(),
+                            initial_position: 0,
+                            initial_rate: target_rate,
+                            initially_enabled: true,
+                            output_sample_rate: engine_rate,
+                        },
+                    )
+                    .unwrap();
+                    let count = engine_rate as usize / 2;
+                    let mut rendered = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let output = adapter.next_frame([0.0, 0.0]);
+                        assert_finite(output, &context);
+                        rendered.push(output[0]);
+                    }
+                    assert!(adapter.mix() > 0.99, "{context}: mix {}", adapter.mix());
+                    let elapsed = count as f64 / f64::from(engine_rate);
+                    let advanced = adapter.position_frame() as f64 / f64::from(track_rate);
+                    let tempo = advanced / elapsed;
                     assert!(
-                        adapter.mix() > 0.999,
-                        "reserve underrun at rate {rate}, frame {index}: {}",
-                        adapter.mix()
+                        (tempo - f64::from(target_rate)).abs() < 0.02,
+                        "{context}: advanced {advanced} s in {elapsed} s (tempo {tempo})"
+                    );
+                    // Skip the fade-in and measure the steady output pitch.
+                    let window = &rendered[count / 10..count * 9 / 10];
+                    let hz = rising_zero_crossing_hz(window, engine_rate);
+                    assert!(
+                        (hz - 440.0).abs() / 440.0 < 0.02,
+                        "{context}: pitch {hz} Hz"
                     );
                 }
             }
-            offset = (offset + block).min(frames - 1);
-            assert_eq!(adapter.owned_memory_bytes(), baseline);
         }
-        assert!(adapter.position_frame() <= frames as u64);
-        assert!(!adapter.is_idle());
-    }
-
-    #[test]
-    fn keylocked_position_stays_phase_tight_with_varispeed() {
-        use crate::audio::deck::Deck;
-
-        let frames = 96_000usize;
-        let track = sine_track(frames, 220.0);
-        for rate in [0.5f32, 0.75, 1.25, 2.0] {
-            let mut deck = Deck::new();
-            deck.set_pitch_percent((rate - 1.0) * 100.0);
-            for _ in 0..20_000 {
-                let _ = deck.next_sample(&track);
-            }
-            let anchor = deck.position_frames();
+        {
+            // Long playback keeps its reserve at extreme rates.
+            let frames = 192_000usize;
+            let track = sine_track(frames, 110.0);
             let mut adapter =
-                KeylockAdapter::new(track.clone(), config(frames as u64, anchor, rate, true))
-                    .unwrap();
-            assert_eq!(adapter.position_frame(), anchor);
-
-            for _ in 0..4_096 {
-                let normal = deck.next_sample(&track);
-                let output = adapter.next_frame(normal);
-                assert_finite(output, "phase alignment");
+                KeylockAdapter::new(track.clone(), config(frames as u64, 0, 1.0, true)).unwrap();
+            let baseline = adapter.owned_memory_bytes();
+            for index in 0..512 {
+                let _ = adapter.next_frame(track.interpolated_frame(index as f64));
             }
-            let drift = adapter.position_frame() as i64 - deck.position_frames() as i64;
-            assert!(
-                drift.abs() <= 8,
-                "rate {rate}: keylocked {} vs varispeed {} (drift {drift})",
-                adapter.position_frame(),
-                deck.position_frames()
-            );
-        }
-    }
+            assert!(adapter.mix() > 0.999);
 
-    #[test]
-    fn set_rate_reports_back_pressure_when_idle() {
-        let frames = 48_000usize;
-        let track = sine_track(frames, 220.0);
-        let mut adapter = KeylockAdapter::new(track, config(frames as u64, 0, 1.0, false)).unwrap();
-        assert!(adapter.is_idle());
-        assert_eq!(adapter.mix(), 0.0);
-
-        // Without pumping, applied acknowledgements never drain; the adapter must report the
-        // preallocated queue as full instead of growing it.
-        let rates = [0.5f32, 0.6, 0.7, 0.8, 0.9, 1.1, 1.2, 1.3, 1.4, 1.5];
-        let accepted = rates
-            .into_iter()
-            .filter(|rate| adapter.set_rate(*rate))
-            .count();
-        assert_eq!(accepted, MAX_OUTSTANDING_COMMANDS);
-    }
-
-    #[test]
-    fn tempo_advances_source_seconds_and_keeps_pitch_at_every_rate() {
-        for (track_rate, engine_rate) in [(44_100u32, 44_100u32), (48_000, 44_100)] {
-            let track = sine_track_at(track_rate as usize * 4, 440.0, track_rate);
-            for target_rate in [1.0_f32, 1.08] {
-                let context =
-                    format!("{track_rate} Hz track on {engine_rate} Hz engine at {target_rate}");
-                let mut adapter = KeylockAdapter::new(
-                    Arc::clone(&track),
-                    KeylockConfig {
-                        source_frames: track.frames(),
-                        initial_position: 0,
-                        initial_rate: target_rate,
-                        initially_enabled: true,
-                        output_sample_rate: engine_rate,
-                    },
-                )
-                .unwrap();
-                let count = engine_rate as usize / 2;
-                let mut rendered = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let output = adapter.next_frame([0.0, 0.0]);
-                    assert_finite(output, &context);
-                    rendered.push(output[0]);
+            let mut offset = 512usize;
+            for rate in [0.5f32, 2.0, 0.25, 4.0] {
+                assert!(adapter.set_rate(rate), "rate {rate} rejected");
+                let block = 24_000usize;
+                for index in 0..block {
+                    let normal = track.interpolated_frame((offset + index) as f64);
+                    let output = adapter.next_frame(normal);
+                    assert_finite(output, &format!("stress rate {rate} frame {index}"));
+                    if index > 2_048 {
+                        assert!(
+                            adapter.mix() > 0.999,
+                            "reserve underrun at rate {rate}, frame {index}: {}",
+                            adapter.mix()
+                        );
+                    }
                 }
-                assert!(adapter.mix() > 0.99, "{context}: mix {}", adapter.mix());
-                let elapsed = count as f64 / f64::from(engine_rate);
-                let advanced = adapter.position_frame() as f64 / f64::from(track_rate);
-                let tempo = advanced / elapsed;
-                assert!(
-                    (tempo - f64::from(target_rate)).abs() < 0.02,
-                    "{context}: advanced {advanced} s in {elapsed} s (tempo {tempo})"
-                );
-                // Skip the fade-in and measure the steady output pitch.
-                let window = &rendered[count / 10..count * 9 / 10];
-                let hz = rising_zero_crossing_hz(window, engine_rate);
-                assert!(
-                    (hz - 440.0).abs() / 440.0 < 0.02,
-                    "{context}: pitch {hz} Hz"
-                );
+                offset = (offset + block).min(frames - 1);
+                assert_eq!(adapter.owned_memory_bytes(), baseline);
             }
+            assert!(adapter.position_frame() <= frames as u64);
+            assert!(!adapter.is_idle());
         }
     }
 }

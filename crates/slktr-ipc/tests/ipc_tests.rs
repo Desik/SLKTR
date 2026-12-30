@@ -1000,162 +1000,161 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
     client.call::<DeckPlay>(&a).unwrap();
 }
 
-/// Each setting on its own counts as a change and crosses the wire without the others.
 #[test]
-fn partial_updates_carry_each_setting_alone() {
-    fn check<T: Serialize + DeserializeOwned>(
-        is_empty: fn(&T) -> bool,
-        nothing: Value,
-        settings: Value,
-    ) {
-        let parse = |params: &Value| serde_json::from_value::<T>(params.clone()).unwrap();
-        assert!(is_empty(&parse(&nothing)), "{nothing}");
-        for (field, value) in settings.as_object().unwrap() {
-            let mut params = nothing.clone();
-            params[field] = value.clone();
-            let parsed = parse(&params);
-            assert!(!is_empty(&parsed), "{field}");
-            assert_eq!(serde_json::to_value(parsed).unwrap(), params);
+fn the_wire_format_stays_compatible() {
+    // Each setting on its own counts as a change and crosses the wire without the others.
+    // Partial updates carry each setting alone.
+    {
+        fn check<T: Serialize + DeserializeOwned>(
+            is_empty: fn(&T) -> bool,
+            nothing: Value,
+            settings: Value,
+        ) {
+            let parse = |params: &Value| serde_json::from_value::<T>(params.clone()).unwrap();
+            assert!(is_empty(&parse(&nothing)), "{nothing}");
+            for (field, value) in settings.as_object().unwrap() {
+                let mut params = nothing.clone();
+                params[field] = value.clone();
+                let parsed = parse(&params);
+                assert!(!is_empty(&parsed), "{field}");
+                assert_eq!(serde_json::to_value(parsed).unwrap(), params);
+            }
+        }
+        check(
+            MicSetParams::is_empty,
+            json!({}),
+            json!({
+                "enabled": false, "device": "", "gain_db": 0.0, "hpf_hz": 0.0, "eq_low_db": 0.0,
+                "eq_high_db": 0.0, "mute": false, "talkover_enabled": false,
+                "talkover_depth_db": 0.0, "talkover_threshold_db": -6.0, "echo_send": 0.0,
+                "reverb_send": 0.0,
+            }),
+        );
+        check(
+            FxSetParams::is_empty,
+            json!({}),
+            json!({
+                "echo_enabled": false, "echo_time_ms": 375.0, "echo_sync": false,
+                "echo_division": "1/4", "echo_feedback": 0.0, "echo_tone": 0.0,
+                "echo_filter_hz": 2500.0, "echo_saturation": 0.0, "echo_ping_pong": false,
+                "echo_to_reverb_send": 0.0, "echo_return_level": 0.0, "reverb_enabled": false,
+                "reverb_kind": "spring", "reverb_decay": 0.0, "reverb_damping": 0.0,
+                "reverb_tone": 0.0, "reverb_pre_delay_ms": 0.0, "reverb_return_level": 0.0,
+                "return_level": 0.0, "return_hpf_hz": 20.0, "return_kill": false,
+                "deck_a_echo_send": 0.0, "deck_a_reverb_send": 0.0, "deck_b_echo_send": 0.0,
+                "deck_b_reverb_send": 0.0, "mic_echo_send": 0.0, "mic_reverb_send": 0.0,
+                "siren_echo_send": 0.0, "siren_reverb_send": 0.0,
+            }),
+        );
+        // `force` and `deck` are not settings.
+        check(
+            AudioSetParams::is_empty,
+            json!({"force": true}),
+            json!({
+                "output_device": "", "sample_rate": 48_000, "buffer_frames": 256,
+                "master_pair": "1/2", "cue_pair": "off", "cue_device": "x", "booth_pair": "5/6",
+                "booth_device": "x", "booth_gain_db": -6.0, "deck_a_input_device": "x",
+                "deck_a_input_pair": "1/2", "deck_b_input_device": "x", "deck_b_input_pair": "3/4",
+                "mic_input_device": "x", "mic_input_pair": "1/2",
+            }),
+        );
+        check(
+            DvsSetParams::is_empty,
+            json!({"deck": "b"}),
+            json!({
+                "dvs_enabled": false, "mode": "int", "format": "mixvibes_vinyl", "riaa": false, "input_gain_db": 0.0,
+                "threshold_db": -48.0, "lead_in_seconds": 0.0, "lead_in_offset_secs": 12.5,
+                "swap_channels": false,
+                "on_signal_loss": "fallback_int", "hold_ms": 0, "auto_relock": false,
+            }),
+        );
+        check(
+            AppSetParams::is_empty,
+            json!({}),
+            json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"}),
+        );
+    }
+    // Scripts, saved settings and saved mappings depend on these spellings.
+    // Names on the wire.
+    {
+        use DvsTimecodeFormat::*;
+        for (value, name) in [
+            (json!(SeratoVinylA), "serato_vinyl_a"),
+            (json!(SeratoVinylB), "serato_vinyl_b"),
+            (json!(SeratoCd), "serato_cd"),
+            (json!(TraktorVinylA), "traktor_vinyl_a"),
+            (json!(TraktorVinylB), "traktor_vinyl_b"),
+            (json!(TraktorMk2), "traktor_mk2"),
+            (json!(MixvibesVinyl), "mixvibes_vinyl"),
+            (json!(DvsMode::Int), "int"),
+            (json!(DvsMode::Abs), "abs"),
+            (json!(DvsMode::Rel), "rel"),
+            (json!(DvsMode::Thru), "thru"),
+            (
+                json!(MidiRelativeEncoding::TwosComplement),
+                "twos_complement",
+            ),
+            (json!(MidiRelativeEncoding::BinaryOffset), "binary_offset"),
+            (json!(MidiRelativeEncoding::SignMagnitude), "sign_magnitude"),
+            (json!(TooltipMode::Detailed), "detailed"),
+            (json!(TooltipMode::Simple), "simple"),
+            (json!(TooltipMode::Off), "off"),
+            (json!(Locale::En), "en"),
+            (json!(Locale::Es), "es"),
+        ] {
+            assert_eq!(value, name);
         }
     }
-    check(
-        MicSetParams::is_empty,
-        json!({}),
-        json!({
-            "enabled": false, "device": "", "gain_db": 0.0, "hpf_hz": 0.0, "eq_low_db": 0.0,
-            "eq_high_db": 0.0, "mute": false, "talkover_enabled": false,
-            "talkover_depth_db": 0.0, "talkover_threshold_db": -6.0, "echo_send": 0.0,
-            "reverb_send": 0.0,
-        }),
-    );
-    check(
-        FxSetParams::is_empty,
-        json!({}),
-        json!({
-            "echo_enabled": false, "echo_time_ms": 375.0, "echo_sync": false,
-            "echo_division": "1/4", "echo_feedback": 0.0, "echo_tone": 0.0,
-            "echo_filter_hz": 2500.0, "echo_saturation": 0.0, "echo_ping_pong": false,
-            "echo_to_reverb_send": 0.0, "echo_return_level": 0.0, "reverb_enabled": false,
-            "reverb_kind": "spring", "reverb_decay": 0.0, "reverb_damping": 0.0,
-            "reverb_tone": 0.0, "reverb_pre_delay_ms": 0.0, "reverb_return_level": 0.0,
-            "return_level": 0.0, "return_hpf_hz": 20.0, "return_kill": false,
-            "deck_a_echo_send": 0.0, "deck_a_reverb_send": 0.0, "deck_b_echo_send": 0.0,
-            "deck_b_reverb_send": 0.0, "mic_echo_send": 0.0, "mic_reverb_send": 0.0,
-            "siren_echo_send": 0.0, "siren_reverb_send": 0.0,
-        }),
-    );
-    // `force` and `deck` are not settings.
-    check(
-        AudioSetParams::is_empty,
-        json!({"force": true}),
-        json!({
-            "output_device": "", "sample_rate": 48_000, "buffer_frames": 256,
-            "master_pair": "1/2", "cue_pair": "off", "cue_device": "x", "booth_pair": "5/6",
-            "booth_device": "x", "booth_gain_db": -6.0, "deck_a_input_device": "x",
-            "deck_a_input_pair": "1/2", "deck_b_input_device": "x", "deck_b_input_pair": "3/4",
-            "mic_input_device": "x", "mic_input_pair": "1/2",
-        }),
-    );
-    check(
-        DvsSetParams::is_empty,
-        json!({"deck": "b"}),
-        json!({
-            "dvs_enabled": false, "mode": "int", "format": "mixvibes_vinyl", "riaa": false, "input_gain_db": 0.0,
-            "threshold_db": -48.0, "lead_in_seconds": 0.0, "lead_in_offset_secs": 12.5,
-            "swap_channels": false,
-            "on_signal_loss": "fallback_int", "hold_ms": 0, "auto_relock": false,
-        }),
-    );
-    check(
-        AppSetParams::is_empty,
-        json!({}),
-        json!({"tooltip_mode": "simple", "locale": "es", "isolator_mode": "club"}),
-    );
-}
-
-/// Scripts, saved settings and saved mappings depend on these spellings.
-#[test]
-fn names_on_the_wire() {
-    use DvsTimecodeFormat::*;
-    for (value, name) in [
-        (json!(SeratoVinylA), "serato_vinyl_a"),
-        (json!(SeratoVinylB), "serato_vinyl_b"),
-        (json!(SeratoCd), "serato_cd"),
-        (json!(TraktorVinylA), "traktor_vinyl_a"),
-        (json!(TraktorVinylB), "traktor_vinyl_b"),
-        (json!(TraktorMk2), "traktor_mk2"),
-        (json!(MixvibesVinyl), "mixvibes_vinyl"),
-        (json!(DvsMode::Int), "int"),
-        (json!(DvsMode::Abs), "abs"),
-        (json!(DvsMode::Rel), "rel"),
-        (json!(DvsMode::Thru), "thru"),
-        (
-            json!(MidiRelativeEncoding::TwosComplement),
-            "twos_complement",
-        ),
-        (json!(MidiRelativeEncoding::BinaryOffset), "binary_offset"),
-        (json!(MidiRelativeEncoding::SignMagnitude), "sign_magnitude"),
-        (json!(TooltipMode::Detailed), "detailed"),
-        (json!(TooltipMode::Simple), "simple"),
-        (json!(TooltipMode::Off), "off"),
-        (json!(Locale::En), "en"),
-        (json!(Locale::Es), "es"),
-    ] {
-        assert_eq!(value, name);
+    // An app from before a field existed leaves it out.
+    // Replies from an older app still load.
+    {
+        fn check<T: Serialize + DeserializeOwned>(reply: &T, newer: &str) {
+            let mut old = serde_json::to_value(reply).unwrap();
+            let removed = old.as_object_mut().unwrap().remove(newer);
+            assert!(removed.is_some(), "{newer}");
+            let parsed: T = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), old, "{newer}");
+        }
+        check(&status(DeckId::A), "dvs");
+        check(&status(DeckId::A), "mixer");
+        check(&app_status(), "audio");
+        for field in ["built", "recording", "auto_dj", "enter_deck", "cue_split"] {
+            check(&app_status(), field);
+        }
     }
-}
-
-/// An app from before a field existed leaves it out.
-#[test]
-fn replies_from_an_older_app_still_load() {
-    fn check<T: Serialize + DeserializeOwned>(reply: &T, newer: &str) {
-        let mut old = serde_json::to_value(reply).unwrap();
-        let removed = old.as_object_mut().unwrap().remove(newer);
-        assert!(removed.is_some(), "{newer}");
-        let parsed: T = serde_json::from_value(old.clone()).unwrap();
-        assert_eq!(serde_json::to_value(parsed).unwrap(), old, "{newer}");
+    // Clients keep working when an app from a newer version adds result fields.
+    // Clients ignore unknown result fields.
+    {
+        fn check<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
+            value: &T,
+            field: &str,
+            extra: Value,
+        ) {
+            let mut json = serde_json::to_value(value).unwrap();
+            json.as_object_mut().unwrap().insert(field.into(), extra);
+            let parsed: T = serde_json::from_value(json).unwrap();
+            assert_eq!(&parsed, value, "{field}");
+        }
+        check(&app_status(), "future_field", json!({"nested": [1, 2, 3]}));
+        check(&status(DeckId::A), "future_mixer", json!(true));
+        check(&midi_monitor(), "future_flag", json!("x"));
+        check(&midi_targets(), "future_list", json!([]));
     }
-    check(&status(DeckId::A), "dvs");
-    check(&status(DeckId::A), "mixer");
-    check(&app_status(), "audio");
-    for field in ["built", "recording", "auto_dj", "enter_deck", "cue_split"] {
-        check(&app_status(), field);
+    // An app from before tooltip settings were exposed still answers `app.status`.
+    // App status from an older app defaults tooltip mode and locale.
+    {
+        let mut old = serde_json::to_value(app_status()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("tooltip_mode").is_some());
+        assert!(fields.remove("locale").is_some());
+        let parsed: AppStatusResult = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.tooltip_mode, TooltipMode::Detailed);
+        assert_eq!(parsed.locale, Locale::En);
+
+        let old = json!({"tooltip_mode": "simple", "locale": "es"});
+        let parsed: AppSettingsResult = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.isolator_mode, IsolatorMode::SoundSystem);
     }
-}
-
-/// Clients keep working when an app from a newer version adds result fields.
-#[test]
-fn clients_ignore_unknown_result_fields() {
-    fn check<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
-        value: &T,
-        field: &str,
-        extra: Value,
-    ) {
-        let mut json = serde_json::to_value(value).unwrap();
-        json.as_object_mut().unwrap().insert(field.into(), extra);
-        let parsed: T = serde_json::from_value(json).unwrap();
-        assert_eq!(&parsed, value, "{field}");
-    }
-    check(&app_status(), "future_field", json!({"nested": [1, 2, 3]}));
-    check(&status(DeckId::A), "future_mixer", json!(true));
-    check(&midi_monitor(), "future_flag", json!("x"));
-    check(&midi_targets(), "future_list", json!([]));
-}
-
-/// An app from before tooltip settings were exposed still answers `app.status`.
-#[test]
-fn app_status_from_an_older_app_defaults_tooltip_mode_and_locale() {
-    let mut old = serde_json::to_value(app_status()).unwrap();
-    let fields = old.as_object_mut().unwrap();
-    assert!(fields.remove("tooltip_mode").is_some());
-    assert!(fields.remove("locale").is_some());
-    let parsed: AppStatusResult = serde_json::from_value(old).unwrap();
-    assert_eq!(parsed.tooltip_mode, TooltipMode::Detailed);
-    assert_eq!(parsed.locale, Locale::En);
-
-    let old = json!({"tooltip_mode": "simple", "locale": "es"});
-    let parsed: AppSettingsResult = serde_json::from_value(old).unwrap();
-    assert_eq!(parsed.isolator_mode, IsolatorMode::SoundSystem);
 }
 
 #[test]
@@ -1222,217 +1221,223 @@ fn concurrent_clients_overlap_get_their_own_answers_and_are_capped() {
 }
 
 #[test]
-fn protocol_errors_leave_the_same_connection_usable() {
-    let plays = Arc::new(AtomicUsize::new(0));
-    let count = plays.clone();
-    let (_server, endpoint) = serve(move |command: Command| {
-        match command {
-            Command::DeckCue(_) => panic!("intentional handler panic"),
-            Command::DeckPlay(_) => drop(count.fetch_add(1, Ordering::SeqCst)),
-            _ => {}
-        }
-        Ok(Reply::ACK)
-    });
-    within(move || {
-        let mut raw = Raw::connect(&endpoint);
-        let request = |id: u32, method: &str, params: &str| {
-            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#) + "\n"
-        };
-        let mut expect = |frame: &str, id: Value, code: i32| {
-            raw.send(frame.as_bytes());
-            let reply = raw.receive();
-            assert_eq!(reply["id"], id, "{frame} -> {reply}");
-            assert_eq!(reply["error"]["code"], code, "{frame} -> {reply}");
-        };
-        expect("{not json\n", Value::Null, PARSE_ERROR);
-        expect(
-            "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.ping\"}]\n",
-            Value::Null,
-            INVALID_REQUEST,
-        );
-        expect(
-            "{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"app.ping\"}\n",
-            json!(2),
-            INVALID_REQUEST,
-        );
-        expect(&request(3, "deck.eject", "{}"), json!(3), METHOD_NOT_FOUND);
-        for (method, params) in [
-            ("deck.play", r#"{"deck":"a","extra":1}"#),
-            ("deck.play", r#"{"deck":"c"}"#),
-            ("deck.play", "{}"),
-            ("deck.instant_double", r#"{"from_deck":"a","to_deck":"a"}"#),
-            ("audio.devices", r#"{"rescan":true}"#),
-            ("audio.status", r#"{"extra":1}"#),
-            ("audio.set", r#"{"cue_pairs":"3/4"}"#),
-            ("dvs.status", r#"{"deck":"a"}"#),
-            ("dvs.set", r#"{"mode":"abs"}"#),
-            ("dvs.set", r#"{"deck":"a","mode":"absolute"}"#),
-            ("dvs.set", r#"{"deck":"a","gain_db":3}"#),
-            ("dvs.set", r#"{"deck":"a","hold_ms":-1}"#),
-            ("dvs.set", r#"{"deck":"a","lead_in_offset_secs":"fast"}"#),
-            ("dvs.calibrate", r#"{"deck":"a","action":"stop"}"#),
-            ("dvs.calibrate", r#"{"deck":"a","extra":1}"#),
-            ("dvs.telemetry", r#"{"deck":"a","scope":1}"#),
-            ("dvs.telemetry", r#"{"deck":"a","scope_points":513}"#),
-            ("midi.ports", r#"{"rescan":true}"#),
-            ("midi.set", r#"{"input":"x"}"#),
-            ("midi.learn_start", "{}"),
-            ("midi.learn_start", r#"{"target":"param:x","timeout":1}"#),
-            ("midi.learn_bind", r#"{"cc":1}"#),
-            ("midi.learn_bind", r#"{"target":"param:x","cc":256}"#),
-            (
-                "midi.learn_bind",
-                r#"{"target":"param:x","cc":1,"relative":"offset"}"#,
-            ),
-            ("midi.preset_load", "{}"),
-            ("midi.preset_save", r#"{"name":"x","path":"y"}"#),
-        ] {
-            expect(&request(4, method, params), json!(4), INVALID_PARAMS);
-        }
-        expect(
-            &request(5, "deck.cue", r#"{"deck":"a"}"#),
-            json!(5),
-            INTERNAL_ERROR,
-        );
-        assert_eq!(plays.load(Ordering::SeqCst), 0);
+fn bad_frames_and_slow_answers_are_contained() {
+    // Protocol errors leave the same connection usable.
+    {
+        let plays = Arc::new(AtomicUsize::new(0));
+        let count = plays.clone();
+        let (_server, endpoint) = serve(move |command: Command| {
+            match command {
+                Command::DeckCue(_) => panic!("intentional handler panic"),
+                Command::DeckPlay(_) => drop(count.fetch_add(1, Ordering::SeqCst)),
+                _ => {}
+            }
+            Ok(Reply::ACK)
+        });
+        within(move || {
+            let mut raw = Raw::connect(&endpoint);
+            let request = |id: u32, method: &str, params: &str| {
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#)
+                    + "\n"
+            };
+            let mut expect = |frame: &str, id: Value, code: i32| {
+                raw.send(frame.as_bytes());
+                let reply = raw.receive();
+                assert_eq!(reply["id"], id, "{frame} -> {reply}");
+                assert_eq!(reply["error"]["code"], code, "{frame} -> {reply}");
+            };
+            expect("{not json\n", Value::Null, PARSE_ERROR);
+            expect(
+                "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.ping\"}]\n",
+                Value::Null,
+                INVALID_REQUEST,
+            );
+            expect(
+                "{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"app.ping\"}\n",
+                json!(2),
+                INVALID_REQUEST,
+            );
+            expect(&request(3, "deck.eject", "{}"), json!(3), METHOD_NOT_FOUND);
+            for (method, params) in [
+                ("deck.play", r#"{"deck":"a","extra":1}"#),
+                ("deck.play", r#"{"deck":"c"}"#),
+                ("deck.play", "{}"),
+                ("deck.instant_double", r#"{"from_deck":"a","to_deck":"a"}"#),
+                ("audio.devices", r#"{"rescan":true}"#),
+                ("audio.status", r#"{"extra":1}"#),
+                ("audio.set", r#"{"cue_pairs":"3/4"}"#),
+                ("dvs.status", r#"{"deck":"a"}"#),
+                ("dvs.set", r#"{"mode":"abs"}"#),
+                ("dvs.set", r#"{"deck":"a","mode":"absolute"}"#),
+                ("dvs.set", r#"{"deck":"a","gain_db":3}"#),
+                ("dvs.set", r#"{"deck":"a","hold_ms":-1}"#),
+                ("dvs.set", r#"{"deck":"a","lead_in_offset_secs":"fast"}"#),
+                ("dvs.calibrate", r#"{"deck":"a","action":"stop"}"#),
+                ("dvs.calibrate", r#"{"deck":"a","extra":1}"#),
+                ("dvs.telemetry", r#"{"deck":"a","scope":1}"#),
+                ("dvs.telemetry", r#"{"deck":"a","scope_points":513}"#),
+                ("midi.ports", r#"{"rescan":true}"#),
+                ("midi.set", r#"{"input":"x"}"#),
+                ("midi.learn_start", "{}"),
+                ("midi.learn_start", r#"{"target":"param:x","timeout":1}"#),
+                ("midi.learn_bind", r#"{"cc":1}"#),
+                ("midi.learn_bind", r#"{"target":"param:x","cc":256}"#),
+                (
+                    "midi.learn_bind",
+                    r#"{"target":"param:x","cc":1,"relative":"offset"}"#,
+                ),
+                ("midi.preset_load", "{}"),
+                ("midi.preset_save", r#"{"name":"x","path":"y"}"#),
+            ] {
+                expect(&request(4, method, params), json!(4), INVALID_PARAMS);
+            }
+            expect(
+                &request(5, "deck.cue", r#"{"deck":"a"}"#),
+                json!(5),
+                INTERNAL_ERROR,
+            );
+            assert_eq!(plays.load(Ordering::SeqCst), 0);
 
-        // A notification runs but is not answered, so the next line belongs to the request.
-        raw.send(b"{\"jsonrpc\":\"2.0\",\"method\":\"deck.play\",\"params\":{\"deck\":\"a\"}}\n");
-        let two = request(6, "app.ping", "{}") + &request(7, "deck.pause", r#"{"deck":"a"}"#);
-        raw.send(two.as_bytes());
-        for id in [6, 7] {
+            // A notification runs but is not answered, so the next line belongs to the request.
+            raw.send(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"deck.play\",\"params\":{\"deck\":\"a\"}}\n",
+            );
+            let two = request(6, "app.ping", "{}") + &request(7, "deck.pause", r#"{"deck":"a"}"#);
+            raw.send(two.as_bytes());
+            for id in [6, 7] {
+                let reply = raw.receive();
+                assert_eq!(reply["id"], id, "{reply}");
+                assert!(reply.get("result").is_some(), "{reply}");
+            }
+            assert_eq!(plays.load(Ordering::SeqCst), 1);
+        });
+    }
+    // Oversized frames are refused on both sides.
+    {
+        let (_server, endpoint) = serve(ack_all);
+        let target = endpoint.clone();
+        within(move || {
+            let mut raw = Raw::connect(&target);
+            raw.send(&vec![b'x'; MAX_FRAME_BYTES + 64 * 1024]);
             let reply = raw.receive();
-            assert_eq!(reply["id"], id, "{reply}");
-            assert!(reply.get("result").is_some(), "{reply}");
-        }
-        assert_eq!(plays.load(Ordering::SeqCst), 1);
-    });
+            assert_eq!(reply["id"], Value::Null);
+            assert_eq!(reply["error"]["code"], INVALID_REQUEST);
+            // Closed: end of stream, or a reset.
+            assert!(matches!(raw.0.read(&mut [0; 16]), Ok(0) | Err(_)));
+        });
+
+        let mut client = connect(&endpoint);
+        ping(&mut client).unwrap();
+        let huge = json!({"deck": "a", "path_key_or_path": "x".repeat(MAX_FRAME_BYTES)});
+        assert!(matches!(
+            raw_call(&mut client, "deck.load", huge),
+            Err(IpcError::FrameTooLarge)
+        ));
+        ping(&mut client).unwrap();
+    }
+    // A slow answer times out and closes the connection.
+    {
+        let (_server, endpoint) = serve(|_: Command| {
+            thread::sleep(Duration::from_millis(300));
+            Ok(Reply::ACK)
+        });
+        let mut client = connect(&endpoint);
+        let timeout = Duration::from_millis(50);
+        assert!(matches!(
+            client.call_raw("app.ping", Value::Null, timeout),
+            Err(IpcError::Timeout(after)) if after == timeout
+        ));
+        assert!(matches!(ping(&mut client), Err(IpcError::Disconnected)));
+    }
 }
 
 #[test]
-fn oversized_frames_are_refused_on_both_sides() {
-    let (_server, endpoint) = serve(ack_all);
-    let target = endpoint.clone();
-    within(move || {
-        let mut raw = Raw::connect(&target);
-        raw.send(&vec![b'x'; MAX_FRAME_BYTES + 64 * 1024]);
-        let reply = raw.receive();
-        assert_eq!(reply["id"], Value::Null);
-        assert_eq!(reply["error"]["code"], INVALID_REQUEST);
-        // Closed: end of stream, or a reset.
-        assert!(matches!(raw.0.read(&mut [0; 16]), Ok(0) | Err(_)));
-    });
+fn server_lifecycle_reports_absent_and_duplicate_and_shuts_down_cleanly() {
+    // Absent and duplicate servers are reported.
+    {
+        let endpoint = endpoint();
+        let absent = || {
+            let started = Instant::now();
+            assert!(matches!(
+                IpcClient::connect(&endpoint),
+                Err(IpcError::NotRunning)
+            ));
+            assert!(started.elapsed() < Duration::from_millis(500));
+        };
+        absent();
+        let start = || IpcServer::start(endpoint.clone(), Arc::new(ack_all));
+        let mut first = start().unwrap();
+        assert!(matches!(start(), Err(IpcError::AlreadyRunning)));
+        ping(&mut connect(&endpoint)).unwrap();
+        first.shutdown();
+        absent();
+        let _second = start().unwrap();
+        ping(&mut connect(&endpoint)).unwrap();
+    }
+    // Shutdown is quick joins every thread and frees the name.
+    {
+        let (entered, in_handler) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let gate = Mutex::new((entered, released));
+        let handler: Arc<dyn RequestHandler> = Arc::new(move |command: Command| {
+            if matches!(command, Command::DeckPlay(_)) {
+                let gate = gate.lock().unwrap();
+                gate.0.send(()).unwrap();
+                let _ = gate.1.recv_timeout(HANG);
+            }
+            Ok(Reply::ACK)
+        });
+        let endpoint = endpoint();
+        let mut server = IpcServer::start(endpoint.clone(), handler.clone()).unwrap();
+        let mut idle: Vec<_> = (0..3)
+            .map(|_| {
+                let mut client = connect(&endpoint);
+                ping(&mut client).unwrap();
+                client
+            })
+            .collect();
+        let mut busy = connect(&endpoint);
+        let call = thread::spawn(move || {
+            let reply = raw_call(&mut busy, "deck.play", json!({"deck": "a"}));
+            (busy, reply)
+        });
+        in_handler.recv_timeout(HANG).unwrap();
 
-    let mut client = connect(&endpoint);
-    ping(&mut client).unwrap();
-    let huge = json!({"deck": "a", "path_key_or_path": "x".repeat(MAX_FRAME_BYTES)});
-    assert!(matches!(
-        raw_call(&mut client, "deck.load", huge),
-        Err(IpcError::FrameTooLarge)
-    ));
-    ping(&mut client).unwrap();
-}
-
-#[test]
-fn absent_and_duplicate_servers_are_reported() {
-    let endpoint = endpoint();
-    let absent = || {
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            release.send(()).unwrap();
+        });
         let started = Instant::now();
+        server.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(Arc::strong_count(&handler), 1, "handler threads remain");
+        releaser.join().unwrap();
+        let (busy, reply) = call.join().unwrap();
+        reply.unwrap();
+        idle.push(busy);
+        server.shutdown();
+        drop(server);
+
+        for client in &mut idle {
+            assert!(matches!(ping(client), Err(IpcError::Disconnected)));
+        }
+        // A tool that keeps its dead connection open must not block the next app instance.
         assert!(matches!(
             IpcClient::connect(&endpoint),
             Err(IpcError::NotRunning)
         ));
-        assert!(started.elapsed() < Duration::from_millis(500));
-    };
-    absent();
-    let start = || IpcServer::start(endpoint.clone(), Arc::new(ack_all));
-    let mut first = start().unwrap();
-    assert!(matches!(start(), Err(IpcError::AlreadyRunning)));
-    ping(&mut connect(&endpoint)).unwrap();
-    first.shutdown();
-    absent();
-    let _second = start().unwrap();
-    ping(&mut connect(&endpoint)).unwrap();
-}
-
-#[test]
-fn shutdown_is_quick_joins_every_thread_and_frees_the_name() {
-    let (entered, in_handler) = mpsc::channel();
-    let (release, released) = mpsc::channel::<()>();
-    let gate = Mutex::new((entered, released));
-    let handler: Arc<dyn RequestHandler> = Arc::new(move |command: Command| {
-        if matches!(command, Command::DeckPlay(_)) {
-            let gate = gate.lock().unwrap();
-            gate.0.send(()).unwrap();
-            let _ = gate.1.recv_timeout(HANG);
+        for _ in 0..20 {
+            let mut server = IpcServer::start(endpoint.clone(), handler.clone()).unwrap();
+            ping(&mut connect(&endpoint)).unwrap();
+            server.shutdown();
         }
-        Ok(Reply::ACK)
-    });
-    let endpoint = endpoint();
-    let mut server = IpcServer::start(endpoint.clone(), handler.clone()).unwrap();
-    let mut idle: Vec<_> = (0..3)
-        .map(|_| {
-            let mut client = connect(&endpoint);
-            ping(&mut client).unwrap();
-            client
-        })
-        .collect();
-    let mut busy = connect(&endpoint);
-    let call = thread::spawn(move || {
-        let reply = raw_call(&mut busy, "deck.play", json!({"deck": "a"}));
-        (busy, reply)
-    });
-    in_handler.recv_timeout(HANG).unwrap();
-
-    let releaser = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
-        release.send(()).unwrap();
-    });
-    let started = Instant::now();
-    server.shutdown();
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
-    assert_eq!(Arc::strong_count(&handler), 1, "handler threads remain");
-    releaser.join().unwrap();
-    let (busy, reply) = call.join().unwrap();
-    reply.unwrap();
-    idle.push(busy);
-    server.shutdown();
-    drop(server);
-
-    for client in &mut idle {
-        assert!(matches!(ping(client), Err(IpcError::Disconnected)));
+        assert_eq!(Arc::strong_count(&handler), 1);
+        drop(idle);
     }
-    // A tool that keeps its dead connection open must not block the next app instance.
-    assert!(matches!(
-        IpcClient::connect(&endpoint),
-        Err(IpcError::NotRunning)
-    ));
-    for _ in 0..20 {
-        let mut server = IpcServer::start(endpoint.clone(), handler.clone()).unwrap();
-        ping(&mut connect(&endpoint)).unwrap();
-        server.shutdown();
-    }
-    assert_eq!(Arc::strong_count(&handler), 1);
-    drop(idle);
-}
-
-#[test]
-fn a_slow_answer_times_out_and_closes_the_connection() {
-    let (_server, endpoint) = serve(|_: Command| {
-        thread::sleep(Duration::from_millis(300));
-        Ok(Reply::ACK)
-    });
-    let mut client = connect(&endpoint);
-    let timeout = Duration::from_millis(50);
-    assert!(matches!(
-        client.call_raw("app.ping", Value::Null, timeout),
-        Err(IpcError::Timeout(after)) if after == timeout
-    ));
-    assert!(matches!(ping(&mut client), Err(IpcError::Disconnected)));
 }
 
 #[cfg(unix)]

@@ -584,133 +584,138 @@ mod tests {
         out
     }
 
-    /// Every slot hears its own pair, bit for bit, in each supported sample format.
     #[test]
-    fn one_interface_feeds_each_slot_its_own_pair_in_every_format() {
-        fn check<T>(level: impl Fn(usize) -> T)
-        where
-            T: Sample,
-            f32: FromSample<T>,
+    fn shared_interface_feeds_slot_pairs_and_silences_bad_input() {
+        // Every slot hears its own pair, bit for bit, in each supported sample format.
         {
-            let (mut processor, mut control) = processor(96_000, 6);
-            let mut captures = [0, 1, 2]
-                .map(|slot| attach_dvs(&mut control, slot, ChannelPair::new(slot as u16 * 2)));
-            // More frames than the scratch block holds, plus a torn frame at the end.
-            let frames = SCRATCH_FRAMES + 7;
-            let data: Vec<T> = (0..frames * 6 + 3).map(|index| level(index % 6)).collect();
-            process_capture_block(&mut processor, &data);
-            for (slot, capture) in captures.iter_mut().enumerate() {
-                let expected = [slot * 2, slot * 2 + 1].map(|ch| level(ch).to_sample::<f32>());
-                let heard = read_all(capture);
-                assert_eq!(heard.len(), frames * 2);
-                assert!(heard.as_chunks().0.iter().all(|frame| *frame == expected));
-                assert_eq!(capture.sample_rate(), 96_000, "never resampled");
-                assert!(!capture.take_discontinuity());
+            fn check<T>(level: impl Fn(usize) -> T)
+            where
+                T: Sample,
+                f32: FromSample<T>,
+            {
+                let (mut processor, mut control) = processor(96_000, 6);
+                let mut captures = [0, 1, 2]
+                    .map(|slot| attach_dvs(&mut control, slot, ChannelPair::new(slot as u16 * 2)));
+                // More frames than the scratch block holds, plus a torn frame at the end.
+                let frames = SCRATCH_FRAMES + 7;
+                let data: Vec<T> = (0..frames * 6 + 3).map(|index| level(index % 6)).collect();
+                process_capture_block(&mut processor, &data);
+                for (slot, capture) in captures.iter_mut().enumerate() {
+                    let expected = [slot * 2, slot * 2 + 1].map(|ch| level(ch).to_sample::<f32>());
+                    let heard = read_all(capture);
+                    assert_eq!(heard.len(), frames * 2);
+                    assert!(heard.as_chunks().0.iter().all(|frame| *frame == expected));
+                    assert_eq!(capture.sample_rate(), 96_000, "never resampled");
+                    assert!(!capture.take_discontinuity());
+                }
             }
+            check::<f32>(|channel| channel as f32 * 0.1 - 0.25);
+            check::<i16>(|channel| channel as i16 * 4_000 - 9_000);
+            check::<i32>(|channel| channel as i32 * 300_000_000 - 700_000_000);
+            check::<u16>(|channel| channel as u16 * 9_000 + 1_000);
         }
-        check::<f32>(|channel| channel as f32 * 0.1 - 0.25);
-        check::<i16>(|channel| channel as i16 * 4_000 - 9_000);
-        check::<i32>(|channel| channel as i32 * 300_000_000 - 700_000_000);
-        check::<u16>(|channel| channel as u16 * 9_000 + 1_000);
+
+        // Bad samples and channel layouts stay silent.
+        {
+            let (mut stereo, mut control) = processor(48_000, 2);
+            let mut good = attach_dvs(&mut control, 0, ChannelPair::CH_1_2);
+            let mut outside = attach_dvs(&mut control, 1, ChannelPair::new(u16::MAX));
+            process_capture_block(
+                &mut stereo,
+                &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5],
+            );
+            assert_eq!(read_all(&mut good), [0.0, 0.0, 0.0, 0.5]);
+            assert_eq!(read_all(&mut outside), [0.0; 4]);
+
+            let (mut mono, mut control) = processor(48_000, 1);
+            let mut both = attach_dvs(&mut control, 0, ChannelPair::CH_1_2);
+            process_capture_block(&mut mono, &[0.25_f32, -0.5]);
+            assert_eq!(read_all(&mut both), [0.25, 0.25, -0.5, -0.5]);
+
+            let (mut empty, _control) = processor(48_000, 0);
+            process_capture_block(&mut empty, &[0.5_f32; 8]);
+        }
     }
 
     #[test]
-    fn bad_samples_and_channel_layouts_stay_silent() {
-        let (mut stereo, mut control) = processor(48_000, 2);
-        let mut good = attach_dvs(&mut control, 0, ChannelPair::CH_1_2);
-        let mut outside = attach_dvs(&mut control, 1, ChannelPair::new(u16::MAX));
-        process_capture_block(
-            &mut stereo,
-            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5],
-        );
-        assert_eq!(read_all(&mut good), [0.0, 0.0, 0.0, 0.5]);
-        assert_eq!(read_all(&mut outside), [0.0; 4]);
+    fn input_rings_drop_whole_blocks_and_always_retire() {
+        // Dvs ring wraps and drops whole blocks when full.
+        {
+            let (mut processor, mut control) = processor(8_000, 2); // 2,000-frame ring
+            let mut capture = attach_dvs(&mut control, 0, ChannelPair::CH_1_2);
+            let block = |start: usize| -> Vec<f32> {
+                (start..start + 300)
+                    .flat_map(|frame| [frame as f32, -(frame as f32)])
+                    .collect()
+            };
+            for index in 0..20 {
+                process_capture_block(&mut processor, &block(index * 300));
+                assert_eq!(read_all(&mut capture), block(index * 300), "block {index}");
+            }
+            assert_eq!(
+                capture.read(&mut [0.0; 64]),
+                0,
+                "an empty ring reads nothing"
+            );
 
-        let (mut mono, mut control) = processor(48_000, 1);
-        let mut both = attach_dvs(&mut control, 0, ChannelPair::CH_1_2);
-        process_capture_block(&mut mono, &[0.25_f32, -0.5]);
-        assert_eq!(read_all(&mut both), [0.25, 0.25, -0.5, -0.5]);
+            for index in 0..7 {
+                process_capture_block(&mut processor, &block(index * 300));
+            }
+            assert_eq!(capture.dropped_frames(), 300);
+            assert!(capture.take_discontinuity());
+            assert!(!capture.take_discontinuity());
+            let kept: Vec<f32> = (0..6).flat_map(|index| block(index * 300)).collect();
+            assert_eq!(read_all(&mut capture), kept, "no partial block is written");
 
-        let (mut empty, _control) = processor(48_000, 0);
-        process_capture_block(&mut empty, &[0.5_f32; 8]);
-    }
-
-    #[test]
-    fn dvs_ring_wraps_and_drops_whole_blocks_when_full() {
-        let (mut processor, mut control) = processor(8_000, 2); // 2,000-frame ring
-        let mut capture = attach_dvs(&mut control, 0, ChannelPair::CH_1_2);
-        let block = |start: usize| -> Vec<f32> {
-            (start..start + 300)
-                .flat_map(|frame| [frame as f32, -(frame as f32)])
-                .collect()
-        };
-        for index in 0..20 {
-            process_capture_block(&mut processor, &block(index * 300));
-            assert_eq!(read_all(&mut capture), block(index * 300), "block {index}");
+            // The device lost samples itself: the next block carries the flag.
+            control.health.record(StreamErrorKind::Xrun);
+            process_capture_block(&mut processor, &block(0));
+            assert!(capture.take_discontinuity());
+            assert_eq!(capture.dropped_frames(), 300);
         }
-        assert_eq!(
-            capture.read(&mut [0.0; 64]),
-            0,
-            "an empty ring reads nothing"
-        );
 
-        for index in 0..7 {
-            process_capture_block(&mut processor, &block(index * 300));
-        }
-        assert_eq!(capture.dropped_frames(), 300);
-        assert!(capture.take_discontinuity());
-        assert!(!capture.take_discontinuity());
-        let kept: Vec<f32> = (0..6).flat_map(|index| block(index * 300)).collect();
-        assert_eq!(read_all(&mut capture), kept, "no partial block is written");
+        // Rings always return through the retire ring.
+        {
+            let (mut processor, mut control) = processor(48_000, 2);
+            let first = attach_dvs(&mut control, 0, ChannelPair::CH_1_2);
+            process_capture_block(&mut processor, &[0.1_f32; 8]);
 
-        // The device lost samples itself: the next block carries the flag.
-        control.health.record(StreamErrorKind::Xrun);
-        process_capture_block(&mut processor, &block(0));
-        assert!(capture.take_discontinuity());
-        assert_eq!(capture.dropped_frames(), 300);
-    }
+            // A swap retires the ring it replaces; nothing is freed until the control side pops it.
+            let second = attach_dvs(&mut control, 0, ChannelPair::CH_1_2);
+            process_capture_block(&mut processor, &[0.2_f32; 8]);
+            assert!(!first.is_abandoned());
+            assert_eq!(control.take_retired().map(|retired| retired.slot), Some(0));
+            assert!(first.is_abandoned());
+            assert_eq!(second.available_frames(), 4);
 
-    #[test]
-    fn rings_always_return_through_the_retire_ring() {
-        let (mut processor, mut control) = processor(48_000, 2);
-        let first = attach_dvs(&mut control, 0, ChannelPair::CH_1_2);
-        process_capture_block(&mut processor, &[0.1_f32; 8]);
-
-        // A swap retires the ring it replaces; nothing is freed until the control side pops it.
-        let second = attach_dvs(&mut control, 0, ChannelPair::CH_1_2);
-        process_capture_block(&mut processor, &[0.2_f32; 8]);
-        assert!(!first.is_abandoned());
-        assert_eq!(control.take_retired().map(|retired| retired.slot), Some(0));
-        assert!(first.is_abandoned());
-        assert_eq!(second.available_frames(), 4);
-
-        // With no room to retire, commands wait instead of dropping a ring in the callback.
-        let mut captures = Vec::new();
-        for _ in 0..RETIRE_SLOTS + 1 {
-            captures.push(attach_dvs(&mut control, 0, ChannelPair::CH_1_2));
+            // With no room to retire, commands wait instead of dropping a ring in the callback.
+            let mut captures = Vec::new();
+            for _ in 0..RETIRE_SLOTS + 1 {
+                captures.push(attach_dvs(&mut control, 0, ChannelPair::CH_1_2));
+                process_capture_block(&mut processor, &[0.3_f32; 2]);
+            }
+            assert!(processor.retired.is_full());
+            assert!(!second.is_abandoned() && captures.iter().all(|ring| !ring.is_abandoned()));
+            while control.take_retired().is_some() {}
             process_capture_block(&mut processor, &[0.3_f32; 2]);
-        }
-        assert!(processor.retired.is_full());
-        assert!(!second.is_abandoned() && captures.iter().all(|ring| !ring.is_abandoned()));
-        while control.take_retired().is_some() {}
-        process_capture_block(&mut processor, &[0.3_f32; 2]);
-        while control.take_retired().is_some() {}
+            while control.take_retired().is_some() {}
 
-        // Teardown returns the attached ring and one whose command never ran.
-        let (producer, consumer) = input_ring();
-        let attach = CaptureCommand::Attach {
-            slot: 2,
-            pair: ChannelPair::CH_1_2,
-            sink: CaptureSink::Bus(FeedState::new(producer, Arc::new(InputStats::default()))),
-        };
-        assert!(control.send(attach).is_ok());
-        drop(processor);
-        assert!(!control.is_finished());
-        let slots: Vec<usize> =
-            std::iter::from_fn(|| control.take_retired().map(|retired| retired.slot)).collect();
-        assert_eq!(slots, [0, 2]);
-        assert!(control.is_finished());
-        assert!(consumer.is_abandoned());
+            // Teardown returns the attached ring and one whose command never ran.
+            let (producer, consumer) = input_ring();
+            let attach = CaptureCommand::Attach {
+                slot: 2,
+                pair: ChannelPair::CH_1_2,
+                sink: CaptureSink::Bus(FeedState::new(producer, Arc::new(InputStats::default()))),
+            };
+            assert!(control.send(attach).is_ok());
+            drop(processor);
+            assert!(!control.is_finished());
+            let slots: Vec<usize> =
+                std::iter::from_fn(|| control.take_retired().map(|retired| retired.slot)).collect();
+            assert_eq!(slots, [0, 2]);
+            assert!(control.is_finished());
+            assert!(consumer.is_abandoned());
+        }
     }
 
     #[test]

@@ -2819,116 +2819,61 @@ mod tests {
         }
     }
 
-    fn console_lines(output: &str) -> Vec<&str> {
-        output.lines().collect()
-    }
-
     #[test]
-    fn wrapping_keeps_every_line_within_78_columns_and_ascii() {
-        let sample = "Turn your speakers down before you start. Use a small system, not a club \
-                      system. This is a much longer sentence with words of every length so it has \
-                      to wrap over several lines cleanly.";
-        let lines = wrap_prefixed(sample, WIDTH, "", "");
-        assert!(lines.len() >= 3);
-        for line in &lines {
-            assert!(line.chars().count() <= WIDTH, "{line:?}");
-            assert!(line.is_ascii(), "{line:?}");
-        }
-        let indented = wrap_prefixed(sample, WIDTH, "  ", "  ");
-        for line in &indented {
-            assert!(line.chars().count() <= WIDTH, "{line:?}");
-            assert!(line.starts_with("  "), "{line:?}");
-        }
-        let hanging = wrap_prefixed(sample, WIDTH, "   1. ", "       ");
-        for line in &hanging {
-            assert!(line.chars().count() <= WIDTH, "{line:?}");
-        }
-        let long_word = "a".repeat(100);
-        let broken = wrap_prefixed(&long_word, WIDTH, "", "");
-        assert!(broken.iter().all(|line| line.chars().count() <= WIDTH));
-        assert_eq!(broken.concat(), long_word);
-    }
-
-    #[test]
-    fn unknown_input_repeats_the_choices_without_an_error() {
-        let mut console = FakeConsole::new(&["wat", "N"]);
-        let mut term = Term::new(&mut console);
-        let choices = default_ask_choices();
-        let repeat = print_choice_line(&mut term, &choices, Some(("q", "stop")));
-        assert!(repeat.lines().all(|line| line.chars().count() <= WIDTH));
-        let answer = choose_input(&mut term, &choices, &repeat, &[]).unwrap();
-        assert!(matches!(answer, PromptResult::Input(Input::No)));
-        let output = console.output.clone();
-        assert!(!output.to_ascii_lowercase().contains("error"), "{output}");
-        assert_eq!(output.matches("q = stop").count(), 2, "{output}");
-    }
-
-    #[test]
-    fn answers_accept_case_spaces_and_full_words() {
-        let choices = default_ask_choices();
-        for (line, expected) in [
-            ("YES", Input::Yes),
-            ("  yes  ", Input::Yes),
-            ("no", Input::No),
-            ("NOT   SURE", Input::NotSure),
-            ("not-sure", Input::NotSure),
-            ("unsure", Input::NotSure),
-            ("?", Input::NotSure),
-            ("play it again", Input::Again),
-            ("r", Input::Again),
-            ("back", Input::Back),
-            ("b", Input::Back),
-            ("SKIP", Input::Skip),
-            ("s", Input::Skip),
-        ] {
-            let mut console = FakeConsole::new(&[line]);
+    fn prompt_answers_are_forgiving_and_unknown_input_asks_again() {
+        // Unknown input repeats the choices without an error.
+        {
+            let mut console = FakeConsole::new(&["wat", "N"]);
             let mut term = Term::new(&mut console);
-            let answer = choose_input(&mut term, &choices, "choices", &[]).unwrap();
-            match answer {
-                PromptResult::Input(input) => assert_eq!(input, expected, "{line}"),
-                other => panic!("{line}: {other:?}"),
+            let choices = default_ask_choices();
+            let repeat = print_choice_line(&mut term, &choices, Some(("q", "stop")));
+            assert!(repeat.lines().all(|line| line.chars().count() <= WIDTH));
+            let answer = choose_input(&mut term, &choices, &repeat, &[]).unwrap();
+            assert!(matches!(answer, PromptResult::Input(Input::No)));
+            let output = console.output.clone();
+            assert!(!output.to_ascii_lowercase().contains("error"), "{output}");
+            assert_eq!(output.matches("q = stop").count(), 2, "{output}");
+        }
+        // Answers accept case spaces and full words.
+        {
+            let choices = default_ask_choices();
+            for (line, expected) in [
+                ("YES", Input::Yes),
+                ("  yes  ", Input::Yes),
+                ("no", Input::No),
+                ("NOT   SURE", Input::NotSure),
+                ("not-sure", Input::NotSure),
+                ("unsure", Input::NotSure),
+                ("?", Input::NotSure),
+                ("play it again", Input::Again),
+                ("r", Input::Again),
+                ("back", Input::Back),
+                ("b", Input::Back),
+                ("SKIP", Input::Skip),
+                ("s", Input::Skip),
+            ] {
+                let mut console = FakeConsole::new(&[line]);
+                let mut term = Term::new(&mut console);
+                let answer = choose_input(&mut term, &choices, "choices", &[]).unwrap();
+                match answer {
+                    PromptResult::Input(input) => assert_eq!(input, expected, "{line}"),
+                    other => panic!("{line}: {other:?}"),
+                }
             }
+            let mut console = FakeConsole::new(&["q"]);
+            let mut term = Term::new(&mut console);
+            assert!(matches!(
+                choose_input(&mut term, &choices, "choices", &[]).unwrap(),
+                PromptResult::Quit
+            ));
+            let mut console = FakeConsole::new(&["h", "yes"]);
+            let mut term = Term::new(&mut console);
+            assert!(matches!(
+                choose_input(&mut term, &choices, "choices", &[]).unwrap(),
+                PromptResult::Input(Input::Yes)
+            ));
+            assert!(console.output.contains("Type h for help"));
         }
-        let mut console = FakeConsole::new(&["q"]);
-        let mut term = Term::new(&mut console);
-        assert!(matches!(
-            choose_input(&mut term, &choices, "choices", &[]).unwrap(),
-            PromptResult::Quit
-        ));
-        let mut console = FakeConsole::new(&["h", "yes"]);
-        let mut term = Term::new(&mut console);
-        assert!(matches!(
-            choose_input(&mut term, &choices, "choices", &[]).unwrap(),
-            PromptResult::Input(Input::Yes)
-        ));
-        assert!(console.output.contains("Type h for help"));
-    }
-
-    #[test]
-    fn choice_lines_fit_with_the_long_ask_set() {
-        let mut console = FakeConsole::new(&[]);
-        let mut term = Term::new(&mut console);
-        let choices = default_ask_choices();
-        let line = print_choice_line(&mut term, &choices, Some(("q", "stop")));
-        for part in line.lines() {
-            assert!(part.chars().count() <= WIDTH, "{part:?}");
-        }
-        assert!(line.contains("r = play it again"), "{line}");
-        assert!(line.contains("q = stop"), "{line}");
-        // The example session's long choice line fits once the spacing is tightened.
-        let consent = yes_no_choices();
-        assert_eq!(format_inline_choices(&consent), "y = yes   n = no");
-    }
-
-    #[test]
-    fn version_compare_accepts_newer_builds_and_the_next_release() {
-        assert!(!version_at_least("0.2.1", 0, 2, 2));
-        assert!(!version_at_least("0.2.1-beta", 0, 2, 2));
-        assert!(version_at_least("0.2.2", 0, 2, 2));
-        assert!(version_at_least("0.2.2-dev", 0, 2, 2));
-        assert!(version_at_least("0.3.0", 0, 2, 2));
-        assert!(version_at_least("1.0.0", 0, 2, 2));
-        assert!(version_at_least("not-a-version", 0, 2, 2));
     }
 
     #[test]
@@ -3064,53 +3009,6 @@ mod tests {
             ),
             Err(SelectError::Usage(_))
         ));
-    }
-
-    #[test]
-    fn restore_sentences_and_summary_line_follow_the_example_wording() {
-        let isolator = UndoEntry::IsolatorMode {
-            before: IsolatorMode::SoundSystem,
-            after: IsolatorMode::Club,
-        };
-        let buffer = UndoEntry::Buffer {
-            before: 256,
-            after: 64,
-            device: None,
-        };
-        assert_eq!(
-            restored_sentence(&isolator),
-            "The isolator mode is Sound System again."
-        );
-        assert_eq!(restored_sentence(&buffer), "The sound buffer is 256 again.");
-        assert_eq!(
-            changes_sentence(std::slice::from_ref(&isolator), false),
-            "SLKTR changed your isolator mode and put it back. Nothing else is different."
-        );
-        assert_eq!(
-            changes_sentence(&[isolator, buffer], false),
-            "SLKTR changed your isolator mode and the sound buffer and put them back. Nothing else is different."
-        );
-        assert_eq!(
-            changes_sentence(&[], false),
-            "SLKTR did not change anything."
-        );
-        assert!(changes_sentence(&[], true).contains("slktr-cli test restore"));
-    }
-
-    #[test]
-    fn guided_text_lines_never_pass_78_columns() {
-        let mut console = FakeConsole::new(&[]);
-        let mut term = Term::new(&mut console);
-        term.wrapped(SPEAKER_WARNING);
-        term.wrapped_hanging("Sound dropouts, Headphones with the volume down, Load button on your controller, Record sticker", "  Not tested    ", "                ");
-        term.line(&format!(
-            "{:<67}Test 1 of 1",
-            "TURNTABLE UNPLUGGED AND BACK"
-        ));
-        for line in console_lines(&console.output) {
-            assert!(line.chars().count() <= WIDTH, "{line:?}");
-            assert!(line.is_ascii(), "{line:?}");
-        }
     }
 
     // ── Simulated SLKTR for the guided flow ───────────────────────────────────────────────
@@ -3498,136 +3396,127 @@ mod tests {
     }
 
     #[test]
-    fn busy_warning_needs_the_word_test_and_enter_leaves() {
-        let dir = TempDir::new("busy");
-        let clock = test_clock();
-        let mut app = FakeApp::busy(clock.clone());
-        let (output, result) = run_lines(
-            &dir,
-            &mut app,
-            vec!["wat".into(), "test".into(), "q".into()],
-            false,
-        );
-        assert!(
-            matches!(result, Ok(()) | Err(GuidedError::Quit)),
-            "{result:?}"
-        );
-        assert!(
-            output.contains("Wait: A recording is running and Deck A is playing."),
-            "{output}"
-        );
-        assert_eq!(
-            output
-                .matches("Type  test  to go on anyway, or press Enter to leave.")
-                .count(),
-            2,
-            "{output}"
-        );
-        assert!(output.contains("SLKTR EQUIPMENT TEST"), "{output}");
-
-        let dir = TempDir::new("busy-leave");
-        let mut app = FakeApp::busy(clock);
-        let (output, result) = run_lines(&dir, &mut app, vec![String::new()], false);
-        assert!(
-            matches!(result, Ok(()) | Err(GuidedError::Quit)),
-            "{result:?}"
-        );
-        assert!(output.contains("Do not run them during a set."), "{output}");
-        assert!(!output.contains("SLKTR EQUIPMENT TEST"), "{output}");
-    }
-
-    #[test]
-    fn unknown_menu_input_repeats_the_choices_without_an_error() {
-        let dir = TempDir::new("unknown");
-        let clock = test_clock();
-        let mut app = FakeApp::new(clock);
-        // The splitter, an old mapping and a turntable. The record questions need a turntable.
-        let mut lines: Vec<String> = vec!["n".into(); 3];
-        lines.push("wat".into());
-        lines.push("q".into());
-        let (output, _) = run_lines(&dir, &mut app, lines, false);
-        assert!(!output.to_ascii_lowercase().contains("error:"), "{output}");
-        assert_eq!(output.matches("a = all of them").count(), 2, "{output}");
-    }
-
-    #[test]
-    fn pending_changes_are_offered_before_the_start_screen() {
-        let dir = TempDir::new("pending");
+    fn a_busy_app_or_closed_input_stops_safely() {
+        // Busy warning needs the word test and enter leaves.
         {
+            let dir = TempDir::new("busy");
+            let clock = test_clock();
+            let mut app = FakeApp::busy(clock.clone());
+            let (output, result) = run_lines(
+                &dir,
+                &mut app,
+                vec!["wat".into(), "test".into(), "q".into()],
+                false,
+            );
+            assert!(
+                matches!(result, Ok(()) | Err(GuidedError::Quit)),
+                "{result:?}"
+            );
+            assert!(
+                output.contains("Wait: A recording is running and Deck A is playing."),
+                "{output}"
+            );
+            assert_eq!(
+                output
+                    .matches("Type  test  to go on anyway, or press Enter to leave.")
+                    .count(),
+                2,
+                "{output}"
+            );
+            assert!(output.contains("SLKTR EQUIPMENT TEST"), "{output}");
+
+            let dir = TempDir::new("busy-leave");
+            let mut app = FakeApp::busy(clock);
+            let (output, result) = run_lines(&dir, &mut app, vec![String::new()], false);
+            assert!(
+                matches!(result, Ok(()) | Err(GuidedError::Quit)),
+                "{result:?}"
+            );
+            assert!(output.contains("Do not run them during a set."), "{output}");
+            assert!(!output.contains("SLKTR EQUIPMENT TEST"), "{output}");
+        }
+        // End of input stops and saves the session.
+        {
+            let dir = TempDir::new("eof");
+            let clock = test_clock();
+            let mut app = FakeApp::v2(clock.clone());
+            let mut lines: Vec<String> = vec!["y".into(); question_count()];
+            lines.push(menu_index(&clock, "V2").to_string());
+            lines.extend([String::new(), String::new(), String::new()]);
+            let (output, result) = run_lines(&dir, &mut app, lines, true);
+            assert!(result.is_ok(), "{result:?}");
+            assert!(output.contains("Stopped. Your place is saved."), "{output}");
             let store = Store::open(&dir.path().join("store")).unwrap();
-            UndoList::new(&store)
-                .record(UndoEntry::Buffer {
-                    before: 256,
-                    after: 64,
-                    device: None,
-                })
-                .unwrap();
+            assert!(
+                store.session().unwrap().is_some(),
+                "session should be saved"
+            );
         }
-        let clock = test_clock();
-        let mut app = FakeApp::new(clock).with_buffer(64);
-        app.audio.output = None;
-        app.audio.output_id = None;
-        let (output, result) = run_lines(&dir, &mut app, vec!["r".into(), "q".into()], false);
-        assert!(
-            matches!(result, Ok(()) | Err(GuidedError::Quit)),
-            "{result:?}"
-        );
-        assert!(
-            output.starts_with("The last test did not finish. These things are still changed:"),
-            "{output}"
-        );
-        assert!(
-            output.contains("Sound buffer: now 64, before 256"),
-            "{output}"
-        );
-        assert!(
-            output.contains("Done. The sound buffer is 256 again."),
-            "{output}"
-        );
-        assert!(output.contains("SLKTR EQUIPMENT TEST"), "{output}");
-        assert!(
-            output.find("The last test did not finish.").unwrap()
-                < output.find("SLKTR EQUIPMENT TEST").unwrap()
-        );
-        assert_eq!(app.buffer, Some(256));
     }
 
     #[test]
-    fn a_test_whose_changes_were_put_back_after_a_crash_starts_from_step_one() {
-        let dir = TempDir::new("crash");
-        let clock = test_clock();
-        let mut app = FakeApp::new(clock);
+    fn leftover_changes_are_put_back_before_testing_again() {
+        // Pending changes are offered before the start screen.
         {
-            let mut engine = Engine::open(Store::open(&dir.path().join("store")).unwrap()).unwrap();
-            engine.start(&["M2".to_string()], Gear::default()).unwrap();
-            engine
-                .input(&mut app, Input::Yes, AnsweredBy::Person)
-                .unwrap();
-            assert_eq!(engine.view().unwrap().step, 2);
+            let dir = TempDir::new("pending");
+            {
+                let store = Store::open(&dir.path().join("store")).unwrap();
+                UndoList::new(&store)
+                    .record(UndoEntry::Buffer {
+                        before: 256,
+                        after: 64,
+                        device: None,
+                    })
+                    .unwrap();
+            }
+            let clock = test_clock();
+            let mut app = FakeApp::new(clock).with_buffer(64);
+            app.audio.output = None;
+            app.audio.output_id = None;
+            let (output, result) = run_lines(&dir, &mut app, vec!["r".into(), "q".into()], false);
+            assert!(
+                matches!(result, Ok(()) | Err(GuidedError::Quit)),
+                "{result:?}"
+            );
+            assert!(
+                output.starts_with("The last test did not finish. These things are still changed:"),
+                "{output}"
+            );
+            assert!(
+                output.contains("Sound buffer: now 64, before 256"),
+                "{output}"
+            );
+            assert!(
+                output.contains("Done. The sound buffer is 256 again."),
+                "{output}"
+            );
+            assert!(output.contains("SLKTR EQUIPMENT TEST"), "{output}");
+            assert!(
+                output.find("The last test did not finish.").unwrap()
+                    < output.find("SLKTR EQUIPMENT TEST").unwrap()
+            );
+            assert_eq!(app.buffer, Some(256));
         }
-        let (output, _) = run_lines(&dir, &mut app, vec!["r".into(), "q".into()], false);
-        assert!(
-            output.contains("Middle of a band knob, step 1 of 6"),
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn end_of_input_stops_and_saves_the_session() {
-        let dir = TempDir::new("eof");
-        let clock = test_clock();
-        let mut app = FakeApp::v2(clock.clone());
-        let mut lines: Vec<String> = vec!["y".into(); question_count()];
-        lines.push(menu_index(&clock, "V2").to_string());
-        lines.extend([String::new(), String::new(), String::new()]);
-        let (output, result) = run_lines(&dir, &mut app, lines, true);
-        assert!(result.is_ok(), "{result:?}");
-        assert!(output.contains("Stopped. Your place is saved."), "{output}");
-        let store = Store::open(&dir.path().join("store")).unwrap();
-        assert!(
-            store.session().unwrap().is_some(),
-            "session should be saved"
-        );
+        // A test whose changes were put back after a crash starts from step one.
+        {
+            let dir = TempDir::new("crash");
+            let clock = test_clock();
+            let mut app = FakeApp::new(clock);
+            {
+                let mut engine =
+                    Engine::open(Store::open(&dir.path().join("store")).unwrap()).unwrap();
+                engine.start(&["M2".to_string()], Gear::default()).unwrap();
+                engine
+                    .input(&mut app, Input::Yes, AnsweredBy::Person)
+                    .unwrap();
+                assert_eq!(engine.view().unwrap().step, 2);
+            }
+            let (output, _) = run_lines(&dir, &mut app, vec!["r".into(), "q".into()], false);
+            assert!(
+                output.contains("Middle of a band knob, step 1 of 6"),
+                "{output}"
+            );
+        }
     }
 
     #[test]

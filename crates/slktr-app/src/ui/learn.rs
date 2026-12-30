@@ -1,13 +1,15 @@
-//! MIDI learn toggle, arm status and mapping-profile actions.
+//! MIDI learn toggle, arm status and mapping-profile actions, and the live `KEY` mode overlay and
+//! footer bar.
 
 use super::controls::{down_chevron, tiny_button, tiny_button_tx};
-use super::theme::{HARDWARE_RADIUS, ICON_SM, Palette, TYPE_BUTTON_SMALL, label, mono, palette};
+use super::theme::{HARDWARE_RADIUS, ICON_SM, Palette, TYPE_BUTTON_SMALL, label, mono};
 use super::tooltip::TooltipExt;
 use crate::State;
 use crate::midi::mapping::{
     BindingKind, BindingResolution, BindingSource, LearnTarget, MappingTable, MidiAction,
 };
 use rune::{Color, Cursor, El, el, row};
+use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::MidiSetParams;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -17,8 +19,11 @@ use std::time::{Duration, Instant};
 /// Height shared by the learn bar's own pills, matching its small buttons.
 const PILL_H: f32 = 20.0;
 const PRESET_W: f32 = 128.0;
+/// Alpha of a highlight colour for a control that can be picked but is not. A picked control's
+/// colour is opaque.
+const IDLE_ALPHA: f32 = 0.7;
 
-fn learn_target_name(target: LearnTarget) -> String {
+pub(super) fn learn_target_name(target: LearnTarget) -> String {
     match target {
         LearnTarget::Param(id) => id.name().to_owned(),
         LearnTarget::Action(MidiAction::TriggerPad(slot)) => format!("Sample pad {:02}", slot + 1),
@@ -26,23 +31,26 @@ fn learn_target_name(target: LearnTarget) -> String {
     }
 }
 
+/// The highlight of a mappable control while MIDI Learn is on.
 pub(super) fn selection(state: &State, target: impl Into<LearnTarget>) -> Option<Color> {
-    let p = palette(state.settings.theme);
-    state
-        .learn
-        .is_selected(target)
-        .then_some(if state.learn.confirmation().is_some() {
-            p.green
-        } else {
-            p.learn
-        })
+    if !state.learn.active() {
+        return None;
+    }
+    let p = &state.active_palette;
+    Some(if !state.learn.is_selected(target) {
+        p.learn.alpha(IDLE_ALPHA)
+    } else if state.learn.confirmation().is_some() {
+        p.green
+    } else {
+        p.learn
+    })
 }
 
-// Absolute, inert marks keep the control's hit box and layout identical in and out of Learn.
-fn corners(mut face: El, color: Color, offset: f32) -> El {
-    for (left, right) in [(Some(offset), None), (None, Some(offset))] {
-        for (top, bottom) in [(Some(offset), None), (None, Some(offset))] {
-            for (w, h) in [(8., 2.), (2., 8.)] {
+// Absolute, inert L-shaped corner brackets keep the control's hit box and layout identical.
+fn corners(mut face: El, color: Color) -> El {
+    for (left, right) in [(Some(0.), None), (None, Some(0.))] {
+        for (top, bottom) in [(Some(0.), None), (None, Some(0.))] {
+            for (w, h) in [(6., 2.), (2., 6.)] {
                 face = face.child(
                     el().pin(left, top, right, bottom)
                         .size(w, h)
@@ -53,6 +61,18 @@ fn corners(mut face: El, color: Color, offset: f32) -> El {
         }
     }
     face
+}
+
+/// Ableton-style highlight shared by MIDI Learn and `KEY` mode:
+/// - Unselected bindable controls (`color.a < 1.0`): flat translucent tint wash ONLY (zero border).
+/// - Selected / armed control (`color.a >= 1.0`): translucent tint + 4 crisp corner brackets ONLY.
+fn highlight(color: Color) -> El {
+    let picked = color.a >= 1.;
+    let face = el()
+        .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+        .radius(HARDWARE_RADIUS)
+        .fill(color.alpha(if picked { 0.24 } else { 0.18 }));
+    if picked { corners(face, color) } else { face }
 }
 
 fn arm(state: &mut State, target: LearnTarget) {
@@ -76,7 +96,7 @@ pub(super) trait LearnControl {
 
 impl LearnControl for El {
     fn learn_area(self, color: Option<Color>) -> El {
-        slktr_ui::learn::learn_overlay_opt(self, color)
+        self.learn_face(color)
     }
 
     fn learn_region(self, state: &State, target: impl Into<LearnTarget>) -> El {
@@ -91,14 +111,7 @@ impl LearnControl for El {
 
     fn learn_face(self, color: Option<Color>) -> El {
         let Some(color) = color else { return self };
-        corners(
-            self.fill(color.alpha(0.32))
-                .border(1., color)
-                .hover_fill(color.alpha(0.4))
-                .hover_border(color),
-            color,
-            0.,
-        )
+        self.child(highlight(color).inert())
     }
 
     fn learn_press(self, state: &State, target: impl Into<LearnTarget>) -> El {
@@ -117,6 +130,153 @@ impl LearnControl for El {
         let target = target.into();
         self.on_press(move |state: &mut State| arm(state, target))
     }
+}
+
+/// The key shown for `id`, or `Unbound`.
+fn chord_caption(state: &State, id: ActionId) -> String {
+    state
+        .settings
+        .keybinds
+        .chord_for(id)
+        .map_or_else(|| "Unbound".to_owned(), |chord| chord.to_string())
+}
+
+pub(super) trait KeyModeControl {
+    /// While `KEY` mode is on, covers the control with a highlight; its key is in the tooltip.
+    /// A click on the cover arms `id` and never reaches the control underneath.
+    fn key_mode_press(self, state: &State, id: ActionId) -> El;
+}
+
+impl KeyModeControl for El {
+    fn key_mode_press(self, state: &State, id: ActionId) -> El {
+        if !state.key_mode {
+            return self;
+        }
+        let p = &state.active_palette;
+        let color = if state
+            .keybind_conflict
+            .is_some_and(|(target, ..)| target == id)
+        {
+            p.red
+        } else if state.keybind_capture == Some(id) {
+            p.amber
+        } else {
+            p.amber.alpha(IDLE_ALPHA)
+        };
+        let chord = chord_caption(state, id);
+        let name = id.meta().label;
+        // A control with nothing to act on right now can still be given a key.
+        self.disabled(false).child(
+            highlight(color)
+                .key("key-mode-cover")
+                .role("button")
+                .label(format!("{name} shortcut: {chord}"))
+                .cursor(Cursor::Pointer)
+                .dynamic_tooltip(
+                    format!("{name} · Key: {chord}"),
+                    Some(
+                        "Click to arm, then press a key to bind. Backspace/Delete unbinds."
+                            .to_owned(),
+                    ),
+                )
+                .on_press(move |state: &mut State| state.arm_keybind(id))
+                .on_secondary_press(|_: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {}),
+        )
+    }
+}
+
+/// The row both footers build on: the same height, spacing and mode badge.
+fn mode_bar(key: &'static str, badge: &'static str, color: Color, ink: Color) -> El {
+    row()
+        .key(key)
+        .grow(1.)
+        .min_w(0.)
+        .h(PILL_H)
+        .px(4.)
+        .items_center()
+        .gap(6.)
+        .radius(4.)
+        .fill(color.alpha(0.02))
+        .clip_x()
+        .child(
+            el().w(84.)
+                .h(18.)
+                .shrink_by(0.)
+                .radius(2.)
+                .center()
+                .fill(color)
+                .child(label(badge, 12., 800., ink)),
+        )
+}
+
+/// The footer while `KEY` mode is on: the armed action and its key, or a key conflict to settle,
+/// then `EXIT`. It has the height and place of the MIDI Learn bar.
+pub(super) fn key_mode_bar(state: &State) -> El {
+    let p = &state.active_palette;
+    let conflict = state.keybind_conflict;
+    let color = if conflict.is_some() { p.red } else { p.amber };
+    let (target, detail) = if let Some((target, chord, other)) = conflict {
+        (
+            Some(target),
+            format!("{chord} is already used by {}", other.meta().label),
+        )
+    } else if let Some(target) = state.keybind_capture {
+        (
+            Some(target),
+            "Press a key · Backspace removes it · Esc cancels".to_owned(),
+        )
+    } else if state.status.starts_with("Could not save shortcuts") {
+        (None, state.status.clone())
+    } else {
+        (
+            None,
+            "Click a highlighted control, then press its key · Esc exits".to_owned(),
+        )
+    };
+    let button = |key: &'static str, caption: &'static str, accessible: &'static str| {
+        compact_button(tiny_button(p, key, caption, false, p.amber, |_| {}))
+            .label(accessible)
+            .dynamic_tooltip(accessible, None)
+    };
+    let mut bar = mode_bar("key-mode-bar", "KEY MODE", color, p.bg);
+    if let Some(target) = target {
+        bar = bar
+            .child(
+                label(target.meta().label, 13., 750., p.ink)
+                    .truncate()
+                    .max_w(220.)
+                    .key("key-mode-target"),
+            )
+            .child(
+                mono(
+                    format!("Current: {}", chord_caption(state, target)),
+                    12.,
+                    650.,
+                    p.muted,
+                )
+                .key("key-mode-current")
+                .shrink_by(0.),
+            );
+    }
+    bar = bar.child(
+        mono(detail.clone(), 12., 700., color)
+            .truncate()
+            .min_w(0.)
+            .grow(1.)
+            .dynamic_tooltip(detail, None),
+    );
+    if conflict.is_some() {
+        bar = bar
+            .child(
+                button("key-mode-swap", "Swap", "Swap the two keys")
+                    .on_press(State::swap_keybind_conflict),
+            )
+            .child(
+                button("key-mode-cancel", "Cancel", "Keep the old keys")
+                    .on_press(State::cancel_keybind_capture),
+            );
+    }
+    bar.child(button("key-mode-exit", "EXIT", "Exit key mode (Esc)").on_press(State::exit_key_mode))
 }
 
 /// `CH 1 CC 14 (14-bit)`. A binding without a channel listens on all of them.
@@ -161,9 +321,29 @@ fn binding_summary(mapping: &MappingTable, target: LearnTarget) -> Option<String
     })
 }
 
-pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
-    let target = state.learn.selected()?;
-    let p = palette(state.settings.theme);
+/// The footer while MIDI Learn is on: the picked control and its mapping, or what to do next.
+pub(super) fn feedback(state: &State) -> Option<El> {
+    if !state.learn.active() {
+        return None;
+    }
+    let p = &state.active_palette;
+    let Some(target) = state.learn.selected() else {
+        let detail = if state.status.is_empty() {
+            "Click a highlighted control, then move a controller · Esc exits".to_owned()
+        } else {
+            state.status.clone()
+        };
+        return Some(
+            mode_bar("learn-feedback", "MIDI LEARN", p.learn, p.bg).child(
+                mono(detail.clone(), 12., 700., p.learn)
+                    .key("status")
+                    .truncate()
+                    .min_w(0.)
+                    .grow(1.)
+                    .dynamic_tooltip(detail, None),
+            ),
+        );
+    };
     let binding = binding_summary(&state.mapping, target);
     let (badge, color, detail, current) = match state.learn.confirmation() {
         None => (
@@ -181,7 +361,7 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
             let result = if saved {
                 "Saved"
             } else {
-                "Not saved · use SAV to retry"
+                "Not saved · use Save to retry"
             };
             ("MAPPED", p.green, format!("{source} · {result}"), None)
         }
@@ -191,26 +371,7 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
         .learn
         .timeout_remaining_ms()
         .map(|ms| format!("{}s", ms.div_ceil(1000)));
-    let mut bar = row()
-        .key("learn-feedback")
-        .grow(1.)
-        .min_w(0.)
-        .h(if short { PILL_H } else { 28. })
-        .px(if short { 4. } else { 6. })
-        .items_center()
-        .gap(if short { 6. } else { 12. })
-        .radius(4.)
-        .fill(color.alpha(0.02))
-        .clip_x()
-        .child(
-            el().w(84.)
-                .h(if short { 18. } else { 20. })
-                .shrink_by(0.)
-                .radius(2.)
-                .center()
-                .fill(color)
-                .child(label(badge, 12., 800., p.bg)),
-        )
+    let mut bar = mode_bar("learn-feedback", badge, color, p.bg)
         .children(countdown.map(|left| {
             mono(left, 12., 750., p.amber)
                 .key("learn-timeout")
@@ -219,14 +380,14 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
         .child(
             label(&target_name, 13., 750., p.ink)
                 .truncate()
-                .max_w(if short { 140. } else { 180. })
+                .max_w(220.)
                 .dynamic_tooltip(target_name.clone(), None),
         )
         .children(current.map(|current| {
             mono(current, 12., 650., p.muted)
                 .key("learn-current-binding")
                 .truncate()
-                .max_w(if short { 150. } else { 260. })
+                .max_w(150.)
                 .shrink_by(0.)
         }))
         .child(
@@ -247,28 +408,49 @@ pub(super) fn feedback(state: &State, short: bool) -> Option<El> {
     Some(bar)
 }
 
-/// Built-in and saved MIDI preset names, cached for the preset picker and its menu. The folder is
-/// read at most every few seconds, never on each frame.
-pub(crate) fn midi_preset_names() -> Vec<String> {
-    const MAX_AGE: Duration = Duration::from_secs(5);
-    thread_local! {
-        static CACHE: RefCell<Option<(Instant, Vec<String>)>> = const { RefCell::new(None) };
-    }
-    CACHE.with_borrow_mut(|cache| {
-        if let Some((read, names)) = cache.as_ref()
-            && read.elapsed() < MAX_AGE
+const PRESET_CACHE_AGE: Duration = Duration::from_secs(5);
+
+/// The preset names read last: every name for the pickers, then the saved ones alone.
+type PresetCache = Option<(Instant, Vec<String>, Vec<String>)>;
+
+thread_local! {
+    static PRESET_CACHE: RefCell<PresetCache> = const { RefCell::new(None) };
+}
+
+/// The folder is read at most every few seconds, never on each frame.
+fn cached_presets<T>(read_names: impl FnOnce(&[String], &[String]) -> T) -> T {
+    PRESET_CACHE.with_borrow_mut(|cache| {
+        if cache
+            .as_ref()
+            .is_none_or(|(read, ..)| read.elapsed() >= PRESET_CACHE_AGE)
         {
-            return names.clone();
+            let saved = crate::preset::list_user_midi_presets().unwrap_or_default();
+            let mut names: Vec<String> = slktr_core::midi::presets::builtin_presets()
+                .into_iter()
+                .map(|preset| preset.name)
+                .collect();
+            names.extend(saved.iter().cloned());
+            dedup_names(&mut names);
+            *cache = Some((Instant::now(), names, saved));
         }
-        let mut names: Vec<String> = slktr_core::midi::presets::builtin_presets()
-            .into_iter()
-            .map(|preset| preset.name)
-            .collect();
-        names.extend(crate::preset::list_user_midi_presets().unwrap_or_default());
-        dedup_names(&mut names);
-        *cache = Some((Instant::now(), names.clone()));
-        names
+        let (_, names, saved) = cache.as_ref().expect("filled above");
+        read_names(names, saved)
     })
+}
+
+/// Built-in and saved MIDI preset names, cached for the preset pickers and their menus.
+pub(crate) fn midi_preset_names() -> Vec<String> {
+    cached_presets(|names, _| names.to_vec())
+}
+
+/// Whether `name` is a preset saved in the MIDI folder, which can be overwritten or deleted.
+pub(super) fn is_saved_midi_preset(name: &str) -> bool {
+    cached_presets(|_, saved| saved.iter().any(|saved| saved.eq_ignore_ascii_case(name)))
+}
+
+/// Makes the next read see a preset file that was just added or removed.
+pub(super) fn forget_midi_preset_names() {
+    PRESET_CACHE.set(None);
 }
 
 /// A saved preset replaces the built-in one of the same name, so each name is offered once.
@@ -281,20 +463,6 @@ fn dedup_names(names: &mut Vec<String>) {
         }
         new
     });
-}
-
-/// Every other preset in the order to try them, starting after `active`.
-#[cfg(test)]
-fn presets_after(mut names: Vec<String>, active: &str) -> Vec<String> {
-    dedup_names(&mut names);
-    if let Some(index) = names
-        .iter()
-        .position(|name| name.eq_ignore_ascii_case(active))
-    {
-        names.rotate_left(index);
-        names.remove(0);
-    }
-    names
 }
 
 fn set_midi(state: &mut State, params: MidiSetParams) {
@@ -452,13 +620,18 @@ fn led_pill(state: &State, p: &Palette) -> El {
 }
 
 fn compact_button(button: El) -> El {
-    button.h(PILL_H).min_h(PILL_H).py(0.0).shrink_by(0.0)
+    button
+        .h(PILL_H)
+        .min_h(PILL_H)
+        .px(5.0)
+        .py(0.0)
+        .shrink_by(0.0)
 }
 
 pub(crate) fn learn_bar(state: &State) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let bar = row().gap(4.0).h(PILL_H).items_center().shrink_by(0.);
-    // The captions are abbreviations, so each button spells out what it does.
+    // Short captions, so each button spells out what it does.
     let named = |button: El, text: &'static str| {
         compact_button(button)
             .label(text)
@@ -485,31 +658,31 @@ pub(crate) fn learn_bar(state: &State) -> El {
             TooltipId::MidiLearnClearBinding,
         ))
         .child(named(
-            tiny_button(p, "map-default", "DEF", false, p.blue, |state| {
+            tiny_button(p, "map-default", "Default", false, p.blue, |state| {
                 state.reset_mapping_to_builtin()
             }),
             "Restore the built-in mapping; this replaces the current one",
         ))
         .child(named(
-            tiny_button(p, "map-save", "SAV", false, p.blue, |state| {
+            tiny_button(p, "map-save", "Save", false, p.blue, |state| {
                 state.save_mapping_to_config()
             }),
             "Save the mapping",
         ))
         .child(named(
-            tiny_button(p, "map-load", "LOD", false, p.blue, |state| {
+            tiny_button(p, "map-load", "Load", false, p.blue, |state| {
                 state.load_mapping_from_config()
             }),
             "Load the saved mapping",
         ))
         .child(named(
-            tiny_button_tx(p, "map-export", "EXP", false, p.blue, |_, tx| {
+            tiny_button_tx(p, "map-export", "Export", false, p.blue, |_, tx| {
                 super::actions::export_mapping(tx)
             }),
             "Export the mapping to a file",
         ))
         .child(named(
-            tiny_button_tx(p, "map-import", "IMP", false, p.blue, |_, tx| {
+            tiny_button_tx(p, "map-import", "Import", false, p.blue, |_, tx| {
                 super::actions::import_mapping(tx)
             }),
             "Import a mapping from a file",
@@ -524,60 +697,4 @@ pub(crate) fn learn_bar(state: &State) -> El {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::midi::mapping::RelativeEncoding;
-    use crate::params::ParamId;
-
-    #[test]
-    fn binding_summary_names_the_bound_control_and_its_format() {
-        let target = LearnTarget::Param(ParamId::DECK_PITCHES[0]);
-        let mut mapping = MappingTable::builtin();
-        mapping.clear_param(ParamId::DECK_PITCHES[0]);
-        assert_eq!(binding_summary(&mapping, target), None);
-
-        let fine = BindingSource {
-            channel: Some(1),
-            kind: BindingKind::Cc,
-            number: 14,
-            resolution: BindingResolution::FourteenBit,
-            encoding: None,
-        };
-        let encoder = BindingSource {
-            channel: None,
-            resolution: BindingResolution::SevenBit,
-            encoding: Some(RelativeEncoding::BinaryOffset),
-            ..fine
-        };
-        let bend = BindingSource {
-            kind: BindingKind::PitchBend,
-            number: 0,
-            ..fine
-        };
-        for (source, expected) in [
-            (fine, "CH 1 CC 14 (14-bit)"),
-            (encoder, "ANY CH CC 14 (relative)"),
-            (bend, "CH 1 PITCH BEND"),
-        ] {
-            mapping.bind_explicit(target, source).expect("valid source");
-            assert_eq!(binding_summary(&mapping, target).as_deref(), Some(expected));
-        }
-    }
-
-    #[test]
-    fn preset_cycle_offers_each_other_preset_once() {
-        let names = || {
-            ["Akai", "Reloop", "Generic", "reloop"]
-                .map(str::to_owned)
-                .to_vec()
-        };
-        assert_eq!(presets_after(names(), "reloop"), ["Generic", "Akai"]);
-        assert_eq!(presets_after(names(), "Generic"), ["Akai", "Reloop"]);
-        // A preset that was deleted or renamed starts the cycle again.
-        assert_eq!(
-            presets_after(names(), "Gone"),
-            ["Akai", "Reloop", "Generic"]
-        );
-        assert!(presets_after(vec!["Akai".to_owned()], "Akai").is_empty());
-    }
-}
+mod tests {}

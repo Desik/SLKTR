@@ -3,7 +3,7 @@
 //! Drivers can block while sending, so the port belongs to that thread and the caller only pushes
 //! to the queue.
 
-use super::{pick_port, port_names};
+use super::{PortScan, drop_in_background, pick_port, plan_ports, port_names};
 use midir::{MidiOutput, MidiOutputConnection};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
@@ -12,7 +12,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const QUEUE_CAPACITY: usize = 512;
-const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 /// How long closing a port may spend sending what is still queued, such as "all LEDs off".
 const FLUSH_LIMIT: Duration = Duration::from_millis(250);
 /// Software ports that automatic selection must skip: LED notes would play as music or reach other
@@ -185,7 +184,43 @@ pub struct MidiOutHub {
     enabled: bool,
     /// False until a port is asked for, so a disconnected hub never opens one by itself.
     auto_connect: bool,
-    last_health: Instant,
+    scan: PortScan<MidiOutputConnection>,
+}
+
+fn list_outputs() -> Result<Vec<String>, String> {
+    MidiOutput::new("SLKTR health")
+        .map(|output| port_names(&output, &output.ports()))
+        .map_err(|error| format!("MIDI output unavailable: {error}"))
+}
+
+fn missing_output(wanted: Option<&str>) -> String {
+    match wanted {
+        Some(wanted) => format!("MIDI output not found: {wanted}"),
+        None => "No MIDI output found".into(),
+    }
+}
+
+/// Lists the output ports and opens the wanted one. Returns the list too.
+fn open_output(
+    wanted: Option<&str>,
+) -> (Vec<String>, Result<(MidiOutputConnection, String), String>) {
+    let output = match MidiOutput::new("SLKTR") {
+        Ok(output) => output,
+        Err(error) => {
+            let status = format!("MIDI output unavailable: {error}");
+            return (Vec::new(), Err(status));
+        }
+    };
+    let ports = output.ports();
+    let names = port_names(&output, &ports);
+    let Some(index) = pick_port(&names, wanted, &NOT_CONTROLLERS) else {
+        return (names, Err(missing_output(wanted)));
+    };
+    let opened = output
+        .connect(&ports[index], "slktr-out")
+        .map(|connection| (connection, names[index].clone()))
+        .map_err(|error| format!("MIDI output connect failed: {error}"));
+    (names, opened)
 }
 
 impl MidiOutHub {
@@ -208,7 +243,7 @@ impl MidiOutHub {
             status: "No MIDI output".into(),
             enabled: true,
             auto_connect: false,
-            last_health: Instant::now(),
+            scan: PortScan::new(None),
         }
     }
 
@@ -237,9 +272,7 @@ impl MidiOutHub {
     }
 
     pub fn list_output_ports() -> Vec<String> {
-        MidiOutput::new("SLKTR port list")
-            .map(|output| port_names(&output, &output.ports()))
-            .unwrap_or_default()
+        list_outputs().unwrap_or_default()
     }
 
     /// Selects a port by name, or automatically for `None`. A missing port is opened by
@@ -261,6 +294,21 @@ impl MidiOutHub {
 
     pub fn port(&self) -> Option<&str> {
         self.port.as_deref()
+    }
+
+    /// The port that is open now.
+    pub fn active_port(&self) -> Option<&str> {
+        self.port.as_deref()
+    }
+
+    /// Output port names from the latest scan. Never touches the driver.
+    pub fn available_ports(&self) -> &[String] {
+        &self.scan.available
+    }
+
+    /// True while a chosen port is not open.
+    pub fn is_waiting(&self) -> bool {
+        self.wanted.is_some() && self.port.is_none()
     }
 
     pub fn status(&self) -> &str {
@@ -314,53 +362,79 @@ impl MidiOutHub {
         self.counters.sent.load(Ordering::Relaxed)
     }
 
-    /// Best-effort hot-plug check. True when the port or status changed; the controller may then
-    /// have lost its LED state, so resend it.
+    /// Hot-plug check that never waits: ports are listed and opened on background threads. True
+    /// when the connection, the status or the port list changed; the controller may then have
+    /// lost its LED state, so resend it.
     pub fn poll_health(&mut self) -> bool {
-        if !self.auto_connect || self.last_health.elapsed() < HEALTH_INTERVAL {
+        if !self.auto_connect {
             return false;
         }
-        self.last_health = Instant::now();
-        if self.is_open()
-            && let Some(current) = &self.port
-            && Self::list_output_ports().contains(current)
-        {
+        if let Some(opened) = self.scan.opening.poll() {
+            let result = opened.and_then(|(connection, name)| self.open(&name, connection));
+            return match result {
+                Ok(()) => true,
+                Err(status) => self.set_status(status),
+            };
+        }
+        if self.scan.opening.busy() {
             return false;
         }
-        let was_open = self.port.is_some();
-        let old_status = self.status.clone();
-        self.connect();
-        was_open || self.port.is_some() || self.status != old_status
+        let changed = match self.scan.listing.poll() {
+            Some(Ok(names)) => {
+                let (changed, open) = self.apply_scan(names);
+                if let Some(name) = open {
+                    self.scan.opening.start(move || open_output(Some(&name)).1);
+                }
+                changed
+            }
+            Some(Err(status)) => self.set_status(status),
+            None => false,
+        };
+        self.scan.list_when_due();
+        changed
+    }
+
+    /// Acts on a new port list. Returns whether anything changed, and the port to open.
+    fn apply_scan(&mut self, names: Vec<String>) -> (bool, Option<String>) {
+        // A port that refused a message counts as gone, even while it is still listed.
+        let active = self.port.as_deref().filter(|_| self.is_open());
+        let plan = plan_ports(&names, active, self.wanted.as_deref(), &NOT_CONTROLLERS);
+        let close = plan.close || (self.port.is_some() && !self.is_open());
+        let mut changed = close || names != self.scan.available;
+        self.scan.available = names;
+        if close {
+            drop_in_background(std::mem::replace(&mut self.link, Link::Closed));
+            self.port = None;
+        }
+        let open = plan.open.map(|index| self.scan.available[index].clone());
+        if self.port.is_none() && (open.is_none() || close) {
+            changed |= self.set_status(missing_output(self.wanted.as_deref()));
+        }
+        (changed, open)
+    }
+
+    /// True when the status changed.
+    fn set_status(&mut self, status: String) -> bool {
+        let changed = status != self.status;
+        self.status = status;
+        changed
     }
 
     fn is_open(&self) -> bool {
         matches!(&self.link, Link::Open(worker) if !worker.failed())
     }
 
+    /// Opens the wanted port now, on this thread. Only for launch and the user's own requests.
     fn connect(&mut self) {
-        self.last_health = Instant::now();
+        self.scan.list = Some(list_outputs);
+        self.scan.cancel();
         self.link = Link::Closed;
         self.port = None;
-        if let Err(status) = self.try_connect() {
+        let (names, opened) = open_output(self.wanted.as_deref());
+        self.scan.available = names;
+        if let Err(status) = opened.and_then(|(connection, name)| self.open(&name, connection)) {
             self.status = status;
         }
-    }
-
-    fn try_connect(&mut self) -> Result<(), String> {
-        let output = MidiOutput::new("SLKTR")
-            .map_err(|error| format!("MIDI output unavailable: {error}"))?;
-        let ports = output.ports();
-        let names = port_names(&output, &ports);
-        let Some(index) = pick_port(&names, self.wanted.as_deref(), &NOT_CONTROLLERS) else {
-            return Err(match &self.wanted {
-                Some(wanted) => format!("MIDI output not found: {wanted}"),
-                None => "No MIDI output found".into(),
-            });
-        };
-        let connection = output
-            .connect(&ports[index], "slktr-out")
-            .map_err(|error| format!("MIDI output connect failed: {error}"))?;
-        self.open(&names[index], connection)
     }
 
     fn open(&mut self, name: &str, sink: impl MidiSink) -> Result<(), String> {
@@ -399,72 +473,104 @@ mod tests {
     }
 
     #[test]
-    fn messages_encode_channels_and_14bit_pairs() {
-        assert_eq!(
-            MidiOutMessage::note_on(1, 60, 100).as_slice(),
-            [0x90, 60, 100]
-        );
-        assert_eq!(MidiOutMessage::note_off(16, 60).as_slice(), [0x8F, 60, 0]);
-        let [msb, lsb] = MidiOutMessage::cc_14bit(2, 7, 0x2A55);
-        assert_eq!(msb.as_slice(), [0xB1, 7, 0x54]);
-        assert_eq!(lsb.as_slice(), [0xB1, 39, 0x55]);
-    }
-
-    #[test]
-    fn a_full_queue_drops_the_tail_and_counts_it() {
-        let mut hub = MidiOutHub::new_mock();
-        let batch: Vec<_> = (0..QUEUE_CAPACITY + 10)
-            .map(|index| MidiOutMessage::cc(1, (index % 128) as u8, 1))
-            .collect();
-        assert_eq!(hub.enqueue_batch(&batch), QUEUE_CAPACITY);
-        assert!(!hub.enqueue(batch[0]));
-        assert_eq!((hub.sent(), hub.dropped()), (0, 11));
-
-        assert_eq!(hub.take_mock_sent(), batch[..QUEUE_CAPACITY]);
-        assert_eq!(hub.sent(), QUEUE_CAPACITY as u64);
-        assert!(hub.enqueue(batch[0]), "draining frees the queue");
-
-        hub.set_enabled(false);
-        assert!(!hub.enqueue(batch[0]));
-        assert_eq!(hub.dropped(), 11, "a disabled output drops nothing");
-    }
-
-    #[test]
-    fn the_thread_wakes_for_each_message_and_flushes_on_close() {
-        let (tx, rx) = mpsc::channel();
-        let mut hub = MidiOutHub::new_disconnected();
-        hub.open("test", ChannelSink(tx)).unwrap();
-        for value in 0..100 {
-            assert!(hub.enqueue(MidiOutMessage::cc(1, 1, value)));
-            let sent = rx.recv_timeout(Duration::from_secs(5)).expect("woken");
-            assert_eq!(sent, [0xB0, 1, value]);
+    fn output_queue_encodes_bounds_and_flushes() {
+        {
+            // Messages encode channels and 14bit pairs.
+            assert_eq!(
+                MidiOutMessage::note_on(1, 60, 100).as_slice(),
+                [0x90, 60, 100]
+            );
+            assert_eq!(MidiOutMessage::note_off(16, 60).as_slice(), [0x8F, 60, 0]);
+            let [msb, lsb] = MidiOutMessage::cc_14bit(2, 7, 0x2A55);
+            assert_eq!(msb.as_slice(), [0xB1, 7, 0x54]);
+            assert_eq!(lsb.as_slice(), [0xB1, 39, 0x55]);
         }
-        let batch: Vec<_> = (0..100)
-            .map(|note| MidiOutMessage::note_on(1, note, 0))
-            .collect();
-        assert_eq!(hub.enqueue_batch(&batch), 100);
-        drop(hub);
-        let flushed: Vec<_> = rx.iter().collect();
-        assert!(
-            flushed
-                .iter()
-                .eq(batch.iter().map(|message| message.as_slice()))
-        );
+        {
+            // A full queue drops the tail and counts it.
+            let mut hub = MidiOutHub::new_mock();
+            let batch: Vec<_> = (0..QUEUE_CAPACITY + 10)
+                .map(|index| MidiOutMessage::cc(1, (index % 128) as u8, 1))
+                .collect();
+            assert_eq!(hub.enqueue_batch(&batch), QUEUE_CAPACITY);
+            assert!(!hub.enqueue(batch[0]));
+            assert_eq!((hub.sent(), hub.dropped()), (0, 11));
+
+            assert_eq!(hub.take_mock_sent(), batch[..QUEUE_CAPACITY]);
+            assert_eq!(hub.sent(), QUEUE_CAPACITY as u64);
+            assert!(hub.enqueue(batch[0]), "draining frees the queue");
+
+            hub.set_enabled(false);
+            assert!(!hub.enqueue(batch[0]));
+            assert_eq!(hub.dropped(), 11, "a disabled output drops nothing");
+        }
+        {
+            // The thread wakes for each message and flushes on close.
+            let (tx, rx) = mpsc::channel();
+            let mut hub = MidiOutHub::new_disconnected();
+            hub.open("test", ChannelSink(tx)).unwrap();
+            for value in 0..100 {
+                assert!(hub.enqueue(MidiOutMessage::cc(1, 1, value)));
+                let sent = rx.recv_timeout(Duration::from_secs(5)).expect("woken");
+                assert_eq!(sent, [0xB0, 1, value]);
+            }
+            let batch: Vec<_> = (0..100)
+                .map(|note| MidiOutMessage::note_on(1, note, 0))
+                .collect();
+            assert_eq!(hub.enqueue_batch(&batch), 100);
+            drop(hub);
+            let flushed: Vec<_> = rx.iter().collect();
+            assert!(
+                flushed
+                    .iter()
+                    .eq(batch.iter().map(|message| message.as_slice()))
+            );
+        }
     }
 
     #[test]
-    fn a_failed_port_refuses_messages_instead_of_queueing_them() {
-        let (tx, rx) = mpsc::channel();
-        drop(rx);
-        let mut hub = MidiOutHub::new_disconnected();
-        hub.open("test", ChannelSink(tx)).unwrap();
-        hub.enqueue(MidiOutMessage::note_on(1, 1, 1));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while hub.dropped() == 0 {
-            assert!(Instant::now() < deadline, "the failure was never noticed");
-            std::thread::yield_now();
+    fn failed_outputs_refuse_and_reopen() {
+        {
+            // A failed port refuses messages instead of queueing them.
+            let (tx, rx) = mpsc::channel();
+            drop(rx);
+            let mut hub = MidiOutHub::new_disconnected();
+            hub.open("test", ChannelSink(tx)).unwrap();
+            hub.enqueue(MidiOutMessage::note_on(1, 1, 1));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while hub.dropped() == 0 {
+                assert!(Instant::now() < deadline, "the failure was never noticed");
+                std::thread::yield_now();
+            }
+            assert!(!hub.enqueue(MidiOutMessage::note_on(1, 1, 1)));
+            assert_eq!((hub.sent(), hub.dropped()), (0, 2));
         }
-        assert!(!hub.enqueue(MidiOutMessage::note_on(1, 1, 1)));
-        assert_eq!((hub.sent(), hub.dropped()), (0, 2));
+        {
+            // A wanted output is awaited and a failed one is reopened.
+            let mut hub = MidiOutHub::new_disconnected();
+            hub.wanted = Some("MIDI Mix".into());
+            let listed = vec!["MIDI Mix".to_owned()];
+            assert_eq!(hub.apply_scan(Vec::new()).1, None);
+            assert!(hub.is_waiting());
+
+            assert_eq!(
+                hub.apply_scan(listed.clone()).1.as_deref(),
+                Some("MIDI Mix")
+            );
+            let (tx, rx) = mpsc::channel();
+            hub.open("MIDI Mix", ChannelSink(tx)).unwrap();
+            assert_eq!(hub.apply_scan(listed.clone()), (false, None));
+
+            drop(rx);
+            hub.enqueue(MidiOutMessage::note_on(1, 1, 1));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while hub.is_open() {
+                assert!(Instant::now() < deadline, "the failure was never noticed");
+                std::thread::yield_now();
+            }
+            let (changed, open) = hub.apply_scan(listed);
+            assert!(changed);
+            assert_eq!(open.as_deref(), Some("MIDI Mix"));
+            assert!(hub.is_waiting());
+        }
     }
 }

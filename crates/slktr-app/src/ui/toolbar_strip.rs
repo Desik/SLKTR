@@ -7,14 +7,15 @@
 use super::actions::{choose_crate_folder, import_crate};
 use super::controls::crossfader_widget;
 use super::dj_master::PANEL_WIDTH;
+use super::learn::KeyModeControl;
 use super::theme::{
-    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
-    panel_col,
+    CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::State;
 use crate::preset::LayoutMode;
-use rune::{Color, Cursor, El, TextStyle, el, row, text_input};
+use rune::{Color, Cursor, El, el, row, text_input};
+use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 
@@ -93,7 +94,7 @@ fn search_clear_button(p: &Palette) -> El {
 
 fn search_well(state: &State, p: &Palette) -> El {
     let has_text = !state.library_search_text().is_empty();
-    let input_style = TextStyle::new(TYPE_BUTTON_SMALL, 600.0).mono();
+    let input_style = super::theme::reading_style(TYPE_BUTTON_SMALL, 600.0);
     let mut well = row()
         .key("library-search-well")
         .grow(1.0)
@@ -128,7 +129,7 @@ fn search_well(state: &State, p: &Palette) -> El {
     if has_text {
         well = well.child(search_clear_button(p));
     }
-    well
+    well.key_mode_press(state, ActionId::LibrarySearchFocus)
 }
 
 fn left_panel(state: &State, p: &Palette) -> El {
@@ -238,7 +239,10 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
         .on_press(State::toggle_queue_panel)
         .child(rune::icon(&super::icons::QUEUE, super::theme::ICON_LG).color(queue_ink));
     let badge = el()
-        .px(3.0)
+        .min_w(14.0)
+        .h(14.0)
+        .center()
+        .px(2.0)
         .radius(3.0)
         .shrink_by(0.0)
         .fill(if queue_lit { p.well } else { p.panel_hi })
@@ -249,8 +253,9 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
             if queue_lit { p.deck_a } else { p.muted },
         ));
     queue = queue
-        .child(label("QUEUE", 9.0, 750.0, queue_ink))
-        .child(badge);
+        .child(label("QUEUE", 10.0, 750.0, queue_ink))
+        .child(badge)
+        .key_mode_press(state, ActionId::LibraryToggleQueue);
     let active = state.analysis_progress().active;
     let controls = row()
         .w_full()
@@ -266,7 +271,8 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
                 62.,
             )
             .tooltip(TooltipId::LibraryAddFolder)
-            .on_press(|_: &mut State, tx: &mut rune::Tx| choose_crate_folder(tx)),
+            .on_press(|_: &mut State, tx: &mut rune::Tx| choose_crate_folder(tx))
+            .key_mode_press(state, ActionId::LibraryAddFolder),
         )
         .child(
             action("library-import", "IMPORT", &super::icons::IMPORT, 54.)
@@ -274,7 +280,8 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
                     "Import crate (F9)",
                     Some("Bring crates from other DJ software into the library.".to_owned()),
                 )
-                .on_press(|_: &mut State, tx: &mut rune::Tx| import_crate(tx)),
+                .on_press(|_: &mut State, tx: &mut rune::Tx| import_crate(tx))
+                .key_mode_press(state, ActionId::LibraryImportCrate),
         )
         .child(
             action(
@@ -295,7 +302,8 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
                     "Click to start."
                 },
             )
-            .on_press(State::toggle_analysis),
+            .on_press(State::toggle_analysis)
+            .key_mode_press(state, ActionId::LibraryToggleAnalysis),
         )
         .child(queue)
         .child(el().grow(1.).min_w(0.))
@@ -322,7 +330,7 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
 /// mode it aligns three panels under Deck A, Master and Deck B; in single-deck mode the
 /// centre crossfader is omitted and the right panel sits directly under Master.
 pub(crate) fn toolbar_strip(state: &State) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let dual_deck = state.settings.layout == LayoutMode::DualDeck;
     let mut strip = row()
         .key("dj-toolbar-strip")

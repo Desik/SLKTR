@@ -3,10 +3,9 @@
 
 use super::actions::choose_sample;
 use super::controls::{KnobLayout, dropdown_trigger, knob_with_format, module_header_label};
-use super::learn::LearnControl;
+use super::learn::{KeyModeControl, LearnControl};
 use super::theme::{
-    HARDWARE_RADIUS, Palette, TYPE_META, TYPE_PANEL_TITLE, TYPE_VALUE, label, mono, palette,
-    panel_col,
+    HARDWARE_RADIUS, Palette, TYPE_META, TYPE_PANEL_TITLE, TYPE_VALUE, label, mono, panel_col,
 };
 use super::tooltip::TooltipExt;
 use crate::audio::sampler::{PAD_COUNT, PadPlayMode};
@@ -15,6 +14,7 @@ use crate::midi::mapping::MidiAction;
 use crate::params::{ParamId, format_gain_db};
 use crate::{DropdownId, State};
 use rune::{Color, Cursor, Drag, El, Live, col, el, row};
+use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use std::path::PathBuf;
@@ -162,7 +162,7 @@ where
 }
 
 fn sample_pad(state: &State, index: usize) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let name = state.sample_names[index].as_str();
     let loaded = !name.is_empty();
     let loading = state.sample_loads.pad_is_loading(index);
@@ -250,6 +250,8 @@ fn sample_pad(state: &State, index: usize) -> El {
             accent.alpha(0.22)
         } else if highlighted {
             highlight_color.alpha(0.13)
+        } else if !loaded {
+            p.well.mix(p.panel_hi, 0.65)
         } else {
             p.well
         })
@@ -328,7 +330,7 @@ fn sample_pad(state: &State, index: usize) -> El {
                         } else if loaded {
                             p.ink
                         } else {
-                            p.dim
+                            p.muted
                         },
                     )
                     .truncate()
@@ -345,6 +347,7 @@ fn sample_pad(state: &State, index: usize) -> El {
                     el().h(4.0)
                 }),
         )
+        .key_mode_press(state, ActionId::SamplerPad(index as u8))
 }
 
 /// One bank of eight pads: two rows of four, growing evenly into the body row.
@@ -603,6 +606,10 @@ fn waveform(state: &State, p: &Palette) -> El {
                     )),
             );
         }
+        well = well.learn_area(super::learn::selection(
+            state,
+            ParamId::SAMPLE_START[selected],
+        ));
     } else {
         well = well
             .on_press(move |state: &mut State, tx: &mut rune::Tx| {
@@ -691,7 +698,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
                 p.green,
                 move |state| state.set_pad_play_mode(selected, PadPlayMode::OneShot),
             )
-            .learn_press(state, play_mode)
+            .learn_arm(state, play_mode)
             .dynamic_tooltip(
                 "One shot",
                 Some("Play the sound once per press.".to_owned()),
@@ -701,12 +708,13 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
             seg_button(p, "pad-play-loop", "LOOP", looping, p.green, move |state| {
                 state.set_pad_play_mode(selected, PadPlayMode::Loop)
             })
-            .learn_press(state, play_mode)
+            .learn_arm(state, play_mode)
             .dynamic_tooltip(
                 "Loop",
                 Some("Repeat the sound until you stop it.".to_owned()),
             ),
-        );
+        )
+        .learn_face(super::learn::selection(state, play_mode));
 
     let gain = inspector_knob(
         state,
@@ -782,7 +790,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
 }
 
 pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -> El {
-    let p = palette(state.settings.theme);
+    let p = &state.active_palette;
     let through = state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS);
 
     let route_switch = row()
@@ -798,7 +806,7 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                     state.toggle_sampler_through_kills();
                 }
             })
-            .learn_press(state, ParamId::SAMPLER_THROUGH_KILLS)
+            .learn_arm(state, ParamId::SAMPLER_THROUGH_KILLS)
             .dynamic_tooltip(
                 "Direct",
                 Some("Send samples past the isolator cuts.".to_owned()),
@@ -810,12 +818,16 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                     state.toggle_sampler_through_kills();
                 }
             })
-            .learn_press(state, ParamId::SAMPLER_THROUGH_KILLS)
+            .learn_arm(state, ParamId::SAMPLER_THROUGH_KILLS)
             .dynamic_tooltip(
                 "Through kills",
                 Some("Send samples through the isolator cuts.".to_owned()),
             ),
-        );
+        )
+        .learn_face(super::learn::selection(
+            state,
+            ParamId::SAMPLER_THROUGH_KILLS,
+        ));
 
     let header = row()
         .w_full()
@@ -949,7 +961,8 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                     .dynamic_tooltip(
                         "Stop all pads",
                         Some("Stop every pad that is playing.".to_owned()),
-                    ),
+                    )
+                    .key_mode_press(state, ActionId::SamplerStopPads),
                 ),
         );
 

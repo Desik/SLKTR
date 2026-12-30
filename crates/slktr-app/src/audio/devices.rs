@@ -480,94 +480,100 @@ mod tests {
     }
 
     #[test]
-    fn identical_interfaces_stay_separate_and_full_duplex_halves_join() {
-        let mut devices = Vec::new();
-        merge(&mut devices, endpoint("a", "Interface", 0, 4));
-        merge(&mut devices, endpoint("b", "Interface", 0, 4));
-        assert_eq!(devices.len(), 2, "different IDs were merged by name");
+    fn device_identity_survives_twins_and_renames() {
+        // Identical interfaces stay separate and full duplex halves join.
+        {
+            let mut devices = Vec::new();
+            merge(&mut devices, endpoint("a", "Interface", 0, 4));
+            merge(&mut devices, endpoint("b", "Interface", 0, 4));
+            assert_eq!(devices.len(), 2, "different IDs were merged by name");
 
-        let mut input = endpoint("a", "Interface", 6, 0);
-        input.sample_rates = vec![44_100];
-        input.buffer_frames_min = Some(32);
-        input.buffer_frames_max = Some(1_024);
-        merge(&mut devices, input);
-        assert_eq!(devices.len(), 2);
-        assert_eq!(devices[0].input_channels, 6);
-        assert_eq!(devices[0].output_channels, 4);
-        assert_eq!(devices[0].sample_rates, [44_100, 48_000]);
-        assert_eq!(devices[0].buffer_frames_min, Some(32));
-        assert_eq!(devices[0].buffer_frames_max, Some(1_024));
-        assert_eq!(devices[1].input_channels, 0);
+            let mut input = endpoint("a", "Interface", 6, 0);
+            input.sample_rates = vec![44_100];
+            input.buffer_frames_min = Some(32);
+            input.buffer_frames_max = Some(1_024);
+            merge(&mut devices, input);
+            assert_eq!(devices.len(), 2);
+            assert_eq!(devices[0].input_channels, 6);
+            assert_eq!(devices[0].output_channels, 4);
+            assert_eq!(devices[0].sample_rates, [44_100, 48_000]);
+            assert_eq!(devices[0].buffer_frames_min, Some(32));
+            assert_eq!(devices[0].buffer_frames_max, Some(1_024));
+            assert_eq!(devices[1].input_channels, 0);
 
-        // Without an ID, the name is all there is.
-        merge(&mut devices, endpoint("", "Other", 0, 2));
-        merge(&mut devices, endpoint("", "Other", 2, 0));
-        assert_eq!(devices.len(), 3);
-    }
+            // Without an ID, the name is all there is.
+            merge(&mut devices, endpoint("", "Other", 0, 2));
+            merge(&mut devices, endpoint("", "Other", 2, 0));
+            assert_eq!(devices.len(), 3);
+        }
 
-    #[test]
-    fn only_working_asio_drivers_replace_the_guess_in_an_older_list() {
-        let asio = |id: &str, outputs: u16, rates: &[u32]| DeviceCapabilities {
-            host: "ASIOnew".to_owned(),
-            sample_rates: rates.to_vec(),
-            ..endpoint(id, "Reported name", 0, outputs)
-        };
-        // These must never be remembered: they would vanish from the list, or look ready.
-        assert!(asio_problem(&asio("a", 0, &[48_000])).is_some());
-        assert!(asio_problem(&asio("a", 2, &[96_000])).is_some());
-        assert_eq!(asio_problem(&asio("a", 2, &[44_100])), None);
-        assert_eq!(asio_problem(&asio("a", 8, &[44_100, 48_000])), None);
-
-        // The list was made before the check, as when a scan overlaps it.
-        let mut devices = [
-            asio("a", 2, &[]),
-            asio("b", 2, &[]),
-            endpoint("a", "Speakers", 0, 2),
-        ];
-        devices[0].name = "Installed name".to_owned();
-        let known = HashMap::from([("a".to_owned(), asio("a", 8, &[48_000]))]);
-        fill_from(&mut devices, &known);
-        assert_eq!(devices[0].output_channels, 8);
-        assert_eq!(devices[0].name, "Installed name");
-        assert!(!is_unchecked_asio(
-            &devices[0].host,
-            &devices[0].sample_rates
-        ));
-        assert!(is_unchecked_asio(
-            &devices[1].host,
-            &devices[1].sample_rates
-        ));
-        assert_eq!(devices[2], endpoint("a", "Speakers", 0, 2));
-    }
-
-    #[test]
-    fn a_saved_backend_this_build_lacks_is_not_found_instead_of_guessed() {
-        // `asio:` needs the opt-in SDK feature, and `asio_future:` no build has at all.
-        #[cfg(not(all(windows, feature = "asio")))]
-        assert!(find_output_device(&DeviceRef::with_id("asio:Gone", "Gone")).is_none());
-        assert!(
-            find_output_device(&DeviceRef::with_id("asionew:not-a-guid", "Broken")).is_none(),
-            "a damaged driver ID must not load anything"
-        );
-        assert_eq!(
-            backend_of(&DeviceRef::from_name("Voicemeeter Virtual ASIO")),
-            AudioBackend::Wasapi,
-            "a bare name never loads an ASIO driver"
-        );
-    }
-
-    #[test]
-    fn listed_outputs_are_found_by_id_after_a_rename() {
-        for device in enumerate(Scope::Outputs) {
-            // Finding an ASIO device would load its driver.
-            if device.id.is_empty() || AudioBackend::from_host(&device.host).is_asio() {
-                continue;
+        // Listed outputs are found by id after a rename.
+        {
+            for device in enumerate(Scope::Outputs) {
+                // Finding an ASIO device would load its driver.
+                if device.id.is_empty() || AudioBackend::from_host(&device.host).is_asio() {
+                    continue;
+                }
+                let wanted = DeviceRef::with_id(device.id.clone(), "an older name");
+                // The device may be unplugged between the two calls, but must never be another one.
+                if let Some(found) = find_output_device(&wanted) {
+                    assert_eq!(device_id(&found), Some(device.id));
+                }
             }
-            let wanted = DeviceRef::with_id(device.id.clone(), "an older name");
-            // The device may be unplugged between the two calls, but must never be another one.
-            if let Some(found) = find_output_device(&wanted) {
-                assert_eq!(device_id(&found), Some(device.id));
-            }
+        }
+    }
+
+    #[test]
+    fn older_saved_lists_and_backends_are_not_guessed() {
+        // Only working asio drivers replace the guess in an older list.
+        {
+            let asio = |id: &str, outputs: u16, rates: &[u32]| DeviceCapabilities {
+                host: "ASIOnew".to_owned(),
+                sample_rates: rates.to_vec(),
+                ..endpoint(id, "Reported name", 0, outputs)
+            };
+            // These must never be remembered: they would vanish from the list, or look ready.
+            assert!(asio_problem(&asio("a", 0, &[48_000])).is_some());
+            assert!(asio_problem(&asio("a", 2, &[96_000])).is_some());
+            assert_eq!(asio_problem(&asio("a", 2, &[44_100])), None);
+            assert_eq!(asio_problem(&asio("a", 8, &[44_100, 48_000])), None);
+
+            // The list was made before the check, as when a scan overlaps it.
+            let mut devices = [
+                asio("a", 2, &[]),
+                asio("b", 2, &[]),
+                endpoint("a", "Speakers", 0, 2),
+            ];
+            devices[0].name = "Installed name".to_owned();
+            let known = HashMap::from([("a".to_owned(), asio("a", 8, &[48_000]))]);
+            fill_from(&mut devices, &known);
+            assert_eq!(devices[0].output_channels, 8);
+            assert_eq!(devices[0].name, "Installed name");
+            assert!(!is_unchecked_asio(
+                &devices[0].host,
+                &devices[0].sample_rates
+            ));
+            assert!(is_unchecked_asio(
+                &devices[1].host,
+                &devices[1].sample_rates
+            ));
+            assert_eq!(devices[2], endpoint("a", "Speakers", 0, 2));
+        }
+
+        // A saved backend this build lacks is not found instead of guessed.
+        {
+            // `asio:` needs the opt-in SDK feature, and `asio_future:` no build has at all.
+            #[cfg(not(all(windows, feature = "asio")))]
+            assert!(find_output_device(&DeviceRef::with_id("asio:Gone", "Gone")).is_none());
+            assert!(
+                find_output_device(&DeviceRef::with_id("asionew:not-a-guid", "Broken")).is_none(),
+                "a damaged driver ID must not load anything"
+            );
+            assert_eq!(
+                backend_of(&DeviceRef::from_name("Voicemeeter Virtual ASIO")),
+                AudioBackend::Wasapi,
+                "a bare name never loads an ASIO driver"
+            );
         }
     }
 

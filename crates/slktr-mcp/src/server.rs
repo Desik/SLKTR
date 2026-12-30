@@ -349,29 +349,74 @@ mod tests {
     }
 
     #[test]
-    fn line_limit_and_missing_final_newline() {
-        let at_limit = ping(1) + &" ".repeat(MAX_FRAME_BYTES - ping(1).len());
-        let over = "x".repeat(MAX_FRAME_BYTES + 1);
-        let huge = "x".repeat(3 * MAX_FRAME_BYTES);
-        let input = format!("{at_limit}\r\n{over}\n\n{huge}\n{}", ping(2));
-        let replies = replies(input.as_bytes());
-        let summary: Vec<_> = replies
-            .iter()
-            .map(|r| (r["id"].as_u64(), r["error"]["code"].as_i64()))
-            .collect();
-        let too_long = (None, Some(i64::from(INVALID_REQUEST)));
-        assert_eq!(
-            summary,
-            [(Some(1), None), too_long, too_long, (Some(2), None)]
-        );
+    fn messages_are_framed_and_answered_by_the_protocol_rules() {
+        // Line limit and missing final newline.
+        {
+            let at_limit = ping(1) + &" ".repeat(MAX_FRAME_BYTES - ping(1).len());
+            let over = "x".repeat(MAX_FRAME_BYTES + 1);
+            let huge = "x".repeat(3 * MAX_FRAME_BYTES);
+            let input = format!("{at_limit}\r\n{over}\n\n{huge}\n{}", ping(2));
+            let replies = replies(input.as_bytes());
+            let summary: Vec<_> = replies
+                .iter()
+                .map(|r| (r["id"].as_u64(), r["error"]["code"].as_i64()))
+                .collect();
+            let too_long = (None, Some(i64::from(INVALID_REQUEST)));
+            assert_eq!(
+                summary,
+                [(Some(1), None), too_long, too_long, (Some(2), None)]
+            );
 
-        let mut line = Vec::new();
-        let mut input = BufReader::with_capacity(64, huge.as_bytes());
-        assert!(matches!(
-            read_line(&mut input, &mut line),
-            Ok(Line::Oversized)
-        ));
-        assert!(line.capacity() <= 2 * (MAX_FRAME_BYTES + 1));
+            let mut line = Vec::new();
+            let mut input = BufReader::with_capacity(64, huge.as_bytes());
+            assert!(matches!(
+                read_line(&mut input, &mut line),
+                Ok(Line::Oversized)
+            ));
+            assert!(line.capacity() <= 2 * (MAX_FRAME_BYTES + 1));
+        }
+        // Requests batches and invalid messages are answered but notifications are not.
+        {
+            let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+            let init = r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{}}"#;
+            let nope = r#"{"jsonrpc":"2.0","id":"m","method":"nope"}"#;
+            let ping = ping(1);
+            let bad = INVALID_REQUEST;
+            for (line, expected) in [
+                (ping.as_str(), json!([[1, null]])),
+                (nope, json!([["m", METHOD_NOT_FOUND]])),
+                ("{not json", json!([[null, PARSE_ERROR]])),
+                ("5", json!([[null, bad]])),
+                (
+                    r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+                    json!([[1, bad]]),
+                ),
+                (
+                    r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+                    json!([[null, bad]]),
+                ),
+                (
+                    r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
+                    json!([[null, bad]]),
+                ),
+                (
+                    r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
+                    json!([[null, bad]]),
+                ),
+                // Nothing to answer: a notification, a response, a blank line.
+                (note, json!([])),
+                (r#"{"jsonrpc":"2.0","id":3,"result":{}}"#, json!([])),
+                ("   \r", json!([])),
+                ("[]", json!([[null, bad]])),
+                (&format!("[{note},{note}]"), json!([])),
+                (
+                    &format!("[{ping},{note},{nope},{init},5]"),
+                    json!([[[1, null], ["m", METHOD_NOT_FOUND], [9, bad], [null, bad]]]),
+                ),
+            ] {
+                assert_eq!(answers(line), expected, "{line}");
+            }
+        }
     }
 
     /// The id and error code of each answer to `line`; the code is null for a result.
@@ -384,48 +429,5 @@ mod tests {
             json!([reply["id"], reply["error"]["code"]])
         }
         replies(line.as_bytes()).iter().map(summary).collect()
-    }
-
-    #[test]
-    fn requests_batches_and_invalid_messages_are_answered_but_notifications_are_not() {
-        let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-        let init = r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{}}"#;
-        let nope = r#"{"jsonrpc":"2.0","id":"m","method":"nope"}"#;
-        let ping = ping(1);
-        let bad = INVALID_REQUEST;
-        for (line, expected) in [
-            (ping.as_str(), json!([[1, null]])),
-            (nope, json!([["m", METHOD_NOT_FOUND]])),
-            ("{not json", json!([[null, PARSE_ERROR]])),
-            ("5", json!([[null, bad]])),
-            (
-                r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
-                json!([[1, bad]]),
-            ),
-            (
-                r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
-                json!([[null, bad]]),
-            ),
-            (
-                r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
-                json!([[null, bad]]),
-            ),
-            (
-                r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
-                json!([[null, bad]]),
-            ),
-            // Nothing to answer: a notification, a response, a blank line.
-            (note, json!([])),
-            (r#"{"jsonrpc":"2.0","id":3,"result":{}}"#, json!([])),
-            ("   \r", json!([])),
-            ("[]", json!([[null, bad]])),
-            (&format!("[{note},{note}]"), json!([])),
-            (
-                &format!("[{ping},{note},{nope},{init},5]"),
-                json!([[[1, null], ["m", METHOD_NOT_FOUND], [9, bad], [null, bad]]]),
-            ),
-        ] {
-            assert_eq!(answers(line), expected, "{line}");
-        }
     }
 }

@@ -770,152 +770,161 @@ mod tests {
     }
 
     #[test]
-    fn unplugging_falls_back_and_replugging_restores_the_wanted_routing() {
-        let mut controller = running();
-        let lost = controller.stream_error(
-            AudioEndpoint::Master,
-            StreamErrorKind::DeviceNotAvailable,
-            1,
-        );
-        assert_eq!(lost, ControlAction::RefreshDevices);
-        assert_eq!(controller.state(), HotplugState::Lost);
+    fn routing_survives_recoverable_errors_unplug_and_replug() {
+        // Recoverable errors never touch the routing.
+        {
+            let mut controller = running();
+            let deck = AudioEndpoint::DeckB;
+            assert_eq!(
+                controller.stream_error(deck, StreamErrorKind::Xrun, 3),
+                ControlAction::None
+            );
+            assert_eq!(
+                controller.stream_error(deck, StreamErrorKind::RealtimeDenied, 1),
+                ControlAction::None
+            );
+            assert_eq!(
+                controller.stream_error(deck, StreamErrorKind::DeviceChanged, 1),
+                ControlAction::RefreshDevices
+            );
+            // The list comes back in another order, with a new device nobody asked for.
+            let devices = vec![device("usb", 2, 2, false), interface(), laptop()];
+            assert_eq!(controller.devices_changed(devices), ControlAction::None);
+            let snapshot = controller.snapshot(0);
+            assert_eq!(snapshot.state, HotplugState::Ready);
+            assert_eq!((snapshot.xruns, snapshot.realtime_denied), (3, true));
+            assert_eq!(snapshot.device_generation, 2);
+        }
 
-        let plan = expect_plan(controller.devices_changed(vec![laptop()]));
-        assert_eq!(plan.config.master, OutputAssignment::default());
-        // Cue and booth never land on the laptop speakers.
-        assert_eq!((&plan.config.cue, &plan.config.booth), (&None, &None));
-        // LIVE falls back to the laptop's mono input; a turntable does not.
-        assert_eq!(plan.config.decks[0], InputAssignment::default());
-        assert_eq!(plan.config.decks[1], club().decks[1]);
-        assert!(!plan.disabled.contains(AudioEndpoint::DeckA));
-        assert!(plan.disabled.contains(AudioEndpoint::DeckB));
-        assert!(!plan.missing.contains(AudioEndpoint::Mic));
-        assert!(plan.restart.contains(AudioEndpoint::Master));
-        assert_eq!(
-            controller.applied(plan.revision, Ok(())),
-            ControlAction::None
-        );
-        assert_eq!(controller.state(), HotplugState::Fallback);
-        assert_eq!(controller.active(), &plan.config);
-        assert_eq!(controller.wanted(), &club(), "the user's choice stands");
+        // Unplugging falls back and replugging restores the wanted routing.
+        {
+            let mut controller = running();
+            let lost = controller.stream_error(
+                AudioEndpoint::Master,
+                StreamErrorKind::DeviceNotAvailable,
+                1,
+            );
+            assert_eq!(lost, ControlAction::RefreshDevices);
+            assert_eq!(controller.state(), HotplugState::Lost);
 
-        // An unchanged list leaves the fallback playing.
-        assert_eq!(
-            controller.devices_changed(vec![laptop()]),
-            ControlAction::None
-        );
-        let generation = controller.device_generation();
-        let plan = expect_plan(controller.devices_changed(vec![interface(), laptop()]));
-        assert_eq!(controller.state(), HotplugState::Recovering);
-        assert_eq!(controller.device_generation(), generation + 1);
-        assert_eq!(plan.config, club());
-        assert_eq!(
-            controller.applied(plan.revision, Ok(())),
-            ControlAction::None
-        );
-        assert_eq!(controller.state(), HotplugState::Ready);
-        assert_eq!(controller.active(), &club());
+            let plan = expect_plan(controller.devices_changed(vec![laptop()]));
+            assert_eq!(plan.config.master, OutputAssignment::default());
+            // Cue and booth never land on the laptop speakers.
+            assert_eq!((&plan.config.cue, &plan.config.booth), (&None, &None));
+            // LIVE falls back to the laptop's mono input; a turntable does not.
+            assert_eq!(plan.config.decks[0], InputAssignment::default());
+            assert_eq!(plan.config.decks[1], club().decks[1]);
+            assert!(!plan.disabled.contains(AudioEndpoint::DeckA));
+            assert!(plan.disabled.contains(AudioEndpoint::DeckB));
+            assert!(!plan.missing.contains(AudioEndpoint::Mic));
+            assert!(plan.restart.contains(AudioEndpoint::Master));
+            assert_eq!(
+                controller.applied(plan.revision, Ok(())),
+                ControlAction::None
+            );
+            assert_eq!(controller.state(), HotplugState::Fallback);
+            assert_eq!(controller.active(), &plan.config);
+            assert_eq!(controller.wanted(), &club(), "the user's choice stands");
+
+            // An unchanged list leaves the fallback playing.
+            assert_eq!(
+                controller.devices_changed(vec![laptop()]),
+                ControlAction::None
+            );
+            let generation = controller.device_generation();
+            let plan = expect_plan(controller.devices_changed(vec![interface(), laptop()]));
+            assert_eq!(controller.state(), HotplugState::Recovering);
+            assert_eq!(controller.device_generation(), generation + 1);
+            assert_eq!(plan.config, club());
+            assert_eq!(
+                controller.applied(plan.revision, Ok(())),
+                ControlAction::None
+            );
+            assert_eq!(controller.state(), HotplugState::Ready);
+            assert_eq!(controller.active(), &club());
+        }
     }
 
     #[test]
-    fn recoverable_errors_never_touch_the_routing() {
-        let mut controller = running();
-        let deck = AudioEndpoint::DeckB;
-        assert_eq!(
-            controller.stream_error(deck, StreamErrorKind::Xrun, 3),
-            ControlAction::None
-        );
-        assert_eq!(
-            controller.stream_error(deck, StreamErrorKind::RealtimeDenied, 1),
-            ControlAction::None
-        );
-        assert_eq!(
-            controller.stream_error(deck, StreamErrorKind::DeviceChanged, 1),
-            ControlAction::RefreshDevices
-        );
-        // The list comes back in another order, with a new device nobody asked for.
-        let devices = vec![device("usb", 2, 2, false), interface(), laptop()];
-        assert_eq!(controller.devices_changed(devices), ControlAction::None);
-        let snapshot = controller.snapshot(0);
-        assert_eq!(snapshot.state, HotplugState::Ready);
-        assert_eq!((snapshot.xruns, snapshot.realtime_denied), (3, true));
-        assert_eq!(snapshot.device_generation, 2);
-    }
-
-    #[test]
-    fn a_device_that_will_not_open_is_left_alone_until_devices_change() {
-        let mut controller = running();
-        let _ =
-            controller.stream_error(AudioEndpoint::Master, StreamErrorKind::StreamInvalidated, 1);
-        // Still listed, so it is tried first, and refuses.
-        let devices = vec![laptop(), interface()];
-        let refuse = |endpoint| {
-            Err(ApplyError {
-                endpoint,
-                message: "in use".into(),
-            })
-        };
-        let wanted = expect_plan(controller.devices_changed(devices.clone()));
-        assert_eq!(controller.state(), HotplugState::Recovering);
-        let fallback =
-            expect_plan(controller.applied(wanted.revision, refuse(AudioEndpoint::Master)));
-        assert!(fallback.missing.contains(AudioEndpoint::Master));
-        // The late result of an old plan changes nothing.
-        assert_eq!(
-            controller.applied(wanted.revision, Ok(())),
-            ControlAction::None
-        );
-        assert_eq!(
-            controller.applied(fallback.revision, Ok(())),
-            ControlAction::None
-        );
-        assert_eq!(controller.state(), HotplugState::Fallback);
-        assert_eq!(
-            controller.devices_changed(devices.clone()),
-            ControlAction::None,
-            "retrying would interrupt the fallback"
-        );
-
-        // With no output left at all, every rescan tries again.
-        let _ = controller.stream_error(AudioEndpoint::Master, StreamErrorKind::Backend, 1);
-        let plan = expect_plan(controller.devices_changed(devices.clone()));
-        assert_eq!(
-            controller.applied(plan.revision, refuse(AudioEndpoint::Master)),
-            ControlAction::None
-        );
-        assert_eq!(controller.state(), HotplugState::Lost);
-        let plan = expect_plan(controller.devices_changed(devices));
-        assert_eq!(plan.config, club());
-        assert_eq!(
-            controller.applied(plan.revision, Ok(())),
-            ControlAction::None
-        );
-        assert_eq!(controller.state(), HotplugState::Ready);
-    }
-
-    #[test]
-    fn a_stream_that_keeps_dying_stops_being_reopened() {
-        let mut controller = running();
-        let devices = vec![laptop(), interface()];
-        for round in 1..=MAX_STRIKES {
+    fn failing_devices_stop_being_reopened() {
+        // A device that will not open is left alone until devices change.
+        {
+            let mut controller = running();
             let _ = controller.stream_error(
-                AudioEndpoint::DeckB,
+                AudioEndpoint::Master,
                 StreamErrorKind::StreamInvalidated,
                 1,
             );
-            let plan = expect_plan(controller.devices_changed(devices.clone()));
-            assert_eq!(plan.config.master, club().master, "master keeps playing");
-            assert!(!plan.restart.contains(AudioEndpoint::Master));
+            // Still listed, so it is tried first, and refuses.
+            let devices = vec![laptop(), interface()];
+            let refuse = |endpoint| {
+                Err(ApplyError {
+                    endpoint,
+                    message: "in use".into(),
+                })
+            };
+            let wanted = expect_plan(controller.devices_changed(devices.clone()));
+            assert_eq!(controller.state(), HotplugState::Recovering);
+            let fallback =
+                expect_plan(controller.applied(wanted.revision, refuse(AudioEndpoint::Master)));
+            assert!(fallback.missing.contains(AudioEndpoint::Master));
+            // The late result of an old plan changes nothing.
             assert_eq!(
-                plan.disabled.contains(AudioEndpoint::DeckB),
-                round == MAX_STRIKES
+                controller.applied(wanted.revision, Ok(())),
+                ControlAction::None
             );
-            let _ = controller.applied(plan.revision, Ok(()));
+            assert_eq!(
+                controller.applied(fallback.revision, Ok(())),
+                ControlAction::None
+            );
+            assert_eq!(controller.state(), HotplugState::Fallback);
+            assert_eq!(
+                controller.devices_changed(devices.clone()),
+                ControlAction::None,
+                "retrying would interrupt the fallback"
+            );
+
+            // With no output left at all, every rescan tries again.
+            let _ = controller.stream_error(AudioEndpoint::Master, StreamErrorKind::Backend, 1);
+            let plan = expect_plan(controller.devices_changed(devices.clone()));
+            assert_eq!(
+                controller.applied(plan.revision, refuse(AudioEndpoint::Master)),
+                ControlAction::None
+            );
+            assert_eq!(controller.state(), HotplugState::Lost);
+            let plan = expect_plan(controller.devices_changed(devices));
+            assert_eq!(plan.config, club());
+            assert_eq!(
+                controller.applied(plan.revision, Ok(())),
+                ControlAction::None
+            );
+            assert_eq!(controller.state(), HotplugState::Ready);
         }
-        assert_eq!(controller.state(), HotplugState::Fallback);
-        controller.retry_blocked();
-        let plan = expect_plan(controller.devices_changed(devices));
-        assert!(plan.missing.is_empty());
+
+        // A stream that keeps dying stops being reopened.
+        {
+            let mut controller = running();
+            let devices = vec![laptop(), interface()];
+            for round in 1..=MAX_STRIKES {
+                let _ = controller.stream_error(
+                    AudioEndpoint::DeckB,
+                    StreamErrorKind::StreamInvalidated,
+                    1,
+                );
+                let plan = expect_plan(controller.devices_changed(devices.clone()));
+                assert_eq!(plan.config.master, club().master, "master keeps playing");
+                assert!(!plan.restart.contains(AudioEndpoint::Master));
+                assert_eq!(
+                    plan.disabled.contains(AudioEndpoint::DeckB),
+                    round == MAX_STRIKES
+                );
+                let _ = controller.applied(plan.revision, Ok(()));
+            }
+            assert_eq!(controller.state(), HotplugState::Fallback);
+            controller.retry_blocked();
+            let plan = expect_plan(controller.devices_changed(devices));
+            assert!(plan.missing.is_empty());
+        }
     }
 
     struct SlowBackend {

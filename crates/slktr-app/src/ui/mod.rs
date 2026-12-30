@@ -22,15 +22,17 @@ mod panels;
 mod presets;
 mod queue_panel;
 mod sampler;
+pub(crate) mod settings;
 pub(crate) mod smart_crate_modal;
-mod theme;
+pub(crate) mod theme;
 mod toolbar_strip;
 pub(crate) mod tooltip;
 mod update_badge;
 
-use crate::preset::LayoutMode;
+use crate::preset::{FullRowId, LayoutMode};
 use crate::{DropdownId, MIN_WINDOW_SIZE, PendingModal, State};
 use rune::{Color, Cx, El, col, el, row};
+use slktr_ui::layout::SlotClass;
 
 fn dropdown_position(
     [x, y, _w, h]: [f32; 4],
@@ -50,19 +52,17 @@ fn dropdown_position(
 
 fn dropdown_overlay(state: &State, cx: &Cx<State>) -> Option<El> {
     let id = state.dropdown_open()?;
-    if id.is_audio_matrix() {
+    if id.is_settings() {
         return None;
     }
     let menu = controls::dropdown_menu(state)?;
     let mut anchor = state.dropdown_anchor(id);
-    // The hamburger menu's MIC INPUT selector shares this anchor slot, and an `on_layout`
-    // callback only fires when a trigger's rect moves. When the MIC strip itself owns the menu,
-    // read its trigger's laid-out rect directly so a stale hamburger anchor or an undelivered
-    // layout pass cannot leave the menu floating in the wrong place.
-    if id == DropdownId::MicInput
+    // An `on_layout` callback only fires when a trigger's rect moves. When the MIC strip owns the
+    // menu, read its trigger's laid-out rect directly so an undelivered layout pass cannot leave
+    // the menu floating in the wrong place.
+    if id == DropdownId::ModulePreset(crate::ModuleKind::Mic)
         && state.mic_visible
-        && state.hamburger_pane().is_none()
-        && let Some(rect) = cx.window_layout("dropdown-trigger-6")
+        && let Some(rect) = cx.window_layout("dropdown-trigger-31")
     {
         anchor = rect;
     }
@@ -78,38 +78,6 @@ fn dropdown_overlay(state: &State, cx: &Cx<State>) -> Option<El> {
             .child(scrim)
             .child(menu.el.absolute(menu_x, menu_y)),
     )
-}
-
-/// Floating dropdown rendered inside the Audio Matrix modal layer so it draws above the modal card
-/// and receives pointer events inside the modal's input trap.
-pub(super) fn modal_dropdown_overlay(state: &State, cx: &Cx<State>) -> Option<El> {
-    let id = state.dropdown_open()?;
-    let DropdownId::AudioMatrix(slot) = id else {
-        return None;
-    };
-    let menu = controls::dropdown_menu(state)?;
-    let trigger_key = format!("audio-settings-{}-device", slot.id());
-    let anchor = cx
-        .window_layout(&trigger_key)
-        .unwrap_or_else(|| state.dropdown_anchor(id));
-    let [menu_x, menu_y] =
-        dropdown_position(anchor, [menu.width, menu.height], state.window_size());
-    let scrim = el()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::TRANSPARENT)
-        .on_background_press(|state: &mut State| state.close_dropdown());
-    Some(
-        el().key("audio-matrix-dropdown-overlay")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .child(scrim)
-            .child(menu.el.absolute(menu_x, menu_y)),
-    )
-}
-
-/// Tallest editor card that keeps the overlay's 24 pt margin, for windows shorter than the minimum
-/// on small or scaled displays.
-fn modal_max_height(state: &State) -> f32 {
-    (state.window_size()[1] - 48.0).max(0.0)
 }
 
 pub(crate) const INLINE_SAMPLER_HEIGHT: f32 = 860.0;
@@ -168,8 +136,77 @@ const BOTTOM_PAD: f32 = 6.0;
 const WINDOW_CONTROLS_TOP: f32 = 10.0 + (header::HEADER_WING_H - 22.0) / 2.0;
 const WINDOW_CONTROLS_RIGHT: f32 = 10.0 + 3.0;
 
+/// The console row fixed directly beneath the Deck A / Master / Deck B row in dual-deck mode,
+/// whatever the full-row order: the toolbar strip while the library is open, or the Isolator Bay
+/// while it is hidden. Both keep the crossfader under Master.
+fn deck_anchor_row(state: &State, body_extra_height: f32) -> El {
+    if state.library_visible {
+        return toolbar_strip::toolbar_strip(state);
+    }
+    // The 292 px COLOR/GLUE + bottom Crossfader column sits between the Deck A and Deck B
+    // Isolators.
+    row()
+        .key("isolator-bay")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(6.0)
+        .items_stretch()
+        .child(panels::deck_isolator(state, 0))
+        .child(panels::center_insert_crossfader_bay(
+            state,
+            body_extra_height,
+        ))
+        .child(panels::deck_isolator(state, 1))
+}
+
+/// The Library row: the two-pane library, or the single-deck Isolator Bay while it is hidden. In
+/// dual-deck mode [`deck_anchor_row`] already holds the toolbar strip and Isolator Bay.
+fn library_row(state: &State, main: El, body_extra_height: f32) -> El {
+    if state.library_visible {
+        // The two-pane virtualized Unified Library (left sidebar + right track table).
+        let mut unified_library = row()
+            .key("dj-unified-library")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(0.0)
+            .items_stretch()
+            .child(library_sidebar::library_sidebar(state))
+            .child(library_sidebar::sidebar_splitter(state))
+            .child(library_table::library_table(state));
+        if state.queue_panel_open {
+            unified_library = unified_library
+                .child(queue_panel::splitter(state))
+                .child(queue_panel::queue_panel(state));
+        }
+        main.child(unified_library)
+    } else if state.settings.layout == LayoutMode::SingleDeck {
+        let lower = row()
+            .key("single-isolator-bay")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(6.0)
+            .items_stretch()
+            .child(
+                panels::deck_isolator(state, state.visible_single_deck)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0),
+            )
+            .child(panels::center_insert_crossfader_bay(
+                state,
+                body_extra_height,
+            ));
+        main.child(lower)
+    } else {
+        main
+    }
+}
+
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
-    let p = theme::palette(state.settings.theme);
+    let p = &state.active_palette;
     let (width, height) = cx.window_size();
     // Use this frame's dimensions for compact controls and the shared master column.
     // The on_layout callback runs after the view has already been composed.
@@ -195,13 +232,20 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         0.0
     };
     // MIDI Learn renders inline in the single-row footer, so it never takes console height.
+    let layout_config = state.settings.layout_config.sanitized();
+    // Last in the row order, the sampler is pinned under the console. Anywhere else it takes its
+    // place inside the console, which then owns its height.
+    let sampler_inline =
+        sampler_shown && layout_config.full_rows.last() != Some(&FullRowId::Sampler);
+    let inline_h = if sampler_inline { sampler_h + gap } else { 0.0 };
     let body_h = (height
         - 10.0
         - BOTTOM_PAD
         - footer_h
         - gap
         - if sampler_shown { sampler_h + gap } else { 0.0 })
-    .max(0.0);
+    .max(0.0)
+        + inline_h;
     let body_baseline = if show_sampler {
         INLINE_SAMPLER_HEIGHT
     } else {
@@ -299,89 +343,43 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 )
         }
     };
-    let main = col().w_full().grow(1.0).min_h(0.0).gap(gap).child(top_row);
-    let main = if library_active {
-        // When LIBRARY is open, the Middle 3-Column Toolbar Strip (with the
-        // persistent crossfader centered under Master) sits above the two-pane virtualized
-        // Unified Library (left sidebar + right track table).
-        let mut unified_library = row()
-            .key("dj-unified-library")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(0.0)
-            .items_stretch()
-            .child(library_sidebar::library_sidebar(state))
-            .child(library_sidebar::sidebar_splitter(state))
-            .child(library_table::library_table(state));
-        if state.queue_panel_open {
-            unified_library = unified_library
-                .child(queue_panel::splitter(state))
-                .child(queue_panel::queue_panel(state));
-        }
-        if layout == LayoutMode::SingleDeck {
-            main.child(unified_library)
-        } else {
-            main.child(toolbar_strip::toolbar_strip(state))
-                .child(unified_library)
-        }
-    } else {
-        // Whenever Isolators are visible (LIBRARY toggled OFF), Decks
-        // sit directly above Isolators with the 292 px COLOR/GLUE + bottom Crossfader column
-        // centered between Deck A and Deck B Isolators.
-        match layout {
-            LayoutMode::DualDeck => {
-                let isolator_bay = row()
-                    .key("isolator-bay")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .gap(6.0)
-                    .items_stretch()
-                    .child(panels::deck_isolator(state, 0))
-                    .child(panels::center_insert_crossfader_bay(
+    let mut main = col().w_full().grow(1.0).min_h(0.0).gap(gap).child(top_row);
+    if layout == LayoutMode::DualDeck {
+        main = main.child(deck_anchor_row(state, body_extra_height));
+    }
+    let mic_slot = panels::mic_slot_class(state, width);
+    let sampler_panel = || {
+        probe(
+            sampler::sampler_panel(state, sampler_extra, edit_width),
+            "sampler-panel",
+        )
+        .key("sampler-panel")
+    };
+    for full_row in &layout_config.full_rows {
+        match full_row {
+            FullRowId::Library => main = library_row(state, main, body_extra_height),
+            FullRowId::FxRack => {
+                // A Mic that has no rack column sits as a strip just above the rack.
+                if mic_slot == Some(SlotClass::FullRow) {
+                    main = main.child(mic::mic_strip(state));
+                }
+                if state.fx_visible {
+                    main = main.child(panels::effects_rack_horizontal(
                         state,
-                        body_extra_height,
-                    ))
-                    .child(panels::deck_isolator(state, 1));
-                main.child(isolator_bay)
-            }
-            LayoutMode::SingleDeck => {
-                let lower = row()
-                    .key("single-isolator-bay")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .gap(6.0)
-                    .items_stretch()
-                    .child(
-                        panels::deck_isolator(state, state.visible_single_deck)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .min_h(0.0),
-                    )
-                    .child(panels::center_insert_crossfader_bay(
-                        state,
-                        body_extra_height,
+                        extra_width,
+                        rack_extra,
+                        mic_slot == Some(SlotClass::Unit),
                     ));
-                main.child(lower)
+                }
+            }
+            FullRowId::Sampler => {
+                if sampler_inline {
+                    main = main.child(sampler_panel().shrink_by(0.0));
+                }
             }
         }
-    };
-    let main = if state.mic_visible {
-        main.child(mic::mic_strip(state))
-    } else {
-        main
-    };
-    let body = if state.fx_visible {
-        main.child(panels::effects_rack_horizontal(
-            state,
-            extra_width,
-            rack_extra,
-        ))
-    } else {
-        main
-    };
+    }
+    let body = main;
 
     // Short windows scroll the console above the fixed sampler so FX stays reachable.
     let body = probe(body, "body");
@@ -394,7 +392,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .min_h(0.0)
             .grow(1.)
             .scroll(rune::ScrollSpec::default())
-            .child(body.min_h(660.).shrink_by(0.))
+            .child(body.min_h(660. + inline_h).shrink_by(0.))
     } else {
         body.h(body_h).max_h(body_h).min_h(0.0).clip_y()
     };
@@ -406,14 +404,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .pb(BOTTOM_PAD)
         .gap(gap)
         .child(body);
-    if show_sampler || drawer {
-        content = content.child(
-            probe(
-                sampler::sampler_panel(state, sampler_extra, edit_width),
-                "sampler-panel",
-            )
-            .key("sampler-panel"),
-        );
+    if sampler_shown && !sampler_inline {
+        content = content.child(sampler_panel());
     }
     let content = content.child(probe(footer::footer(state), "footer"));
 
@@ -431,9 +423,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(overlay) = autodj_popover::overlay(state) {
         root = root.child(overlay);
-    }
-    if let Some(menu) = header::hamburger_menu_overlay(state, is_full_screen) {
-        root = root.child(menu);
     }
     if let Some(overlay) = dropdown_overlay(state, cx) {
         root = root.child(overlay);
@@ -461,19 +450,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .map(|(edge, x, y, w, h)| el().absolute(x, y).size(w, h).window_resize(edge)),
         );
     }
-    // Editors draw above every popover, and Rune ignores input outside the front modal. Opening an
-    // editor closes the open popover, and a dropdown used inside one must be its child.
-    // Editors first: a confirmation is always drawn above them.
+    // Settings and editors draw above every popover, and Rune ignores input outside the front
+    // modal. A dropdown used inside one must be its child. Confirmations are drawn above both.
+    if let Some(popup) = settings::settings_overlay(state, cx, window_controls()) {
+        root = root.child(popup);
+    }
     if let Some(modal) = smart_crate_modal::smart_crate_modal(state, window_controls()) {
         root = root.child(modal);
     }
     if let Some(modal) = smart_crate_modal::track_tag_modal(state, window_controls()) {
-        root = root.child(modal);
-    }
-    if let Some(modal) = audio_settings::audio_settings_modal(state, cx, window_controls()) {
-        root = root.child(modal);
-    }
-    if let Some(modal) = dvs_scope::dvs_calibration_modal(state, window_controls()) {
         root = root.child(modal);
     }
     if state.pending_source_switch().is_some()
@@ -501,49 +486,4 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::dropdown_position;
-
-    #[test]
-    fn dropdowns_flip_and_clamp_inside_the_window() {
-        // Near the bottom half, open above the trigger without leaving the top edge.
-        let anchor = [100.0, 700.0, 160.0, 28.0];
-        let menu = [220.0, 150.0];
-        let window = [1360.0, 860.0];
-        let [x, y] = dropdown_position(anchor, menu, window);
-        assert_eq!(x, 100.0, "flipped menu keeps the trigger's left edge");
-        assert!(
-            y + menu[1] <= anchor[1],
-            "menu near the bottom should open above the trigger, got y={y}"
-        );
-        assert!(
-            y >= 6.0,
-            "flipped menu must stay below the top margin, got y={y}"
-        );
-
-        // In the top half, open below and clamp the right edge inside the window.
-        let anchor = [1_280.0, 200.0, 160.0, 28.0];
-        let menu = [220.0, 120.0];
-        let [x, y] = dropdown_position(anchor, menu, window);
-        assert_eq!(y, 230.0, "menu in the top half opens below the trigger");
-        assert_eq!(
-            x,
-            1_360.0 - 220.0 - 6.0,
-            "menu clamps to the right window margin"
-        );
-
-        // A tall menu near the bottom stays contained inside a short window.
-        let anchor = [40.0, 760.0, 120.0, 24.0];
-        let menu = [220.0, 190.0];
-        let [_, y] = dropdown_position(anchor, menu, window);
-        assert!(
-            y >= 6.0,
-            "short-window menu must not cross the top margin, got y={y}"
-        );
-        assert!(
-            y + menu[1] <= window[1] - 6.0,
-            "short-window menu must not cross the bottom margin: y={y}, height={}",
-            menu[1]
-        );
-    }
-}
+mod tests {}

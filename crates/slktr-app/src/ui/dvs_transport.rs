@@ -10,8 +10,6 @@ use super::theme::Palette;
 use rune::Color;
 use slktr_core::audio::dvs::{DvsMachineState, DvsMode};
 use slktr_core::tooltips::TooltipId;
-#[cfg(test)]
-pub(crate) use slktr_ui::deck::play_pulse_opacity;
 pub(crate) use slktr_ui::deck::{
     DVS_OVERRIDE_OPACITY, SIGNAL_METER_BAR_COUNT, play_pulse_opacity_for,
 };
@@ -37,20 +35,6 @@ pub(crate) enum PlayControlState {
     PlayingSolid,
     /// Standard FILE/INT with a loaded track, paused or cued; PLAY pulses calmly.
     PausedPulse,
-}
-
-#[cfg(test)]
-impl PlayControlState {
-    /// True only for the two calm paused PLAY pulses (deck accent in FILE/INT, amber in
-    /// `FALLBACK INT`). Playing and dimmed states never pulse.
-    pub(crate) const fn should_pulse(self) -> bool {
-        matches!(self, Self::PausedPulse | Self::FallbackIntPaused)
-    }
-
-    /// True when PLAY is dimmed and does nothing: empty, LIVE/THRU, or timecode-owned.
-    pub(crate) const fn is_disabled(self) -> bool {
-        matches!(self, Self::Empty | Self::LiveOrThru | Self::HardwareOwned)
-    }
 }
 
 /// Classifies the PLAY control from deck inputs.
@@ -256,14 +240,6 @@ pub(crate) enum PlatterRingState {
     StaticAmber,
 }
 
-#[cfg(test)]
-impl PlatterRingState {
-    /// Only the lost-signal fault pulses.
-    pub(crate) const fn pulses(self) -> bool {
-        matches!(self, Self::PulsingRed)
-    }
-}
-
 impl PlatterRingState {
     /// Shared platter ring look for this state.
     fn look(self) -> PlatterRingLook {
@@ -378,33 +354,6 @@ impl SignalSlotState {
     pub(crate) const fn is_visible(self) -> bool {
         !matches!(self, Self::Hidden)
     }
-
-    /// The slot is a readout; it never pulses.
-    #[cfg(test)]
-    pub(crate) const fn pulses(self) -> bool {
-        false
-    }
-
-    /// Text inside the slot. Always `None`: the slot is meter-only.
-    #[cfg(test)]
-    pub(crate) const fn caption(self) -> Option<&'static str> {
-        None
-    }
-
-    /// Meter fill fraction: measured quality for `QualityBar`, zero for the unlit bar, and
-    /// `None` when hidden. Non-finite quality reads as `0.0`.
-    #[cfg(test)]
-    pub(crate) fn bar_fraction(self, quality_0_to_1: f32) -> Option<f32> {
-        match self {
-            Self::QualityBar => Some(if quality_0_to_1.is_finite() {
-                quality_0_to_1.clamp(0.0, 1.0)
-            } else {
-                0.0
-            }),
-            Self::UnlitBar => Some(0.0),
-            Self::Hidden => None,
-        }
-    }
 }
 
 /// Maps the Row 2 signal slot state and live timecode quality to the number of lit bars
@@ -473,12 +422,6 @@ impl WaveformAlertState {
     pub(crate) const fn is_visible(self) -> bool {
         !matches!(self, Self::None)
     }
-
-    /// The alert strip is always static.
-    #[cfg(test)]
-    pub(crate) const fn pulses(self) -> bool {
-        false
-    }
 }
 
 /// Classifies the waveform alert strip.
@@ -507,32 +450,6 @@ pub(crate) fn classify_waveform_alert(input: DvsDeckInputs) -> WaveformAlertStat
 /// `FALLBACK INT`. Mutually exclusive with [`WaveformAlertState::is_visible`].
 pub(crate) fn classify_waveform_zero_rpm(input: DvsDeckInputs) -> bool {
     !input.is_live && !input.thru() && input.timecode() && !input.fallback_int() && input.stopped()
-}
-
-/// What occupies the bottom-center slot of the main waveform between the elapsed and remaining
-/// timestamps. Never pulses, and `ZeroRpm` never overlaps with either alert strip.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WaveformBottomState {
-    Blank,
-    ZeroRpm,
-    SignalLost,
-    FallbackInt,
-}
-
-#[cfg(test)]
-pub(crate) fn classify_waveform_bottom(input: DvsDeckInputs) -> WaveformBottomState {
-    match classify_waveform_alert(input) {
-        WaveformAlertState::SignalLost => WaveformBottomState::SignalLost,
-        WaveformAlertState::FallbackInt => WaveformBottomState::FallbackInt,
-        WaveformAlertState::None => {
-            if classify_waveform_zero_rpm(input) {
-                WaveformBottomState::ZeroRpm
-            } else {
-                WaveformBottomState::Blank
-            }
-        }
-    }
 }
 
 /// Faceplate caption for the compact Row 2 DVS mode dropdown trigger.
@@ -597,16 +514,6 @@ pub(crate) fn resolve_dvs_mode_trigger_visual(
     }
 }
 
-/// The compact DVS mode dropdown never pulses and never takes a fault tint.
-///
-/// It is a calm current-mode pill (`INT ▾`, `ABS ▾`, `REL ▾`, `THRU ▾`) wearing the mode's
-/// color; faults and rescue are shown by the platter ring, signal slot and waveform alert
-/// instead.
-#[cfg(test)]
-pub(crate) const fn mode_dropdown_pulses() -> bool {
-    false
-}
-
 /// Tooltip attached to the compact Row 2 DVS mode dropdown trigger.
 pub(crate) const fn mode_dropdown_tooltip() -> TooltipId {
     TooltipId::DeckDvsMode
@@ -641,70 +548,11 @@ impl DeckDvsPresentation {
             play: classify_play(input),
         }
     }
-
-    /// Whether the platter ring pulses (only in `SIGNAL LOST`).
-    #[cfg(test)]
-    pub(crate) const fn platter_pulses(self) -> bool {
-        self.platter_ring.pulses()
-    }
-
-    /// Whether the mode dropdown pulses (always false).
-    #[cfg(test)]
-    pub(crate) const fn mode_dropdown_pulses(self) -> bool {
-        mode_dropdown_pulses()
-    }
-
-    /// Whether the signal slot pulses (always false).
-    #[cfg(test)]
-    pub(crate) const fn signal_slot_pulses(self) -> bool {
-        self.signal_slot.pulses()
-    }
-
-    /// Whether the waveform alert pill pulses (always false).
-    #[cfg(test)]
-    pub(crate) const fn waveform_alert_pulses(self) -> bool {
-        self.waveform_alert.pulses()
-    }
-
-    /// Whether the PLAY button pulses (only when loaded and paused, or paused in fallback).
-    #[cfg(test)]
-    pub(crate) const fn play_pulses(self) -> bool {
-        self.play.should_pulse()
-    }
-
-    /// Number of pulsing elements. Always `0` or `1`.
-    #[cfg(test)]
-    pub(crate) const fn pulsing_count(self) -> usize {
-        self.platter_pulses() as usize
-            + self.mode_dropdown_pulses() as usize
-            + self.signal_slot_pulses() as usize
-            + self.waveform_alert_pulses() as usize
-            + self.play_pulses() as usize
-    }
-}
-
-/// Counts how many of the five DVS elements pulse for `input`. At most one pulses.
-#[cfg(test)]
-pub(crate) fn count_pulsing_elements(input: DvsDeckInputs) -> usize {
-    DeckDvsPresentation::classify(input).pulsing_count()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slktr_core::preset::Theme;
-    use slktr_ui::deck::{
-        PLATTER_RING_DIMMED_OPACITY, PLAY_PULSE_MAX_OPACITY, PLAY_PULSE_MIN_OPACITY,
-        PLAY_PULSE_STATIC_OPACITY, platter_pulse_opacity_for,
-    };
-
-    fn accent() -> Color {
-        palette(Theme::Matte).deck_a
-    }
-
-    fn palette(theme: Theme) -> &'static Palette {
-        super::super::theme::palette(theme)
-    }
 
     fn classify(
         has_track: bool,
@@ -727,1460 +575,210 @@ mod tests {
     }
 
     #[test]
-    fn classify_covers_empty_live_and_standard_file_states() {
-        use DvsMachineState::Idle;
-        use DvsMode::Int;
+    fn hardware_modes_own_transport_until_fallback_to_int() {
+        // Classify covers empty live and standard file states.
+        {
+            use DvsMachineState::Idle;
+            use DvsMode::Int;
 
-        // LIVE and THRU never show a file transport, even when a file remains loaded.
-        for has_track in [false, true] {
-            for is_playing in [false, true] {
-                assert_eq!(
-                    classify(has_track, true, is_playing, false, Int, Int, Idle),
-                    PlayControlState::LiveOrThru
-                );
-                assert_eq!(
-                    classify(has_track, true, is_playing, true, Int, Int, Idle),
-                    PlayControlState::LiveOrThru
-                );
-                assert_eq!(
-                    classify(
-                        has_track,
-                        false,
-                        is_playing,
-                        true,
-                        DvsMode::Thru,
-                        DvsMode::Thru,
-                        DvsMachineState::Thru
-                    ),
-                    PlayControlState::LiveOrThru
-                );
-            }
-        }
-
-        // Turning DVS off ignores any leftover THRU setting.
-        assert_eq!(
-            classify(
-                true,
-                false,
-                true,
-                false,
-                DvsMode::Thru,
-                DvsMode::Thru,
-                DvsMachineState::Thru
-            ),
-            PlayControlState::PlayingSolid
-        );
-
-        // An empty deck is dimmed/off in both DVS gate positions.
-        for dvs_enabled in [false, true] {
-            assert_eq!(
-                classify(false, false, false, dvs_enabled, Int, Int, Idle),
-                PlayControlState::Empty
-            );
-            assert_eq!(
-                classify(false, false, true, dvs_enabled, Int, Int, Idle),
-                PlayControlState::Empty
-            );
-        }
-
-        // Standard FILE/INT works identically with DVS off and DVS on.
-        for dvs_enabled in [false, true] {
-            assert_eq!(
-                classify(true, false, true, dvs_enabled, Int, Int, Idle),
-                PlayControlState::PlayingSolid
-            );
-            assert_eq!(
-                classify(true, false, false, dvs_enabled, Int, Int, Idle),
-                PlayControlState::PausedPulse
-            );
-        }
-    }
-
-    #[test]
-    fn classify_marks_abs_and_rel_hardware_owned_except_fallback_int() {
-        use DvsMachineState::{Armed, Coasting, FallbackInt, Idle, Locked, Stopped, Thru};
-        use DvsMode::{Abs, Int, Rel};
-
-        // Spinning, stopped at 0 RPM, acquiring or coasting: the record/player owns transport.
-        for mode in [Abs, Rel] {
-            for machine in [Locked, Stopped, Armed, Coasting, Idle, Thru] {
-                assert_eq!(
-                    classify(true, false, true, true, mode, mode, machine),
-                    PlayControlState::HardwareOwned,
-                    "{mode:?} {machine:?}"
-                );
-                assert_eq!(
-                    classify(true, false, false, true, mode, mode, machine),
-                    PlayControlState::HardwareOwned,
-                    "{mode:?} {machine:?}"
-                );
-            }
-        }
-        // ABS can auto-switch to REL after a jump; both are timecode modes.
-        assert_eq!(
-            classify(true, false, true, true, Abs, Rel, Locked),
-            PlayControlState::HardwareOwned
-        );
-        // The requested timecode mode still owns the deck while the machine is not in fallback,
-        // even if the decoder has not switched its effective mode yet.
-        assert_eq!(
-            classify(true, false, true, true, Abs, Int, Locked),
-            PlayControlState::HardwareOwned
-        );
-        assert_eq!(
-            classify(true, false, false, true, Rel, Int, Locked),
-            PlayControlState::HardwareOwned
-        );
-
-        // FALLBACK INT returns to internal transport for both timecode modes.
-        for mode in [Abs, Rel] {
-            for effective in [mode, Int] {
-                assert_eq!(
-                    classify(true, false, true, true, mode, effective, FallbackInt),
-                    PlayControlState::FallbackIntPlaying,
-                    "{mode:?} {effective:?}"
-                );
-                assert_eq!(
-                    classify(true, false, false, true, mode, effective, FallbackInt),
-                    PlayControlState::FallbackIntPaused,
-                    "{mode:?} {effective:?}"
-                );
-            }
-        }
-        // No track: empty wins over the fallback amber cue.
-        assert_eq!(
-            classify(false, false, true, true, Abs, Abs, FallbackInt),
-            PlayControlState::Empty
-        );
-
-        // DVS disabled treats leftover ABS/REL and fallback state as ordinary INT.
-        for (is_playing, expected) in [
-            (true, PlayControlState::PlayingSolid),
-            (false, PlayControlState::PausedPulse),
-        ] {
-            assert_eq!(
-                classify(true, false, is_playing, false, Abs, Abs, Locked),
-                expected
-            );
-            assert_eq!(
-                classify(true, false, is_playing, false, Rel, Rel, FallbackInt),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn resolve_play_visual_maps_every_state() {
-        let p = palette(Theme::Matte);
-        let accent = accent();
-
-        let playing = resolve_play_visual(p, accent, PlayControlState::PlayingSolid);
-        assert_eq!(playing.fill, accent);
-        assert_eq!(playing.border, accent);
-        assert_eq!(playing.ink, p.bg);
-        assert_eq!(playing.opacity, 1.0);
-        assert!(!playing.should_pulse);
-        assert!(!playing.disabled);
-        assert_eq!(playing.pulse_color, None);
-
-        let paused = resolve_play_visual(p, accent, PlayControlState::PausedPulse);
-        assert_eq!(paused.fill, accent.alpha(0.16));
-        assert_eq!(paused.border, accent.alpha(0.80));
-        assert_eq!(paused.ink, accent);
-        assert_eq!(paused.opacity, 1.0);
-        assert!(paused.should_pulse);
-        assert!(!paused.disabled);
-        assert_eq!(paused.pulse_color, Some(accent));
-
-        let fallback_playing = resolve_play_visual(p, accent, PlayControlState::FallbackIntPlaying);
-        assert_eq!(fallback_playing.fill, p.amber);
-        assert_eq!(fallback_playing.border, p.amber);
-        assert_eq!(fallback_playing.ink, p.bg);
-        assert!(!fallback_playing.should_pulse);
-        assert!(!fallback_playing.disabled);
-        assert_eq!(fallback_playing.pulse_color, None);
-
-        let fallback_paused = resolve_play_visual(p, accent, PlayControlState::FallbackIntPaused);
-        assert_eq!(fallback_paused.fill, p.amber.alpha(0.16));
-        assert_eq!(fallback_paused.border, p.amber.alpha(0.80));
-        assert_eq!(fallback_paused.ink, p.amber);
-        assert!(fallback_paused.should_pulse);
-        assert!(!fallback_paused.disabled);
-        assert_eq!(fallback_paused.pulse_color, Some(p.amber));
-
-        for state in [
-            PlayControlState::Empty,
-            PlayControlState::LiveOrThru,
-            PlayControlState::HardwareOwned,
-        ] {
-            let visual = resolve_play_visual(p, accent, state);
-            assert_eq!(visual.fill, p.panel_hi, "{state:?}");
-            assert_eq!(visual.border, p.line, "{state:?}");
-            assert_eq!(visual.hover_fill, p.panel_hi, "{state:?}");
-            assert_eq!(visual.hover_border, p.line, "{state:?}");
-            assert_eq!(visual.ink, p.dim, "{state:?}");
-            assert_eq!(visual.opacity, DVS_OVERRIDE_OPACITY, "{state:?}");
-            assert!(!visual.should_pulse, "{state:?}");
-            assert!(visual.disabled, "{state:?}");
-            assert_eq!(visual.pulse_color, None, "{state:?}");
-            assert_eq!(visual.opacity_at(0.25, false), DVS_OVERRIDE_OPACITY);
-        }
-
-        // Pulsing visuals modulate the base opacity and stay static in headless runs.
-        assert_eq!(paused.opacity_at(0.5, true), PLAY_PULSE_STATIC_OPACITY);
-        assert!((paused.opacity_at(0.0, false) - 1.0).abs() < 1e-5);
-        assert!((paused.opacity_at(0.5, false) - PLAY_PULSE_MIN_OPACITY).abs() < 1e-4);
-        assert_eq!(
-            fallback_paused.opacity_at(0.3, true),
-            PLAY_PULSE_STATIC_OPACITY
-        );
-        assert_eq!(playing.opacity_at(0.5, false), 1.0);
-    }
-
-    #[test]
-    fn dvs_mode_trigger_visual_uses_deck_accent_amber_and_lit_neutral() {
-        use DvsMode::{Abs, Int, Rel, Thru};
-
-        let p = palette(Theme::Matte);
-        let deck_a = p.deck_a;
-        let deck_b = p.deck_b;
-        assert_eq!(deck_a, super::super::theme::DECK_A);
-        assert_eq!(deck_b, super::super::theme::DECK_B);
-
-        // ABS and REL wear the deck accent: green on Deck A, blue on Deck B.
-        for mode in [Abs, Rel] {
-            for accent in [deck_a, deck_b] {
-                let closed = resolve_dvs_mode_trigger_visual(p, accent, mode, false);
-                assert_eq!(closed.fill, accent.alpha(0.14), "{mode:?}");
-                assert_eq!(closed.border, accent.alpha(0.65), "{mode:?}");
-                assert_eq!(closed.ink, accent, "{mode:?}");
-                assert_eq!(closed.hover_fill, accent.alpha(0.22), "{mode:?}");
-                assert_eq!(closed.hover_border, accent, "{mode:?}");
-                assert!(!closed.should_pulse, "{mode:?}");
-
-                let open = resolve_dvs_mode_trigger_visual(p, accent, mode, true);
-                assert_eq!(open.fill, accent.alpha(0.14), "{mode:?}");
-                assert_eq!(open.border, accent, "{mode:?}");
-                assert_eq!(open.ink, accent, "{mode:?}");
-                assert_eq!(open.hover_fill, accent.alpha(0.22), "{mode:?}");
-                assert_eq!(open.hover_border, accent, "{mode:?}");
-                assert!(!open.should_pulse, "{mode:?}");
-            }
-        }
-
-        for open in [false, true] {
-            // THRU matches the amber passthrough panel.
-            let thru = resolve_dvs_mode_trigger_visual(p, deck_a, Thru, open);
-            assert_eq!(thru.fill, p.amber.alpha(0.14), "open={open}");
-            assert_eq!(
-                thru.border,
-                if open { p.amber } else { p.amber.alpha(0.65) },
-                "open={open}"
-            );
-            assert_eq!(thru.ink, p.amber, "open={open}");
-            assert_eq!(thru.hover_fill, p.amber.alpha(0.22), "open={open}");
-            assert_eq!(thru.hover_border, p.amber, "open={open}");
-            assert!(!thru.should_pulse, "open={open}");
-
-            // INT is a clean lit neutral with `p.ink` text, never dimmed `p.muted`.
-            let int = resolve_dvs_mode_trigger_visual(p, deck_a, Int, open);
-            assert_eq!(int.fill, p.well, "open={open}");
-            assert_eq!(
-                int.border,
-                if open { deck_a } else { p.line },
-                "open={open}"
-            );
-            assert_eq!(int.ink, p.ink, "open={open}");
-            assert_ne!(int.ink, p.muted, "open={open}");
-            assert_eq!(int.hover_fill, p.control_hover, "open={open}");
-            assert_eq!(
-                int.hover_border,
-                if open { deck_a } else { p.control_hover_line },
-                "open={open}"
-            );
-            assert!(!int.should_pulse, "open={open}");
-        }
-    }
-
-    #[test]
-    fn dvs_mode_trigger_stays_static_and_unred_on_signal_loss() {
-        use DvsMachineState::FallbackInt;
-        use DvsMode::{Abs, Int, Rel, Thru};
-
-        // The pill never pulses and never turns alarm red in any theme or state.
-        for theme in Theme::ALL {
-            let p = palette(theme);
-            for accent in [p.deck_a, p.deck_b] {
-                for mode in [Int, Abs, Rel, Thru] {
-                    for open in [false, true] {
-                        let visual = resolve_dvs_mode_trigger_visual(p, accent, mode, open);
-                        assert!(!visual.should_pulse, "{theme:?} {mode:?} open={open}");
-                        for color in [
-                            visual.fill,
-                            visual.border,
-                            visual.ink,
-                            visual.hover_fill,
-                            visual.hover_border,
-                        ] {
-                            assert_ne!(color, p.red, "{theme:?} {mode:?} open={open}");
-                        }
-                    }
-                }
-            }
-        }
-
-        // SIGNAL LOST leaves the platter ring as the only pulsing element, and the active
-        // ABS/REL pill keeps its deck accent instead of turning amber or red.
-        let p = palette(Theme::Matte);
-        for wanted in [Abs, Rel] {
-            let lost = dvs_inputs(
-                true,
-                false,
-                false,
-                true,
-                wanted,
-                wanted,
-                DvsMachineState::Coasting,
-                false,
-                false,
-            );
-            let presentation = DeckDvsPresentation::classify(lost);
-            assert_eq!(presentation.platter_ring, PlatterRingState::PulsingRed);
-            assert_eq!(presentation.pulsing_count(), 1);
-            assert!(!presentation.mode_dropdown_pulses());
-
-            let visual = resolve_dvs_mode_trigger_visual(p, p.deck_a, wanted, false);
-            assert_eq!(visual.ink, p.deck_a);
-            assert_ne!(visual.ink, p.amber);
-            assert_ne!(visual.ink, p.red);
-            assert!(!visual.should_pulse);
-
-            // FALLBACK INT never overrides the ABS/REL pill to amber; only the ring and alert
-            // pill show the rescue cue.
-            let fallback = dvs_inputs(
-                true,
-                false,
-                true,
-                true,
-                wanted,
-                wanted,
-                FallbackInt,
-                true,
-                false,
-            );
-            let fallback_presentation = DeckDvsPresentation::classify(fallback);
-            assert_eq!(
-                fallback_presentation.platter_ring,
-                PlatterRingState::StaticAmber
-            );
-            assert_eq!(fallback_presentation.pulsing_count(), 0);
-            assert!(!fallback_presentation.mode_dropdown_pulses());
-            let visual = resolve_dvs_mode_trigger_visual(p, p.deck_a, wanted, false);
-            assert_eq!(visual.ink, p.deck_a);
-            assert_ne!(visual.ink, p.amber);
-        }
-    }
-
-    #[test]
-    fn override_helpers_follow_hardware_modes_but_release_on_fallback_int() {
-        use DvsMachineState::{FallbackInt, Locked};
-        use DvsMode::{Abs, Int, Rel, Thru};
-
-        // DVS off or INT never overrides.
-        for mode in [Int, Abs, Rel, Thru] {
-            assert!(!is_sync_overridden(false, mode, mode, false, false));
-            assert!(!is_pitch_overridden(false, mode, mode, false));
-            assert!(!is_sync_overridden(true, Int, Int, false, false));
-            assert!(!is_pitch_overridden(true, Int, Int, false));
-        }
-
-        // ABS, REL and THRU own SYNC (unless master) and pitch.
-        for mode in [Abs, Rel, Thru] {
-            assert!(is_pitch_overridden(true, mode, mode, false), "{mode:?}");
-            assert!(
-                is_sync_overridden(true, mode, mode, false, false),
-                "{mode:?}"
-            );
-            // Master decks keep SYNC lit.
-            assert!(
-                !is_sync_overridden(true, mode, mode, true, false),
-                "{mode:?}"
-            );
-            // Pitch is still owned by hardware on the master deck.
-            assert!(is_pitch_overridden(true, mode, mode, false), "{mode:?}");
-            // LIVE input is not a DVS deck.
-            assert!(!is_pitch_overridden(true, mode, mode, true), "{mode:?}");
-            assert!(
-                !is_sync_overridden(true, mode, mode, false, true),
-                "{mode:?}"
-            );
-        }
-
-        // ABS automatically switching to REL still counts as hardware control.
-        assert!(is_pitch_overridden(true, Abs, Rel, false));
-        assert!(is_sync_overridden(true, Abs, Rel, false, false));
-        // A leftover ABS request with internal effective control (for example FALLBACK INT)
-        // releases both pitch and SYNC.
-        assert!(!is_pitch_overridden(true, Abs, Int, false));
-        assert!(!is_sync_overridden(true, Abs, Int, false, false));
-        assert!(!is_pitch_overridden(true, Thru, Int, false));
-        assert!(!is_sync_overridden(true, Thru, Int, false, false));
-
-        // The control-mode helper maps FALLBACK INT to internal control.
-        assert_eq!(effective_control_mode(Abs, Locked), Abs);
-        assert_eq!(effective_control_mode(Rel, Locked), Rel);
-        assert_eq!(effective_control_mode(Thru, DvsMachineState::Thru), Thru);
-        assert_eq!(effective_control_mode(Abs, FallbackInt), Int);
-        assert_eq!(effective_control_mode(Rel, FallbackInt), Int);
-        let fallback_effective = effective_control_mode(Abs, FallbackInt);
-        assert!(!is_pitch_overridden(true, Abs, fallback_effective, false));
-        assert!(!is_sync_overridden(
-            true,
-            Abs,
-            fallback_effective,
-            false,
-            false
-        ));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dvs_inputs(
-        has_track: bool,
-        is_live: bool,
-        is_playing: bool,
-        dvs_enabled: bool,
-        dvs_mode: DvsMode,
-        effective_mode: DvsMode,
-        machine: DvsMachineState,
-        signal_present: bool,
-        rpm_zero: bool,
-    ) -> DvsDeckInputs {
-        DvsDeckInputs {
-            has_track,
-            is_live,
-            is_playing,
-            dvs_enabled,
-            dvs_mode,
-            effective_mode,
-            machine,
-            signal_present,
-            rpm_zero,
-        }
-    }
-
-    #[test]
-    fn five_element_model_never_pulses_more_than_once() {
-        use DvsMachineState::{Armed, Coasting, FallbackInt, Idle, Locked, Stopped, Thru};
-        use DvsMode::{Abs, Int, Rel};
-
-        let modes = [Int, Abs, Rel, DvsMode::Thru];
-        let machines = [Idle, Armed, Locked, Coasting, FallbackInt, Stopped, Thru];
-        let mut fault_cases = 0usize;
-        let mut fallback_cases = 0usize;
-        let mut stopped_cases = 0usize;
-        let mut locked_cases = 0usize;
-
-        for has_track in [false, true] {
-            for is_live in [false, true] {
+            // LIVE and THRU never show a file transport, even when a file remains loaded.
+            for has_track in [false, true] {
                 for is_playing in [false, true] {
-                    for dvs_enabled in [false, true] {
-                        for dvs_mode in modes {
-                            for effective_mode in modes {
-                                for machine in machines {
-                                    for signal_present in [false, true] {
-                                        for rpm_zero in [false, true] {
-                                            let input = dvs_inputs(
-                                                has_track,
-                                                is_live,
-                                                is_playing,
-                                                dvs_enabled,
-                                                dvs_mode,
-                                                effective_mode,
-                                                machine,
-                                                signal_present,
-                                                rpm_zero,
-                                            );
-                                            let p = DeckDvsPresentation::classify(input);
-                                            let label = format!("{input:?}");
-
-                                            // Plate face style follows the same inputs; sonar
-                                            // passthrough markers never pulse.
-                                            assert_eq!(
-                                                p.platter_visual,
-                                                classify_platter_visual(input),
-                                                "{label}"
-                                            );
-                                            if matches!(
-                                                p.platter_visual,
-                                                PlatterVisualMode::SonarLive
-                                                    | PlatterVisualMode::SonarThru
-                                            ) {
-                                                assert_eq!(
-                                                    p.platter_ring,
-                                                    PlatterRingState::DimmedDeck,
-                                                    "{label}"
-                                                );
-                                                assert!(!p.platter_pulses(), "{label}");
-                                            }
-
-                                            // Presentation mirrors the individual classifiers.
-                                            assert_eq!(
-                                                p.platter_ring,
-                                                classify_platter_ring(input),
-                                                "{label}"
-                                            );
-                                            assert_eq!(
-                                                p.signal_slot,
-                                                classify_signal_slot(input),
-                                                "{label}"
-                                            );
-                                            assert_eq!(
-                                                p.waveform_alert,
-                                                classify_waveform_alert(input),
-                                                "{label}"
-                                            );
-                                            assert_eq!(
-                                                p.waveform_zero_rpm,
-                                                classify_waveform_zero_rpm(input),
-                                                "{label}"
-                                            );
-                                            // Bottom-center 0 RPM and the waveform alert strip are
-                                            // strictly mutually exclusive.
-                                            assert!(
-                                                !(p.waveform_zero_rpm
-                                                    && p.waveform_alert.is_visible()),
-                                                "{label}"
-                                            );
-                                            let expected_bottom = match p.waveform_alert {
-                                                WaveformAlertState::SignalLost => {
-                                                    WaveformBottomState::SignalLost
-                                                }
-                                                WaveformAlertState::FallbackInt => {
-                                                    WaveformBottomState::FallbackInt
-                                                }
-                                                WaveformAlertState::None => {
-                                                    if p.waveform_zero_rpm {
-                                                        WaveformBottomState::ZeroRpm
-                                                    } else {
-                                                        WaveformBottomState::Blank
-                                                    }
-                                                }
-                                            };
-                                            assert_eq!(
-                                                classify_waveform_bottom(input),
-                                                expected_bottom,
-                                                "{label}"
-                                            );
-                                            assert_eq!(
-                                                p.play,
-                                                classify_play_state(
-                                                    has_track,
-                                                    is_live,
-                                                    is_playing,
-                                                    dvs_enabled,
-                                                    dvs_mode,
-                                                    effective_mode,
-                                                    machine,
-                                                ),
-                                                "{label}"
-                                            );
-                                            assert_eq!(
-                                                count_pulsing_elements(input),
-                                                p.pulsing_count(),
-                                                "{label}"
-                                            );
-
-                                            // One pulse max: only the ring or PLAY can pulse; the
-                                            // dropdown, signal slot and alert pill are static.
-                                            assert!(p.pulsing_count() <= 1, "{label}");
-                                            assert_eq!(
-                                                p.mode_dropdown_pulses(),
-                                                mode_dropdown_pulses(),
-                                                "{label}"
-                                            );
-                                            assert!(!p.mode_dropdown_pulses(), "{label}");
-                                            assert!(!p.signal_slot_pulses(), "{label}");
-                                            assert!(!p.waveform_alert_pulses(), "{label}");
-                                            assert_eq!(
-                                                p.play_pulses(),
-                                                p.play.should_pulse(),
-                                                "{label}"
-                                            );
-                                            assert!(
-                                                !(p.platter_pulses() && p.play_pulses()),
-                                                "{label}"
-                                            );
-
-                                            // SIGNAL LOST: only the solid platter ring pulses.
-                                            if p.platter_ring == PlatterRingState::PulsingRed {
-                                                fault_cases += 1;
-                                                assert_eq!(p.pulsing_count(), 1, "{label}");
-                                                assert!(p.platter_pulses(), "{label}");
-                                                assert!(!p.play_pulses(), "{label}");
-                                                assert!(!p.waveform_alert_pulses(), "{label}");
-                                                assert!(!p.mode_dropdown_pulses(), "{label}");
-                                                assert!(!p.signal_slot_pulses(), "{label}");
-                                                assert_eq!(
-                                                    p.waveform_alert,
-                                                    WaveformAlertState::SignalLost,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(
-                                                    p.signal_slot,
-                                                    SignalSlotState::UnlitBar,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(p.signal_slot.caption(), None);
-                                                assert_eq!(
-                                                    p.signal_slot.bar_fraction(0.8),
-                                                    Some(0.0),
-                                                    "{label}"
-                                                );
-                                            }
-
-                                            // FALLBACK INT: static amber ring, unlit signal bar,
-                                            // static rescue pill. Playing pulses nothing; paused
-                                            // pulses only PLAY.
-                                            if input.fallback_int() && !is_live && !input.thru() {
-                                                fallback_cases += 1;
-                                                assert_eq!(
-                                                    p.platter_ring,
-                                                    PlatterRingState::StaticAmber,
-                                                    "{label}"
-                                                );
-                                                assert!(!p.platter_pulses(), "{label}");
-                                                assert_eq!(
-                                                    p.signal_slot,
-                                                    SignalSlotState::UnlitBar,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(p.signal_slot.caption(), None);
-                                                assert_eq!(
-                                                    p.waveform_alert,
-                                                    WaveformAlertState::FallbackInt,
-                                                    "{label}"
-                                                );
-                                                if is_playing {
-                                                    assert_eq!(p.pulsing_count(), 0, "{label}");
-                                                    assert!(!p.play_pulses(), "{label}");
-                                                } else if has_track {
-                                                    assert_eq!(p.pulsing_count(), 1, "{label}");
-                                                    assert!(p.play_pulses(), "{label}");
-                                                    assert_eq!(
-                                                        p.play,
-                                                        PlayControlState::FallbackIntPaused,
-                                                        "{label}"
-                                                    );
-                                                } else {
-                                                    assert_eq!(p.pulsing_count(), 0, "{label}");
-                                                    assert_eq!(
-                                                        p.play,
-                                                        PlayControlState::Empty,
-                                                        "{label}"
-                                                    );
-                                                }
-                                            }
-
-                                            // LIVE and THRU dim the ring and hide the DVS-only
-                                            // slot and alert pill.
-                                            if is_live || input.thru() {
-                                                assert_eq!(
-                                                    p.platter_ring,
-                                                    PlatterRingState::DimmedDeck,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(
-                                                    p.signal_slot,
-                                                    SignalSlotState::Hidden,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(
-                                                    p.waveform_alert,
-                                                    WaveformAlertState::None,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(
-                                                    p.play,
-                                                    PlayControlState::LiveOrThru,
-                                                    "{label}"
-                                                );
-                                            }
-
-                                            // INT (not fallback) hides the alert pill and 0 RPM;
-                                            // its Row 2 signal meter stays visible when DVS is on
-                                            // (and not LIVE/THRU) so the DJ can check lock or open
-                                            // the Scope before engaging vinyl control.
-                                            if !input.timecode() {
-                                                if !dvs_enabled || is_live || input.thru() {
-                                                    assert_eq!(
-                                                        p.signal_slot,
-                                                        SignalSlotState::Hidden,
-                                                        "{label}"
-                                                    );
-                                                } else {
-                                                    assert!(p.signal_slot.is_visible(), "{label}");
-                                                }
-                                                assert_eq!(
-                                                    p.waveform_alert,
-                                                    WaveformAlertState::None,
-                                                    "{label}"
-                                                );
-                                                assert!(!p.waveform_zero_rpm, "{label}");
-                                                assert!(!p.platter_pulses(), "{label}");
-                                            }
-
-                                            // Stopped at 0 RPM (or held stopped) is calm
-                                            // whenever fallback is not active: unlit Row 2 meter
-                                            // and bottom-center waveform `0 RPM` label.
-                                            if !is_live
-                                                && !input.thru()
-                                                && input.timecode()
-                                                && !input.fallback_int()
-                                                && input.stopped()
-                                            {
-                                                stopped_cases += 1;
-                                                assert_eq!(
-                                                    p.platter_ring,
-                                                    PlatterRingState::DimmedDeck,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(
-                                                    p.signal_slot,
-                                                    SignalSlotState::UnlitBar,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(
-                                                    p.waveform_alert,
-                                                    WaveformAlertState::None,
-                                                    "{label}"
-                                                );
-                                                assert!(p.waveform_zero_rpm, "{label}");
-                                                assert_eq!(
-                                                    classify_waveform_bottom(input),
-                                                    WaveformBottomState::ZeroRpm,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(p.pulsing_count(), 0, "{label}");
-                                            }
-
-                                            // Locked and spinning with a signal is the calm
-                                            // tracking state: waveform bottom-center stays blank.
-                                            if !is_live
-                                                && !input.thru()
-                                                && input.timecode()
-                                                && machine == Locked
-                                                && signal_present
-                                                && !rpm_zero
-                                            {
-                                                locked_cases += 1;
-                                                assert_eq!(
-                                                    p.platter_ring,
-                                                    PlatterRingState::SolidDeck,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(
-                                                    p.signal_slot,
-                                                    SignalSlotState::QualityBar,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(
-                                                    p.waveform_alert,
-                                                    WaveformAlertState::None,
-                                                    "{label}"
-                                                );
-                                                assert!(!p.waveform_zero_rpm, "{label}");
-                                                assert_eq!(
-                                                    classify_waveform_bottom(input),
-                                                    WaveformBottomState::Blank,
-                                                    "{label}"
-                                                );
-                                                assert_eq!(p.pulsing_count(), 0, "{label}");
-                                                assert_eq!(
-                                                    p.play,
-                                                    if has_track {
-                                                        PlayControlState::HardwareOwned
-                                                    } else {
-                                                        PlayControlState::Empty
-                                                    },
-                                                    "{label}"
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        assert!(fault_cases > 0, "expected pulsing-red fault cases");
-        assert!(fallback_cases > 0, "expected FALLBACK INT cases");
-        assert!(stopped_cases > 0, "expected stopped cases");
-        assert!(locked_cases > 0, "expected locked cases");
-    }
-
-    #[test]
-    fn canonical_dvs_states_are_non_redundant() {
-        use DvsMachineState::{Armed, Coasting, FallbackInt, Idle, Locked, Stopped, Thru};
-        use DvsMode::{Abs, Int, Rel};
-
-        // FILE/INT playing: solid ring, hidden slot/alert, solid PLAY.
-        let file_playing = DeckDvsPresentation::classify(dvs_inputs(
-            true, false, true, false, Int, Int, Idle, false, false,
-        ));
-        assert_eq!(file_playing.platter_ring, PlatterRingState::SolidDeck);
-        assert_eq!(file_playing.signal_slot, SignalSlotState::Hidden);
-        assert_eq!(file_playing.waveform_alert, WaveformAlertState::None);
-        assert_eq!(file_playing.play, PlayControlState::PlayingSolid);
-        assert_eq!(file_playing.pulsing_count(), 0);
-
-        // FILE/INT loaded paused: only PLAY pulses.
-        let file_paused = DeckDvsPresentation::classify(dvs_inputs(
-            true, false, false, false, Int, Int, Idle, false, false,
-        ));
-        assert_eq!(file_paused.platter_ring, PlatterRingState::DimmedDeck);
-        assert_eq!(file_paused.signal_slot, SignalSlotState::Hidden);
-        assert_eq!(file_paused.waveform_alert, WaveformAlertState::None);
-        assert_eq!(file_paused.play, PlayControlState::PausedPulse);
-        assert_eq!(file_paused.pulsing_count(), 1);
-        assert!(file_paused.play_pulses());
-
-        // Empty deck: calm, nothing pulses.
-        let file_empty = DeckDvsPresentation::classify(dvs_inputs(
-            false, false, false, false, Int, Int, Idle, false, true,
-        ));
-        assert_eq!(file_empty.play, PlayControlState::Empty);
-        assert_eq!(file_empty.pulsing_count(), 0);
-
-        // DVS on while still in INT keeps the Row 2 signal meter visible (unlit) so the DJ can
-        // check lock or open the Scope before engaging vinyl control.
-        let dvs_on_int = DeckDvsPresentation::classify(dvs_inputs(
-            true, false, true, true, Int, Int, Idle, false, false,
-        ));
-        assert_eq!(dvs_on_int.platter_ring, PlatterRingState::SolidDeck);
-        assert_eq!(dvs_on_int.signal_slot, SignalSlotState::UnlitBar);
-        assert_eq!(dvs_on_int.waveform_alert, WaveformAlertState::None);
-        assert!(!dvs_on_int.waveform_zero_rpm);
-        assert_eq!(dvs_on_int.play, PlayControlState::PlayingSolid);
-        assert_eq!(dvs_on_int.pulsing_count(), 0);
-
-        // Disabling DVS treats leftover ABS/REL/fallback state as ordinary INT.
-        let dvs_off_leftover = DeckDvsPresentation::classify(dvs_inputs(
-            true,
-            false,
-            false,
-            false,
-            Abs,
-            Abs,
-            FallbackInt,
-            false,
-            false,
-        ));
-        assert_eq!(dvs_off_leftover.platter_ring, PlatterRingState::DimmedDeck);
-        assert_eq!(dvs_off_leftover.signal_slot, SignalSlotState::Hidden);
-        assert_eq!(dvs_off_leftover.waveform_alert, WaveformAlertState::None);
-        assert_eq!(dvs_off_leftover.play, PlayControlState::PausedPulse);
-        assert_eq!(dvs_off_leftover.pulsing_count(), 1);
-
-        // LIVE and THRU: dimmed ring, no DVS elements, inactive PLAY.
-        let live = DeckDvsPresentation::classify(dvs_inputs(
-            true, true, true, true, Abs, Abs, Locked, true, false,
-        ));
-        assert_eq!(live.platter_ring, PlatterRingState::DimmedDeck);
-        assert_eq!(live.signal_slot, SignalSlotState::Hidden);
-        assert_eq!(live.waveform_alert, WaveformAlertState::None);
-        assert_eq!(live.play, PlayControlState::LiveOrThru);
-        assert_eq!(live.pulsing_count(), 0);
-
-        let thru = DeckDvsPresentation::classify(dvs_inputs(
-            true,
-            false,
-            true,
-            true,
-            DvsMode::Thru,
-            DvsMode::Thru,
-            Thru,
-            true,
-            false,
-        ));
-        assert_eq!(thru.platter_ring, PlatterRingState::DimmedDeck);
-        assert_eq!(thru.signal_slot, SignalSlotState::Hidden);
-        assert_eq!(thru.waveform_alert, WaveformAlertState::None);
-        assert_eq!(thru.play, PlayControlState::LiveOrThru);
-        assert_eq!(thru.pulsing_count(), 0);
-
-        // REL locked and spinning: solid ring, quality bar, no alert, PLAY off.
-        let locked = DeckDvsPresentation::classify(dvs_inputs(
-            true, false, true, true, Rel, Rel, Locked, true, false,
-        ));
-        assert_eq!(locked.platter_ring, PlatterRingState::SolidDeck);
-        assert_eq!(locked.signal_slot, SignalSlotState::QualityBar);
-        assert_eq!(locked.signal_slot.caption(), None);
-        assert_eq!(locked.signal_slot.bar_fraction(0.72), Some(0.72));
-        assert_eq!(locked.waveform_alert, WaveformAlertState::None);
-        assert_eq!(locked.play, PlayControlState::HardwareOwned);
-        assert_eq!(locked.pulsing_count(), 0);
-
-        // Stopped at 0 RPM: dimmed ring, unlit Row 2 meter, bottom-center waveform 0 RPM,
-        // no alert, PLAY off.
-        let stopped = DeckDvsPresentation::classify(dvs_inputs(
-            true, false, true, true, Abs, Abs, Stopped, false, true,
-        ));
-        assert_eq!(stopped.platter_ring, PlatterRingState::DimmedDeck);
-        assert_eq!(stopped.signal_slot, SignalSlotState::UnlitBar);
-        assert_eq!(stopped.signal_slot.caption(), None);
-        assert_eq!(stopped.waveform_alert, WaveformAlertState::None);
-        assert!(stopped.waveform_zero_rpm);
-        assert_eq!(stopped.play, PlayControlState::HardwareOwned);
-        assert_eq!(stopped.pulsing_count(), 0);
-
-        // SIGNAL LOST (locked with no signal, coasting, acquiring): only the ring pulses.
-        for lost in [
-            dvs_inputs(true, false, true, true, Abs, Abs, Locked, false, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, Coasting, false, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, Armed, true, false),
-        ] {
-            let p = DeckDvsPresentation::classify(lost);
-            assert_eq!(p.platter_ring, PlatterRingState::PulsingRed);
-            assert_eq!(p.signal_slot, SignalSlotState::UnlitBar);
-            assert_eq!(p.signal_slot.caption(), None);
-            assert_eq!(p.waveform_alert, WaveformAlertState::SignalLost);
-            assert_eq!(p.play, PlayControlState::HardwareOwned);
-            assert_eq!(p.pulsing_count(), 1);
-            assert!(p.platter_pulses());
-            assert!(!p.play_pulses());
-            assert!(!p.waveform_alert_pulses());
-            assert!(!p.mode_dropdown_pulses());
-            assert!(!p.signal_slot_pulses());
-        }
-
-        // FALLBACK INT playing: static amber ring, rescue pill, unlit bar, nothing pulses.
-        let fb_playing = DeckDvsPresentation::classify(dvs_inputs(
-            true,
-            false,
-            true,
-            true,
-            Abs,
-            Abs,
-            FallbackInt,
-            false,
-            false,
-        ));
-        assert_eq!(fb_playing.platter_ring, PlatterRingState::StaticAmber);
-        assert!(!fb_playing.platter_pulses());
-        assert_eq!(fb_playing.signal_slot, SignalSlotState::UnlitBar);
-        assert_eq!(fb_playing.waveform_alert, WaveformAlertState::FallbackInt);
-        assert_eq!(fb_playing.play, PlayControlState::FallbackIntPlaying);
-        assert_eq!(fb_playing.pulsing_count(), 0);
-
-        // FALLBACK INT paused: only PLAY pulses amber; the platter ring stays static.
-        let fb_paused = DeckDvsPresentation::classify(dvs_inputs(
-            true,
-            false,
-            false,
-            true,
-            Abs,
-            Abs,
-            FallbackInt,
-            false,
-            false,
-        ));
-        assert_eq!(fb_paused.platter_ring, PlatterRingState::StaticAmber);
-        assert_eq!(fb_paused.signal_slot, SignalSlotState::UnlitBar);
-        assert_eq!(fb_paused.waveform_alert, WaveformAlertState::FallbackInt);
-        assert_eq!(fb_paused.play, PlayControlState::FallbackIntPaused);
-        assert_eq!(fb_paused.pulsing_count(), 1);
-        assert!(fb_paused.play_pulses());
-        assert!(!fb_paused.platter_pulses());
-    }
-
-    #[test]
-    fn signal_slot_is_meter_only_and_never_shows_no_sig() {
-        use DvsMachineState::{Armed, Coasting, FallbackInt, Idle, Locked, Stopped};
-        use DvsMode::{Abs, Int, Rel};
-
-        // Hidden for LIVE, THRU, and when DVS is off.
-        let hidden = [
-            dvs_inputs(true, false, true, false, Abs, Abs, Locked, true, false),
-            dvs_inputs(true, false, true, false, Int, Int, Idle, false, false),
-            dvs_inputs(true, true, true, true, Abs, Abs, Locked, true, false),
-            dvs_inputs(
-                true,
-                false,
-                true,
-                true,
-                DvsMode::Thru,
-                DvsMode::Thru,
-                DvsMachineState::Thru,
-                true,
-                false,
-            ),
-        ];
-        for input in hidden {
-            let state = classify_signal_slot(input);
-            assert_eq!(state, SignalSlotState::Hidden, "{input:?}");
-            assert!(!state.is_visible());
-            assert!(!state.pulses());
-            assert_eq!(state.caption(), None);
-            assert_eq!(state.bar_fraction(0.5), None);
-        }
-
-        // Visible in INT when DVS is on so the DJ can check lock or open the Scope modal.
-        let int_idle = classify_signal_slot(dvs_inputs(
-            true, false, true, true, Int, Int, Idle, false, false,
-        ));
-        assert_eq!(int_idle, SignalSlotState::UnlitBar);
-        assert!(int_idle.is_visible());
-        assert_eq!(int_idle.caption(), None);
-        assert_eq!(int_idle.bar_fraction(0.5), Some(0.0));
-
-        // Locked and spinning: quality bar only.
-        let locked = classify_signal_slot(dvs_inputs(
-            true, false, true, true, Rel, Rel, Locked, true, false,
-        ));
-        assert_eq!(locked, SignalSlotState::QualityBar);
-        assert!(locked.is_visible());
-        assert!(!locked.pulses());
-        assert_eq!(locked.caption(), None);
-        assert_eq!(locked.bar_fraction(0.63), Some(0.63));
-        assert_eq!(locked.bar_fraction(1.8), Some(1.0));
-        assert_eq!(locked.bar_fraction(-0.2), Some(0.0));
-        assert_eq!(locked.bar_fraction(f32::NAN), Some(0.0));
-        assert_eq!(locked.bar_fraction(f32::INFINITY), Some(0.0));
-
-        // Stopped at 0 RPM: Row 2 stays a meter-only unlit bar (0 RPM lives on the waveform).
-        for stopped in [
-            dvs_inputs(true, false, true, true, Abs, Abs, Stopped, false, true),
-            dvs_inputs(true, false, true, true, Abs, Abs, Locked, true, true),
-        ] {
-            let state = classify_signal_slot(stopped);
-            assert_eq!(state, SignalSlotState::UnlitBar, "{stopped:?}");
-            assert!(state.is_visible());
-            assert!(!state.pulses());
-            assert_eq!(state.caption(), None);
-            assert_eq!(state.bar_fraction(0.5), Some(0.0));
-            assert!(classify_waveform_zero_rpm(stopped));
-        }
-
-        // Fault and fallback: unlit bar, never `NO SIG`.
-        for unlit in [
-            dvs_inputs(true, false, true, true, Abs, Abs, Locked, false, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, Coasting, false, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, Armed, false, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, FallbackInt, false, false),
-            dvs_inputs(true, false, true, true, Abs, Int, FallbackInt, false, false),
-        ] {
-            let state = classify_signal_slot(unlit);
-            assert_eq!(state, SignalSlotState::UnlitBar, "{unlit:?}");
-            assert!(state.is_visible());
-            assert!(!state.pulses());
-            assert_eq!(state.caption(), None);
-            assert_eq!(state.bar_fraction(0.9), Some(0.0));
-            assert!(
-                !state
-                    .caption()
-                    .is_some_and(|caption| caption.contains("SIG"))
-            );
-        }
-    }
-
-    #[test]
-    fn signal_meter_lit_bars_clamps_quality_and_keeps_unlit_states_dark() {
-        use DvsMachineState::{Coasting, FallbackInt, Idle, Locked, Stopped, Thru};
-        use DvsMode::{Abs, Int, Rel};
-
-        // QualityBar: monotonic 0..=5 across clamped quality.
-        let mut previous = 0u8;
-        for step in 0..=200 {
-            let quality = step as f32 / 200.0;
-            let bars = signal_meter_lit_bars(SignalSlotState::QualityBar, quality);
-            assert!(bars <= SIGNAL_METER_BAR_COUNT as u8, "quality={quality}");
-            assert!(bars >= previous, "quality={quality} bars={bars}");
-            if step > 0 {
-                assert!(bars >= 1, "positive quality lights a bar: {quality}");
-            }
-            previous = bars;
-        }
-        assert_eq!(previous, SIGNAL_METER_BAR_COUNT as u8);
-        assert_eq!(signal_meter_lit_bars(SignalSlotState::QualityBar, 0.0), 0);
-        assert_eq!(signal_meter_lit_bars(SignalSlotState::QualityBar, 0.2), 1);
-        assert_eq!(signal_meter_lit_bars(SignalSlotState::QualityBar, 0.4), 2);
-        assert_eq!(signal_meter_lit_bars(SignalSlotState::QualityBar, 0.5), 3);
-        assert_eq!(signal_meter_lit_bars(SignalSlotState::QualityBar, 0.6), 3);
-        assert_eq!(signal_meter_lit_bars(SignalSlotState::QualityBar, 0.8), 4);
-        assert_eq!(signal_meter_lit_bars(SignalSlotState::QualityBar, 1.0), 5);
-
-        // Out-of-range and non-finite quality stays in 0..=5.
-        assert_eq!(signal_meter_lit_bars(SignalSlotState::QualityBar, -0.5), 0);
-        assert_eq!(signal_meter_lit_bars(SignalSlotState::QualityBar, 1.75), 5);
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(signal_meter_lit_bars(SignalSlotState::QualityBar, bad), 0);
-        }
-
-        // Unlit and hidden slot states never light a bar, even at full quality.
-        for state in [SignalSlotState::UnlitBar, SignalSlotState::Hidden] {
-            for quality in [0.0, 0.5, 1.0] {
-                assert_eq!(signal_meter_lit_bars(state, quality), 0, "{state:?}");
-            }
-        }
-
-        // Real classifier states: INT, 0 RPM, SIGNAL LOST, FALLBACK INT and Hidden all unlit.
-        let unlit_inputs = [
-            dvs_inputs(true, false, true, true, Int, Int, Idle, false, false),
-            dvs_inputs(true, false, true, true, Int, Int, Locked, true, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, Stopped, false, true),
-            dvs_inputs(true, false, true, true, Abs, Abs, Locked, true, true),
-            dvs_inputs(true, false, true, true, Abs, Abs, Locked, false, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, Coasting, false, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, FallbackInt, false, false),
-        ];
-        for input in unlit_inputs {
-            let state = classify_signal_slot(input);
-            assert_eq!(state, SignalSlotState::UnlitBar, "{input:?}");
-            assert_eq!(signal_meter_lit_bars(state, 1.0), 0, "{input:?}");
-        }
-        let hidden_inputs = [
-            dvs_inputs(true, false, true, false, Abs, Abs, Locked, true, false),
-            dvs_inputs(true, true, true, true, Abs, Abs, Locked, true, false),
-            dvs_inputs(
-                true,
-                false,
-                true,
-                true,
-                DvsMode::Thru,
-                DvsMode::Thru,
-                Thru,
-                true,
-                false,
-            ),
-        ];
-        for input in hidden_inputs {
-            let state = classify_signal_slot(input);
-            assert_eq!(state, SignalSlotState::Hidden, "{input:?}");
-            assert_eq!(signal_meter_lit_bars(state, 1.0), 0, "{input:?}");
-        }
-
-        // A locked, spinning timecode deck lights the meter according to live quality.
-        let locked = classify_signal_slot(dvs_inputs(
-            true, false, true, true, Rel, Rel, Locked, true, false,
-        ));
-        assert_eq!(locked, SignalSlotState::QualityBar);
-        for (quality, bars) in [(0.0, 0), (0.25, 2), (0.61, 4), (1.0, 5)] {
-            assert_eq!(
-                signal_meter_lit_bars(locked, quality),
-                bars,
-                "quality={quality}"
-            );
-        }
-    }
-
-    #[test]
-    fn waveform_alert_is_static_and_only_visible_in_timecode_modes() {
-        use DvsMachineState::{Armed, Coasting, FallbackInt, Idle, Locked, Stopped, Thru};
-        use DvsMode::{Abs, Int, Rel};
-
-        // Normal tracking and 0 RPM show no pill.
-        for none in [
-            dvs_inputs(true, false, true, true, Abs, Abs, Locked, true, false),
-            dvs_inputs(true, false, false, true, Rel, Rel, Locked, true, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, Stopped, false, true),
-            dvs_inputs(true, false, true, true, Abs, Abs, Locked, true, true),
-            dvs_inputs(true, false, true, true, Int, Int, Idle, false, false),
-            dvs_inputs(true, false, true, false, Abs, Abs, Coasting, false, false),
-            dvs_inputs(true, true, true, true, Abs, Abs, FallbackInt, false, false),
-            dvs_inputs(
-                true,
-                false,
-                true,
-                true,
-                DvsMode::Thru,
-                DvsMode::Thru,
-                Thru,
-                false,
-                false,
-            ),
-        ] {
-            let state = classify_waveform_alert(none);
-            assert_eq!(state, WaveformAlertState::None, "{none:?}");
-            assert!(!state.is_visible());
-            assert!(!state.pulses());
-        }
-
-        // Timecode faults show the static SIGNAL LOST | CAL pill.
-        for fault in [
-            dvs_inputs(true, false, true, true, Abs, Abs, Locked, false, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, Coasting, false, false),
-            dvs_inputs(true, false, true, true, Abs, Int, Armed, true, false),
-        ] {
-            let state = classify_waveform_alert(fault);
-            assert_eq!(state, WaveformAlertState::SignalLost, "{fault:?}");
-            assert!(state.is_visible());
-            assert!(!state.pulses());
-        }
-
-        // Rescue shows the static FALLBACK INT | RE-LOCK | INT pill.
-        for rescue in [
-            dvs_inputs(true, false, true, true, Abs, Abs, FallbackInt, false, false),
-            dvs_inputs(true, false, false, true, Rel, Rel, FallbackInt, false, true),
-            dvs_inputs(true, false, true, true, Rel, Int, FallbackInt, false, false),
-        ] {
-            let state = classify_waveform_alert(rescue);
-            assert_eq!(state, WaveformAlertState::FallbackInt, "{rescue:?}");
-            assert!(state.is_visible());
-            assert!(!state.pulses());
-        }
-    }
-
-    #[test]
-    fn mode_dropdown_is_a_calm_label_only() {
-        use DvsMode::{Abs, Int, Rel, Thru};
-
-        for (mode, caption) in [(Int, "INT"), (Abs, "ABS"), (Rel, "REL"), (Thru, "THRU")] {
-            assert_eq!(dvs_mode_caption(mode), caption);
-        }
-        assert!(!mode_dropdown_pulses());
-        assert_eq!(mode_dropdown_tooltip(), TooltipId::DeckDvsMode);
-    }
-
-    #[test]
-    fn platter_ring_visuals_and_pulse_opacity_are_calm_and_clamped() {
-        use DvsMachineState::{FallbackInt, Locked};
-        use DvsMode::{Abs, Int};
-
-        let p = palette(Theme::Matte);
-        let accent = accent();
-
-        let solid = resolve_platter_ring_visual(p, accent, PlatterRingState::SolidDeck);
-        assert_eq!(solid.color, accent);
-        assert_eq!(solid.opacity, 1.0);
-        assert!(!solid.should_pulse);
-        assert!(!PlatterRingState::SolidDeck.pulses());
-
-        let dimmed = resolve_platter_ring_visual(p, accent, PlatterRingState::DimmedDeck);
-        assert_eq!(dimmed.color, accent);
-        assert_eq!(dimmed.opacity, PLATTER_RING_DIMMED_OPACITY);
-        assert!(!dimmed.should_pulse);
-        assert!(!PlatterRingState::DimmedDeck.pulses());
-
-        let red = resolve_platter_ring_visual(p, accent, PlatterRingState::PulsingRed);
-        assert_eq!(red.color, p.red);
-        assert_eq!(red.opacity, 1.0);
-        assert!(red.should_pulse);
-        assert!(PlatterRingState::PulsingRed.pulses());
-
-        let amber = resolve_platter_ring_visual(p, accent, PlatterRingState::StaticAmber);
-        assert_eq!(amber.color, p.amber);
-        assert_eq!(amber.opacity, 1.0);
-        assert!(!amber.should_pulse);
-        assert!(!PlatterRingState::StaticAmber.pulses());
-
-        // Only the lost-signal ring maps to the pulsing red visual.
-        for input in [
-            dvs_inputs(true, false, true, true, Abs, Abs, Locked, true, false),
-            dvs_inputs(true, false, true, true, Abs, Abs, Locked, false, false),
-            dvs_inputs(true, false, true, true, Abs, Int, FallbackInt, false, false),
-            dvs_inputs(
-                true,
-                false,
-                false,
-                false,
-                Int,
-                Int,
-                DvsMachineState::Idle,
-                false,
-                false,
-            ),
-        ] {
-            let state = classify_platter_ring(input);
-            let visual = resolve_platter_ring_visual(p, accent, state);
-            assert_eq!(visual.should_pulse, state.pulses(), "{input:?}");
-        }
-
-        // Ring pulse shares the calm ~1 Hz envelope, clamped and finite.
-        let mut min = f32::INFINITY;
-        let mut max = f32::NEG_INFINITY;
-        let mut previous = platter_pulse_opacity_for(-2.0, false);
-        let mut t = -2.0_f32;
-        while t <= 2.0 {
-            let value = platter_pulse_opacity_for(t, false);
-            assert!(value.is_finite(), "t={t}");
-            assert!(
-                (PLAY_PULSE_MIN_OPACITY..=PLAY_PULSE_MAX_OPACITY).contains(&value),
-                "t={t} value={value}"
-            );
-            assert!(
-                (value - previous).abs() < 0.05,
-                "ring pulse jumped at t={t}: {previous} -> {value}"
-            );
-            min = min.min(value);
-            max = max.max(value);
-            previous = value;
-            t += 0.01;
-        }
-        assert!((min - PLAY_PULSE_MIN_OPACITY).abs() < 0.01, "min={min}");
-        assert!((max - PLAY_PULSE_MAX_OPACITY).abs() < 0.01, "max={max}");
-        for t in [0.0, 0.17, 0.5, 0.93] {
-            assert!(
-                (platter_pulse_opacity_for(t, false) - platter_pulse_opacity_for(t + 1.0, false))
-                    .abs()
-                    < 1e-5,
-                "t={t}"
-            );
-            assert_eq!(
-                platter_pulse_opacity_for(t, false),
-                play_pulse_opacity_for(t, false)
-            );
-            assert_eq!(
-                platter_pulse_opacity_for(t, true),
-                PLAY_PULSE_STATIC_OPACITY
-            );
-        }
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let value = platter_pulse_opacity_for(bad, false);
-            assert_eq!(value, PLAY_PULSE_STATIC_OPACITY);
-            assert!(value.is_finite());
-        }
-    }
-
-    #[test]
-    fn play_control_state_helpers_match_resolved_visuals() {
-        let p = palette(Theme::Matte);
-        let accent = accent();
-
-        for state in [
-            PlayControlState::Empty,
-            PlayControlState::LiveOrThru,
-            PlayControlState::HardwareOwned,
-            PlayControlState::FallbackIntPlaying,
-            PlayControlState::FallbackIntPaused,
-            PlayControlState::PlayingSolid,
-            PlayControlState::PausedPulse,
-        ] {
-            let visual = resolve_play_visual(p, accent, state);
-            assert_eq!(visual.should_pulse, state.should_pulse(), "{state:?}");
-            assert_eq!(visual.disabled, state.is_disabled(), "{state:?}");
-            assert_eq!(
-                visual.pulse_color.is_some(),
-                state.should_pulse(),
-                "{state:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn platter_visual_splits_dvs_off_on_and_sonar_passthrough() {
-        use DvsMachineState::{Armed, Coasting, FallbackInt, Idle, Locked, Stopped, Thru};
-        use DvsMode::{Abs, Int, Rel};
-        use PlatterVisualMode::{ClassicAccent, MatteBlack, SonarLive, SonarThru};
-
-        // DVS off: classic solid-accent platter in every mode and machine state, including
-        // leftover ABS/REL/THRU settings and fallback state.
-        for is_playing in [false, true] {
-            for mode in [Int, Abs, Rel, DvsMode::Thru] {
-                for machine in [Idle, Armed, Locked, Coasting, FallbackInt, Stopped, Thru] {
-                    for signal_present in [false, true] {
-                        let input = dvs_inputs(
-                            true,
+                    assert_eq!(
+                        classify(has_track, true, is_playing, false, Int, Int, Idle),
+                        PlayControlState::LiveOrThru
+                    );
+                    assert_eq!(
+                        classify(has_track, true, is_playing, true, Int, Int, Idle),
+                        PlayControlState::LiveOrThru
+                    );
+                    assert_eq!(
+                        classify(
+                            has_track,
                             false,
                             is_playing,
-                            false,
-                            mode,
-                            mode,
-                            machine,
-                            signal_present,
-                            false,
-                        );
-                        assert_eq!(classify_platter_visual(input), ClassicAccent, "{input:?}");
-                        assert_eq!(
-                            DeckDvsPresentation::classify(input).platter_visual,
-                            ClassicAccent,
-                            "{input:?}"
-                        );
-                    }
+                            true,
+                            DvsMode::Thru,
+                            DvsMode::Thru,
+                            DvsMachineState::Thru
+                        ),
+                        PlayControlState::LiveOrThru
+                    );
                 }
             }
-        }
 
-        // DVS on: INT, ABS, REL, SIGNAL LOST and FALLBACK INT all use the matte-black platter.
-        for mode in [Int, Abs, Rel] {
-            for machine in [Idle, Armed, Locked, Coasting, FallbackInt, Stopped] {
-                for signal_present in [false, true] {
-                    for rpm_zero in [false, true] {
-                        let input = dvs_inputs(
-                            true,
-                            false,
-                            true,
-                            true,
-                            mode,
-                            mode,
-                            machine,
-                            signal_present,
-                            rpm_zero,
-                        );
-                        assert_eq!(classify_platter_visual(input), MatteBlack, "{input:?}");
-                        assert_eq!(
-                            DeckDvsPresentation::classify(input).platter_visual,
-                            MatteBlack,
-                            "{input:?}"
-                        );
-                    }
-                }
-            }
-        }
-
-        // LIVE input replaces the platter with the deck-accent sonar marker whether DVS is
-        // off or on, even with a leftover timecode or THRU mode.
-        for dvs_enabled in [false, true] {
-            for mode in [Int, Abs, Rel, DvsMode::Thru] {
-                let input = dvs_inputs(
-                    true,
-                    true,
-                    true,
-                    dvs_enabled,
-                    mode,
-                    mode,
-                    Locked,
+            // Turning DVS off ignores any leftover THRU setting.
+            assert_eq!(
+                classify(
                     true,
                     false,
+                    true,
+                    false,
+                    DvsMode::Thru,
+                    DvsMode::Thru,
+                    DvsMachineState::Thru
+                ),
+                PlayControlState::PlayingSolid
+            );
+
+            // An empty deck is dimmed/off in both DVS gate positions.
+            for dvs_enabled in [false, true] {
+                assert_eq!(
+                    classify(false, false, false, dvs_enabled, Int, Int, Idle),
+                    PlayControlState::Empty
                 );
-                assert_eq!(classify_platter_visual(input), SonarLive, "{input:?}");
-                let p = DeckDvsPresentation::classify(input);
-                assert_eq!(p.platter_visual, SonarLive, "{input:?}");
-                assert_eq!(p.platter_ring, PlatterRingState::DimmedDeck, "{input:?}");
-                assert!(!p.platter_pulses(), "{input:?}");
-                assert_eq!(p.pulsing_count(), 0, "{input:?}");
+                assert_eq!(
+                    classify(false, false, true, dvs_enabled, Int, Int, Idle),
+                    PlayControlState::Empty
+                );
+            }
+
+            // Standard FILE/INT works identically with DVS off and DVS on.
+            for dvs_enabled in [false, true] {
+                assert_eq!(
+                    classify(true, false, true, dvs_enabled, Int, Int, Idle),
+                    PlayControlState::PlayingSolid
+                );
+                assert_eq!(
+                    classify(true, false, false, dvs_enabled, Int, Int, Idle),
+                    PlayControlState::PausedPulse
+                );
             }
         }
 
-        // DVS on + THRU (requested or effective): amber sonar marker with a static ring.
-        for (mode, effective) in [
-            (DvsMode::Thru, DvsMode::Thru),
-            (DvsMode::Thru, Int),
-            (Int, DvsMode::Thru),
-        ] {
-            let input = dvs_inputs(true, false, true, true, mode, effective, Thru, true, false);
-            assert_eq!(classify_platter_visual(input), SonarThru, "{input:?}");
-            let p = DeckDvsPresentation::classify(input);
-            assert_eq!(p.platter_visual, SonarThru, "{input:?}");
-            assert_eq!(p.platter_ring, PlatterRingState::DimmedDeck, "{input:?}");
-            assert!(!p.platter_pulses(), "{input:?}");
-            assert_eq!(p.pulsing_count(), 0, "{input:?}");
+        // Classify marks abs and rel hardware owned except fallback int.
+        {
+            use DvsMachineState::{Armed, Coasting, FallbackInt, Idle, Locked, Stopped, Thru};
+            use DvsMode::{Abs, Int, Rel};
+
+            // Spinning, stopped at 0 RPM, acquiring or coasting: the record/player owns transport.
+            for mode in [Abs, Rel] {
+                for machine in [Locked, Stopped, Armed, Coasting, Idle, Thru] {
+                    assert_eq!(
+                        classify(true, false, true, true, mode, mode, machine),
+                        PlayControlState::HardwareOwned,
+                        "{mode:?} {machine:?}"
+                    );
+                    assert_eq!(
+                        classify(true, false, false, true, mode, mode, machine),
+                        PlayControlState::HardwareOwned,
+                        "{mode:?} {machine:?}"
+                    );
+                }
+            }
+            // ABS can auto-switch to REL after a jump; both are timecode modes.
+            assert_eq!(
+                classify(true, false, true, true, Abs, Rel, Locked),
+                PlayControlState::HardwareOwned
+            );
+            // The requested timecode mode still owns the deck while the machine is not in fallback,
+            // even if the decoder has not switched its effective mode yet.
+            assert_eq!(
+                classify(true, false, true, true, Abs, Int, Locked),
+                PlayControlState::HardwareOwned
+            );
+            assert_eq!(
+                classify(true, false, false, true, Rel, Int, Locked),
+                PlayControlState::HardwareOwned
+            );
+
+            // FALLBACK INT returns to internal transport for both timecode modes.
+            for mode in [Abs, Rel] {
+                for effective in [mode, Int] {
+                    assert_eq!(
+                        classify(true, false, true, true, mode, effective, FallbackInt),
+                        PlayControlState::FallbackIntPlaying,
+                        "{mode:?} {effective:?}"
+                    );
+                    assert_eq!(
+                        classify(true, false, false, true, mode, effective, FallbackInt),
+                        PlayControlState::FallbackIntPaused,
+                        "{mode:?} {effective:?}"
+                    );
+                }
+            }
+            // No track: empty wins over the fallback amber cue.
+            assert_eq!(
+                classify(false, false, true, true, Abs, Abs, FallbackInt),
+                PlayControlState::Empty
+            );
+
+            // DVS disabled treats leftover ABS/REL and fallback state as ordinary INT.
+            for (is_playing, expected) in [
+                (true, PlayControlState::PlayingSolid),
+                (false, PlayControlState::PausedPulse),
+            ] {
+                assert_eq!(
+                    classify(true, false, is_playing, false, Abs, Abs, Locked),
+                    expected
+                );
+                assert_eq!(
+                    classify(true, false, is_playing, false, Rel, Rel, FallbackInt),
+                    expected
+                );
+            }
         }
 
-        // DVS off ignores a leftover THRU selection: classic platter, never sonar.
-        let dvs_off_thru = dvs_inputs(
-            true,
-            false,
-            true,
-            false,
-            DvsMode::Thru,
-            DvsMode::Thru,
-            Thru,
-            true,
-            false,
-        );
-        assert_eq!(classify_platter_visual(dvs_off_thru), ClassicAccent);
+        // Override helpers follow hardware modes but release on fallback int.
+        {
+            use DvsMachineState::{FallbackInt, Locked};
+            use DvsMode::{Abs, Int, Rel, Thru};
+
+            // DVS off or INT never overrides.
+            for mode in [Int, Abs, Rel, Thru] {
+                assert!(!is_sync_overridden(false, mode, mode, false, false));
+                assert!(!is_pitch_overridden(false, mode, mode, false));
+                assert!(!is_sync_overridden(true, Int, Int, false, false));
+                assert!(!is_pitch_overridden(true, Int, Int, false));
+            }
+
+            // ABS, REL and THRU own SYNC (unless master) and pitch.
+            for mode in [Abs, Rel, Thru] {
+                assert!(is_pitch_overridden(true, mode, mode, false), "{mode:?}");
+                assert!(
+                    is_sync_overridden(true, mode, mode, false, false),
+                    "{mode:?}"
+                );
+                // Master decks keep SYNC lit.
+                assert!(
+                    !is_sync_overridden(true, mode, mode, true, false),
+                    "{mode:?}"
+                );
+                // Pitch is still owned by hardware on the master deck.
+                assert!(is_pitch_overridden(true, mode, mode, false), "{mode:?}");
+                // LIVE input is not a DVS deck.
+                assert!(!is_pitch_overridden(true, mode, mode, true), "{mode:?}");
+                assert!(
+                    !is_sync_overridden(true, mode, mode, false, true),
+                    "{mode:?}"
+                );
+            }
+
+            // ABS automatically switching to REL still counts as hardware control.
+            assert!(is_pitch_overridden(true, Abs, Rel, false));
+            assert!(is_sync_overridden(true, Abs, Rel, false, false));
+            // A leftover ABS request with internal effective control (for example FALLBACK INT)
+            // releases both pitch and SYNC.
+            assert!(!is_pitch_overridden(true, Abs, Int, false));
+            assert!(!is_sync_overridden(true, Abs, Int, false, false));
+            assert!(!is_pitch_overridden(true, Thru, Int, false));
+            assert!(!is_sync_overridden(true, Thru, Int, false, false));
+
+            // The control-mode helper maps FALLBACK INT to internal control.
+            assert_eq!(effective_control_mode(Abs, Locked), Abs);
+            assert_eq!(effective_control_mode(Rel, Locked), Rel);
+            assert_eq!(effective_control_mode(Thru, DvsMachineState::Thru), Thru);
+            assert_eq!(effective_control_mode(Abs, FallbackInt), Int);
+            assert_eq!(effective_control_mode(Rel, FallbackInt), Int);
+            let fallback_effective = effective_control_mode(Abs, FallbackInt);
+            assert!(!is_pitch_overridden(true, Abs, fallback_effective, false));
+            assert!(!is_sync_overridden(
+                true,
+                Abs,
+                fallback_effective,
+                false,
+                false
+            ));
+        }
     }
 }

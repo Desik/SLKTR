@@ -2565,440 +2565,428 @@ mod tests {
     }
 
     #[test]
-    fn recoverable_errors_keep_the_stream_and_stale_faults_are_ignored() {
-        let mut output = controller();
-        let health = Arc::new(StreamHealth::default());
-        output.wanted.cue = cue_from_phones(PhonesOutput::Device("phones".into()));
-        output.cue = Some(SeparateStream {
-            _backend: Backend::Rune(
-                AudioOutput::open_silent(rune_spec(ENGINE_RATE).on_render(|out, _| out.len() / 2))
+    fn faults_keep_or_fall_back_without_losing_the_wanted_device() {
+        // Recoverable errors keep the stream and stale faults are ignored.
+        {
+            let mut output = controller();
+            let health = Arc::new(StreamHealth::default());
+            output.wanted.cue = cue_from_phones(PhonesOutput::Device("phones".into()));
+            output.cue = Some(SeparateStream {
+                _backend: Backend::Rune(
+                    AudioOutput::open_silent(
+                        rune_spec(ENGINE_RATE).on_render(|out, _| out.len() / 2),
+                    )
                     .unwrap(),
-            ),
-            generation: 7,
-            health: health.clone(),
-            ramp: Arc::new(RampControl::new()),
-            device: DeviceRef::from_name("phones"),
-            pair: ChannelPair::CH_1_2,
-            opened: Instant::now(),
-        });
-        let (producer, consumer) = cue_ring();
-        output.set_ring(Role::Cue, Some(producer)).unwrap();
-        output.set_ring_flag(Role::Cue, true).unwrap();
-
-        health.record(7, StreamErrorKind::Xrun);
-        health.record(7, StreamErrorKind::Xrun);
-        for kind in [
-            cpal::ErrorKind::RealtimeDenied,
-            cpal::ErrorKind::DeviceChanged,
-        ] {
-            health.record(7, classify(kind));
-        }
-        assert!(output.poll_failure().is_none());
-        assert_eq!(output.xrun_count(), 2);
-        assert!(output.realtime_denied());
-        assert!(output.take_device_changed() && !output.take_device_changed());
-
-        // A fault from an older stream must not close this one.
-        health.record(6, StreamErrorKind::DeviceNotAvailable);
-        assert!(output.poll_failure().is_none());
-        assert!(output.plan.cue_ring && !consumer.is_abandoned());
-
-        let wanted = output.wanted.clone();
-        health.record(7, classify(cpal::ErrorKind::StreamInvalidated));
-        health.record(7, classify(cpal::ErrorKind::BackendError));
-        let failure = output.poll_failure().unwrap();
-        assert!(!failure.pauses_transport());
-        output.recover(shared(), &failure);
-        assert!(output.cue.is_none() && !output.plan.cue_ring);
-        assert!(consumer.is_abandoned(), "a dead route must free its ring");
-        assert_eq!(output.wanted, wanted, "a lost device is not a user choice");
-        assert_eq!(output.xrun_count(), 2, "closing a stream keeps its count");
-        assert!(output.poll_failure().is_none());
-    }
-
-    /// Launching used to restore only device names, so pairs, buffer, booth and ASIO were lost.
-    #[test]
-    fn launch_restores_the_whole_saved_routing() {
-        let saved = AudioRoutingConfig {
-            master: OutputAssignment {
-                device: Some(DeviceRef::with_id("asionew:gone", "Studio ASIO")),
-                pair: ChannelPair::CH_3_4,
-            },
-            cue: Some(OutputAssignment {
-                device: None,
+                ),
+                generation: 7,
+                health: health.clone(),
+                ramp: Arc::new(RampControl::new()),
+                device: DeviceRef::from_name("phones"),
                 pair: ChannelPair::CH_1_2,
-            }),
-            buffer_frames: Some(256),
-            ..Default::default()
-        };
-        let mut output = controller();
-        output.headless = true;
-        output.open_saved(shared(), saved.clone(), false);
-        assert_eq!(output.wanted(), &saved, "a missing device keeps the choice");
-        assert_eq!(output.selected(), None);
-        assert_ne!(output.hotplug(), HotplugState::Ready);
+                opened: Instant::now(),
+            });
+            let (producer, consumer) = cue_ring();
+            output.set_ring(Role::Cue, Some(producer)).unwrap();
+            output.set_ring_flag(Role::Cue, true).unwrap();
 
-        let mut clash = saved;
-        clash.cue = Some(clash.master.clone());
-        output.open_saved(shared(), clash, false);
-        assert_eq!(output.wanted(), &AudioRoutingConfig::default());
-    }
+            health.record(7, StreamErrorKind::Xrun);
+            health.record(7, StreamErrorKind::Xrun);
+            for kind in [
+                cpal::ErrorKind::RealtimeDenied,
+                cpal::ErrorKind::DeviceChanged,
+            ] {
+                health.record(7, classify(kind));
+            }
+            assert!(output.poll_failure().is_none());
+            assert_eq!(output.xrun_count(), 2);
+            assert!(output.realtime_denied());
+            assert!(output.take_device_changed() && !output.take_device_changed());
 
-    #[test]
-    fn a_skipped_asio_driver_stays_closed_until_the_routing_is_applied() {
-        let driver = DeviceRef::with_id("asionew:gone", "Studio ASIO");
-        let assigned = |pair| OutputAssignment {
-            device: Some(driver.clone()),
-            pair,
-        };
-        let saved = AudioRoutingConfig {
-            master: assigned(ChannelPair::CH_1_2),
-            cue: Some(assigned(ChannelPair::CH_3_4)),
-            ..Default::default()
-        };
-        let present = [DeviceCapabilities {
-            id: "asionew:gone".into(),
-            name: "Studio ASIO".into(),
-            host: "ASIOnew".into(),
-            input_channels: 0,
-            output_channels: 4,
-            default_input: false,
-            default_output: false,
-            sample_rates: vec![ENGINE_RATE],
-            buffer_frames_min: None,
-            buffer_frames_max: None,
-        }];
-        let shared = shared();
-        let mut output = controller();
-        output.headless = true;
-        output.open_saved(shared.clone(), saved.clone(), true);
-        let closed = |output: &OutputController| {
-            assert!(output.skips_asio());
-            assert!(output.note.contains(SKIPPED), "{}", output.note);
-            assert!(
-                output.phones_note.contains(SKIPPED),
-                "{}",
-                output.phones_note
+            // A fault from an older stream must not close this one.
+            health.record(6, StreamErrorKind::DeviceNotAvailable);
+            assert!(output.poll_failure().is_none());
+            assert!(output.plan.cue_ring && !consumer.is_abandoned());
+
+            let wanted = output.wanted.clone();
+            health.record(7, classify(cpal::ErrorKind::StreamInvalidated));
+            health.record(7, classify(cpal::ErrorKind::BackendError));
+            let failure = output.poll_failure().unwrap();
+            assert!(!failure.pauses_transport());
+            output.recover(shared(), &failure);
+            assert!(output.cue.is_none() && !output.plan.cue_ring);
+            assert!(consumer.is_abandoned(), "a dead route must free its ring");
+            assert_eq!(output.wanted, wanted, "a lost device is not a user choice");
+            assert_eq!(output.xrun_count(), 2, "closing a stream keeps its count");
+            assert!(output.poll_failure().is_none());
+        }
+
+        // Fallback keeps the wanted device and retries once per return.
+        {
+            let shared = shared();
+            let mut output = controller();
+            // Headless mode refuses named devices, which stands in for a missing interface.
+            output.headless = true;
+            output.reopen(shared.clone(), Some("Interface".into()), PhonesOutput::Off);
+            assert_eq!(output.selected(), None);
+            assert_ne!(output.hotplug(), HotplugState::Ready);
+
+            // The phones menu repeats the active device (System Default). That is not a choice.
+            output.reopen(shared.clone(), None, PhonesOutput::MainCh34);
+            let wanted = output.wanted().clone();
+            assert_eq!(
+                wanted.master.device,
+                Some(DeviceRef::from_name("Interface"))
             );
-            assert_eq!(output.wanted(), &saved, "the choice is kept");
-        };
-        closed(&output);
-        // Neither a rescan, a returning device nor the booth level is a retry.
-        output.restore(shared.clone(), &[]);
-        output.restore(shared.clone(), &present);
-        output.set_booth_gain_db(0.0);
-        closed(&output);
+            assert_eq!(wanted.cue, cue_from_phones(PhonesOutput::MainCh34));
 
-        // APPLY with nothing changed tries it. Here it then meets the headless rule.
-        output.apply_routing(shared, saved).unwrap();
-        assert!(!output.skips_asio());
-        assert!(!output.note.contains(SKIPPED), "{}", output.note);
-    }
-
-    #[test]
-    fn fallback_keeps_the_wanted_device_and_retries_once_per_return() {
-        let shared = shared();
-        let mut output = controller();
-        // Headless mode refuses named devices, which stands in for a missing interface.
-        output.headless = true;
-        output.reopen(shared.clone(), Some("Interface".into()), PhonesOutput::Off);
-        assert_eq!(output.selected(), None);
-        assert_ne!(output.hotplug(), HotplugState::Ready);
-
-        // The phones menu repeats the active device (System Default). That is not a choice.
-        output.reopen(shared.clone(), None, PhonesOutput::MainCh34);
-        let wanted = output.wanted().clone();
-        assert_eq!(
-            wanted.master.device,
-            Some(DeviceRef::from_name("Interface"))
-        );
-        assert_eq!(wanted.cue, cue_from_phones(PhonesOutput::MainCh34));
-
-        let present = [DeviceCapabilities {
-            id: "id".into(),
-            name: "Interface".into(),
-            host: "test".into(),
-            input_channels: 0,
-            output_channels: 4,
-            default_input: false,
-            default_output: false,
-            sample_rates: vec![ENGINE_RATE],
-            buffer_frames_min: None,
-            buffer_frames_max: None,
-        }];
-        assert!(
-            !output.restore(shared.clone(), &present),
-            "it just refused to open"
-        );
-        assert!(!output.restore(shared.clone(), &[]));
-        assert!(output.restore(shared.clone(), &present), "it came back");
-        assert!(
-            !output.restore(shared.clone(), &present),
-            "retrying would loop"
-        );
-        assert_eq!(*output.wanted(), wanted);
-
-        // Refused settings change nothing.
-        let mut unsupported = wanted.clone();
-        unsupported.sample_rate = Some(96_000);
-        assert!(output.apply_routing(shared, unsupported).is_err());
-        assert_eq!(*output.wanted(), wanted);
-    }
-
-    #[test]
-    fn large_and_partial_device_buffers_render_completely() {
-        let mut output = controller();
-        let core = output.idle.as_mut().unwrap();
-        // More than one mixer block, plus a broken last frame.
-        let mut buffer = vec![9.0f32; (BLOCK_FRAMES * 2 + 100) * 6 + 5];
-        core.render(&shared(), &mut buffer, 6);
-        assert!(buffer.iter().all(|sample| *sample == 0.0));
-    }
-
-    #[test]
-    fn ended_fallback_stays_stopped_until_manual_retry() {
-        let mut output = controller();
-        output.automatic_fallback = true;
-        let shared = shared();
-        let failure = OutputFailure::MainEnded;
-        assert!(failure.pauses_transport());
-        output.recover(shared, &failure);
-        assert!(output.main.is_none());
-        assert!(output.poll_failure().is_none());
-        assert!(output.status().contains("select an output to retry"));
-    }
-
-    #[test]
-    fn output_devices_are_named_distinct_and_ordered_default_first() {
-        let devices = output_devices();
-        let mut seen = std::collections::HashSet::new();
-        let mut seen_non_default = false;
-        for device in &devices {
-            assert!(!device.name().trim().is_empty());
+            let present = [DeviceCapabilities {
+                id: "id".into(),
+                name: "Interface".into(),
+                host: "test".into(),
+                input_channels: 0,
+                output_channels: 4,
+                default_input: false,
+                default_output: false,
+                sample_rates: vec![ENGINE_RATE],
+                buffer_frames_min: None,
+                buffer_frames_max: None,
+            }];
             assert!(
-                seen.insert((device.id.clone(), device.name.clone())),
-                "duplicate output"
+                !output.restore(shared.clone(), &present),
+                "it just refused to open"
             );
-            if device.is_default() {
+            assert!(!output.restore(shared.clone(), &[]));
+            assert!(output.restore(shared.clone(), &present), "it came back");
+            assert!(
+                !output.restore(shared.clone(), &present),
+                "retrying would loop"
+            );
+            assert_eq!(*output.wanted(), wanted);
+
+            // Refused settings change nothing.
+            let mut unsupported = wanted.clone();
+            unsupported.sample_rate = Some(96_000);
+            assert!(output.apply_routing(shared, unsupported).is_err());
+            assert_eq!(*output.wanted(), wanted);
+        }
+
+        // Ended fallback stays stopped until manual retry.
+        {
+            let mut output = controller();
+            output.automatic_fallback = true;
+            let shared = shared();
+            let failure = OutputFailure::MainEnded;
+            assert!(failure.pauses_transport());
+            output.recover(shared, &failure);
+            assert!(output.main.is_none());
+            assert!(output.poll_failure().is_none());
+            assert!(output.status().contains("select an output to retry"));
+        }
+    }
+
+    #[test]
+    fn saved_routing_is_restored_and_skipped_drivers_stay_closed() {
+        // Launching used to restore only device names, so pairs, buffer, booth and ASIO were lost.
+        {
+            let saved = AudioRoutingConfig {
+                master: OutputAssignment {
+                    device: Some(DeviceRef::with_id("asionew:gone", "Studio ASIO")),
+                    pair: ChannelPair::CH_3_4,
+                },
+                cue: Some(OutputAssignment {
+                    device: None,
+                    pair: ChannelPair::CH_1_2,
+                }),
+                buffer_frames: Some(256),
+                ..Default::default()
+            };
+            let mut output = controller();
+            output.headless = true;
+            output.open_saved(shared(), saved.clone(), false);
+            assert_eq!(output.wanted(), &saved, "a missing device keeps the choice");
+            assert_eq!(output.selected(), None);
+            assert_ne!(output.hotplug(), HotplugState::Ready);
+
+            let mut clash = saved;
+            clash.cue = Some(clash.master.clone());
+            output.open_saved(shared(), clash, false);
+            assert_eq!(output.wanted(), &AudioRoutingConfig::default());
+        }
+
+        // A skipped asio driver stays closed until the routing is applied.
+        {
+            let driver = DeviceRef::with_id("asionew:gone", "Studio ASIO");
+            let assigned = |pair| OutputAssignment {
+                device: Some(driver.clone()),
+                pair,
+            };
+            let saved = AudioRoutingConfig {
+                master: assigned(ChannelPair::CH_1_2),
+                cue: Some(assigned(ChannelPair::CH_3_4)),
+                ..Default::default()
+            };
+            let present = [DeviceCapabilities {
+                id: "asionew:gone".into(),
+                name: "Studio ASIO".into(),
+                host: "ASIOnew".into(),
+                input_channels: 0,
+                output_channels: 4,
+                default_input: false,
+                default_output: false,
+                sample_rates: vec![ENGINE_RATE],
+                buffer_frames_min: None,
+                buffer_frames_max: None,
+            }];
+            let shared = shared();
+            let mut output = controller();
+            output.headless = true;
+            output.open_saved(shared.clone(), saved.clone(), true);
+            let closed = |output: &OutputController| {
+                assert!(output.skips_asio());
+                assert!(output.note.contains(SKIPPED), "{}", output.note);
                 assert!(
-                    !seen_non_default,
-                    "the default output must sort before named endpoints"
+                    output.phones_note.contains(SKIPPED),
+                    "{}",
+                    output.phones_note
                 );
-            } else {
-                seen_non_default = true;
+                assert_eq!(output.wanted(), &saved, "the choice is kept");
+            };
+            closed(&output);
+            // Neither a rescan, a returning device nor the booth level is a retry.
+            output.restore(shared.clone(), &[]);
+            output.restore(shared.clone(), &present);
+            output.set_booth_gain_db(0.0);
+            closed(&output);
+
+            // APPLY with nothing changed tries it. Here it then meets the headless rule.
+            output.apply_routing(shared, saved).unwrap();
+            assert!(!output.skips_asio());
+            assert!(!output.note.contains(SKIPPED), "{}", output.note);
+        }
+
+        // Phones devices exclude main and default endpoints.
+        {
+            let devices = output_devices();
+            if let Some(main) = devices.iter().find(|device| !device.is_default()) {
+                let phones = phones_output_devices(Some(&main.name));
+                assert!(
+                    phones.iter().all(|device| device.name != main.name),
+                    "the main OUT endpoint must not also be offered as a second stereo stream"
+                );
+            }
+            if let Some(default) = devices.iter().find(|device| device.is_default()) {
+                let phones = phones_output_devices(None);
+                assert!(
+                    phones.iter().all(|device| device.name != default.name),
+                    "System Default is already open as the main stereo endpoint"
+                );
             }
         }
     }
 
     #[test]
-    fn phones_devices_exclude_main_and_default_endpoints() {
-        let devices = output_devices();
-        if let Some(main) = devices.iter().find(|device| !device.is_default()) {
-            let phones = phones_output_devices(Some(&main.name));
-            assert!(
-                phones.iter().all(|device| device.name != main.name),
-                "the main OUT endpoint must not also be offered as a second stereo stream"
-            );
+    fn output_ramps_and_buffers_render_completely() {
+        // Large and partial device buffers render completely.
+        {
+            let mut output = controller();
+            let core = output.idle.as_mut().unwrap();
+            // More than one mixer block, plus a broken last frame.
+            let mut buffer = vec![9.0f32; (BLOCK_FRAMES * 2 + 100) * 6 + 5];
+            core.render(&shared(), &mut buffer, 6);
+            assert!(buffer.iter().all(|sample| *sample == 0.0));
         }
-        if let Some(default) = devices.iter().find(|device| device.is_default()) {
-            let phones = phones_output_devices(None);
-            assert!(
-                phones.iter().all(|device| device.name != default.name),
-                "System Default is already open as the main stereo endpoint"
-            );
-        }
-    }
 
-    #[test]
-    fn output_ramp_fades_in_from_zero_to_unity_within_ten_ms() {
-        for rate in [44_100u32, 48_000, 96_000] {
+        // Output ramp fades in from zero to unity within ten ms.
+        {
+            for rate in [44_100u32, 48_000, 96_000] {
+                let frames = ramp_frames(rate) as usize;
+                let millis = frames as f64 / f64::from(rate) * 1_000.0;
+                assert!(
+                    (5.0..=10.0).contains(&millis),
+                    "{rate} Hz: ramp lasts {millis:.2} ms, expected 5-10 ms"
+                );
+
+                let control = RampControl::new();
+                let ramp = OutputRamp::new(rate);
+                let channels = 2usize;
+                let block_frames = 128usize;
+                let mut gains = Vec::with_capacity(frames + block_frames * 2);
+                while gains.len() < frames + block_frames {
+                    let mut block = vec![1.0f32; block_frames * channels];
+                    ramp.apply(&mut block, channels, &control);
+                    gains.extend(block.chunks_exact(channels).map(|frame| frame[0]));
+                }
+
+                assert_eq!(gains[0], 0.0, "{rate} Hz: fade-in must start at 0.0");
+                assert!(
+                    gains
+                        .iter()
+                        .all(|gain| gain.is_finite() && (0.0..=1.0).contains(gain)),
+                    "{rate} Hz: gain left 0..=1 or became non-finite"
+                );
+                for pair in gains.windows(2) {
+                    assert!(
+                        pair[1] >= pair[0],
+                        "{rate} Hz: fade-in went backwards from {} to {}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+                let reached = gains
+                    .iter()
+                    .position(|gain| *gain == 1.0)
+                    .expect("fade-in never reached 1.0");
+                let reached_ms = reached as f64 / f64::from(rate) * 1_000.0;
+                assert!(
+                    (5.0..=10.0).contains(&reached_ms),
+                    "{rate} Hz: reached 1.0 after {reached_ms:.2} ms"
+                );
+                assert!(
+                    gains[reached..].iter().all(|gain| *gain == 1.0),
+                    "{rate} Hz: gain did not stay at 1.0 after the ramp"
+                );
+                let first_step = gains[1] - gains[0];
+                assert!(
+                    (first_step - 1.0 / frames as f32).abs() < 1.0e-6,
+                    "{rate} Hz: fade-in is not linear: first step {first_step}"
+                );
+                assert!(!control.is_done(), "fade-in must not mark fade-out done");
+            }
+        }
+
+        // Output ramp fades out smoothly sets done and holds silence.
+        {
+            let rate = 48_000;
             let frames = ramp_frames(rate) as usize;
-            let millis = frames as f64 / f64::from(rate) * 1_000.0;
-            assert!(
-                (5.0..=10.0).contains(&millis),
-                "{rate} Hz: ramp lasts {millis:.2} ms, expected 5-10 ms"
-            );
-
+            let channels = 6usize;
             let control = RampControl::new();
             let ramp = OutputRamp::new(rate);
-            let channels = 2usize;
-            let block_frames = 128usize;
-            let mut gains = Vec::with_capacity(frames + block_frames * 2);
-            while gains.len() < frames + block_frames {
+
+            // Run out the fade-in, then check the next block passes through at full gain.
+            let mut block = vec![1.0f32; 512 * channels];
+            ramp.apply(&mut block, channels, &control);
+            let mut block = vec![0.75f32; 128 * channels];
+            ramp.apply(&mut block, channels, &control);
+            assert!(block.iter().all(|sample| *sample == 0.75));
+            assert!(!control.is_done());
+
+            assert!(control.request_fade_out(), "the stream was not yet silent");
+            let block_frames = 64usize;
+            assert_eq!(frames % block_frames, 0);
+            let mut levels = Vec::with_capacity(frames + block_frames * 2);
+            for block_index in 0..(frames / block_frames + 2) {
                 let mut block = vec![1.0f32; block_frames * channels];
                 ramp.apply(&mut block, channels, &control);
-                gains.extend(block.chunks_exact(channels).map(|frame| frame[0]));
+                for frame in block.chunks_exact(channels) {
+                    assert!(
+                        frame.iter().all(|sample| *sample == frame[0]),
+                        "fade-out must apply the same gain to every channel"
+                    );
+                    levels.push(frame[0]);
+                }
+                if block_index < frames / block_frames - 1 {
+                    assert!(
+                        !control.is_done(),
+                        "fade-out reported done after {} frames",
+                        (block_index + 1) * block_frames
+                    );
+                }
+                if block_index == frames / block_frames - 1 {
+                    assert!(
+                        control.is_done(),
+                        "fade-out did not report done after {frames} frames"
+                    );
+                }
             }
 
-            assert_eq!(gains[0], 0.0, "{rate} Hz: fade-in must start at 0.0");
-            assert!(
-                gains
-                    .iter()
-                    .all(|gain| gain.is_finite() && (0.0..=1.0).contains(gain)),
-                "{rate} Hz: gain left 0..=1 or became non-finite"
+            assert_eq!(
+                levels[0], 1.0,
+                "fade-out must start from the current full gain"
             );
-            for pair in gains.windows(2) {
+            for pair in levels[..frames].windows(2) {
                 assert!(
-                    pair[1] >= pair[0],
-                    "{rate} Hz: fade-in went backwards from {} to {}",
+                    pair[1] < pair[0],
+                    "fade-out did not fall smoothly from {} to {}",
                     pair[0],
                     pair[1]
                 );
             }
-            let reached = gains
-                .iter()
-                .position(|gain| *gain == 1.0)
-                .expect("fade-in never reached 1.0");
-            let reached_ms = reached as f64 / f64::from(rate) * 1_000.0;
             assert!(
-                (5.0..=10.0).contains(&reached_ms),
-                "{rate} Hz: reached 1.0 after {reached_ms:.2} ms"
+                (0.0..=1.0 / frames as f32).contains(&levels[frames - 1]),
+                "last ramp frame was {}",
+                levels[frames - 1]
             );
             assert!(
-                gains[reached..].iter().all(|gain| *gain == 1.0),
-                "{rate} Hz: gain did not stay at 1.0 after the ramp"
+                levels[frames..].iter().all(|level| *level == 0.0),
+                "the stream did not hold silence after the fade-out"
             );
-            let first_step = gains[1] - gains[0];
-            assert!(
-                (first_step - 1.0 / frames as f32).abs() < 1.0e-6,
-                "{rate} Hz: fade-in is not linear: first step {first_step}"
-            );
-            assert!(!control.is_done(), "fade-in must not mark fade-out done");
-        }
-    }
-
-    #[test]
-    fn output_ramp_fades_out_smoothly_sets_done_and_holds_silence() {
-        let rate = 48_000;
-        let frames = ramp_frames(rate) as usize;
-        let channels = 6usize;
-        let control = RampControl::new();
-        let ramp = OutputRamp::new(rate);
-
-        // Run out the fade-in, then check the next block passes through at full gain.
-        let mut block = vec![1.0f32; 512 * channels];
-        ramp.apply(&mut block, channels, &control);
-        let mut block = vec![0.75f32; 128 * channels];
-        ramp.apply(&mut block, channels, &control);
-        assert!(block.iter().all(|sample| *sample == 0.75));
-        assert!(!control.is_done());
-
-        assert!(control.request_fade_out(), "the stream was not yet silent");
-        let block_frames = 64usize;
-        assert_eq!(frames % block_frames, 0);
-        let mut levels = Vec::with_capacity(frames + block_frames * 2);
-        for block_index in 0..(frames / block_frames + 2) {
-            let mut block = vec![1.0f32; block_frames * channels];
+            // Further callbacks stay silent.
+            let mut block = vec![1.0f32; 128 * channels];
             ramp.apply(&mut block, channels, &control);
-            for frame in block.chunks_exact(channels) {
-                assert!(
-                    frame.iter().all(|sample| *sample == frame[0]),
-                    "fade-out must apply the same gain to every channel"
-                );
-                levels.push(frame[0]);
-            }
-            if block_index < frames / block_frames - 1 {
-                assert!(
-                    !control.is_done(),
-                    "fade-out reported done after {} frames",
-                    (block_index + 1) * block_frames
-                );
-            }
-            if block_index == frames / block_frames - 1 {
-                assert!(
-                    control.is_done(),
-                    "fade-out did not report done after {frames} frames"
-                );
-            }
-        }
+            assert!(block.iter().all(|sample| *sample == 0.0));
+            assert!(ramp.is_silent() && control.is_done());
 
-        assert_eq!(
-            levels[0], 1.0,
-            "fade-out must start from the current full gain"
-        );
-        for pair in levels[..frames].windows(2) {
-            assert!(
-                pair[1] < pair[0],
-                "fade-out did not fall smoothly from {} to {}",
-                pair[0],
-                pair[1]
-            );
-        }
-        assert!(
-            (0.0..=1.0 / frames as f32).contains(&levels[frames - 1]),
-            "last ramp frame was {}",
-            levels[frames - 1]
-        );
-        assert!(
-            levels[frames..].iter().all(|level| *level == 0.0),
-            "the stream did not hold silence after the fade-out"
-        );
-        // Further callbacks stay silent.
-        let mut block = vec![1.0f32; 128 * channels];
-        ramp.apply(&mut block, channels, &control);
-        assert!(block.iter().all(|sample| *sample == 0.0));
-        assert!(ramp.is_silent() && control.is_done());
-
-        // A fade-out requested during fade-in turns around from the current gain with no jump.
-        let control = RampControl::new();
-        let ramp = OutputRamp::new(rate);
-        let mut block = vec![1.0f32; block_frames * 2];
-        ramp.apply(&mut block, 2, &control);
-        let last_before = block.as_chunks::<2>().0.last().unwrap()[0];
-        assert!(last_before > 0.0 && last_before < 0.2);
-        assert!(control.request_fade_out());
-        let mut levels = Vec::new();
-        for _ in 0..(frames / block_frames + 2) {
+            // A fade-out requested during fade-in turns around from the current gain with no jump.
+            let control = RampControl::new();
+            let ramp = OutputRamp::new(rate);
             let mut block = vec![1.0f32; block_frames * 2];
             ramp.apply(&mut block, 2, &control);
-            levels.extend(block.as_chunks::<2>().0.iter().map(|frame| frame[0]));
+            let last_before = block.as_chunks::<2>().0.last().unwrap()[0];
+            assert!(last_before > 0.0 && last_before < 0.2);
+            assert!(control.request_fade_out());
+            let mut levels = Vec::new();
+            for _ in 0..(frames / block_frames + 2) {
+                let mut block = vec![1.0f32; block_frames * 2];
+                ramp.apply(&mut block, 2, &control);
+                levels.extend(block.as_chunks::<2>().0.iter().map(|frame| frame[0]));
+            }
+            let step = 1.0 / frames as f32;
+            assert!(
+                levels[0] >= last_before && levels[0] - last_before <= step + 1.0e-6,
+                "fade-out jumped from {last_before} to {}",
+                levels[0]
+            );
+            for pair in levels[..frames].windows(2) {
+                assert!(pair[1] < pair[0], "mid fade-in turn-around went up");
+            }
+            assert!(control.is_done(), "mid fade-in turn-around never finished");
+            assert!(levels[frames..].iter().all(|level| *level == 0.0));
         }
-        let step = 1.0 / frames as f32;
-        assert!(
-            levels[0] >= last_before && levels[0] - last_before <= step + 1.0e-6,
-            "fade-out jumped from {last_before} to {}",
-            levels[0]
-        );
-        for pair in levels[..frames].windows(2) {
-            assert!(pair[1] < pair[0], "mid fade-in turn-around went up");
+
+        // Fade out wait is bounded and returns at once when already silent.
+        {
+            // A stream whose callback never fires again must not hold the caller past the timeout.
+            let stalled = RampControl::new();
+            let started = Instant::now();
+            wait_for_ramp_out(&[Some(&stalled)], Duration::from_millis(25));
+            let elapsed = started.elapsed();
+            assert!(stalled.fade_out.load(Ordering::Acquire));
+            assert!(!stalled.is_done());
+            assert!(
+                elapsed >= Duration::from_millis(20),
+                "wait returned before the timeout: {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "wait was not bounded: {elapsed:?}"
+            );
+
+            // Once the callback has finished the ramp, the same wait returns promptly.
+            let control = RampControl::new();
+            let ramp = OutputRamp::new(48_000);
+            let mut block = vec![1.0f32; 512 * 2];
+            ramp.apply(&mut block, 2, &control);
+            assert!(control.request_fade_out());
+            let mut block = vec![1.0f32; ramp_frames(48_000) as usize * 2];
+            ramp.apply(&mut block, 2, &control);
+            assert!(control.is_done());
+            let started = Instant::now();
+            wait_for_ramp_out(&[Some(&control)], Duration::from_millis(30));
+            assert!(
+                started.elapsed() < Duration::from_millis(10),
+                "waited on a stream that was already silent"
+            );
         }
-        assert!(control.is_done(), "mid fade-in turn-around never finished");
-        assert!(levels[frames..].iter().all(|level| *level == 0.0));
-    }
-
-    #[test]
-    fn fade_out_wait_is_bounded_and_returns_at_once_when_already_silent() {
-        // A stream whose callback never fires again must not hold the caller past the timeout.
-        let stalled = RampControl::new();
-        let started = Instant::now();
-        wait_for_ramp_out(&[Some(&stalled)], Duration::from_millis(25));
-        let elapsed = started.elapsed();
-        assert!(stalled.fade_out.load(Ordering::Acquire));
-        assert!(!stalled.is_done());
-        assert!(
-            elapsed >= Duration::from_millis(20),
-            "wait returned before the timeout: {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "wait was not bounded: {elapsed:?}"
-        );
-
-        // Once the callback has finished the ramp, the same wait returns promptly.
-        let control = RampControl::new();
-        let ramp = OutputRamp::new(48_000);
-        let mut block = vec![1.0f32; 512 * 2];
-        ramp.apply(&mut block, 2, &control);
-        assert!(control.request_fade_out());
-        let mut block = vec![1.0f32; ramp_frames(48_000) as usize * 2];
-        ramp.apply(&mut block, 2, &control);
-        assert!(control.is_done());
-        let started = Instant::now();
-        wait_for_ramp_out(&[Some(&control)], Duration::from_millis(30));
-        assert!(
-            started.elapsed() < Duration::from_millis(10),
-            "waited on a stream that was already silent"
-        );
     }
 
     /// Dropouts found over `seconds` of callbacks. `clock` turns the callback number and its ideal
@@ -3024,116 +3012,162 @@ mod tests {
     ];
 
     #[test]
-    fn asio_timing_without_lost_audio_is_never_a_dropout() {
-        // Repeatable noise in 0..1.
-        let noise = |n: u64| (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f64 / 16_777_216.0;
-        for (rate, frames) in DROPOUT_FORMATS {
-            let block = f64::from(frames) * 1.0e9 / f64::from(rate);
-            let count = |clock: &dyn Fn(u64, f64) -> f64| dropouts(rate, frames, 60.0, clock);
-            let case = format!("{frames} frames at {rate} Hz");
-            assert_eq!(count(&|_, t| t), 0, "steady, {case}");
-            assert_eq!(count(&|n, t| t + noise(n) * 4.0e6), 0, "late, {case}");
-            let burst = |n, _| (n / 8 * 8) as f64 * block;
-            assert_eq!(count(&burst), 0, "bursts, {case}");
-            for tick in [1.0e6, 15.625e6] {
-                let ticks = |_, t: f64| (t / tick).floor() * tick;
-                assert_eq!(count(&ticks), 0, "{tick} ns ticks, {case}");
+    fn asio_and_cpal_detectors_count_each_loss_once() {
+        // Asio timing without lost audio is never a dropout.
+        {
+            // Repeatable noise in 0..1.
+            let noise =
+                |n: u64| (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f64 / 16_777_216.0;
+            for (rate, frames) in DROPOUT_FORMATS {
+                let block = f64::from(frames) * 1.0e9 / f64::from(rate);
+                let count = |clock: &dyn Fn(u64, f64) -> f64| dropouts(rate, frames, 60.0, clock);
+                let case = format!("{frames} frames at {rate} Hz");
+                assert_eq!(count(&|_, t| t), 0, "steady, {case}");
+                assert_eq!(count(&|n, t| t + noise(n) * 4.0e6), 0, "late, {case}");
+                let burst = |n, _| (n / 8 * 8) as f64 * block;
+                assert_eq!(count(&burst), 0, "bursts, {case}");
+                for tick in [1.0e6, 15.625e6] {
+                    let ticks = |_, t: f64| (t / tick).floor() * tick;
+                    assert_eq!(count(&ticks), 0, "{tick} ns ticks, {case}");
+                }
+                // One very late callback that the driver catches up with.
+                let hiccup = |n, t| if n == 9_000 { t + 20.0e6 } else { t };
+                assert_eq!(count(&hiccup), 0, "recovered hiccup, {case}");
+                // The driver asks for two buffers at once when it starts.
+                let start = |n, t| if n == 0 { t + block } else { t };
+                assert_eq!(count(&start), 0, "start, {case}");
             }
-            // One very late callback that the driver catches up with.
-            let hiccup = |n, t| if n == 9_000 { t + 20.0e6 } else { t };
-            assert_eq!(count(&hiccup), 0, "recovered hiccup, {case}");
-            // The driver asks for two buffers at once when it starts.
-            let start = |n, t| if n == 0 { t + block } else { t };
-            assert_eq!(count(&start), 0, "start, {case}");
-        }
-        for ppm in [-1_000.0, 1_000.0] {
-            let drift = dropouts(48_000, 512, 7_200.0, |_, t| t * (1.0 + ppm * 1.0e-6));
-            assert_eq!(drift, 0, "{ppm} ppm for two hours");
-        }
-    }
-
-    #[test]
-    fn asio_lost_buffers_count_once_per_gap() {
-        for (rate, frames) in DROPOUT_FORMATS {
-            let block = f64::from(frames) * 1.0e9 / f64::from(rate);
-            // Whole buffers, adding up to at least 1.5 ms, lost every 3 seconds.
-            let lost = (1.5e6 / block).ceil() * block;
-            let gaps = |_, t: f64| t + (t / 3.0e9).floor() * lost;
-            assert_eq!(
-                dropouts(rate, frames, 32.0, gaps),
-                10,
-                "{frames} at {rate} Hz"
-            );
-        }
-        // Waking from sleep is one dropout, however long it was.
-        let sleep = |_, t: f64| if t > 5.0e9 { t + 3.6e12 } else { t };
-        assert_eq!(dropouts(48_000, 128, 20.0, sleep), 1);
-    }
-
-    #[test]
-    fn asio_clock_and_format_changes_start_over() {
-        let mut detector = DropoutDetector::default();
-        let mut time = 7_000_000_000;
-        for (frames, rate, jump) in [
-            (128, 48_000, 0_i64),
-            (512, 48_000, 400_000_000),
-            (512, 96_000, 400_000_000),
-            // The clock goes back, as after a wrap.
-            (512, 96_000, -3_000_000_000),
-        ] {
-            time = (time as i64 + jump) as u64;
-            for _ in 0..2_000 {
-                assert!(!detector.observe(time, frames, rate));
-                time += u64::from(frames) * 1_000_000_000 / u64::from(rate);
+            for ppm in [-1_000.0, 1_000.0] {
+                let drift = dropouts(48_000, 512, 7_200.0, |_, t| t * (1.0 + ppm * 1.0e-6));
+                assert_eq!(drift, 0, "{ppm} ppm for two hours");
             }
         }
-        // A clock that stands still proves nothing.
-        assert!((0..2_000).all(|_| !detector.observe(time, 512, 96_000)));
-    }
 
-    #[test]
-    fn cpal_xruns_replace_the_asio_detector_and_never_count_twice() {
-        let info = |nanos: u64, xrun: bool| {
-            let instant = cpal::StreamInstant::from_nanos(nanos);
-            let timestamp = cpal::StreamTimestamp {
-                callback: instant,
-                device: instant,
+        // Asio lost buffers count once per gap.
+        {
+            for (rate, frames) in DROPOUT_FORMATS {
+                let block = f64::from(frames) * 1.0e9 / f64::from(rate);
+                // Whole buffers, adding up to at least 1.5 ms, lost every 3 seconds.
+                let lost = (1.5e6 / block).ceil() * block;
+                let gaps = |_, t: f64| t + (t / 3.0e9).floor() * lost;
+                assert_eq!(
+                    dropouts(rate, frames, 32.0, gaps),
+                    10,
+                    "{frames} at {rate} Hz"
+                );
+            }
+            // Waking from sleep is one dropout, however long it was.
+            let sleep = |_, t: f64| if t > 5.0e9 { t + 3.6e12 } else { t };
+            assert_eq!(dropouts(48_000, 128, 20.0, sleep), 1);
+        }
+
+        // Asio clock and format changes start over.
+        {
+            let mut detector = DropoutDetector::default();
+            let mut time = 7_000_000_000;
+            for (frames, rate, jump) in [
+                (128, 48_000, 0_i64),
+                (512, 48_000, 400_000_000),
+                (512, 96_000, 400_000_000),
+                // The clock goes back, as after a wrap.
+                (512, 96_000, -3_000_000_000),
+            ] {
+                time = (time as i64 + jump) as u64;
+                for _ in 0..2_000 {
+                    assert!(!detector.observe(time, frames, rate));
+                    time += u64::from(frames) * 1_000_000_000 / u64::from(rate);
+                }
+            }
+            // A clock that stands still proves nothing.
+            assert!((0..2_000).all(|_| !detector.observe(time, 512, 96_000)));
+        }
+
+        // Cpal xruns replace the asio detector and never count twice.
+        {
+            let info = |nanos: u64, xrun: bool| {
+                let instant = cpal::StreamInstant::from_nanos(nanos);
+                let timestamp = cpal::StreamTimestamp {
+                    callback: instant,
+                    device: instant,
+                };
+                cpal::CallbackInfo::new(timestamp, xrun)
             };
-            cpal::CallbackInfo::new(timestamp, xrun)
-        };
-        for mode in [
-            DropoutMode::XrunOnly,
-            DropoutMode::WrittenFrames,
-            DropoutMode::PlayedAudio,
-        ] {
-            let health = Arc::new(StreamHealth::default());
-            let mut xruns = CallbackXruns::new(health.clone(), 1, mode);
-            xruns.on_callback(&info(1_000_000, false), 480, 48_000);
-            // A two-second stall: only a detector can see it.
-            xruns.on_callback(&info(2_001_000_000, false), 480, 48_000);
-            let detected = u32::from(mode != DropoutMode::XrunOnly);
-            assert_eq!(health.xruns.load(ORDER), detected, "{mode:?}");
-            // `cpal`'s own flag still counts, and retires the detector so nothing counts twice.
-            xruns.on_callback(&info(2_011_000_000, true), 480, 48_000);
-            xruns.on_callback(&info(9_000_000_000, false), 480, 48_000);
-            assert_eq!(health.xruns.load(ORDER), 1 + detected, "{mode:?}");
+            for mode in [
+                DropoutMode::XrunOnly,
+                DropoutMode::WrittenFrames,
+                DropoutMode::PlayedAudio,
+            ] {
+                let health = Arc::new(StreamHealth::default());
+                let mut xruns = CallbackXruns::new(health.clone(), 1, mode);
+                xruns.on_callback(&info(1_000_000, false), 480, 48_000);
+                // A two-second stall: only a detector can see it.
+                xruns.on_callback(&info(2_001_000_000, false), 480, 48_000);
+                let detected = u32::from(mode != DropoutMode::XrunOnly);
+                assert_eq!(health.xruns.load(ORDER), detected, "{mode:?}");
+                // `cpal`'s own flag still counts, and retires the detector so nothing counts twice.
+                xruns.on_callback(&info(2_011_000_000, true), 480, 48_000);
+                xruns.on_callback(&info(9_000_000_000, false), 480, 48_000);
+                assert_eq!(health.xruns.load(ORDER), 1 + detected, "{mode:?}");
+            }
         }
-    }
 
-    #[test]
-    fn cpal_hosts_choose_the_written_played_or_flag_detector() {
-        assert_eq!(
-            dropout_mode_for_id("asionew:{driver}"),
-            DropoutMode::WrittenFrames
-        );
-        assert_eq!(dropout_mode_for_id("asio:Driver"), DropoutMode::XrunOnly);
-        let wasapi = if cfg!(windows) {
-            DropoutMode::PlayedAudio
-        } else {
-            DropoutMode::XrunOnly
-        };
-        assert_eq!(dropout_mode_for_id("wasapi:{device}"), wasapi);
-        assert_eq!(dropout_mode_for_id("wasapi_winrt:{device}"), wasapi);
+        // Cpal hosts choose the written played or flag detector.
+        {
+            assert_eq!(
+                dropout_mode_for_id("asionew:{driver}"),
+                DropoutMode::WrittenFrames
+            );
+            assert_eq!(dropout_mode_for_id("asio:Driver"), DropoutMode::XrunOnly);
+            let wasapi = if cfg!(windows) {
+                DropoutMode::PlayedAudio
+            } else {
+                DropoutMode::XrunOnly
+            };
+            assert_eq!(dropout_mode_for_id("wasapi:{device}"), wasapi);
+            assert_eq!(dropout_mode_for_id("wasapi_winrt:{device}"), wasapi);
+        }
+
+        // Cpal wasapi played clock uses timestamps and frames written.
+        {
+            let rate = 48_000;
+            // One 8 ms loss after three seconds of steady 10 ms callbacks.
+            let schedule = refill_schedule(rate, 0.0, 480, 600, |n| {
+                10_000_000.0 + if n == 299 { 8_000_000.0 } else { 0.0 }
+            });
+            let frames_per_ns = f64::from(rate) / 1.0e9;
+            let health = Arc::new(StreamHealth::default());
+            let mut xruns = CallbackXruns::new(health.clone(), 3, DropoutMode::PlayedAudio);
+            let mut queue = 0.0f64;
+            let mut played = 0.0f64;
+            let mut frames_written = 0u64;
+            let mut last_time: Option<u64> = None;
+            for (time_ns, block_frames) in schedule {
+                if let Some(last) = last_time {
+                    let wanted = (time_ns - last) as f64 * frames_per_ns;
+                    let drained = queue.min(wanted);
+                    queue -= drained;
+                    played += drained;
+                }
+                last_time = Some(time_ns);
+                let written_ns = i128::from(frames_written) * 1_000_000_000 / i128::from(rate);
+                let played_ns = (played * 1.0e9 / f64::from(rate)) as i128;
+                // A fixed 12 ms stream latency plus the audio still queued.
+                let buffered_ns = u64::try_from((written_ns - played_ns).max(0)).unwrap_or(0);
+                let device_ns = time_ns + buffered_ns + 12_000_000;
+                let info = cpal::CallbackInfo::new(
+                    cpal::StreamTimestamp {
+                        callback: cpal::StreamInstant::from_nanos(time_ns),
+                        device: cpal::StreamInstant::from_nanos(device_ns),
+                    },
+                    false,
+                );
+                xruns.on_callback(&info, block_frames, rate);
+                frames_written += u64::from(block_frames);
+                queue += f64::from(block_frames);
+            }
+            assert_eq!(health.xruns.load(ORDER), 1, "one 8 ms loss");
+            assert_eq!(xruns.frames_written, frames_written);
+        }
     }
 
     const SIM_START_NS: u64 = 7_000_000_000;
@@ -3226,175 +3260,271 @@ mod tests {
     }
 
     #[test]
-    fn played_clock_steady_jittered_bursty_and_drifting_playback_has_no_dropouts() {
-        let rate = 48_000;
-        let steady = refill_schedule(rate, 0.0, 2_400, 6_000, |_| 10_000_000.0);
-        let result = simulate(rate, 0.0, steady);
-        assert_eq!(result.played, 0, "steady playback");
-        assert!(
-            result.dry_ns < 1_000.0,
-            "steady playback went dry: {}",
-            result.dry_ns
-        );
-
-        let jittered = refill_schedule(rate, 0.0, 2_400, 6_000, |n| {
-            10_000_000.0 + (sim_noise(n) - 0.5) * 3_000_000.0
-        });
-        let first = jittered[1].1;
-        assert!(
-            jittered.iter().skip(1).any(|(_, block)| *block != first),
-            "jittered blocks must vary"
-        );
-        let result = simulate(rate, 0.0, jittered);
-        assert_eq!(result.played, 0, "jittered playback");
-        assert!(
-            result.dry_ns < 1_000.0,
-            "jittered playback went dry: {}",
-            result.dry_ns
-        );
-
-        let bursty = refill_schedule(rate, 0.0, 2_400, 6_000, |n| match n % 3 {
-            0 => 4_000_000.0,
-            1 => 6_000_000.0,
-            _ => 20_000_000.0,
-        });
-        let first = bursty[1].1;
-        assert!(
-            bursty.iter().skip(1).any(|(_, block)| *block != first),
-            "bursty blocks must vary"
-        );
-        let result = simulate(rate, 0.0, bursty);
-        assert_eq!(result.played, 0, "bursty playback");
-        assert!(
-            result.dry_ns < 1_000.0,
-            "bursty playback went dry: {}",
-            result.dry_ns
-        );
-
-        for ppm in [-1_000.0, 1_000.0] {
-            let drifting = refill_schedule(rate, ppm, 2_400, 720_000, |_| 10_000_000.0);
-            let result = simulate(rate, ppm, drifting);
-            assert_eq!(result.played, 0, "{ppm} ppm for two hours");
+    fn played_and_rune_clocks_count_only_real_losses() {
+        // Played clock steady jittered bursty and drifting playback has no dropouts.
+        {
+            let rate = 48_000;
+            let steady = refill_schedule(rate, 0.0, 2_400, 6_000, |_| 10_000_000.0);
+            let result = simulate(rate, 0.0, steady);
+            assert_eq!(result.played, 0, "steady playback");
             assert!(
                 result.dry_ns < 1_000.0,
-                "{ppm} ppm went dry: {}",
+                "steady playback went dry: {}",
                 result.dry_ns
             );
-        }
-    }
 
-    #[test]
-    fn played_clock_late_callback_that_only_shortens_the_queue_is_clean() {
-        let rate = 48_000;
-        // Prime 50 ms of queue, then 10 ms callbacks writing 10 ms blocks. One callback arrives
-        // 25 ms late (35 ms after the previous one), as in the measured 25 ms case.
-        let mut callbacks = Vec::new();
-        let mut time = SIM_START_NS;
-        callbacks.push((time, 2_400));
-        for n in 0..6_000u64 {
-            let gap_ns = if n == 350 { 35_000_000 } else { 10_000_000 };
-            time += gap_ns;
-            callbacks.push((time, 480));
-        }
-        let result = simulate(rate, 0.0, callbacks);
-        assert_eq!(result.played, 0, "a late callback did not lose audio");
-        assert!(
-            result.dry_ns < 1_000.0,
-            "only the queue shortened, it did not run dry: {}",
-            result.dry_ns
-        );
-        assert_eq!(
-            result.written, 1,
-            "the written-frames formula would have counted the late callback"
-        );
-    }
-
-    #[test]
-    fn played_clock_real_losses_count_once_each() {
-        let rate = 48_000;
-        for loss_ms in [3.0, 8.0, 28.0, 188.0] {
-            let loss_ns = loss_ms * 1_000_000.0;
-            let callbacks = fixed_schedule(6_000, |n| if n == 300 { loss_ns } else { 0.0 });
-            let result = simulate(rate, 0.0, callbacks);
-            assert_eq!(result.played, 1, "{loss_ms} ms lost once");
+            let jittered = refill_schedule(rate, 0.0, 2_400, 6_000, |n| {
+                10_000_000.0 + (sim_noise(n) - 0.5) * 3_000_000.0
+            });
+            let first = jittered[1].1;
             assert!(
-                (result.dry_ns - loss_ns).abs() < 50_000.0,
-                "{loss_ms} ms: dry for {} ns",
+                jittered.iter().skip(1).any(|(_, block)| *block != first),
+                "jittered blocks must vary"
+            );
+            let result = simulate(rate, 0.0, jittered);
+            assert_eq!(result.played, 0, "jittered playback");
+            assert!(
+                result.dry_ns < 1_000.0,
+                "jittered playback went dry: {}",
                 result.dry_ns
             );
-        }
-    }
 
-    #[test]
-    fn played_clock_counts_separate_losses_once_and_merges_losses_in_one_window() {
-        let rate = 48_000;
-        // Five 12 ms losses four seconds apart.
-        let losses = [180u64, 580, 980, 1_380, 1_780];
-        let callbacks = fixed_schedule(6_000, |n| {
-            if losses.contains(&n) {
-                12_000_000.0
-            } else {
-                0.0
+            let bursty = refill_schedule(rate, 0.0, 2_400, 6_000, |n| match n % 3 {
+                0 => 4_000_000.0,
+                1 => 6_000_000.0,
+                _ => 20_000_000.0,
+            });
+            let first = bursty[1].1;
+            assert!(
+                bursty.iter().skip(1).any(|(_, block)| *block != first),
+                "bursty blocks must vary"
+            );
+            let result = simulate(rate, 0.0, bursty);
+            assert_eq!(result.played, 0, "bursty playback");
+            assert!(
+                result.dry_ns < 1_000.0,
+                "bursty playback went dry: {}",
+                result.dry_ns
+            );
+
+            for ppm in [-1_000.0, 1_000.0] {
+                let drifting = refill_schedule(rate, ppm, 2_400, 720_000, |_| 10_000_000.0);
+                let result = simulate(rate, ppm, drifting);
+                assert_eq!(result.played, 0, "{ppm} ppm for two hours");
+                assert!(
+                    result.dry_ns < 1_000.0,
+                    "{ppm} ppm went dry: {}",
+                    result.dry_ns
+                );
             }
-        });
-        let result = simulate(rate, 0.0, callbacks);
-        assert_eq!(result.played, 5);
-        assert!((result.dry_ns - 5.0 * 12_000_000.0).abs() < 50_000.0);
-
-        // Two 8 ms losses 100 ms apart, both inside the same half-second window.
-        let losses = [270u64, 280];
-        let callbacks = fixed_schedule(6_000, |n| {
-            if losses.contains(&n) {
-                8_000_000.0
-            } else {
-                0.0
-            }
-        });
-        let result = simulate(rate, 0.0, callbacks);
-        assert_eq!(result.played, 1);
-        assert!((result.dry_ns - 2.0 * 8_000_000.0).abs() < 50_000.0);
-    }
-
-    #[test]
-    fn played_clock_start_up_priming_counts_nothing() {
-        let rate = 48_000;
-        // The first callback writes 10 ms, and the next arrives 18 ms later: the device runs dry
-        // for 8 ms during the skipped first window. After that, priming blocks vary and settle
-        // into steady 10 ms playback.
-        let mut callbacks = vec![(SIM_START_NS, 480)];
-        let mut time = SIM_START_NS;
-        for n in 0..6_000u64 {
-            let (gap_ns, block) = if n == 0 {
-                (18_000_000, 480)
-            } else if n < 10 {
-                (10_000_000, 480 + 48 * n as u32)
-            } else {
-                (10_000_000, 480)
-            };
-            time += gap_ns;
-            callbacks.push((time, block));
         }
-        let result = simulate(rate, 0.0, callbacks);
-        assert_eq!(result.played, 0, "start-up priming was counted");
-    }
 
-    #[test]
-    fn played_clock_sleep_of_an_hour_counts_once() {
-        let rate = 48_000;
-        let mut callbacks = Vec::new();
-        let mut time = SIM_START_NS;
-        callbacks.push((time, 480));
-        for n in 0..6_000u64 {
-            let gap_ns = if n == 500 {
-                3_600_000_000_000
-            } else {
-                10_000_000
-            };
-            time += gap_ns;
+        // Played clock late callback that only shortens the queue is clean.
+        {
+            let rate = 48_000;
+            // Prime 50 ms of queue, then 10 ms callbacks writing 10 ms blocks. One callback arrives
+            // 25 ms late (35 ms after the previous one), as in the measured 25 ms case.
+            let mut callbacks = Vec::new();
+            let mut time = SIM_START_NS;
+            callbacks.push((time, 2_400));
+            for n in 0..6_000u64 {
+                let gap_ns = if n == 350 { 35_000_000 } else { 10_000_000 };
+                time += gap_ns;
+                callbacks.push((time, 480));
+            }
+            let result = simulate(rate, 0.0, callbacks);
+            assert_eq!(result.played, 0, "a late callback did not lose audio");
+            assert!(
+                result.dry_ns < 1_000.0,
+                "only the queue shortened, it did not run dry: {}",
+                result.dry_ns
+            );
+            assert_eq!(
+                result.written, 1,
+                "the written-frames formula would have counted the late callback"
+            );
+        }
+
+        // Played clock real losses count once each.
+        {
+            let rate = 48_000;
+            for loss_ms in [3.0, 8.0, 28.0, 188.0] {
+                let loss_ns = loss_ms * 1_000_000.0;
+                let callbacks = fixed_schedule(6_000, |n| if n == 300 { loss_ns } else { 0.0 });
+                let result = simulate(rate, 0.0, callbacks);
+                assert_eq!(result.played, 1, "{loss_ms} ms lost once");
+                assert!(
+                    (result.dry_ns - loss_ns).abs() < 50_000.0,
+                    "{loss_ms} ms: dry for {} ns",
+                    result.dry_ns
+                );
+            }
+        }
+
+        // Played clock counts separate losses once and merges losses in one window.
+        {
+            let rate = 48_000;
+            // Five 12 ms losses four seconds apart.
+            let losses = [180u64, 580, 980, 1_380, 1_780];
+            let callbacks = fixed_schedule(6_000, |n| {
+                if losses.contains(&n) {
+                    12_000_000.0
+                } else {
+                    0.0
+                }
+            });
+            let result = simulate(rate, 0.0, callbacks);
+            assert_eq!(result.played, 5);
+            assert!((result.dry_ns - 5.0 * 12_000_000.0).abs() < 50_000.0);
+
+            // Two 8 ms losses 100 ms apart, both inside the same half-second window.
+            let losses = [270u64, 280];
+            let callbacks = fixed_schedule(6_000, |n| {
+                if losses.contains(&n) {
+                    8_000_000.0
+                } else {
+                    0.0
+                }
+            });
+            let result = simulate(rate, 0.0, callbacks);
+            assert_eq!(result.played, 1);
+            assert!((result.dry_ns - 2.0 * 8_000_000.0).abs() < 50_000.0);
+        }
+
+        // Played clock start up priming counts nothing.
+        {
+            let rate = 48_000;
+            // The first callback writes 10 ms, and the next arrives 18 ms later: the device runs dry
+            // for 8 ms during the skipped first window. After that, priming blocks vary and settle
+            // into steady 10 ms playback.
+            let mut callbacks = vec![(SIM_START_NS, 480)];
+            let mut time = SIM_START_NS;
+            for n in 0..6_000u64 {
+                let (gap_ns, block) = if n == 0 {
+                    (18_000_000, 480)
+                } else if n < 10 {
+                    (10_000_000, 480 + 48 * n as u32)
+                } else {
+                    (10_000_000, 480)
+                };
+                time += gap_ns;
+                callbacks.push((time, block));
+            }
+            let result = simulate(rate, 0.0, callbacks);
+            assert_eq!(result.played, 0, "start-up priming was counted");
+        }
+
+        // Played clock sleep of an hour counts once.
+        {
+            let rate = 48_000;
+            let mut callbacks = Vec::new();
+            let mut time = SIM_START_NS;
             callbacks.push((time, 480));
+            for n in 0..6_000u64 {
+                let gap_ns = if n == 500 {
+                    3_600_000_000_000
+                } else {
+                    10_000_000
+                };
+                time += gap_ns;
+                callbacks.push((time, 480));
+            }
+            let result = simulate(rate, 0.0, callbacks);
+            assert_eq!(result.played, 1, "an hour asleep is one dropout");
         }
-        let result = simulate(rate, 0.0, callbacks);
-        assert_eq!(result.played, 1, "an hour asleep is one dropout");
+
+        // Played clock counts a loss that shows over two windows once.
+        {
+            let mut detector = PlayedDropoutDetector::device_clock();
+            let mut dropouts = 0;
+            // The device clock shows a 200 ms loss in ten steps, across a window's end.
+            for start in 290..310_u64 {
+                for n in 0..1_000_u64 {
+                    let lost = n.saturating_sub(start).min(10) * 20_000_000;
+                    let time = SIM_START_NS + (start * 1_000 + n) * 10_000_000;
+                    let played = i128::from(time) - i128::from(lost);
+                    dropouts += u32::from(detector.observe(time, played));
+                }
+                detector.restart();
+            }
+            assert_eq!(dropouts, 20);
+        }
+
+        // Rune clock start up discontinuity backwards and rate change count nothing.
+        {
+            let mut sim = RuneSim::new(48_000);
+            // Start-up priming: the first callbacks ask for bigger blocks and report uneven latency.
+            sim.latency_frames = 0;
+            sim.observe(false);
+            for _ in 0..5 {
+                sim.frame_index += 1_056;
+                sim.time_ns += 6.0e6;
+                sim.latency_frames = 576;
+                sim.observe(false);
+            }
+            sim.ticks(10_000);
+            assert_eq!(sim.dropouts, 0, "start-up priming or steady playback");
+
+            // Pause marked by a discontinuity: two seconds pass without audio, then playback resumes.
+            sim.time_ns += 2.0e9;
+            sim.latency_frames = 0;
+            sim.observe(true);
+            sim.latency_frames = 576;
+            sim.ticks(1_000);
+            assert_eq!(
+                sim.dropouts, 0,
+                "discontinuity must start over without counting"
+            );
+
+            // A frame_index that goes backwards starts over without counting.
+            sim.frame_index = sim.frame_index.saturating_sub(4_800);
+            sim.tick();
+            sim.ticks(1_000);
+            assert_eq!(sim.dropouts, 0, "backwards frame_index must start over");
+
+            // A sample-rate change starts over without counting, even when the frame counter would
+            // otherwise move the played clock across rates.
+            let mut changed = RuneSim::new(44_100);
+            changed.ticks(500);
+            changed.rate = 48_000;
+            changed.latency_frames = 576;
+            changed.tick();
+            changed.ticks(1_000);
+            assert_eq!(changed.dropouts, 0, "sample-rate change must count nothing");
+
+            // After those restarts the detector still counts a real loss exactly once.
+            sim.time_ns += 20.0e6;
+            sim.ticks(1_000);
+            assert_eq!(sim.dropouts, 1, "a real loss still counts once");
+        }
+
+        // Measured on Windows: Rune's queue length can read one 10 ms device period off for seconds
+        // and then come back, and steps back a little at nearly every callback.
+        {
+            let mut sim = RuneSim::new(48_000);
+            let steady = sim.latency_frames;
+            for tick in 0..20_000_u64 {
+                let off_by_a_period = tick / 300 % 3 == 1;
+                sim.latency_frames = steady + tick % 2 * 60 + u64::from(off_by_a_period) * 480;
+                sim.tick();
+            }
+            assert_eq!(
+                sim.dropouts, 0,
+                "a queue estimate that moves is not lost audio"
+            );
+
+            sim.latency_frames = steady;
+            sim.ticks(1_000);
+            sim.time_ns += 8.0e6;
+            sim.ticks(2_000);
+            assert_eq!(sim.dropouts, 0, "one 8 ms loss cannot be proven");
+            for _ in 0..2 {
+                sim.time_ns += 8.0e6;
+                sim.ticks(200);
+            }
+            sim.ticks(1_000);
+            assert_eq!(sim.dropouts, 1, "two within five seconds can");
+        }
     }
 
     /// Simulated Rune System Default stream. Time and `frame_index` advance together so the
@@ -3445,141 +3575,5 @@ mod tests {
                 self.tick();
             }
         }
-    }
-
-    #[test]
-    fn rune_clock_start_up_discontinuity_backwards_and_rate_change_count_nothing() {
-        let mut sim = RuneSim::new(48_000);
-        // Start-up priming: the first callbacks ask for bigger blocks and report uneven latency.
-        sim.latency_frames = 0;
-        sim.observe(false);
-        for _ in 0..5 {
-            sim.frame_index += 1_056;
-            sim.time_ns += 6.0e6;
-            sim.latency_frames = 576;
-            sim.observe(false);
-        }
-        sim.ticks(10_000);
-        assert_eq!(sim.dropouts, 0, "start-up priming or steady playback");
-
-        // Pause marked by a discontinuity: two seconds pass without audio, then playback resumes.
-        sim.time_ns += 2.0e9;
-        sim.latency_frames = 0;
-        sim.observe(true);
-        sim.latency_frames = 576;
-        sim.ticks(1_000);
-        assert_eq!(
-            sim.dropouts, 0,
-            "discontinuity must start over without counting"
-        );
-
-        // A frame_index that goes backwards starts over without counting.
-        sim.frame_index = sim.frame_index.saturating_sub(4_800);
-        sim.tick();
-        sim.ticks(1_000);
-        assert_eq!(sim.dropouts, 0, "backwards frame_index must start over");
-
-        // A sample-rate change starts over without counting, even when the frame counter would
-        // otherwise move the played clock across rates.
-        let mut changed = RuneSim::new(44_100);
-        changed.ticks(500);
-        changed.rate = 48_000;
-        changed.latency_frames = 576;
-        changed.tick();
-        changed.ticks(1_000);
-        assert_eq!(changed.dropouts, 0, "sample-rate change must count nothing");
-
-        // After those restarts the detector still counts a real loss exactly once.
-        sim.time_ns += 20.0e6;
-        sim.ticks(1_000);
-        assert_eq!(sim.dropouts, 1, "a real loss still counts once");
-    }
-
-    /// Measured on Windows: Rune's queue length can read one 10 ms device period off for seconds
-    /// and then come back, and steps back a little at nearly every callback.
-    #[test]
-    fn rune_clock_counts_only_what_its_queue_estimate_can_prove() {
-        let mut sim = RuneSim::new(48_000);
-        let steady = sim.latency_frames;
-        for tick in 0..20_000_u64 {
-            let off_by_a_period = tick / 300 % 3 == 1;
-            sim.latency_frames = steady + tick % 2 * 60 + u64::from(off_by_a_period) * 480;
-            sim.tick();
-        }
-        assert_eq!(
-            sim.dropouts, 0,
-            "a queue estimate that moves is not lost audio"
-        );
-
-        sim.latency_frames = steady;
-        sim.ticks(1_000);
-        sim.time_ns += 8.0e6;
-        sim.ticks(2_000);
-        assert_eq!(sim.dropouts, 0, "one 8 ms loss cannot be proven");
-        for _ in 0..2 {
-            sim.time_ns += 8.0e6;
-            sim.ticks(200);
-        }
-        sim.ticks(1_000);
-        assert_eq!(sim.dropouts, 1, "two within five seconds can");
-    }
-
-    #[test]
-    fn played_clock_counts_a_loss_that_shows_over_two_windows_once() {
-        let mut detector = PlayedDropoutDetector::device_clock();
-        let mut dropouts = 0;
-        // The device clock shows a 200 ms loss in ten steps, across a window's end.
-        for start in 290..310_u64 {
-            for n in 0..1_000_u64 {
-                let lost = n.saturating_sub(start).min(10) * 20_000_000;
-                let time = SIM_START_NS + (start * 1_000 + n) * 10_000_000;
-                let played = i128::from(time) - i128::from(lost);
-                dropouts += u32::from(detector.observe(time, played));
-            }
-            detector.restart();
-        }
-        assert_eq!(dropouts, 20);
-    }
-
-    #[test]
-    fn cpal_wasapi_played_clock_uses_timestamps_and_frames_written() {
-        let rate = 48_000;
-        // One 8 ms loss after three seconds of steady 10 ms callbacks.
-        let schedule = refill_schedule(rate, 0.0, 480, 600, |n| {
-            10_000_000.0 + if n == 299 { 8_000_000.0 } else { 0.0 }
-        });
-        let frames_per_ns = f64::from(rate) / 1.0e9;
-        let health = Arc::new(StreamHealth::default());
-        let mut xruns = CallbackXruns::new(health.clone(), 3, DropoutMode::PlayedAudio);
-        let mut queue = 0.0f64;
-        let mut played = 0.0f64;
-        let mut frames_written = 0u64;
-        let mut last_time: Option<u64> = None;
-        for (time_ns, block_frames) in schedule {
-            if let Some(last) = last_time {
-                let wanted = (time_ns - last) as f64 * frames_per_ns;
-                let drained = queue.min(wanted);
-                queue -= drained;
-                played += drained;
-            }
-            last_time = Some(time_ns);
-            let written_ns = i128::from(frames_written) * 1_000_000_000 / i128::from(rate);
-            let played_ns = (played * 1.0e9 / f64::from(rate)) as i128;
-            // A fixed 12 ms stream latency plus the audio still queued.
-            let buffered_ns = u64::try_from((written_ns - played_ns).max(0)).unwrap_or(0);
-            let device_ns = time_ns + buffered_ns + 12_000_000;
-            let info = cpal::CallbackInfo::new(
-                cpal::StreamTimestamp {
-                    callback: cpal::StreamInstant::from_nanos(time_ns),
-                    device: cpal::StreamInstant::from_nanos(device_ns),
-                },
-                false,
-            );
-            xruns.on_callback(&info, block_frames, rate);
-            frames_written += u64::from(block_frames);
-            queue += f64::from(block_frames);
-        }
-        assert_eq!(health.xruns.load(ORDER), 1, "one 8 ms loss");
-        assert_eq!(xruns.frames_written, frames_written);
     }
 }

@@ -1,4 +1,4 @@
-//! Update notice: the compact header pill and the hamburger menu's `CHECK FOR UPDATES` rows.
+//! Update notice: the compact header pill and the `CHECK FOR UPDATES` rows in Settings.
 
 #![forbid(unsafe_code)]
 
@@ -56,9 +56,9 @@ pub(super) fn update_available_pill(p: &Palette, latest_version: &str, release_u
         )
 }
 
-/// Two rows for the menu's GENERAL section: the on/off setting with `CHECK NOW`, and the result
+/// Two rows for Settings / About: the on/off setting with `CHECK NOW`, and the result
 /// of the last check with `VIEW` when a newer release exists.
-pub(super) fn general_menu_update_section(
+pub(super) fn update_section(
     p: &Palette,
     check_enabled: bool,
     checking: bool,
@@ -80,14 +80,14 @@ pub(super) fn general_menu_update_section(
         .gap(6.0)
         .items_center()
         .child(
-            label("CHECK FOR UPDATES", TYPE_BUTTON, 700.0, p.ink)
+            label("AUTOMATIC UPDATE CHECKS", TYPE_BUTTON, 700.0, p.ink)
                 .grow(1.0)
                 .min_w(0.0),
         )
         .child(
             popover_segmented_button(
                 p,
-                "hamburger-update-toggle",
+                "settings-update-toggle",
                 if check_enabled { "ON" } else { "OFF" },
                 check_enabled,
                 p.green,
@@ -96,21 +96,9 @@ pub(super) fn general_menu_update_section(
             .label("Check for updates automatically")
             .tooltip_with_note(TooltipId::CheckUpdatesToggle, "Checks once a day.")
             .min_w(36.0),
-        )
-        .child(
-            popover_segmented_button(
-                p,
-                "hamburger-update-check-now",
-                "CHECK NOW",
-                false,
-                p.green,
-                State::check_updates_now,
-            )
-            .opacity(if checking { 0.45 } else { 1.0 })
-            .tooltip_with_note(TooltipId::CheckUpdatesToggle, "Check now."),
         );
     let result = row()
-        .key("hamburger-update-status")
+        .key("settings-update-status")
         .w_full()
         .h(20.0)
         .min_h(20.0)
@@ -125,7 +113,7 @@ pub(super) fn general_menu_update_section(
         .children((update_available && !checking).then(|| {
             tiny_button(
                 p,
-                "hamburger-update-view",
+                "settings-update-view",
                 "VIEW",
                 false,
                 p.green,

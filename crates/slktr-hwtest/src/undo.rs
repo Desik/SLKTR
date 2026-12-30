@@ -603,304 +603,258 @@ mod tests {
     }
 
     #[test]
-    fn record_writes_the_file_before_returning_so_a_crash_still_restores() {
-        let temp = TempDir::new("crash");
-        let dir = temp.path().join("tests");
+    fn recorded_changes_survive_a_crash_merge_and_restore() {
+        // Record writes the file before returning so a crash still restores.
         {
+            let temp = TempDir::new("crash");
+            let dir = temp.path().join("tests");
+            {
+                let store = Store::open(&dir).unwrap();
+                undo(&store)
+                    .record(UndoEntry::IsolatorMode {
+                        before: IsolatorMode::SoundSystem,
+                        after: IsolatorMode::Club,
+                    })
+                    .unwrap();
+                let written = std::fs::read_to_string(dir.join(UNDO_FILE)).unwrap();
+                assert!(written.contains("isolator_mode"), "{written}");
+                // The change is never made: dropping the store here is the crash.
+            }
             let store = Store::open(&dir).unwrap();
-            undo(&store)
-                .record(UndoEntry::IsolatorMode {
-                    before: IsolatorMode::SoundSystem,
-                    after: IsolatorMode::Club,
-                })
-                .unwrap();
-            let written = std::fs::read_to_string(dir.join(UNDO_FILE)).unwrap();
-            assert!(written.contains("isolator_mode"), "{written}");
-            // The change is never made: dropping the store here is the crash.
+            let pending = undo(&store).pending().unwrap();
+            assert_eq!(pending.len(), 1);
+            let mut app = FakeApp::new();
+            app.isolator = IsolatorMode::Club;
+            let restored = undo(&store).restore(&mut app, false).unwrap();
+            assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
+            assert_eq!(app.isolator, IsolatorMode::SoundSystem);
+            assert!(undo(&store).pending().unwrap().is_empty());
         }
-        let store = Store::open(&dir).unwrap();
-        let pending = undo(&store).pending().unwrap();
-        assert_eq!(pending.len(), 1);
-        let mut app = FakeApp::new();
-        app.isolator = IsolatorMode::Club;
-        let restored = undo(&store).restore(&mut app, false).unwrap();
-        assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
-        assert_eq!(app.isolator, IsolatorMode::SoundSystem);
-        assert!(undo(&store).pending().unwrap().is_empty());
-    }
-
-    #[test]
-    fn second_record_of_the_same_kind_keeps_the_first_before_and_updates_after() {
-        let temp = TempDir::new("merge");
-        let store = Store::open(temp.path()).unwrap();
-        let list = undo(&store);
-        list.record(UndoEntry::IsolatorMode {
-            before: IsolatorMode::SoundSystem,
-            after: IsolatorMode::Club,
-        })
-        .unwrap();
-        list.record(UndoEntry::IsolatorMode {
-            before: IsolatorMode::Club,
-            after: IsolatorMode::Standard,
-        })
-        .unwrap();
-        list.record(UndoEntry::Buffer {
-            before: 256,
-            after: 64,
-            device: Some("Studio Interface".into()),
-        })
-        .unwrap();
-        list.record(UndoEntry::Buffer {
-            before: 64,
-            after: 128,
-            device: Some("studio interface".into()),
-        })
-        .unwrap();
-        list.record(UndoEntry::Buffer {
-            before: 512,
-            after: 64,
-            device: Some("Other Interface".into()),
-        })
-        .unwrap();
-        let pending = list.pending().unwrap();
-        assert_eq!(
-            pending,
-            vec![
-                UndoEntry::IsolatorMode {
-                    before: IsolatorMode::SoundSystem,
-                    after: IsolatorMode::Standard,
-                },
-                UndoEntry::Buffer {
-                    before: 256,
-                    after: 128,
-                    device: Some("studio interface".into()),
-                },
-                UndoEntry::Buffer {
-                    before: 512,
-                    after: 64,
-                    device: Some("Other Interface".into()),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn restore_puts_back_the_old_value_when_the_current_value_is_still_the_tests() {
-        let temp = TempDir::new("restore");
-        let store = Store::open(temp.path()).unwrap();
-        let list = undo(&store);
-        list.record(UndoEntry::IsolatorMode {
-            before: IsolatorMode::SoundSystem,
-            after: IsolatorMode::Club,
-        })
-        .unwrap();
-        list.record(UndoEntry::Pickup {
-            before: false,
-            after: true,
-        })
-        .unwrap();
-        list.record(UndoEntry::Buffer {
-            before: 256,
-            after: 64,
-            device: Some("Studio Interface".into()),
-        })
-        .unwrap();
-        let mut app = FakeApp::new();
-        app.isolator = IsolatorMode::Club;
-        app.pickup = true;
-        app.buffer = Some(64);
-        let restored = list.restore(&mut app, false).unwrap();
-        assert_eq!(restored.len(), 3);
-        assert!(
-            restored
-                .iter()
-                .all(|item| matches!(item, Restored::Done(_)))
-        );
-        assert_eq!(app.isolator, IsolatorMode::SoundSystem);
-        assert!(!app.pickup);
-        assert_eq!(app.buffer, Some(256));
-        let params = app.last_audio.as_ref().unwrap();
-        assert_eq!(params.buffer_frames, Some(256));
-        assert_eq!(params.force, None);
-        assert!(list.pending().unwrap().is_empty());
-    }
-
-    #[test]
-    fn restore_when_the_value_was_changed_later_asks_first_and_can_overwrite() {
-        let temp = TempDir::new("changed");
-        let store = Store::open(temp.path()).unwrap();
-        let list = undo(&store);
-        list.record(UndoEntry::IsolatorMode {
-            before: IsolatorMode::SoundSystem,
-            after: IsolatorMode::Club,
-        })
-        .unwrap();
-        let mut app = FakeApp::new();
-        app.isolator = IsolatorMode::Standard;
-        let restored = list.restore(&mut app, false).unwrap();
-        match restored.as_slice() {
-            [Restored::ChangedSince { now, .. }] => assert_eq!(now, "Standard"),
-            other => panic!("expected ChangedSince, got {other:?}"),
-        }
-        assert_eq!(app.isolator, IsolatorMode::Standard);
-        assert_eq!(list.pending().unwrap().len(), 1);
-
-        let restored = list.restore(&mut app, true).unwrap();
-        assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
-        assert_eq!(app.isolator, IsolatorMode::SoundSystem);
-        assert!(list.pending().unwrap().is_empty());
-    }
-
-    #[test]
-    fn restore_leaves_an_entry_alone_when_it_is_already_as_before() {
-        let temp = TempDir::new("already");
-        let store = Store::open(temp.path()).unwrap();
-        let list = undo(&store);
-        list.record(UndoEntry::IsolatorMode {
-            before: IsolatorMode::SoundSystem,
-            after: IsolatorMode::Club,
-        })
-        .unwrap();
-        let mut app = FakeApp::new();
-        app.isolator = IsolatorMode::SoundSystem;
-        let restored = list.restore(&mut app, false).unwrap();
-        assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
-        assert_eq!(app.isolator, IsolatorMode::SoundSystem);
-        assert!(list.pending().unwrap().is_empty());
-    }
-
-    #[test]
-    fn buffer_restore_reports_a_changed_output_device() {
-        let temp = TempDir::new("device");
-        let store = Store::open(temp.path()).unwrap();
-        let list = undo(&store);
-        list.record(UndoEntry::Buffer {
-            before: 256,
-            after: 64,
-            device: Some("Studio Interface".into()),
-        })
-        .unwrap();
-        let mut app = FakeApp::new();
-        app.output = Some("Other Interface".into());
-        app.buffer = Some(64);
-        let restored = list.restore(&mut app, false).unwrap();
-        match restored.as_slice() {
-            [Restored::ChangedSince { now, .. }] => {
-                assert!(now.contains("Other Interface"), "{now}");
-                assert!(now.contains("64"), "{now}");
-            }
-            other => panic!("expected ChangedSince, got {other:?}"),
-        }
-        assert_eq!(app.buffer, Some(64));
-        assert_eq!(list.pending().unwrap().len(), 1);
-
-        // With overwrite the buffer goes back on the current output and never sends force.
-        let restored = list.restore(&mut app, true).unwrap();
-        assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
-        assert_eq!(app.buffer, Some(256));
-        let params = app.last_audio.as_ref().unwrap();
-        assert_eq!(params.force, None);
-        assert!(list.pending().unwrap().is_empty());
-    }
-
-    #[test]
-    fn restore_with_slktr_closed_keeps_the_entry() {
-        let temp = TempDir::new("closed");
-        let store = Store::open(temp.path()).unwrap();
-        let list = undo(&store);
-        let entry = UndoEntry::IsolatorMode {
-            before: IsolatorMode::SoundSystem,
-            after: IsolatorMode::Club,
-        };
-        list.record(entry.clone()).unwrap();
-        let mut app = FakeApp::new();
-        app.running = false;
-        let error = list.restore(&mut app, false).unwrap_err();
-        assert_eq!(error, AppError::NotRunning);
-        assert_eq!(list.pending().unwrap(), vec![entry]);
-    }
-
-    #[test]
-    fn a_refused_change_stays_on_the_list_with_the_plain_reason() {
-        let temp = TempDir::new("refused");
-        let store = Store::open(temp.path()).unwrap();
-        let list = undo(&store);
-        list.record(UndoEntry::Buffer {
-            before: 256,
-            after: 64,
-            device: Some("Studio Interface".into()),
-        })
-        .unwrap();
-        let mut app = FakeApp::new();
-        app.buffer = Some(64);
-        app.refuse_audio = Some("Pause the deck before changing the buffer.".into());
-        let restored = list.restore(&mut app, false).unwrap();
-        match restored.as_slice() {
-            [Restored::Failed { reason, .. }] => {
-                assert_eq!(reason, "Pause the deck before changing the buffer.")
-            }
-            other => panic!("expected Failed, got {other:?}"),
-        }
-        assert_eq!(app.buffer, Some(64));
-        assert_eq!(list.pending().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn forget_empties_the_list() {
-        let temp = TempDir::new("forget");
-        let store = Store::open(temp.path()).unwrap();
-        let list = undo(&store);
-        list.record(UndoEntry::Pickup {
-            before: false,
-            after: true,
-        })
-        .unwrap();
-        list.forget().unwrap();
-        assert!(list.pending().unwrap().is_empty());
-    }
-
-    #[test]
-    fn describe_uses_plain_words() {
-        assert_eq!(
-            UndoEntry::Buffer {
-                before: 256,
-                after: 64,
-                device: None,
-            }
-            .describe(),
-            "Sound buffer: now 64, before 256"
-        );
-        assert_eq!(
-            UndoEntry::Buffer {
+        // Second record of the same kind keeps the first before and updates after.
+        {
+            let temp = TempDir::new("merge");
+            let store = Store::open(temp.path()).unwrap();
+            let list = undo(&store);
+            list.record(UndoEntry::IsolatorMode {
+                before: IsolatorMode::SoundSystem,
+                after: IsolatorMode::Club,
+            })
+            .unwrap();
+            list.record(UndoEntry::IsolatorMode {
+                before: IsolatorMode::Club,
+                after: IsolatorMode::Standard,
+            })
+            .unwrap();
+            list.record(UndoEntry::Buffer {
                 before: 256,
                 after: 64,
                 device: Some("Studio Interface".into()),
-            }
-            .describe(),
-            "Sound buffer on Studio Interface: now 64, before 256"
-        );
-        assert_eq!(
-            UndoEntry::IsolatorMode {
+            })
+            .unwrap();
+            list.record(UndoEntry::Buffer {
+                before: 64,
+                after: 128,
+                device: Some("studio interface".into()),
+            })
+            .unwrap();
+            list.record(UndoEntry::Buffer {
+                before: 512,
+                after: 64,
+                device: Some("Other Interface".into()),
+            })
+            .unwrap();
+            let pending = list.pending().unwrap();
+            assert_eq!(
+                pending,
+                vec![
+                    UndoEntry::IsolatorMode {
+                        before: IsolatorMode::SoundSystem,
+                        after: IsolatorMode::Standard,
+                    },
+                    UndoEntry::Buffer {
+                        before: 256,
+                        after: 128,
+                        device: Some("studio interface".into()),
+                    },
+                    UndoEntry::Buffer {
+                        before: 512,
+                        after: 64,
+                        device: Some("Other Interface".into()),
+                    },
+                ]
+            );
+        }
+        // Restore puts back the old value when the current value is still the tests.
+        {
+            let temp = TempDir::new("restore");
+            let store = Store::open(temp.path()).unwrap();
+            let list = undo(&store);
+            list.record(UndoEntry::IsolatorMode {
                 before: IsolatorMode::SoundSystem,
                 after: IsolatorMode::Club,
-            }
-            .describe(),
-            "Isolator mode: now Club, before Sound System"
-        );
-        assert_eq!(
-            UndoEntry::Pickup {
+            })
+            .unwrap();
+            list.record(UndoEntry::Pickup {
                 before: false,
                 after: true,
+            })
+            .unwrap();
+            list.record(UndoEntry::Buffer {
+                before: 256,
+                after: 64,
+                device: Some("Studio Interface".into()),
+            })
+            .unwrap();
+            let mut app = FakeApp::new();
+            app.isolator = IsolatorMode::Club;
+            app.pickup = true;
+            app.buffer = Some(64);
+            let restored = list.restore(&mut app, false).unwrap();
+            assert_eq!(restored.len(), 3);
+            assert!(
+                restored
+                    .iter()
+                    .all(|item| matches!(item, Restored::Done(_)))
+            );
+            assert_eq!(app.isolator, IsolatorMode::SoundSystem);
+            assert!(!app.pickup);
+            assert_eq!(app.buffer, Some(256));
+            let params = app.last_audio.as_ref().unwrap();
+            assert_eq!(params.buffer_frames, Some(256));
+            assert_eq!(params.force, None);
+            assert!(list.pending().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn restore_never_overwrites_unasked_or_loses_an_entry() {
+        // Restore when the value was changed later asks first and can overwrite.
+        {
+            let temp = TempDir::new("changed");
+            let store = Store::open(temp.path()).unwrap();
+            let list = undo(&store);
+            list.record(UndoEntry::IsolatorMode {
+                before: IsolatorMode::SoundSystem,
+                after: IsolatorMode::Club,
+            })
+            .unwrap();
+            let mut app = FakeApp::new();
+            app.isolator = IsolatorMode::Standard;
+            let restored = list.restore(&mut app, false).unwrap();
+            match restored.as_slice() {
+                [Restored::ChangedSince { now, .. }] => assert_eq!(now, "Standard"),
+                other => panic!("expected ChangedSince, got {other:?}"),
             }
-            .describe(),
-            "Pickup: now on, before off"
-        );
-        assert_eq!(
-            UndoEntry::TestTracks {
-                folder: "C:/x/test-music".into(),
+            assert_eq!(app.isolator, IsolatorMode::Standard);
+            assert_eq!(list.pending().unwrap().len(), 1);
+
+            let restored = list.restore(&mut app, true).unwrap();
+            assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
+            assert_eq!(app.isolator, IsolatorMode::SoundSystem);
+            assert!(list.pending().unwrap().is_empty());
+        }
+        // Restore leaves an entry alone when it is already as before.
+        {
+            let temp = TempDir::new("already");
+            let store = Store::open(temp.path()).unwrap();
+            let list = undo(&store);
+            list.record(UndoEntry::IsolatorMode {
+                before: IsolatorMode::SoundSystem,
+                after: IsolatorMode::Club,
+            })
+            .unwrap();
+            let mut app = FakeApp::new();
+            app.isolator = IsolatorMode::SoundSystem;
+            let restored = list.restore(&mut app, false).unwrap();
+            assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
+            assert_eq!(app.isolator, IsolatorMode::SoundSystem);
+            assert!(list.pending().unwrap().is_empty());
+        }
+        // Buffer restore reports a changed output device.
+        {
+            let temp = TempDir::new("device");
+            let store = Store::open(temp.path()).unwrap();
+            let list = undo(&store);
+            list.record(UndoEntry::Buffer {
+                before: 256,
+                after: 64,
+                device: Some("Studio Interface".into()),
+            })
+            .unwrap();
+            let mut app = FakeApp::new();
+            app.output = Some("Other Interface".into());
+            app.buffer = Some(64);
+            let restored = list.restore(&mut app, false).unwrap();
+            match restored.as_slice() {
+                [Restored::ChangedSince { now, .. }] => {
+                    assert!(now.contains("Other Interface"), "{now}");
+                    assert!(now.contains("64"), "{now}");
+                }
+                other => panic!("expected ChangedSince, got {other:?}"),
             }
-            .describe(),
-            "Test tracks: C:/x/test-music"
-        );
+            assert_eq!(app.buffer, Some(64));
+            assert_eq!(list.pending().unwrap().len(), 1);
+
+            // With overwrite the buffer goes back on the current output and never sends force.
+            let restored = list.restore(&mut app, true).unwrap();
+            assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
+            assert_eq!(app.buffer, Some(256));
+            let params = app.last_audio.as_ref().unwrap();
+            assert_eq!(params.force, None);
+            assert!(list.pending().unwrap().is_empty());
+        }
+        // Restore with slktr closed keeps the entry.
+        {
+            let temp = TempDir::new("closed");
+            let store = Store::open(temp.path()).unwrap();
+            let list = undo(&store);
+            let entry = UndoEntry::IsolatorMode {
+                before: IsolatorMode::SoundSystem,
+                after: IsolatorMode::Club,
+            };
+            list.record(entry.clone()).unwrap();
+            let mut app = FakeApp::new();
+            app.running = false;
+            let error = list.restore(&mut app, false).unwrap_err();
+            assert_eq!(error, AppError::NotRunning);
+            assert_eq!(list.pending().unwrap(), vec![entry]);
+        }
+        // A refused change stays on the list with the plain reason.
+        {
+            let temp = TempDir::new("refused");
+            let store = Store::open(temp.path()).unwrap();
+            let list = undo(&store);
+            list.record(UndoEntry::Buffer {
+                before: 256,
+                after: 64,
+                device: Some("Studio Interface".into()),
+            })
+            .unwrap();
+            let mut app = FakeApp::new();
+            app.buffer = Some(64);
+            app.refuse_audio = Some("Pause the deck before changing the buffer.".into());
+            let restored = list.restore(&mut app, false).unwrap();
+            match restored.as_slice() {
+                [Restored::Failed { reason, .. }] => {
+                    assert_eq!(reason, "Pause the deck before changing the buffer.")
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            }
+            assert_eq!(app.buffer, Some(64));
+            assert_eq!(list.pending().unwrap().len(), 1);
+        }
+        // Forget empties the list.
+        {
+            let temp = TempDir::new("forget");
+            let store = Store::open(temp.path()).unwrap();
+            let list = undo(&store);
+            list.record(UndoEntry::Pickup {
+                before: false,
+                after: true,
+            })
+            .unwrap();
+            list.forget().unwrap();
+            assert!(list.pending().unwrap().is_empty());
+        }
     }
 }

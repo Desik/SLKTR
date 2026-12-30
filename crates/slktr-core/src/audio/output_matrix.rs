@@ -359,119 +359,122 @@ mod tests {
     }
 
     #[test]
-    fn each_bus_reaches_only_its_own_pair_or_falls_back_to_split_mono() {
-        assert_eq!(route(plan(2, false, false, false), 0.0), [0.4, 0.2]);
-        assert_eq!(
-            route(plan(4, true, false, false), 1.0),
-            [0.4, 0.2, 0.7, 0.5]
-        );
-        assert_eq!(
-            route(plan(8, true, true, false), 1.0),
-            [0.4, 0.2, 0.7, 0.5, 0.2, 0.1, 0.0, 0.0]
-        );
+    fn buses_stay_isolated_and_never_leak() {
+        {
+            // Each bus reaches only its own pair or falls back to split mono.
+            assert_eq!(route(plan(2, false, false, false), 0.0), [0.4, 0.2]);
+            assert_eq!(
+                route(plan(4, true, false, false), 1.0),
+                [0.4, 0.2, 0.7, 0.5]
+            );
+            assert_eq!(
+                route(plan(8, true, true, false), 1.0),
+                [0.4, 0.2, 0.7, 0.5, 0.2, 0.1, 0.0, 0.0]
+            );
 
-        // Two channels cannot hold a cue pair: mono master goes left and mono cue goes right.
-        let [left, right] = route(plan(2, true, true, false), 1.0);
-        assert!((left - 0.3).abs() < 1.0e-6, "mono master: {left}");
-        assert!((right - 0.6).abs() < 1.0e-6, "mono cue: {right}");
-    }
-
-    #[test]
-    fn bad_channel_counts_and_samples_never_panic_or_leak() {
-        // Six-channel plan on smaller frames: missing pairs are dropped whole.
-        let six = plan(6, true, true, false);
-        assert_eq!(route(six, 0.0), [] as [f32; 0]);
-        assert_eq!(route(six, 0.0), [0.4, 0.2, 0.0]);
-        assert_eq!(route(six, 0.0), [0.4, 0.2, 0.7, 0.5, 0.0]);
-        let [mono] = route(six, 1.0);
-        assert!((mono - 0.3).abs() < 1.0e-6);
-        let mut wild = six;
-        wild.booth = Some(ChannelPair::new(u16::MAX));
-        assert_eq!(route(wild, 0.0), [0.4, 0.2, 0.7, 0.5, 0.0, 0.0]);
-
-        let mut out = [9.0; 4];
-        let bus = BusFrame {
-            master: [f32::NAN, 0.2],
-            cue: [f32::INFINITY, 0.5],
-        };
-        write_frame(&plan(4, true, false, false), &mut out, bus, 1.0, 0.0);
-        assert_eq!(out, [0.0, 0.2, 0.0, 0.5]);
-    }
-
-    #[test]
-    fn separate_cue_ring_never_leaks_to_main_channels_3_4() {
-        let (mut control, mut matrix) = output_matrix(plan(4, true, false, true), 1.0);
-        let (producer, mut consumer) = RingBuffer::new(5);
-        control.set_cue_ring(Some(producer)).unwrap();
-        let bus = [0.4, 0.2, 0.7, 0.5].repeat(3);
-        // The last device frame has no bus frame and must be silent.
-        let mut out = [9.0; 16];
-        matrix.begin_block(4, true);
-        matrix.write_block(&bus, &mut out, 4);
-        for frame in &out.as_chunks::<4>().0[..3] {
-            assert_eq!(*frame, [0.4, 0.2, 0.0, 0.0]);
+            // Two channels cannot hold a cue pair: mono master goes left and mono cue goes right.
+            let [left, right] = route(plan(2, true, true, false), 1.0);
+            assert!((left - 0.3).abs() < 1.0e-6, "mono master: {left}");
+            assert!((right - 0.6).abs() < 1.0e-6, "mono cue: {right}");
         }
-        assert_eq!(out[12..], [0.0; 4]);
-        assert_eq!(matrix.take_peaks().cue, [0.7, 0.5]);
+        {
+            // Bad channel counts and samples never panic or leak.
+            // Six-channel plan on smaller frames: missing pairs are dropped whole.
+            let six = plan(6, true, true, false);
+            assert_eq!(route(six, 0.0), [] as [f32; 0]);
+            assert_eq!(route(six, 0.0), [0.4, 0.2, 0.0]);
+            assert_eq!(route(six, 0.0), [0.4, 0.2, 0.7, 0.5, 0.0]);
+            let [mono] = route(six, 1.0);
+            assert!((mono - 0.3).abs() < 1.0e-6);
+            let mut wild = six;
+            wild.booth = Some(ChannelPair::new(u16::MAX));
+            assert_eq!(route(wild, 0.0), [0.4, 0.2, 0.7, 0.5, 0.0, 0.0]);
 
-        // Five slots hold two whole frames; the third is dropped without splitting the pair.
-        let cue: Vec<f32> = std::iter::from_fn(|| consumer.pop().ok()).collect();
-        assert_eq!(cue, [0.7, 0.5, 0.7, 0.5]);
+            let mut out = [9.0; 4];
+            let bus = BusFrame {
+                master: [f32::NAN, 0.2],
+                cue: [f32::INFINITY, 0.5],
+            };
+            write_frame(&plan(4, true, false, false), &mut out, bus, 1.0, 0.0);
+            assert_eq!(out, [0.0, 0.2, 0.0, 0.5]);
+        }
+        {
+            // Separate cue ring never leaks to main channels 3 4.
+            let (mut control, mut matrix) = output_matrix(plan(4, true, false, true), 1.0);
+            let (producer, mut consumer) = RingBuffer::new(5);
+            control.set_cue_ring(Some(producer)).unwrap();
+            let bus = [0.4, 0.2, 0.7, 0.5].repeat(3);
+            // The last device frame has no bus frame and must be silent.
+            let mut out = [9.0; 16];
+            matrix.begin_block(4, true);
+            matrix.write_block(&bus, &mut out, 4);
+            for frame in &out.as_chunks::<4>().0[..3] {
+                assert_eq!(*frame, [0.4, 0.2, 0.0, 0.0]);
+            }
+            assert_eq!(out[12..], [0.0; 4]);
+            assert_eq!(matrix.take_peaks().cue, [0.7, 0.5]);
 
-        // A detached ring returns to the control thread instead of being freed by audio.
-        control.set_cue_ring(None).unwrap();
-        matrix.begin_block(4, true);
-        assert!(!consumer.is_abandoned());
-        control.collect_retired();
-        assert!(consumer.is_abandoned());
+            // Five slots hold two whole frames; the third is dropped without splitting the pair.
+            let cue: Vec<f32> = std::iter::from_fn(|| consumer.pop().ok()).collect();
+            assert_eq!(cue, [0.7, 0.5, 0.7, 0.5]);
+
+            // A detached ring returns to the control thread instead of being freed by audio.
+            control.set_cue_ring(None).unwrap();
+            matrix.begin_block(4, true);
+            assert!(!consumer.is_abandoned());
+            control.collect_retired();
+            assert!(consumer.is_abandoned());
+        }
     }
 
     #[test]
-    fn set_sample_rate_keeps_current_smoother_values() {
-        let (control, mut matrix) = output_matrix(plan(2, true, true, false), 0.5);
-        control.set_booth_gain(0.0);
-        matrix.begin_block(2, true);
-        let bus = [0.4, 0.2, 0.7, 0.5].repeat(8);
-        let mut out = vec![0.0; 16];
-        matrix.write_block(&bus, &mut out, 2);
-        let booth_before = matrix.booth_gain.current();
-        let split_before = matrix.split.current();
-        assert!(booth_before < 0.5 && split_before > 0.0);
-        matrix.set_sample_rate(44_100);
-        assert_eq!(
-            matrix.booth_gain.current().to_bits(),
-            booth_before.to_bits(),
-            "booth gain must keep its current value across a rate change"
-        );
-        assert_eq!(
-            matrix.split.current().to_bits(),
-            split_before.to_bits(),
-            "split must keep its current value across a rate change"
-        );
-        matrix.begin_block(2, true);
-        matrix.write_block(&bus, &mut out, 2);
-        assert!(out.iter().all(|sample| sample.is_finite()));
-    }
+    fn device_changes_keep_gains_smooth() {
+        {
+            // Set sample rate keeps current smoother values.
+            let (control, mut matrix) = output_matrix(plan(2, true, true, false), 0.5);
+            control.set_booth_gain(0.0);
+            matrix.begin_block(2, true);
+            let bus = [0.4, 0.2, 0.7, 0.5].repeat(8);
+            let mut out = vec![0.0; 16];
+            matrix.write_block(&bus, &mut out, 2);
+            let booth_before = matrix.booth_gain.current();
+            let split_before = matrix.split.current();
+            assert!(booth_before < 0.5 && split_before > 0.0);
+            matrix.set_sample_rate(44_100);
+            assert_eq!(
+                matrix.booth_gain.current().to_bits(),
+                booth_before.to_bits(),
+                "booth gain must keep its current value across a rate change"
+            );
+            assert_eq!(
+                matrix.split.current().to_bits(),
+                split_before.to_bits(),
+                "split must keep its current value across a rate change"
+            );
+            matrix.begin_block(2, true);
+            matrix.write_block(&bus, &mut out, 2);
+            assert!(out.iter().all(|sample| sample.is_finite()));
+        }
+        {
+            // Booth gain glides and a stereo device refits the plan.
+            let (control, mut matrix) = output_matrix(plan(6, true, true, false), 1.0);
+            control.set_booth_gain(0.0);
+            let bus = [0.4, 0.2, 0.7, 0.5].repeat(24_000);
+            let mut out = vec![9.0; 24_000 * 6];
+            matrix.begin_block(6, false);
+            matrix.write_block(&bus, &mut out, 6);
+            assert!(out[4] > 0.39, "booth gain must not jump: {}", out[4]);
+            assert!(
+                out[out.len() - 2].abs() < 1.0e-4,
+                "booth must reach silence"
+            );
 
-    #[test]
-    fn booth_gain_glides_and_a_stereo_device_refits_the_plan() {
-        let (control, mut matrix) = output_matrix(plan(6, true, true, false), 1.0);
-        control.set_booth_gain(0.0);
-        let bus = [0.4, 0.2, 0.7, 0.5].repeat(24_000);
-        let mut out = vec![9.0; 24_000 * 6];
-        matrix.begin_block(6, false);
-        matrix.write_block(&bus, &mut out, 6);
-        assert!(out[4] > 0.39, "booth gain must not jump: {}", out[4]);
-        assert!(
-            out[out.len() - 2].abs() < 1.0e-4,
-            "booth must reach silence"
-        );
-
-        // The device came back with two channels: cue falls back to split-mono.
-        let mut out = vec![9.0; 24_000 * 2];
-        matrix.begin_block(2, true);
-        matrix.write_block(&bus, &mut out, 2);
-        let [left, right] = [out[out.len() - 2], out[out.len() - 1]];
-        assert!((left - 0.3).abs() < 1.0e-3 && (right - 0.6).abs() < 1.0e-3);
+            // The device came back with two channels: cue falls back to split-mono.
+            let mut out = vec![9.0; 24_000 * 2];
+            matrix.begin_block(2, true);
+            matrix.write_block(&bus, &mut out, 2);
+            let [left, right] = [out[out.len() - 2], out[out.len() - 1]];
+            assert!((left - 0.3).abs() < 1.0e-3 && (right - 0.6).abs() < 1.0e-3);
+        }
     }
 }
