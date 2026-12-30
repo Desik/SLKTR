@@ -112,6 +112,7 @@ slktr-cli mic status
 slktr-cli mic set --enabled true --gain 0 --hpf 90 --eq-low -2 --eq-high 3
 slktr-cli mic set --talkover true --talkover-depth -12 --talkover-threshold -28
 slktr-cli mic set --echo-send 0.35 --reverb-send 0.25 --mute false
+slktr-cli mic set --pitch-st -3 --voice-filter 0
 slktr-cli mic set --device default        # or exact device name
 ```
 
@@ -127,6 +128,10 @@ slktr-cli mic set --device default        # or exact device name
 | `--talkover-depth <DB>` | `-24` to `0` |
 | `--talkover-threshold <DB>` | `-48` to `-6` |
 | `--echo-send <GAIN>`, `--reverb-send <GAIN>` | `0` to `1` |
+| `--pitch-st <ST>` | `-12` to `12` semitones; `0` leaves the voice unchanged |
+| `--voice-filter <GAIN>` | `0` (off) to `1` (full megaphone) |
+
+`mic status` shows both values. A value out of range changes nothing.
 
 ### Sound System FX Rack (requires SLKTR open)
 
@@ -134,6 +139,7 @@ slktr-cli mic set --device default        # or exact device name
 slktr-cli fx status
 slktr-cli fx set --echo-enabled true --echo-sync true --echo-division 1/8d --echo-feedback 0.65
 slktr-cli fx set --echo-saturation 0.4 --echo-ping-pong true --echo-to-reverb 0.35
+slktr-cli fx set --echo-time-mode clean
 slktr-cli fx set --reverb-enabled true --reverb-kind spring --reverb-decay 0.7 --reverb-pre-delay 18
 slktr-cli fx set --return-hpf 90 --return-level 0.9 --return-kill false
 slktr-cli fx set --deck-a-echo 0.5 --deck-a-reverb 0.25 --siren-echo 0.6
@@ -141,7 +147,7 @@ slktr-cli fx set --deck-a-echo 0.5 --deck-a-reverb 0.25 --siren-echo 0.6
 
 | Group | Flags and valid ranges |
 | --- | --- |
-| **Tape Echo** | `--echo-enabled <BOOL>`, `--echo-time <MS>` (`20..2000`), `--echo-sync <BOOL>`, `--echo-division <1/4\|1/8d\|1/8>`, `--echo-feedback <GAIN>` (`0..1.05`), `--echo-tone <GAIN>` (`0..1`), `--echo-filter <HZ>` (`20..20000`), `--echo-saturation <GAIN>` (`0..1`), `--echo-ping-pong <BOOL>`, `--echo-to-reverb <GAIN>` (`0..1`), `--echo-return <GAIN>` (`0..1.5`) |
+| **Tape Echo** | `--echo-enabled <BOOL>`, `--echo-time <MS>` (`20..2000`), `--echo-sync <BOOL>`, `--echo-division <1/4\|1/8d\|1/8>`, `--echo-feedback <GAIN>` (`0..1.05`), `--echo-tone <GAIN>` (`0..1`), `--echo-filter <HZ>` (`20..20000`), `--echo-saturation <GAIN>` (`0..1`), `--echo-ping-pong <BOOL>`, `--echo-to-reverb <GAIN>` (`0..1`), `--echo-return <GAIN>` (`0..1.5`), `--echo-time-mode <tape\|clean>` |
 | **Reverb** | `--reverb-enabled <BOOL>`, `--reverb-kind <spring\|room>`, `--reverb-decay <GAIN>` (`0..1`), `--reverb-damping <GAIN>` (`0..1`), `--reverb-tone <GAIN>` (`0..1`), `--reverb-pre-delay <MS>` (`0..120`), `--reverb-return <GAIN>` (`0..1.5`) |
 | **Master Return** | `--return-level <GAIN>` (`0..1`), `--return-hpf <HZ>` (`20..600`), `--return-kill <BOOL>` |
 | **Per-Source Sends** | `--deck-a-echo`, `--deck-a-reverb`, `--deck-b-echo`, `--deck-b-reverb`, `--mic-echo`, `--mic-reverb`, `--siren-echo`, `--siren-reverb` (all `0..1`) |
@@ -251,7 +257,7 @@ slktr-cli midi preset save "My Club Setup" --overwrite
 | `--sensitivity <FACTOR>` | `0.01` to `10`. Limited to `0.05` to `8` when SLKTR loads the mapping again. |
 | `--invert` | Reverses the direction |
 
-A target is `param:<key>` or `action:<name>[:deck[:slot]]`. Hot cue slots and pads count from 1. The actions are:
+A target is `param:<key>` or `action:<name>[:deck[:slot]]`. The keys `echo_time_mode`, `mic_pitch` and `mic_voice_filter` map the echo time mode and the Mic **PITCH** and **VOICE**. Hot cue slots and pads count from 1. The actions are:
 
 - **Decks:** `play_pause`, `deck_play_pause:<a|b>`, `deck_cue:<a|b>`, `deck_a_rewind`, `deck_b_rewind`, `hot_cue:<a|b>:<1-4>`, `deck_fx_hold:<a|b>`, `dvs_mode:<a|b>:<int|abs|rel|thru>`
 - **Library:** `crate_prev`, `crate_next`, `crate_load_selected`, `crate_toggle`
@@ -312,10 +318,10 @@ slktr-cli smart-crates eval "140 Steppers" --limit 50
 | Decks | `deck.beat_jump` | `{ deck, beats }` | `beats` must not be 0; negative jumps back. `{}` when accepted. |
 | Decks | `deck.instant_double` | `{ from_deck, to_deck }` or `{ target_deck }` | `{}` when accepted. |
 | Library | `library.reload` | `{}` | 20 s timeout. Re-reads `library.db` and returns `tracks`, `crates` and `smart_crates` counts. |
-| Mic | `mic.status` | `{}` | Mic state, capture status, talkover and live levels. |
-| Mic | `mic.set` | Partial `MicSetParams` | At least one field; validates ranges and returns the resulting Mic status. |
-| FX | `fx.status` | `{}` | Tape Echo, Reverb, master return and per-source sends. |
-| FX | `fx.set` | Partial `FxSetParams` | At least one field; validates ranges and returns the resulting FX status. |
+| Mic | `mic.status` | `{}` | Mic state, capture status, talkover, `pitch_st`, `voice_filter` and live levels. |
+| Mic | `mic.set` | Partial `MicSetParams` | At least one field, including `pitch_st` (`-12` to `12`) and `voice_filter` (`0` to `1`); validates ranges and returns the resulting Mic status. |
+| FX | `fx.status` | `{}` | Tape Echo (with `echo.echo_time_mode`), Reverb, master return and per-source sends. |
+| FX | `fx.set` | Partial `FxSetParams` | At least one field, including `echo_time_mode` (`"tape"` or `"clean"`); validates ranges and returns the resulting FX status. |
 | Audio | `audio.devices` | `{ refresh?: bool }` | 10 s timeout. `refresh` starts a background scan and returns at once with `generation` and the cached `devices`. Call again for the finished list. |
 | Audio | `audio.status` | `{}` | Streams, routing, `system_default`, hot-plug state, `xruns`, `device_generation` and optional `last_error`. `xruns` counts output dropouts since SLKTR started. On Windows it works with ASIO and normal devices; with System Default it is a minimum. |
 | Audio | `audio.set` | Partial `AudioSetParams` | 15 s timeout. Fields: `output_device`, `sample_rate`, `buffer_frames`, `master_pair`, `cue_pair`, `cue_device`, `booth_pair`, `booth_device`, `booth_gain_db`, input devices and pairs for decks A/B and Mic, and `force`. At least one setting besides `force`. Refuses changes that would interrupt a playing deck unless `force: true`. `sample_rate` accepts `44100` or `48000`, and a rate change is refused while a recording is running. |
@@ -394,6 +400,7 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 - `slktr_deck_load` waits for decode completion and returns decode failures directly (`isError: true`) without replacing the active track, and exposes `load_error` in `slktr_deck_status`.
 - `slktr_library_analyze` never redoes the whole library at once; it only re-analyzes named tracks when `redo: true` is explicitly passed.
 - `slktr_mic_set` and `slktr_fx_set` validate all ranges atomically before applying changes and return the updated status.
+- `slktr_mic_set` takes `pitch_st` and `voice_filter`, and `slktr_fx_set` takes `echo_time_mode` (`tape` or `clean`). The status tools report them.
 - `slktr_audio_set` refuses routing changes that would interrupt a playing deck, including a deck on **LIVE**, in `THRU` or moved by timecode. `force: true` applies the change anyway, so use it only when the user agrees. A change to the booth gain alone always applies. Applying a change fades active outputs over 8 ms to prevent clicks. `sample_rate` accepts `44100` or `48000`; a rate change is refused while a recording is running. If the device does not support the chosen rate, SLKTR runs at the other rate and keeps the choice.
 - `slktr_dvs_set` requires at least one setting besides `deck`. DVS is off by default; a mode other than `int` is rejected unless `dvs_enabled` is true (send `dvs_enabled: true` in the same call to turn it on and choose a mode together). `lead_in_offset_secs` sets the Sticker Lock zero point (`0` to `3600`; values outside the range are limited to the nearest end) for ABS only.
 - `slktr_dvs_calibrate` and `slktr_midi_learn_start` return at once. Follow them with `slktr_dvs_status` and `slktr_midi_learn_status`.

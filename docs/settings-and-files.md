@@ -124,7 +124,17 @@ Below them, **LIVE RENDER BUDGET** shows the **Frame time**, the **Effective FPS
 
 A sound preset stores your effects and microphone settings, so you can switch between setups during a set. Click **PRESET** in the top bar, or press `F7`.
 
-SLKTR has five: **Default**, **Heavy Dub**, **Siren / FX Ready**, **Sound System** and **Steppers / Club**.
+SLKTR has seven: **Default** and six for different kinds of set.
+
+| Preset | What it sets up |
+| --- | --- |
+| **Default** | The normal effects and microphone. |
+| **Open Format** | Clean beat-timed echo, a short room, a rising siren and a clear voice. |
+| **House / Techno** | Clean beat-timed echo that feeds a longer room, more glue and a slow rising siren. |
+| **Hip-Hop / Scratch** | Clean echo on the beat, a short spring, a falling siren and a nearly dry voice. |
+| **Latin / Sonidero** | A long tape echo and a big room, a voice 3 semitones lower, and effects on the pads. |
+| **Bass / EDM** | Clean fast echo, a low cut on the effects, a driven filter and a falling bass siren. |
+| **Reggae / Dub** | A dark tape echo, spring reverb, a dub siren, echo on the voice and effects on the pads. |
 
 | Choice | What it does |
 | --- | --- |
@@ -134,7 +144,7 @@ SLKTR has five: **Default**, **Heavy Dub**, **Siren / FX Ready**, **Sound System
 | **Export** / **Import** | Saves the sound as a file to share or keep, or opens one. Your **User** sound does not change. |
 | **Reset** | Goes back to **Default**. |
 
-A preset changes the echo, reverb, filters, siren, glue, and the effect amounts for decks and pads. It also changes the microphone's sound, but never turns the microphone on.
+A preset changes the echo, reverb, filters, siren, glue, and the effect amounts for decks and pads. It also changes the microphone's sound, including **PITCH** and **VOICE**, but never turns the microphone on.
 
 It does not touch your tracks, cues, loops, pitch, **GAIN**, **A VOL**, **B VOL**, sound bands, crossfader, master volume or headphones.
 
@@ -143,8 +153,11 @@ It does not touch your tracks, cues, loops, pitch, **GAIN**, **A VOL**, **B VOL*
 **TAPE ECHO**, **REVERB**, **DUB FILTER** and **DUB SIREN** each have their own presets. To keep one, open the effect's preset list and click the star beside it. The preset gets a number, and a numbered button appears beside the effect's name. Click a numbered button to recall that preset at any time.
 
 - **TAPE ECHO:** up to 3 favorite buttons.
+- **MIC:** up to 2 favorite buttons, shown in the wide microphone panel.
 - **REVERB**, **DUB FILTER** and **DUB SIREN:** up to 4 favorite buttons each.
 - With no favorites, there are no numbered buttons.
+
+SLKTR keeps favorites by name. If an update removes or renames a preset, its favorite button is gone. Star a new one.
 
 Click the number beside a preset in the list to remove it from your favorites. Favorites are saved in `settings.json` and stay when you restart SLKTR. For more about effect presets, see [Effects, Microphone and Sampler](mic-effects-and-sampler.md).
 

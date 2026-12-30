@@ -112,6 +112,8 @@ Deck A is on the left and Deck B is on the right.
 10. **SPLIT.** Puts the cued deck in one ear and the main mix in the other.
 11. **Crossfader.** Slide it towards the deck you want to hear. **A** and **B** fade there for you. A yellow mark on **A** or **B** means that deck's volume is turned down and its fader is hidden.
 
+The thin **LIM** / **GR** bar beside **MASTER** shows the limiter at work. Each step is about 1 dB, filling from the top: amber first, then red. A dark bar means no limiting. If it stays lit, turn something down.
+
 ## Isolator view
 
 Press `Tab` to close the library. Large faders take its place, for working the sound bands by hand.
@@ -162,7 +164,11 @@ Each effect has a power button beside its name. **TAPE ECHO**, **REVERB**, **DUB
 1. **TAPE ECHO.** Turns the repeating echo on or off.
 2. **TIME.** The gap between repeats.
 3. **FB (feedback).** How many times the echo repeats.
-4. **SYNC, 1/8D, TAP and PP.** **SYNC** locks the echo time to the beat, and the beat-length button beside it cycles through 1/4, 1/8D and 1/8. **TAP** sets the tempo in time with the music. **PP** bounces the repeats between the left and right speakers. **CLK**, in the header beside the preset, follows the tempo of the master clock.
+4. **TAP.** Tap it in time with the music to set the tempo. The other buttons are in the column at the right of the echo panel:
+   - **TAPE** / **CLEAN** chooses whether a change of time bends the pitch of the repeats.
+   - **CLK** follows the tempo of the master clock.
+   - **SYNC** locks the echo time to the beat, and the button below it cycles through 1/4, 1/8D and 1/8.
+   - **PP** bounces the repeats between the left and right speakers.
 5. **RET (return).** How loud the echo is.
 6. **REVERB.** Turns the room-like reverb on or off.
 7. **DECAY.** How long the reverb lasts.
@@ -184,6 +190,10 @@ Each effect has a power button beside its name. **TAPE ECHO**, **REVERB**, **DUB
 8. **FIRE and LATCH.** Hold **FIRE** or `S` to play the siren. With **LATCH** on, press once to start and again to stop. Below them, **OSC** chooses the siren's wave shape and **LFO** chooses the shape of the wobble. Click either button to try the next shape.
 
 To use them, see [Effects, Microphone and Sampler](mic-effects-and-sampler.md). For the full path of the sound, see [Signal Flow](signal-flow-and-fx.md).
+
+## Microphone
+
+The **MIC** button in the top bar opens the microphone. On a wide window it sits in the effects row, and on a narrower one it sits above the effects. It has knobs for the level, tone and effects, **PITCH** and **VOICE** to change how you sound, and **MUTE**, **PTT** and **TALK**. See [Microphone](mic-effects-and-sampler.md#microphone).
 
 ## Sample player
 

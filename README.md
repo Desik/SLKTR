@@ -25,15 +25,15 @@
 </p>
 </details>
 
-## What’s new in 0.2.3
+## What’s new in 0.2.4
 
-- **All settings in one place, with your own keys.** Click **SETTINGS** (`≡`) to set up sound, decks, timecode, MIDI, looks and your library. To set a shortcut, click **KEY**, click a control and press a key. SLKTR warns you when the key is already used.
-- **Set up the screen your way.** Mirror Deck B’s controls, move and hide the panels, choose one of six microphone presets or add your own colors with a skin file. On **Performance**, limit how often the screen redraws.
-- **Check your gear without a terminal.** **Diagnostics** now runs the guided equipment tests with **Assisted Test**, one step at a time. A MIDI controller or **LIVE** input that drops out reconnects when it returns, and one `slktr-settings.json` file moves your setup to another computer.
+- **Cleaner, safer sound.** A new limiter catches peaks at once and rounds them softly, with no added delay. A **LIM** / **GR** bar beside **MASTER** shows when it works. Turning the booth up no longer clips loud peaks.
+- **A better tape echo and punches without clicks.** Choose **TAPE** to bend the pitch when you change the echo time, or **CLEAN** to move without the bend. The reverb, dub filter and siren are clearer and easier to control. **Aux Punch** fades in and out, and an open microphone now goes into it.
+- **New microphone effects and presets.** Shift your voice with **PITCH**, or add a megaphone sound with **VOICE**. Seven full sound presets cover more kinds of set, from **Open Format** to **Reggae / Dub**, and there are seven microphone presets.
 
-> **Please read before a gig:** 0.2.3 was tested with simulated devices, not with real equipment yet. That includes reconnecting MIDI and **LIVE**, the new vinyl ramps, Booth gain and timecode. It has not had a first-start check on a real Mac or Linux computer either. Try it with your own setup first. The [changelog](CHANGELOG.md) lists the open tests.
+> **Please read before a gig:** 0.2.4 was tested with simulated sound and devices, not with real equipment yet. Try it with your own setup first. The [changelog](CHANGELOG.md) has the details.
 >
-> **Upgrading?** `≡` now opens **SETTINGS**. The old menu and the old audio and timecode windows are gone. Your saved settings and MIDI setup still load. **PLAY** and **PAUSE** now speed up and slow down like a turntable for a moment. To change this, open **SETTINGS → Decks & Mixer**.
+> **Upgrading?** **Heavy Dub**, **Siren / FX Ready**, **Sound System** and **Steppers / Club** have been replaced by new full sound presets. A favorite for a removed or renamed preset is dropped. The limiter ceiling is now `-1.0 dBFS` (it was `-0.3 dBFS`).
 >
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
@@ -53,9 +53,9 @@ Read the [SLKTR Manual](https://slktr.app/docs/) online. It has numbered picture
 
 Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, `Library/` (sample kits) and the manual. On macOS, the app and `Library/` are inside `SLKTR.app`.
 
-- **Windows (`x64`):** `SLKTR-0.2.3-windows-x64.zip`
-- **macOS (`arm64`):** `SLKTR-0.2.3-macos-arm64.zip`
-- **Linux (`x64`):** `SLKTR-0.2.3-linux-x64.tar.gz`
+- **Windows (`x64`):** `SLKTR-0.2.4-windows-x64.zip`
+- **macOS (`arm64`):** `SLKTR-0.2.4-macos-arm64.zip`
+- **Linux (`x64`):** `SLKTR-0.2.4-linux-x64.tar.gz`
 
 <details open>
 <summary><strong>Get started on Windows</strong></summary>
@@ -513,12 +513,15 @@ controller if an older mapping combined them.
 | 243 | `filter_mix` | Dub Filter MIX (0–100%) |
 | 244 | `filter_lfo_sync` | Dub Filter SYNC ON/OFF |
 | 245 | `filter_lfo_wave` | Dub Filter LFO wave (SINE / TRI / SAW / SQR) |
+| 246 | `echo_time_mode` | Tape Echo time-change mode (`TAPE` varispeed glide / `CLEAN` dual-tap crossfade) |
+| 247 | `mic_pitch` | Mic Voice FX pitch shift (`-12.0..=12.0` semitones, `0.0` exact dry bypass) |
+| 248 | `mic_voice_filter` | Mic Voice FX megaphone/radio band-pass + analog drive mix (`0.0..=1.0`) |
 
 The two **FX HOLD** paddles and **Mic Push-to-Talk (`MicPtt`)** are extra MIDI **actions**, not parameters. Deck A FX HOLD, Deck B
 FX HOLD, and Mic `PTT` bind as momentary actions from their MIDI Learn path: a Note On/Off or a CC
 value ≥64/<64 presses and releases the hold, and the binding persists as an action in the mapping
 profile. Hot-cue pads, DVS modes (`dvs_mode`) and **Global Stop / Panic** (`global_stop`) are also MIDI **actions**, not parameters. They add
-no `ParamId` entries — `ParamId::COUNT` is 246 (including the sync, master, key-lock, echo-clock,
+no `ParamId` entries — `ParamId::COUNT` is 249 (including the sync, master, key-lock, echo-clock,
 Mic channel, Sound System FX Rack, and deck/mixer feel controls) and preset schema v1 is unchanged. The built-in Akai profile maps the
 second pad row (pads 9–16) to notes 43–50; presets written before the 16-pad expansion load with
 the second row at its defaults.

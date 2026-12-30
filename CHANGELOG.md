@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.2.4 - 2026-12-30
+
+Cleaner and safer sound, a reworked tape echo and reverb, voice effects for the microphone, and presets for more kinds of DJ set.
+
+### Sound and headroom
+
+- **No added delay at the end of the path.** The new limiter catches peaks at once and rounds them softly. Its ceiling is now `-1.0 dBFS` (it was `-0.3 dBFS`).
+- **See the limiter work.** A **LIM** / **GR** bar beside **MASTER** lights when it turns peaks down.
+- **No DC offset.** A `10 Hz` filter on the master removes it.
+- **One clean signal.** The meters, the recording, the main output and the master side of your headphones take the same limited sound.
+- **Safer booth.** Turning the booth up to `+6 dB` now rounds loud peaks off instead of clipping them.
+- **Smoother changes.** Aux Punch filters and isolator crossovers glide when you move them.
+
+### Aux Punch
+
+- **No clicks.** Each punch fades in and out over 8 ms.
+- **Your voice too.** An open microphone goes into Aux Punch, so you can throw a word into the echo.
+- **Turning Aux Punch off** no longer pushes the echo and reverb sends to full.
+
+### Tape Echo and Reverb
+
+- **TAPE or CLEAN.** Choose whether a change of echo time bends the pitch or moves to the new time cleanly.
+- **Tighter repeats.** The repeats keep from `135 Hz` up to at most `5.5 kHz`, with warmer tape clipping. High feedback builds and settles without running wild.
+- **A new echo panel.** A **TAP** pad and one column for **TAPE** / **CLEAN**, **CLK**, **SYNC**, the beat length and **PP**.
+- **Turning the echo off** drains a runaway loop.
+- **Clearer reverb.** The reverb return leaves out bass below `170 Hz`. **TONE** now works on **ROOM**, long washes stay under control, and switching **SPRING** / **ROOM** leaves no old tail behind.
+
+### Dub Filter and Dub Siren
+
+- **High resonance is easier to handle.** The filter turns itself down as **RES** goes up and holds back the sharpest peaks.
+- **Matched siren waves.** All five play at a similar level, and switching or retriggering does not click.
+
+### Microphone
+
+- **PITCH and VOICE.** Shift your voice up or down by up to 12 semitones, or add a megaphone sound.
+- **New wide panel.** Two rows of five knobs, the talkover amount above **MUTE**, and a clip light that stays on until you click it.
+- **Smoother talkover.** The music dips quickly, holds through pauses and comes back gently.
+
+### Presets
+
+- **Full sounds:** **Default**, **Open Format**, **House / Techno**, **Hip-Hop / Scratch**, **Latin / Sonidero**, **Bass / EDM** and **Reggae / Dub**. They replace **Heavy Dub**, **Siren / FX Ready**, **Sound System** and **Steppers / Club**.
+- **Microphone:** **Default**, **Broadcast**, **Club Hype**, **Dub MC**, **Sonidero Clásico**, **Sonidero Profundo** and **Megaphone**.
+- **Effects:** new echo, reverb, filter and siren presets, and fewer near-duplicates. A favorite for a removed or renamed preset is dropped.
+
+### Command line, MIDI and assistants
+
+- `slktr-cli fx set --echo-time-mode tape|clean`, and `slktr-cli mic set --pitch-st` and `--voice-filter`.
+- `slktr_fx_set` and `slktr_mic_set` take `echo_time_mode`, `pitch_st` and `voice_filter`. The status calls report them.
+- MIDI Learn works for **TAPE** / **CLEAN**, **PITCH** and **VOICE**. **Echo TAPE or CLEAN** can have a keyboard shortcut.
+- `ParamId::COUNT` is 249. The new ones are `echo_time_mode`, `mic_pitch` and `mic_voice_filter`.
+
+### Known limits
+
+- **Not tested on real equipment yet.** Everything in this version was checked with simulated sound and devices.
+
 ## 0.2.3 - 2026-12-29
 
 All settings in one place, your own keyboard shortcuts, a screen you can arrange, skin files, and MIDI and **LIVE** inputs that reconnect.

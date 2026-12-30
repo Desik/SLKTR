@@ -88,7 +88,7 @@ jobs:
                       crates/slktr-app/src/lib.rs crates/slktr-app/src/main.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$root" || { echo "Missing forbid(unsafe_code): $root" >&2; exit 1; }
           done
-          grep -q 'pub const COUNT: usize = 246' crates/slktr-core/src/params.rs
+          grep -q 'pub const COUNT: usize = 249' crates/slktr-core/src/params.rs
 
       - name: Formatting
         run: cargo fmt --all -- --check

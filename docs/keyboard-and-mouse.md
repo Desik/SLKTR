@@ -96,7 +96,7 @@ Open Settings and choose **Keybinds**.
 4. **Key.** Click it, then press the new key, alone or with `Ctrl`, `Alt` or `Shift`. Press `Esc` to cancel, or `Backspace` or `Delete` to remove the key.
 5. **Reset All.** Puts back every normal key, after you confirm.
 
-If another action uses the key, SLKTR names it. Click **Swap** to exchange the two keys, or **Cancel** to keep them as they were. A changed row has its own **Reset** button. Some actions, such as the hot cues and DVS modes, have no key until you give them one. SLKTR saves your changes at once.
+If another action uses the key, SLKTR names it. Click **Swap** to exchange the two keys, or **Cancel** to keep them as they were. A changed row has its own **Reset** button. Some actions, such as the hot cues, DVS modes and **Echo TAPE or CLEAN**, have no key until you give them one. SLKTR saves your changes at once.
 
 **LIVE KEY MODE**, above the list, closes Settings and lets you set keys on the console.
 
@@ -127,6 +127,9 @@ A click in **KEY** mode does not work the control, and keys do not play the deck
 | Return a deck volume to 0 dB | Double-click **VOL** on the deck, or its **A VOL** / **B VOL** fader |
 | See what a control does | Hold the pointer over it for a moment |
 | See more actions for a track, crate or folder | Right-click it |
+| Change the microphone **PITCH** | Drag or turn the wheel: it moves in whole semitones. Double-click for `0 st` |
+| Clear the microphone's red light | Click the light above the meter in the wide microphone panel |
+| Switch echo **TAPE** / **CLEAN** | Click the button at the top right of the echo panel |
 
 These controls do something extra:
 
