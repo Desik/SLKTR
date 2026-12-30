@@ -107,6 +107,7 @@ use smart_crate::{MatchMode, SmartCrate, SmartCrateRule, TextMatchOp};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -151,13 +152,16 @@ impl TapTempo {
     }
 }
 
-pub const SOUND_PRESET_LABELS: [&str; 5] = [
-    "Default",
-    "Heavy Dub",
-    "Siren / FX Ready",
-    "Sound System",
-    "Steppers / Club",
-];
+/// Menu labels of the factory sound presets, in `factory_presets()` order.
+pub(crate) fn sound_preset_labels() -> &'static [String] {
+    static LABELS: LazyLock<Vec<String>> = LazyLock::new(|| {
+        factory_presets()
+            .into_iter()
+            .map(|preset| preset.name)
+            .collect()
+    });
+    &LABELS
+}
 
 /// How often MIDI, DVS and automation run. It does not follow the frame cap.
 const CONTROL_STEP: Duration = Duration::from_millis(8);
@@ -1264,6 +1268,8 @@ pub struct State {
     pub live_gr: LiveText,
     pub live_gr_segment: SegmentMeter,
     pub live_gr_cells: [Live<f32>; 12],
+    /// Top-down cells of the limiter's own reduction bar, 1 dB each.
+    pub live_limiter_cells: [Live<f32>; 8],
     pub live_master_segments: [SegmentMeter; 2],
     pub live_band_segments: [[SegmentMeter; 4]; 2],
     pub live_echo_return: Live<f32>,
@@ -1275,6 +1281,7 @@ pub struct State {
     pub mic_input_status: CaptureState,
     pub mic_ptt_hold: bool,
     pub mic_visible: bool,
+    pub mic_clip_hold: bool,
     mic_peak_hold: f32,
     mic_rms_hold: f32,
     talkover_duck_hold_db: f32,
@@ -1305,6 +1312,7 @@ pub struct State {
     echo_return_hold: f32,
     reverb_return_hold: f32,
     gr_hold: f32,
+    limiter_gr_hold: f32,
     clip_until: f64,
     clip_until_lr: [f64; 2],
     last_poll: f64,
@@ -1947,6 +1955,7 @@ impl State {
             live_gr: LiveText::new("GR 0.0 dB"),
             live_gr_segment: SegmentMeter::new(),
             live_gr_cells: std::array::from_fn(|_| Live::new(0.0)),
+            live_limiter_cells: std::array::from_fn(|_| Live::new(0.0)),
             live_master_segments: std::array::from_fn(|_| SegmentMeter::new()),
             live_band_segments: std::array::from_fn(|_| {
                 std::array::from_fn(|_| SegmentMeter::new())
@@ -1960,6 +1969,7 @@ impl State {
             mic_input_status,
             mic_ptt_hold: false,
             mic_visible: false,
+            mic_clip_hold: false,
             mic_peak_hold: 0.0,
             mic_rms_hold: 0.0,
             talkover_duck_hold_db: 0.0,
@@ -1988,6 +1998,7 @@ impl State {
             echo_return_hold: 0.0,
             reverb_return_hold: 0.0,
             gr_hold: 0.0,
+            limiter_gr_hold: 0.0,
             clip_until: 0.0,
             clip_until_lr: [0.0; 2],
             last_poll: -1.0,
@@ -4883,10 +4894,9 @@ impl State {
 
     pub fn sound_preset_label(&self) -> String {
         match self.sound_preset_active {
-            Some(SoundPresetChoice::Factory(index)) => SOUND_PRESET_LABELS
+            Some(SoundPresetChoice::Factory(index)) => sound_preset_labels()
                 .get(index)
-                .copied()
-                .unwrap_or("PRESET")
+                .map_or("PRESET", String::as_str)
                 .to_owned(),
             Some(SoundPresetChoice::User) => self
                 .user_preset_name
@@ -6094,10 +6104,9 @@ impl State {
             Some(SoundPresetChoice::File) => {
                 self.preset_file_name.as_deref().unwrap_or("slktr-preset")
             }
-            Some(SoundPresetChoice::Factory(index)) => SOUND_PRESET_LABELS
+            Some(SoundPresetChoice::Factory(index)) => sound_preset_labels()
                 .get(index)
-                .copied()
-                .unwrap_or("slktr-preset"),
+                .map_or("slktr-preset", String::as_str),
             None => "slktr-preset",
         };
         let mut slug = String::with_capacity(base.len() + 5);
@@ -9452,6 +9461,9 @@ impl State {
             .update(reverb_level, reverb_level);
 
         self.mic_peak_hold = decay_meter_dt(self.mic_peak_hold, block.mic_peak, 0.82, elapsed);
+        if block.mic_peak >= 0.99 {
+            self.mic_clip_hold = true;
+        }
         self.mic_rms_hold = decay_meter_dt(self.mic_rms_hold, block.mic_rms, 0.9, elapsed);
         let mic_rms_level = meter_px(self.mic_rms_hold) / 96.0;
         let mic_peak_level = meter_px(self.mic_peak_hold) / 96.0;
@@ -9480,6 +9492,23 @@ impl State {
         // Each 0.6 dB step lights one symmetric pair on the compact Master.
         for (index, cell) in self.live_gr_cells.iter().enumerate() {
             let lit = if self.gr_hold >= 0.05 && self.gr_hold > index as f32 * 0.6 {
+                1.0
+            } else {
+                0.0
+            };
+            if cell.get() != lit {
+                cell.set(lit);
+            }
+        }
+        self.limiter_gr_hold = decay_meter_dt(
+            self.limiter_gr_hold,
+            block.limiter_gain_reduction_db,
+            0.85,
+            elapsed,
+        );
+        // The first cell lights from 0.1 dB so that any limiting shows.
+        for (index, cell) in self.live_limiter_cells.iter().enumerate() {
+            let lit = if self.limiter_gr_hold > (index as f32).max(0.1) {
                 1.0
             } else {
                 0.0
@@ -10591,6 +10620,7 @@ fn run_action(state: &mut State, id: ActionId, event: &KeyEvent, tx: &mut Tx) ->
         Id::MicTalkover => state.toggle_param(ParamId::MIC_TALKOVER_ENABLED),
         Id::EchoSync => state.toggle_echo_sync(),
         Id::EchoPingPong => state.toggle_param(ParamId::ECHO_PING_PONG),
+        Id::EchoTimeMode => state.toggle_param(ParamId::ECHO_TIME_MODE),
         Id::CycleReverbType => state.toggle_reverb_type(),
         Id::FilterRouting => state.toggle_filter_routing(),
         Id::FilterLfoSync => state.toggle_param(ParamId::FILTER_LFO_SYNC),

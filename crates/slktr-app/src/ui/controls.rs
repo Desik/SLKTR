@@ -21,8 +21,8 @@ use crate::params::{
 };
 use crate::preset::{ModuleKind, Theme};
 use crate::{
-    AudioMatrixSlot, DropdownAction, DropdownId, PhonesMenuChoice, SOUND_PRESET_LABELS,
-    SoundPresetChoice,
+    AudioMatrixSlot, DropdownAction, DropdownId, PhonesMenuChoice, SoundPresetChoice,
+    sound_preset_labels,
 };
 use rune::{
     Color, Cursor, Drag, El, Live, LiveText, Phase, ScrollSpec, TextStyle, WheelEvent, col, el,
@@ -292,6 +292,8 @@ fn param_tooltip(element: El, id: ParamId) -> El {
         ParamId::MIC_REVERB_SEND => {
             return element.tooltip_with_note(Tip::MixerMicFxSend, tr("Reverb", "Reverb"));
         }
+        ParamId::MIC_PITCH_ST => Tip::MixerMicPitch,
+        ParamId::MIC_VOICE_FILTER => Tip::MixerMicVoice,
         ParamId::ECHO_ENABLED => Tip::FxTapeEchoToggle,
         ParamId::ECHO_TIME_MS => Tip::FxTapeEchoTime,
         ParamId::ECHO_FEEDBACK => Tip::FxTapeEchoFeedback,
@@ -378,7 +380,39 @@ fn knob_value_at(state: &State, id: ParamId, position: f32) -> f32 {
     if ParamId::DECK_FADERS.contains(&id) {
         return channel_fader_to_db(position);
     }
-    id.spec().denormalize(position)
+    let value = id.spec().denormalize(position);
+    // The Mic pitch control lands on whole semitones; MIDI and automation stay continuous.
+    if id == ParamId::MIC_PITCH_ST {
+        return value.round() + 0.0;
+    }
+    value
+}
+
+/// The next Mic pitch for a wheel turn: at least one whole semitone, from the nearest one.
+fn pitch_wheel_step(current: f32, notches: f32) -> f32 {
+    let spec = ParamId::MIC_PITCH_ST.spec();
+    let steps = notches.abs().round().max(1.0) * notches.signum();
+    (current.round() + steps).clamp(spec.min, spec.max) + 0.0
+}
+
+fn mic_pitch_text(value: f32) -> String {
+    let whole = value.round() + 0.0;
+    if (value - whole).abs() >= 0.05 {
+        format!("{value:+.1} st")
+    } else if whole == 0.0 {
+        "0 st".to_owned()
+    } else {
+        format!("{whole:+.0} st")
+    }
+}
+
+/// The readout of a parameter in the app's knobs and faders.
+fn param_text(id: ParamId, value: f32) -> String {
+    if id == ParamId::MIC_PITCH_ST {
+        mic_pitch_text(value)
+    } else {
+        id.spec().format(value)
+    }
 }
 
 /// The value a knob reads out: the capped gain a band really plays at, or the stored value.
@@ -435,6 +469,17 @@ pub(super) trait WheelControl: Sized {
                     }
                 };
                 let changed = (next - current).abs() > 1.0e-5;
+                if changed {
+                    state.set_param(id, next);
+                }
+                changed
+            });
+        }
+        if id == ParamId::MIC_PITCH_ST {
+            return self.wheel_edit(move |state, notches| {
+                let current = state.param(id);
+                let next = pitch_wheel_step(current, notches);
+                let changed = next != current;
                 if changed {
                     state.set_param(id, next);
                 }
@@ -498,7 +543,7 @@ pub(super) fn knob(
         accent,
         size,
         layout,
-        move |value| id.spec().format(value),
+        move |value| param_text(id, value),
     )
 }
 
@@ -519,6 +564,7 @@ pub(crate) fn knob_arc_for_param(id: ParamId) -> (KnobArc, bool) {
                 | ParamId::REVERB_TONE
                 | ParamId::MIC_EQ_LOW_DB
                 | ParamId::MIC_EQ_HIGH_DB
+                | ParamId::MIC_PITCH_ST
                 | ParamId::CROSSFADER
         )
     {
@@ -536,6 +582,18 @@ fn bind_param_knob(
     caption: impl Into<String>,
     id: ParamId,
 ) -> El {
+    bind_param_control(control, state, key, caption, id, 0.0)
+}
+
+/// [`bind_param_knob`] where a horizontal drag also turns the value, scaled by `sideways`.
+fn bind_param_control(
+    control: El,
+    state: &State,
+    key: impl Into<String>,
+    caption: impl Into<String>,
+    id: ParamId,
+    sideways: f32,
+) -> El {
     let spec = id.spec();
     let control = control
         .learn_area(super::learn::selection(state, id))
@@ -548,7 +606,7 @@ fn bind_param_knob(
             if drag.phase == Phase::Down {
                 drag.data = knob_position(state, id);
             }
-            let next = (drag.data - drag.dy / 150.0).clamp(0.0, 1.0);
+            let next = (drag.data + (drag.dx * sideways - drag.dy) / 150.0).clamp(0.0, 1.0);
             let mut denorm = knob_value_at(state, id, next);
             if id == ParamId::MIC_HPF_HZ && denorm < 20.0 {
                 denorm = 0.0;
@@ -1716,11 +1774,11 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                 swatches: None,
             }));
             options.extend(
-                SOUND_PRESET_LABELS
+                sound_preset_labels()
                     .iter()
                     .enumerate()
                     .map(|(index, label)| MenuOption {
-                        label: (*label).to_owned(),
+                        label: label.clone(),
                         action: DropdownAction::SelectSoundPreset(SoundPresetChoice::Factory(
                             index,
                         )),

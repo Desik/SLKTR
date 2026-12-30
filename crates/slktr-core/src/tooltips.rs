@@ -87,7 +87,7 @@ tooltip_ids! {
     // Mixer
     MixerIsoHigh, MixerIsoMid, MixerIsoMidLow, MixerIsoLow, MixerIsoBand, MixerIsoKill,
     MixerChannelGain, MixerChannelFader, MixerChannelCue, MixerChannelFxPunch, MixerChannelFxSend, MixerMasterGain,
-    MixerMicPower, MixerMicMute, MixerMicPtt, MixerMicGain, MixerMicTone, MixerMicFxSend, MixerPhonesGain,
+    MixerMicPower, MixerMicMute, MixerMicPtt, MixerMicGain, MixerMicTone, MixerMicFxSend, MixerMicPitch, MixerMicVoice, MixerLimiterGr, MixerPhonesGain,
     MixerCueMix, MixerSplitCue, MixerCrossfader, MixerCrossfaderCurve,
     // Library, crates, queue and sampler
     LibrarySearch, LibrarySearchClear, LibraryAddFolder, LibraryEnterTarget, LibraryRelink,
@@ -96,6 +96,7 @@ tooltip_ids! {
     QueueClearPlayed, QueueRemoveItem, SamplerPad, SamplerPadClear, SamplerGain, SamplerBank,
     // Sound system FX rack
     FxTapeEchoToggle, FxTapeEchoTime, FxTapeEchoFeedback, FxTapeEchoMix, FxTapeEchoFilter,
+    FxTapeEchoModeTape, FxTapeEchoModeClean,
     FxReverbToggle, FxReverbDecay, FxReverbDamp, FxReverbMix, FxDubFilterToggle, FxDubFilterFreq,
     FxDubFilterRes, FxDubFilterMode, FxDubFilterDrive, FxDubFilterLfoRate, FxDubFilterLfoDepth,
     FxDubFilterMix, FxDubFilterLfoSync, FxDubFilterLfoWave, FxAuxPunch, FxDubSirenTrigger, FxDubSirenFreq,
@@ -439,6 +440,18 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Microphone effects",
             "Set how much of your voice goes to the effects.",
         ),
+        Id::MixerMicPitch => tip(
+            "Microphone pitch",
+            "Shift your voice down or up in semitones. 0 st leaves it unchanged.",
+        ),
+        Id::MixerMicVoice => tip(
+            "Voice filter",
+            "Blend in a megaphone sound on your voice. 0% leaves it unchanged.",
+        ),
+        Id::MixerLimiterGr => tip(
+            "Limiter gain reduction",
+            "Lights from the top when the master limiter turns peaks down. Dark means no limiting.",
+        ),
         Id::MixerPhonesGain => tip("Headphone volume", "Set how loud your headphones are."),
         Id::MixerCueMix => tip(
             "Cue mix",
@@ -529,6 +542,14 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::FxTapeEchoFeedback => tip("Echo feedback", "Set how many times the echo repeats."),
         Id::FxTapeEchoMix => tip("Echo level", "Set how loud the echo is."),
         Id::FxTapeEchoFilter => tip("Echo filter", "Choose which sounds are sent into the echo."),
+        Id::FxTapeEchoModeTape => tip(
+            "TAPE echo time",
+            "Time changes bend the pitch of the repeats, like a tape machine.",
+        ),
+        Id::FxTapeEchoModeClean => tip(
+            "CLEAN echo time",
+            "Time changes crossfade the repeats without bending their pitch.",
+        ),
         Id::FxReverbToggle => tip("Reverb", "Turn the room-like reverb on or off."),
         Id::FxReverbDecay => tip("Reverb length", "Set how long the reverb tail lasts."),
         Id::FxReverbDamp => tip("Reverb damping", "Soften the high sounds in the reverb."),

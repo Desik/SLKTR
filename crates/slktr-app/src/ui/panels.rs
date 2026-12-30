@@ -30,8 +30,6 @@ const FILTER_MODE_KEYS: [&str; 3] = ["filter-mode-lp", "filter-mode-hp", "filter
 const SIREN_WAVE_LABELS: [&str; 5] = ["SINE", "SQR", "SAW", "TRI", "REED"];
 const SIREN_LFO_LABELS: [&str; 6] = ["SINE", "SQR", "DOWN", "UP", "CHOP", "CLASH"];
 const FAVORITE_CAPTIONS: [&str; 4] = ["1", "2", "3", "4"];
-/// Matches the 20 pt preset Step Pill so header favorites, `CLK`, and the pill share one baseline.
-const CARD_HEADER_CONTROL_H: f32 = 20.0;
 /// Power-off dimming for a module body; headers stay at full contrast.
 const BYPASSED_OPACITY: f32 = 0.50;
 
@@ -711,13 +709,12 @@ pub(super) fn module_header(
                     p.violet,
                 )
             };
-            col().items_start().child(heading).child(
-                row()
-                    .items_center()
-                    .gap(3.0)
-                    .child(label(caption, TYPE_META, 700.0, color))
-                    .child(segmented_horizontal(p, meter, 56.0, 8.0).key(key)),
-            )
+            let return_meter = row()
+                .items_center()
+                .gap(3.0)
+                .child(label(caption, TYPE_META, 700.0, color))
+                .child(segmented_horizontal(p, meter, 56.0, 8.0).key(key));
+            col().items_start().child(heading).child(return_meter)
         }
         _ => heading,
     };
@@ -747,7 +744,7 @@ pub(super) fn module_header(
         })
         .collect();
     let has_favorites = !favorite_buttons.is_empty();
-    let tight = module == ModuleKind::Echo || has_favorites;
+    let tight = has_favorites;
     let mut children = vec![heading.shrink_by(0.0), el().grow(1.0).min_w(0.0)];
     if has_favorites {
         children.push(
@@ -756,39 +753,6 @@ pub(super) fn module_header(
                 .items_center()
                 .shrink_by(0.0)
                 .children(favorite_buttons),
-        );
-    }
-    if module == ModuleKind::Echo {
-        // Separate the favorite squares from CLK with a quiet 1 px hairline.
-        if has_favorites {
-            children.push(
-                col()
-                    .h(CARD_HEADER_CONTROL_H)
-                    .min_h(CARD_HEADER_CONTROL_H)
-                    .shrink_by(0.0)
-                    .justify_center()
-                    .child(el().w(1.0).h(14.0).fill(p.line)),
-            );
-        }
-        let clock_sync = state.params.get_bool(ParamId::ECHO_CLOCK_SYNC);
-        children.push(
-            tiny_button(p, "echo-clock-sync", "CLK", clock_sync, p.green, |state| {
-                state.toggle_echo_clock_sync()
-            })
-            .shrink_by(0.0)
-            .w(24.0)
-            .min_w(24.0)
-            .h(CARD_HEADER_CONTROL_H)
-            .min_h(CARD_HEADER_CONTROL_H)
-            .px(0.0)
-            .py(0.0)
-            .center()
-            .label("Lock Tape Echo to the master clock")
-            .learn_press(state, ParamId::ECHO_CLOCK_SYNC)
-            .dynamic_tooltip(
-                "Echo clock",
-                Some("Follow the tempo of the master clock.".to_owned()),
-            ),
         );
     }
     children.push(
@@ -826,44 +790,154 @@ fn module_heading(state: &State, p: &Palette, title: &str, id: ParamId, accent: 
         ))
 }
 
-/// TAPE ECHO: TIME/FB/TONE/SAT on the top row, MOD/→VERB/RET plus a 2x2 SYNC / division /
-/// TAP / PP block on the lower row, locked to the shared `card_row` and `grid_cell` datums.
+/// TAPE ECHO: 4x2 left grid (TIME/FB/TONE/TAP pad over SAT/MOD/→VERB/RET) plus a 5th-column
+/// vertical utility rail (TAPE/CLEAN, CLK, SYNC, division, PP).
 fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
+    const RAIL_W: f32 = 38.0;
+    const RAIL_BTN_H: f32 = 16.0;
+    const RAIL_GAP: f32 = 3.5;
+
     let enabled = state.params.get_bool(ParamId::ECHO_ENABLED);
+    let clean = state.params.get_choice(ParamId::ECHO_TIME_MODE) == 1;
+    let clock_sync = state.params.get_bool(ParamId::ECHO_CLOCK_SYNC);
     let sync = state.params.get_bool(ParamId::ECHO_SYNC);
     let ping_pong = state.params.get_bool(ParamId::ECHO_PING_PONG);
     let division = state.params.get_choice(ParamId::ECHO_DIVISION);
     let compact_dial = dial.max(20.0);
-    let slot_w = (compact_dial + 24.0).max(46.0);
+    let slot_w = (compact_dial + 18.0).max(40.0);
     let green_accent = p.green;
     let violet_accent = p.violet;
-    let grid_w = (STACK_W - 2.0) * 0.5;
-    let tap_button = stack_button(
+
+    // Tactile rounded-rect TAP pad sized to match the knob column datum.
+    let pad_w = (compact_dial + 10.0).max(34.0);
+    let pad_h = compact_dial;
+    let tap_pad = col()
+        .w(slot_w)
+        .min_w(slot_w)
+        .items_center()
+        .gap(2.0)
+        .child(
+            text_button(
+                TextButton {
+                    width: Some(pad_w),
+                    min_width: Some(pad_w),
+                    height: Some(pad_h),
+                    min_height: Some(pad_h),
+                    pad_x: 0.0,
+                    font: 9.0,
+                    weight: 800.0,
+                    ..TextButton::new("echo-tap", "TAP")
+                },
+                TextButtonColors {
+                    fill: p.panel_hi,
+                    hover_fill: Some(p.control_hover),
+                    press_fill: Some(p.green.alpha(0.28)),
+                    border: Some(p.green.alpha(0.55)),
+                    hover_border: Some(p.green),
+                    ink: p.ink,
+                },
+            )
+            .radius(HARDWARE_RADIUS + 2.0)
+            .on_press(|state: &mut State| state.tap_tempo())
+            .label("Tap tempo")
+            .learn_press(state, MidiAction::TapTempo)
+            .dynamic_tooltip(
+                "Tap tempo",
+                Some("Tap in time with the music to set the tempo.".to_owned()),
+            )
+            .key_mode_press(state, ActionId::TapTempo),
+        )
+        .child(label("TEMPO", TYPE_KNOB, 700.0, p.muted))
+        .child(el().h(TYPE_VALUE));
+
+    let mode_button = text_button(
+        TextButton {
+            width: Some(RAIL_W),
+            min_width: Some(RAIL_W),
+            height: Some(RAIL_BTN_H),
+            min_height: Some(RAIL_BTN_H),
+            pad_x: 0.0,
+            font: 7.5,
+            weight: 800.0,
+            checked: Some(clean),
+            ..TextButton::new("echo-time-mode", if clean { "CLEAN" } else { "TAPE" })
+        },
+        TextButtonColors::solid(p, true, if clean { p.blue } else { p.green }),
+    )
+    .on_press(move |state: &mut State| {
+        state.set_param(ParamId::ECHO_TIME_MODE, if clean { 0.0 } else { 1.0 })
+    })
+    .label("Toggle Tape Echo TAPE or CLEAN time mode")
+    .learn_press(state, ParamId::ECHO_TIME_MODE)
+    .tooltip(if clean {
+        TooltipId::FxTapeEchoModeClean
+    } else {
+        TooltipId::FxTapeEchoModeTape
+    })
+    .key_mode_press(state, ActionId::EchoTimeMode);
+
+    let clock_button = stack_button(
         p,
-        "echo-tap",
-        "TAP",
-        false,
+        "echo-clock-sync",
+        "CLK",
+        clock_sync,
         p.green,
-        grid_w,
-        STACK_BUTTON_H,
-        8.0,
-        |state| state.tap_tempo(),
+        RAIL_W,
+        RAIL_BTN_H,
+        7.5,
+        |state| state.toggle_echo_clock_sync(),
     )
-    .learn_press(state, MidiAction::TapTempo)
+    .label("Lock Tape Echo to the master clock")
+    .learn_press(state, ParamId::ECHO_CLOCK_SYNC)
     .dynamic_tooltip(
-        "Tap tempo",
-        Some("Tap in time with the music to set the tempo.".to_owned()),
+        "Echo clock",
+        Some("Follow the tempo of the master clock.".to_owned()),
+    );
+
+    let sync_button = stack_button(
+        p,
+        "echo-sync",
+        "SYNC",
+        sync,
+        p.green,
+        RAIL_W,
+        RAIL_BTN_H,
+        7.5,
+        |state| state.toggle_echo_sync(),
     )
-    .key_mode_press(state, ActionId::TapTempo);
+    .learn_press(state, ParamId::ECHO_SYNC)
+    .dynamic_tooltip(
+        "Echo sync",
+        Some("Lock the echo time to the beat.".to_owned()),
+    )
+    .key_mode_press(state, ActionId::EchoSync);
+
+    let division_button = stack_button(
+        p,
+        "echo-division",
+        ECHO_DIVISION_LABELS[division.min(2)],
+        sync,
+        p.green,
+        RAIL_W,
+        RAIL_BTN_H,
+        7.5,
+        |state| state.cycle_echo_division(),
+    )
+    .learn_press(state, ParamId::ECHO_DIVISION)
+    .tooltip_with_note(
+        TooltipId::FxTapeEchoTime,
+        "Beat length used when SYNC is on.",
+    );
+
     let ping_pong_button = stack_button(
         p,
         "echo-ping-pong",
         "PP",
         ping_pong,
         p.green,
-        grid_w,
-        STACK_BUTTON_H,
-        8.0,
+        RAIL_W,
+        RAIL_BTN_H,
+        7.5,
         |state| state.toggle_param(ParamId::ECHO_PING_PONG),
     )
     .label("Toggle Tape Echo Ping-Pong stereo cross-coupling")
@@ -873,141 +947,111 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
         Some("Bounce the repeats between left and right.".to_owned()),
     )
     .key_mode_press(state, ActionId::EchoPingPong);
-    let sync_button = stack_button(
-        p,
-        "echo-sync",
-        "SYNC",
-        sync,
-        p.green,
-        grid_w,
-        STACK_BUTTON_H,
-        8.0,
-        |state| state.toggle_echo_sync(),
-    )
-    .learn_press(state, ParamId::ECHO_SYNC)
-    .dynamic_tooltip(
-        "Echo sync",
-        Some("Lock the echo time to the beat.".to_owned()),
-    )
-    .key_mode_press(state, ActionId::EchoSync);
-    let division_button = stack_button(
-        p,
-        "echo-division",
-        ECHO_DIVISION_LABELS[division.min(2)],
-        sync,
-        p.green,
-        grid_w,
-        STACK_BUTTON_H,
-        8.0,
-        |state| state.cycle_echo_division(),
-    )
-    .learn_press(state, ParamId::ECHO_DIVISION)
-    .tooltip_with_note(
-        TooltipId::FxTapeEchoTime,
-        "Beat length used when SYNC is on.",
-    );
-    let button_grid = col()
-        .w(STACK_W)
-        .min_w(STACK_W)
-        .h(STACK_H)
-        .min_h(STACK_H)
+
+    let rail = col()
+        .w(RAIL_W)
+        .min_w(RAIL_W)
+        .shrink_by(0.0)
         .items_center()
-        .justify_center()
-        .gap(STACK_GAP)
-        .child(
-            row()
-                .items_center()
-                .gap(2.0)
-                .child(sync_button)
-                .child(division_button),
-        )
-        .child(
-            row()
-                .items_center()
-                .gap(2.0)
-                .child(tap_button)
-                .child(ping_pong_button),
-        );
+        .pt(3.0)
+        .gap(RAIL_GAP)
+        .child(mode_button)
+        .child(clock_button)
+        .child(sync_button)
+        .child(division_button)
+        .child(ping_pong_button);
+
+    let knob_body = card_body(
+        card_row(
+            dial,
+            [
+                grid_cell([stacked_compact_knob(
+                    state,
+                    "echo-time",
+                    "TIME",
+                    ParamId::ECHO_TIME_MS,
+                    green_accent,
+                    compact_dial,
+                    slot_w,
+                )]),
+                grid_cell([stacked_compact_knob(
+                    state,
+                    "echo-feedback",
+                    "FB",
+                    ParamId::ECHO_FEEDBACK,
+                    green_accent,
+                    compact_dial,
+                    slot_w,
+                )]),
+                grid_cell([stacked_compact_knob(
+                    state,
+                    "echo-tone",
+                    "TONE",
+                    ParamId::ECHO_TONE,
+                    green_accent,
+                    compact_dial,
+                    slot_w,
+                )]),
+                grid_cell([tap_pad]),
+            ],
+        ),
+        card_row(
+            dial,
+            [
+                grid_cell([stacked_compact_knob(
+                    state,
+                    "echo-saturation",
+                    "SAT",
+                    ParamId::ECHO_SATURATION,
+                    green_accent,
+                    compact_dial,
+                    slot_w,
+                )]),
+                grid_cell([stacked_compact_knob(
+                    state,
+                    "echo-mod",
+                    "MOD",
+                    ParamId::ECHO_MODULATION,
+                    green_accent,
+                    compact_dial,
+                    slot_w,
+                )]),
+                grid_cell([stacked_compact_knob(
+                    state,
+                    "echo-to-reverb",
+                    "→VERB",
+                    ParamId::ECHO_TO_REVERB_SEND,
+                    violet_accent,
+                    compact_dial,
+                    slot_w,
+                )]),
+                grid_cell([stacked_compact_knob(
+                    state,
+                    "echo-return",
+                    "RET",
+                    ParamId::ECHO_RETURN,
+                    green_accent,
+                    compact_dial,
+                    slot_w,
+                )]),
+            ],
+        ),
+    )
+    .grow(1.0)
+    .min_w(0.0);
 
     card_root([
         module_header(state, p, "TAPE ECHO", ModuleKind::Echo, p.green),
-        card_body(
-            card_row(
-                dial,
-                [
-                    grid_cell([stacked_compact_knob(
-                        state,
-                        "echo-time",
-                        "TIME",
-                        ParamId::ECHO_TIME_MS,
-                        green_accent,
-                        compact_dial,
-                        slot_w,
-                    )]),
-                    grid_cell([stacked_compact_knob(
-                        state,
-                        "echo-feedback",
-                        "FB",
-                        ParamId::ECHO_FEEDBACK,
-                        green_accent,
-                        compact_dial,
-                        slot_w,
-                    )]),
-                    grid_cell([stacked_compact_knob(
-                        state,
-                        "echo-tone",
-                        "TONE",
-                        ParamId::ECHO_TONE,
-                        green_accent,
-                        compact_dial,
-                        slot_w,
-                    )]),
-                    grid_cell([stacked_compact_knob(
-                        state,
-                        "echo-saturation",
-                        "SAT",
-                        ParamId::ECHO_SATURATION,
-                        green_accent,
-                        compact_dial,
-                        slot_w,
-                    )]),
-                ],
-            ),
-            card_row(
-                dial,
-                [
-                    grid_cell([stacked_compact_knob(
-                        state,
-                        "echo-mod",
-                        "MOD",
-                        ParamId::ECHO_MODULATION,
-                        green_accent,
-                        compact_dial,
-                        slot_w,
-                    )]),
-                    grid_cell([stacked_compact_knob(
-                        state,
-                        "echo-to-reverb",
-                        "→VERB",
-                        ParamId::ECHO_TO_REVERB_SEND,
-                        violet_accent,
-                        compact_dial,
-                        slot_w,
-                    )]),
-                    grid_cell([stacked_compact_knob(
-                        state,
-                        "echo-return",
-                        "RET",
-                        ParamId::ECHO_RETURN,
-                        green_accent,
-                        compact_dial,
-                        slot_w,
-                    )]),
-                    grid_cell([button_grid]),
-                ],
-            ),
-        )
-        .opacity(if enabled { 1.0 } else { BYPASSED_OPACITY }),
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .gap(4.0)
+            .items_start()
+            .child(knob_body)
+            .child(rail)
+            .opacity(if enabled { 1.0 } else { BYPASSED_OPACITY }),
     ])
 }
 

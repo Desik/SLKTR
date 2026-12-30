@@ -345,6 +345,18 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Efectos del micrófono",
             "Establece cuánto de tu voz va a los efectos.",
         )),
+        Id::MixerMicPitch => Some(tip(
+            "Tono del micrófono en semitonos",
+            "Baja o sube tu voz en semitonos. Con 0 st no cambia.",
+        )),
+        Id::MixerMicVoice => Some(tip(
+            "Filtro de voz",
+            "Añade a tu voz un sonido de megáfono. Con 0% no cambia.",
+        )),
+        Id::MixerLimiterGr => Some(tip(
+            "Reducción del limitador",
+            "Se ilumina desde arriba cuando el limitador máster baja los picos. Apagado significa que no actúa.",
+        )),
         Id::MixerPhonesGain => Some(tip(
             "Volumen de auriculares",
             "Establece cuán fuertes suenan tus auriculares.",
@@ -464,6 +476,14 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::FxTapeEchoMix => Some(tip("Nivel del eco", "Establece cuán fuerte suena el eco.")),
         Id::FxTapeEchoFilter => Some(tip("Filtro del eco", "Elige qué sonidos entran al eco.")),
+        Id::FxTapeEchoModeTape => Some(tip(
+            "Tiempo de eco TAPE",
+            "Al cambiar el tiempo, las repeticiones se desafinan como en una máquina de cinta.",
+        )),
+        Id::FxTapeEchoModeClean => Some(tip(
+            "Tiempo de eco CLEAN",
+            "Al cambiar el tiempo, las repeticiones se funden sin cambiar de tono.",
+        )),
         Id::FxReverbToggle => Some(tip(
             "Reverberación",
             "Activa o desactiva el efecto de sala que prolonga el sonido.",

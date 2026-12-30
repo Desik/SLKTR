@@ -228,6 +228,8 @@ pub(crate) fn apply_dj_stage_env(state: &mut State) {
         rms_l: 0.56,
         rms_r: 0.44,
         gain_reduction_db: 0.6,
+        // Lights two cells of the limiter bar in staged captures.
+        limiter_gain_reduction_db: 2.0,
         clipped: true,
         clipped_l: true,
         clipped_r: false,

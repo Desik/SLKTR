@@ -294,6 +294,32 @@ fn gr_strip(state: &State, p: &Palette) -> El {
         )
 }
 
+/// The limiter's own reduction, as a thin top-down bar beside the right master meter. It stays
+/// dark until the limiter works.
+fn limiter_gr(state: &State, p: &Palette) -> El {
+    col()
+        .key("dj-master-limiter-gr")
+        .w(10.0)
+        .items_center()
+        .gap(1.0)
+        .children(
+            state
+                .live_limiter_cells
+                .iter()
+                .enumerate()
+                .map(|(i, cell)| {
+                    let color = if i < 4 { p.amber } else { p.red };
+                    el().w(4.0)
+                        .h(4.0)
+                        .fill(p.well)
+                        .child(el().w_full().h_full().fill(color).live_opacity(cell))
+                }),
+        )
+        .child(label("LIM", 6.5, 800.0, p.dim))
+        .child(label("GR", 6.5, 800.0, p.dim))
+        .tooltip(TooltipId::MixerLimiterGr)
+}
+
 fn phones(state: &State, p: &Palette, d: usize) -> El {
     let id = ParamId::DECK_MONITOR_CUES[d];
     let on = state.params.get_bool(id);
@@ -416,7 +442,8 @@ fn center_column(state: &State, p: &Palette) -> El {
                     ParamId::PHONES_LEVEL,
                     p.amber,
                 ))
-                .child(cue_row),
+                .child(cue_row)
+                .child(limiter_gr(state, p).absolute(81.0, 4.0)),
         )
         .child(cue_pills(state, p))
 }

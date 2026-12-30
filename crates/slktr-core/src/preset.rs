@@ -129,6 +129,7 @@ pub fn is_fx_scoped(id: ParamId) -> bool {
             | ParamId::ECHO_SEND_BANDPASS_HZ
             | ParamId::ECHO_SEND_BANDPASS_Q
             | ParamId::ECHO_PUNCH
+            | ParamId::ECHO_TIME_MODE
             | ParamId::DECK_A_ECHO_SEND
             | ParamId::DECK_B_ECHO_SEND
             // Reverb
@@ -204,6 +205,8 @@ pub fn is_fx_scoped(id: ParamId) -> bool {
             | ParamId::MIC_TALKOVER_THRESHOLD_DB
             | ParamId::MIC_ECHO_SEND
             | ParamId::MIC_REVERB_SEND
+            | ParamId::MIC_PITCH_ST
+            | ParamId::MIC_VOICE_FILTER
     ) {
         return true;
     }
@@ -1185,7 +1188,8 @@ pub struct ModulePreset {
 
 // Keep input gain, device, power, mute, PTT and talkover independent of tone changes.
 macro_rules! mic_preset {
-    ($name:literal, $hpf:expr, $low:expr, $high:expr, $echo:expr, $verb:expr) => {
+    ($name:literal, $hpf:expr, $low:expr, $high:expr, $echo:expr, $verb:expr, $pitch:expr,
+     $voice:expr) => {
         ModulePreset {
             name: $name,
             values: &[
@@ -1194,18 +1198,22 @@ macro_rules! mic_preset {
                 (ParamId::MIC_EQ_HIGH_DB, $high),
                 (ParamId::MIC_ECHO_SEND, $echo),
                 (ParamId::MIC_REVERB_SEND, $verb),
+                (ParamId::MIC_PITCH_ST, $pitch),
+                (ParamId::MIC_VOICE_FILTER, $voice),
             ],
         }
     };
 }
 
-const MIC_PRESETS: [ModulePreset; 6] = [
-    mic_preset!("Default", 90.0, 0.0, 0.0, 0.0, 0.0),
-    mic_preset!("Voice", 120.0, -2.0, 2.0, 0.0, 0.0),
-    mic_preset!("Warm", 80.0, 2.0, -1.0, 0.0, 0.0),
-    mic_preset!("Bright", 110.0, -1.0, 3.0, 0.0, 0.0),
-    mic_preset!("Dub Echo", 140.0, -2.0, 1.0, 0.32, 0.08),
-    mic_preset!("Space", 130.0, -1.0, 1.0, 0.1, 0.28),
+// Columns: HPF, low EQ, high EQ, echo send, reverb send, pitch (st), megaphone filter.
+const MIC_PRESETS: [ModulePreset; 7] = [
+    mic_preset!("Default", 90.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    mic_preset!("Broadcast", 100.0, 1.5, 2.5, 0.0, 0.0, 0.0, 0.0),
+    mic_preset!("Club Hype", 150.0, -3.0, 3.5, 0.18, 0.14, 0.0, 0.0),
+    mic_preset!("Dub MC", 140.0, -2.0, 1.0, 0.40, 0.12, 0.0, 0.0),
+    mic_preset!("Sonidero Clásico", 110.0, 1.5, 0.5, 0.30, 0.28, -3.0, 0.0),
+    mic_preset!("Sonidero Profundo", 90.0, 2.5, -1.0, 0.48, 0.40, -5.0, 0.0),
+    mic_preset!("Megaphone", 200.0, -4.0, 2.0, 0.06, 0.0, 0.0, 1.0),
 ];
 
 impl ModulePreset {
@@ -1224,7 +1232,7 @@ impl ModulePreset {
 }
 
 // LFO shape indices: 0 Sine, 1 Square, 2 Ramp Down, 3 Ramp Up, 4 Chopper, 5 Clash.
-const SIREN_PRESETS: [ModulePreset; 21] = [
+const SIREN_PRESETS: [ModulePreset; 18] = [
     ModulePreset {
         name: "Default",
         values: &[
@@ -1236,6 +1244,45 @@ const SIREN_PRESETS: [ModulePreset; 21] = [
             (ParamId::SIREN_DRY, 1.0),
             (ParamId::SIREN_ECHO_SEND, 0.30),
             (ParamId::SIREN_REVERB_SEND, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "Sweep Riser",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 2.0),
+            (ParamId::SIREN_LFO_SHAPE, 3.0),
+            (ParamId::SIREN_PITCH_HZ, 500.0),
+            (ParamId::SIREN_RATE_HZ, 0.12),
+            (ParamId::SIREN_DEPTH, 1.0),
+            (ParamId::SIREN_DRY, 0.75),
+            (ParamId::SIREN_ECHO_SEND, 0.40),
+            (ParamId::SIREN_REVERB_SEND, 0.35),
+        ],
+    },
+    ModulePreset {
+        name: "Laser Drop",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 1.0),
+            (ParamId::SIREN_LFO_SHAPE, 2.0),
+            (ParamId::SIREN_PITCH_HZ, 900.0),
+            (ParamId::SIREN_RATE_HZ, 3.0),
+            (ParamId::SIREN_DEPTH, 1.0),
+            (ParamId::SIREN_DRY, 0.85),
+            (ParamId::SIREN_ECHO_SEND, 0.45),
+            (ParamId::SIREN_REVERB_SEND, 0.15),
+        ],
+    },
+    ModulePreset {
+        name: "Sub Drop",
+        values: &[
+            (ParamId::SIREN_WAVEFORM, 0.0),
+            (ParamId::SIREN_LFO_SHAPE, 2.0),
+            (ParamId::SIREN_PITCH_HZ, 110.0),
+            (ParamId::SIREN_RATE_HZ, 0.35),
+            (ParamId::SIREN_DEPTH, 0.90),
+            (ParamId::SIREN_DRY, 1.0),
+            (ParamId::SIREN_ECHO_SEND, 0.10),
+            (ParamId::SIREN_REVERB_SEND, 0.10),
         ],
     },
     ModulePreset {
@@ -1275,19 +1322,6 @@ const SIREN_PRESETS: [ModulePreset; 21] = [
             (ParamId::SIREN_DRY, 0.78),
             (ParamId::SIREN_ECHO_SEND, 0.62),
             (ParamId::SIREN_REVERB_SEND, 0.26),
-        ],
-    },
-    ModulePreset {
-        name: "Laser Zap",
-        values: &[
-            (ParamId::SIREN_WAVEFORM, 2.0),
-            (ParamId::SIREN_LFO_SHAPE, 2.0),
-            (ParamId::SIREN_PITCH_HZ, 1_050.0),
-            (ParamId::SIREN_RATE_HZ, 9.0),
-            (ParamId::SIREN_DEPTH, 0.80),
-            (ParamId::SIREN_DRY, 0.72),
-            (ParamId::SIREN_ECHO_SEND, 0.52),
-            (ParamId::SIREN_REVERB_SEND, 0.12),
         ],
     },
     ModulePreset {
@@ -1382,32 +1416,6 @@ const SIREN_PRESETS: [ModulePreset; 21] = [
         ],
     },
     ModulePreset {
-        name: "Submarine Ping",
-        values: &[
-            (ParamId::SIREN_WAVEFORM, 0.0),
-            (ParamId::SIREN_LFO_SHAPE, 0.0),
-            (ParamId::SIREN_PITCH_HZ, 105.0),
-            (ParamId::SIREN_RATE_HZ, 0.18),
-            (ParamId::SIREN_DEPTH, 0.55),
-            (ParamId::SIREN_DRY, 0.62),
-            (ParamId::SIREN_ECHO_SEND, 0.35),
-            (ParamId::SIREN_REVERB_SEND, 0.60),
-        ],
-    },
-    ModulePreset {
-        name: "Riser Siren",
-        values: &[
-            (ParamId::SIREN_WAVEFORM, 2.0),
-            (ParamId::SIREN_LFO_SHAPE, 3.0),
-            (ParamId::SIREN_PITCH_HZ, 260.0),
-            (ParamId::SIREN_RATE_HZ, 0.35),
-            (ParamId::SIREN_DEPTH, 0.90),
-            (ParamId::SIREN_DRY, 0.72),
-            (ParamId::SIREN_ECHO_SEND, 0.55),
-            (ParamId::SIREN_REVERB_SEND, 0.35),
-        ],
-    },
-    ModulePreset {
         name: "Ghost Signal",
         values: &[
             (ParamId::SIREN_WAVEFORM, 3.0),
@@ -1418,45 +1426,6 @@ const SIREN_PRESETS: [ModulePreset; 21] = [
             (ParamId::SIREN_DRY, 0.22),
             (ParamId::SIREN_ECHO_SEND, 0.62),
             (ParamId::SIREN_REVERB_SEND, 0.55),
-        ],
-    },
-    ModulePreset {
-        name: "FX 16",
-        values: &[
-            (ParamId::SIREN_WAVEFORM, 4.0),
-            (ParamId::SIREN_LFO_SHAPE, 5.0),
-            (ParamId::SIREN_PITCH_HZ, 655.0),
-            (ParamId::SIREN_RATE_HZ, 2.8),
-            (ParamId::SIREN_DEPTH, 1.0),
-            (ParamId::SIREN_DRY, 1.0),
-            (ParamId::SIREN_ECHO_SEND, 0.05),
-            (ParamId::SIREN_REVERB_SEND, 0.04),
-        ],
-    },
-    ModulePreset {
-        name: "Soundboy",
-        values: &[
-            (ParamId::SIREN_WAVEFORM, 1.0),
-            (ParamId::SIREN_LFO_SHAPE, 5.0),
-            (ParamId::SIREN_PITCH_HZ, 825.0),
-            (ParamId::SIREN_RATE_HZ, 5.6),
-            (ParamId::SIREN_DEPTH, 0.96),
-            (ParamId::SIREN_DRY, 0.55),
-            (ParamId::SIREN_ECHO_SEND, 0.10),
-            (ParamId::SIREN_REVERB_SEND, 0.05),
-        ],
-    },
-    ModulePreset {
-        name: "Bristol",
-        values: &[
-            (ParamId::SIREN_WAVEFORM, 4.0),
-            (ParamId::SIREN_LFO_SHAPE, 5.0),
-            (ParamId::SIREN_PITCH_HZ, 275.0),
-            (ParamId::SIREN_RATE_HZ, 1.4),
-            (ParamId::SIREN_DEPTH, 0.87),
-            (ParamId::SIREN_DRY, 0.98),
-            (ParamId::SIREN_ECHO_SEND, 0.18),
-            (ParamId::SIREN_REVERB_SEND, 0.12),
         ],
     },
     ModulePreset {
@@ -1500,7 +1469,8 @@ const SIREN_PRESETS: [ModulePreset; 21] = [
     },
 ];
 
-const ECHO_PRESETS: [ModulePreset; 7] = [
+// Divisions: 0 = 1/4 (1 beat), 1 = 1/8D (3/4 beat), 2 = 1/8 (1/2 beat). Modes: 0 TAPE, 1 CLEAN.
+const ECHO_PRESETS: [ModulePreset; 8] = [
     ModulePreset {
         name: "Default",
         values: &[
@@ -1511,6 +1481,7 @@ const ECHO_PRESETS: [ModulePreset; 7] = [
             (ParamId::ECHO_TONE, 0.55),
             (ParamId::ECHO_MODULATION, 0.18),
             (ParamId::ECHO_RETURN, 0.70),
+            (ParamId::ECHO_TIME_MODE, 0.0),
         ],
     },
     ModulePreset {
@@ -1520,9 +1491,49 @@ const ECHO_PRESETS: [ModulePreset; 7] = [
             (ParamId::ECHO_DIVISION, 1.0),
             (ParamId::ECHO_TIME_MS, 360.0),
             (ParamId::ECHO_FEEDBACK, 0.66),
-            (ParamId::ECHO_TONE, 0.45),
-            (ParamId::ECHO_MODULATION, 0.25),
+            (ParamId::ECHO_TONE, 0.40),
+            (ParamId::ECHO_MODULATION, 0.32),
             (ParamId::ECHO_RETURN, 0.70),
+            (ParamId::ECHO_TIME_MODE, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "Club 3/4",
+        values: &[
+            (ParamId::ECHO_SYNC, 1.0),
+            (ParamId::ECHO_DIVISION, 1.0),
+            (ParamId::ECHO_TIME_MS, 360.0),
+            (ParamId::ECHO_FEEDBACK, 0.48),
+            (ParamId::ECHO_TONE, 0.75),
+            (ParamId::ECHO_MODULATION, 0.0),
+            (ParamId::ECHO_RETURN, 0.60),
+            (ParamId::ECHO_TIME_MODE, 1.0),
+        ],
+    },
+    ModulePreset {
+        name: "Half-Beat Echo Out",
+        values: &[
+            (ParamId::ECHO_SYNC, 1.0),
+            (ParamId::ECHO_DIVISION, 2.0),
+            (ParamId::ECHO_TIME_MS, 240.0),
+            (ParamId::ECHO_FEEDBACK, 0.80),
+            (ParamId::ECHO_TONE, 0.60),
+            (ParamId::ECHO_MODULATION, 0.05),
+            (ParamId::ECHO_RETURN, 0.80),
+            (ParamId::ECHO_TIME_MODE, 1.0),
+        ],
+    },
+    ModulePreset {
+        name: "Tight Roll",
+        values: &[
+            (ParamId::ECHO_SYNC, 0.0),
+            (ParamId::ECHO_DIVISION, 2.0),
+            (ParamId::ECHO_TIME_MS, 60.0),
+            (ParamId::ECHO_FEEDBACK, 0.85),
+            (ParamId::ECHO_TONE, 0.70),
+            (ParamId::ECHO_MODULATION, 0.0),
+            (ParamId::ECHO_RETURN, 0.65),
+            (ParamId::ECHO_TIME_MODE, 1.0),
         ],
     },
     ModulePreset {
@@ -1535,42 +1546,7 @@ const ECHO_PRESETS: [ModulePreset; 7] = [
             (ParamId::ECHO_TONE, 0.78),
             (ParamId::ECHO_MODULATION, 0.05),
             (ParamId::ECHO_RETURN, 0.45),
-        ],
-    },
-    ModulePreset {
-        name: "Feedback Wash",
-        values: &[
-            (ParamId::ECHO_SYNC, 1.0),
-            (ParamId::ECHO_DIVISION, 0.0),
-            (ParamId::ECHO_TIME_MS, 480.0),
-            (ParamId::ECHO_FEEDBACK, 0.84),
-            (ParamId::ECHO_TONE, 0.22),
-            (ParamId::ECHO_MODULATION, 0.65),
-            (ParamId::ECHO_RETURN, 0.85),
-        ],
-    },
-    ModulePreset {
-        name: "Fast Skank",
-        values: &[
-            (ParamId::ECHO_SYNC, 1.0),
-            (ParamId::ECHO_DIVISION, 2.0),
-            (ParamId::ECHO_TIME_MS, 160.0),
-            (ParamId::ECHO_FEEDBACK, 0.55),
-            (ParamId::ECHO_TONE, 0.82),
-            (ParamId::ECHO_MODULATION, 0.10),
-            (ParamId::ECHO_RETURN, 0.58),
-        ],
-    },
-    ModulePreset {
-        name: "Dark Tape",
-        values: &[
-            (ParamId::ECHO_SYNC, 1.0),
-            (ParamId::ECHO_DIVISION, 1.0),
-            (ParamId::ECHO_TIME_MS, 320.0),
-            (ParamId::ECHO_FEEDBACK, 0.62),
-            (ParamId::ECHO_TONE, 0.25),
-            (ParamId::ECHO_MODULATION, 0.45),
-            (ParamId::ECHO_RETURN, 0.68),
+            (ParamId::ECHO_TIME_MODE, 0.0),
         ],
     },
     ModulePreset {
@@ -1583,6 +1559,20 @@ const ECHO_PRESETS: [ModulePreset; 7] = [
             (ParamId::ECHO_TONE, 0.55),
             (ParamId::ECHO_MODULATION, 0.40),
             (ParamId::ECHO_RETURN, 0.78),
+            (ParamId::ECHO_TIME_MODE, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "Runaway Tape",
+        values: &[
+            (ParamId::ECHO_SYNC, 1.0),
+            (ParamId::ECHO_DIVISION, 0.0),
+            (ParamId::ECHO_TIME_MS, 480.0),
+            (ParamId::ECHO_FEEDBACK, 1.0),
+            (ParamId::ECHO_TONE, 0.28),
+            (ParamId::ECHO_MODULATION, 0.65),
+            (ParamId::ECHO_RETURN, 0.80),
+            (ParamId::ECHO_TIME_MODE, 0.0),
         ],
     },
 ];
@@ -1603,8 +1593,8 @@ const REVERB_PRESETS: [ModulePreset; 7] = [
         values: &[
             (ParamId::REVERB_TYPE, 0.0),
             (ParamId::REVERB_DECAY, 0.88),
-            (ParamId::REVERB_TONE, 0.85),
-            (ParamId::REVERB_DAMPING, 0.25),
+            (ParamId::REVERB_TONE, 0.82),
+            (ParamId::REVERB_DAMPING, 0.22),
             (ParamId::REVERB_RETURN, 0.85),
         ],
     },
@@ -1619,6 +1609,16 @@ const REVERB_PRESETS: [ModulePreset; 7] = [
         ],
     },
     ModulePreset {
+        name: "Tight Splash",
+        values: &[
+            (ParamId::REVERB_TYPE, 0.0),
+            (ParamId::REVERB_DECAY, 0.42),
+            (ParamId::REVERB_TONE, 0.85),
+            (ParamId::REVERB_DAMPING, 0.20),
+            (ParamId::REVERB_RETURN, 0.50),
+        ],
+    },
+    ModulePreset {
         name: "Yard Room",
         values: &[
             (ParamId::REVERB_TYPE, 1.0),
@@ -1626,16 +1626,6 @@ const REVERB_PRESETS: [ModulePreset; 7] = [
             (ParamId::REVERB_TONE, 0.55),
             (ParamId::REVERB_DAMPING, 0.80),
             (ParamId::REVERB_RETURN, 0.35),
-        ],
-    },
-    ModulePreset {
-        name: "Cavern Wash",
-        values: &[
-            (ParamId::REVERB_TYPE, 0.0),
-            (ParamId::REVERB_DECAY, 0.92),
-            (ParamId::REVERB_TONE, 0.75),
-            (ParamId::REVERB_DAMPING, 0.18),
-            (ParamId::REVERB_RETURN, 0.88),
         ],
     },
     ModulePreset {
@@ -1649,18 +1639,18 @@ const REVERB_PRESETS: [ModulePreset; 7] = [
         ],
     },
     ModulePreset {
-        name: "Tight Splash",
+        name: "Hall Washout",
         values: &[
-            (ParamId::REVERB_TYPE, 0.0),
-            (ParamId::REVERB_DECAY, 0.42),
-            (ParamId::REVERB_TONE, 0.85),
-            (ParamId::REVERB_DAMPING, 0.20),
-            (ParamId::REVERB_RETURN, 0.50),
+            (ParamId::REVERB_TYPE, 1.0),
+            (ParamId::REVERB_DECAY, 0.95),
+            (ParamId::REVERB_TONE, 0.65),
+            (ParamId::REVERB_DAMPING, 0.15),
+            (ParamId::REVERB_RETURN, 0.88),
         ],
     },
 ];
 
-const FILTER_PRESETS: [ModulePreset; 7] = [
+const FILTER_PRESETS: [ModulePreset; 9] = [
     ModulePreset {
         name: "Default",
         values: &[
@@ -1726,6 +1716,54 @@ const FILTER_PRESETS: [ModulePreset; 7] = [
         ],
     },
     ModulePreset {
+        name: "LFO Build",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 1.0),
+            (ParamId::FILTER_CUTOFF_HZ, 500.0),
+            (ParamId::FILTER_RESONANCE, 3.0),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+            (ParamId::FILTER_DRIVE, 0.0),
+            (ParamId::FILTER_LFO_RATE_HZ, 0.05),
+            (ParamId::FILTER_LFO_DEPTH, 0.70),
+            (ParamId::FILTER_MIX, 1.0),
+            (ParamId::FILTER_LFO_SYNC, 1.0),
+            (ParamId::FILTER_LFO_WAVE, 2.0),
+        ],
+    },
+    ModulePreset {
+        name: "Club Wobble",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 0.0),
+            (ParamId::FILTER_CUTOFF_HZ, 600.0),
+            (ParamId::FILTER_RESONANCE, 5.0),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+            (ParamId::FILTER_DRIVE, 0.25),
+            (ParamId::FILTER_LFO_RATE_HZ, 0.775),
+            (ParamId::FILTER_LFO_DEPTH, 0.60),
+            (ParamId::FILTER_MIX, 1.0),
+            (ParamId::FILTER_LFO_SYNC, 1.0),
+            (ParamId::FILTER_LFO_WAVE, 0.0),
+        ],
+    },
+    ModulePreset {
+        name: "Driven Crunch",
+        values: &[
+            (ParamId::FILTER_ENABLED, 1.0),
+            (ParamId::FILTER_MODE, 0.0),
+            (ParamId::FILTER_CUTOFF_HZ, 2_400.0),
+            (ParamId::FILTER_RESONANCE, 2.0),
+            (ParamId::DUB_FILTER_ROUTING, 0.0),
+            (ParamId::FILTER_DRIVE, 0.70),
+            (ParamId::FILTER_LFO_RATE_HZ, 0.5),
+            (ParamId::FILTER_LFO_DEPTH, 0.0),
+            (ParamId::FILTER_MIX, 1.0),
+            (ParamId::FILTER_LFO_SYNC, 0.0),
+            (ParamId::FILTER_LFO_WAVE, 0.0),
+        ],
+    },
+    ModulePreset {
         name: "Master Tail LP",
         values: &[
             (ParamId::FILTER_ENABLED, 1.0),
@@ -1757,150 +1795,258 @@ const FILTER_PRESETS: [ModulePreset; 7] = [
             (ParamId::FILTER_LFO_WAVE, 0.0),
         ],
     },
-    ModulePreset {
-        name: "Bypass",
-        values: &[
-            (ParamId::FILTER_ENABLED, 1.0),
-            (ParamId::FILTER_MODE, 0.0),
-            (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
-            (ParamId::FILTER_RESONANCE, 0.7),
-            (ParamId::DUB_FILTER_ROUTING, 0.0),
-            (ParamId::FILTER_DRIVE, 0.0),
-            (ParamId::FILTER_LFO_RATE_HZ, 0.5),
-            (ParamId::FILTER_LFO_DEPTH, 0.0),
-            (ParamId::FILTER_MIX, 1.0),
-            (ParamId::FILTER_LFO_SYNC, 0.0),
-            (ParamId::FILTER_LFO_WAVE, 0.0),
-        ],
-    },
 ];
 
+/// A full sound: the Default voicing with `values` on top. Only FX-scoped parameters belong here,
+/// because `SoundPreset::apply` ignores every other one. `pads` sets the echo and reverb send of
+/// every sampler pad.
+fn scene(name: &str, values: &[(ParamId, f32)], pads: Option<(f32, f32)>) -> SoundPreset {
+    let store = ParamStore::new();
+    for &(id, value) in values {
+        store.set(id, value);
+    }
+    if let Some((echo, reverb)) = pads {
+        for index in 0..crate::audio::sampler::PAD_COUNT {
+            store.set(ParamId::SAMPLE_ECHO_SEND[index], echo);
+            store.set(ParamId::SAMPLE_REVERB_SEND[index], reverb);
+        }
+    }
+    SoundPreset::from_store(&store, name)
+}
+
+/// `Default` (the reset target) followed by one full sound per working-DJ scene.
 pub fn factory_presets() -> Vec<SoundPreset> {
-    // Every global preset pins the colour filter neutral and both deck FX paths live; only the
-    // module-specific voicings below are allowed to vary.
-    let default = ParamStore::new();
-    default.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
-    default.set_bool(ParamId::DECK_A_FX_ENABLED, true);
-    default.set_bool(ParamId::DECK_B_FX_ENABLED, true);
-
-    let heavy = ParamStore::new();
-    for (index, gain) in [1.5, 0.0, -1.0, -4.0].into_iter().enumerate() {
-        heavy.set(ParamId::BAND_GAIN[index], gain);
-    }
-    heavy.set(ParamId::BAND_ECHO_SEND[0], 0.08);
-    heavy.set(ParamId::BAND_ECHO_SEND[1], 0.20);
-    heavy.set(ParamId::BAND_ECHO_SEND[2], 0.32);
-    heavy.set(ParamId::BAND_ECHO_SEND[3], 0.40);
-    heavy.set(ParamId::BAND_REVERB_SEND[0], 0.02);
-    heavy.set(ParamId::BAND_REVERB_SEND[1], 0.05);
-    heavy.set(ParamId::BAND_REVERB_SEND[2], 0.12);
-    heavy.set(ParamId::BAND_REVERB_SEND[3], 0.18);
-    heavy.set(ParamId::ECHO_TIME_MS, 360.0);
-    heavy.set(ParamId::ECHO_FEEDBACK, 0.68);
-    heavy.set(ParamId::ECHO_TONE, 0.50);
-    heavy.set(ParamId::ECHO_RETURN, 0.78);
-    heavy.set(ParamId::REVERB_TYPE, 0.0);
-    heavy.set(ParamId::REVERB_DECAY, 0.78);
-    heavy.set(ParamId::REVERB_DAMPING, 0.50);
-    heavy.set(ParamId::REVERB_RETURN, 0.62);
-    heavy.set_bool(ParamId::FILTER_ENABLED, true);
-    heavy.set(ParamId::FILTER_MODE, 0.0);
-    heavy.set(ParamId::FILTER_CUTOFF_HZ, 1_100.0);
-    heavy.set(ParamId::FILTER_RESONANCE, 1.0);
-    heavy.set(ParamId::SIREN_ECHO_SEND, 0.45);
-    heavy.set(ParamId::SIREN_REVERB_SEND, 0.18);
-    heavy.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
-    heavy.set_bool(ParamId::COLOR_FILTER_ENABLED, false);
-    heavy.set_bool(ParamId::DECK_A_FX_ENABLED, true);
-    heavy.set_bool(ParamId::DECK_B_FX_ENABLED, true);
-
-    let fx = ParamStore::new();
-    fx.set_bool(ParamId::FILTER_ENABLED, true);
-    fx.set(ParamId::FILTER_MODE, 0.0);
-    fx.set(ParamId::FILTER_CUTOFF_HZ, 6_000.0);
-    fx.set(ParamId::FILTER_RESONANCE, 0.8);
-    fx.set_bool(ParamId::ECHO_SYNC, true);
-    fx.set(ParamId::ECHO_DIVISION, 1.0);
-    fx.set(ParamId::ECHO_FEEDBACK, 0.55);
-    fx.set(ParamId::ECHO_TONE, 0.55);
-    fx.set(ParamId::ECHO_RETURN, 0.62);
-    fx.set(ParamId::REVERB_TYPE, 0.0);
-    fx.set(ParamId::REVERB_DECAY, 0.72);
-    fx.set(ParamId::REVERB_TONE, 0.60);
-    fx.set(ParamId::REVERB_RETURN, 0.55);
-    fx.set(ParamId::SIREN_WAVEFORM, 1.0);
-    fx.set(ParamId::SIREN_LFO_SHAPE, 2.0);
-    fx.set(ParamId::SIREN_PITCH_HZ, 780.0);
-    fx.set(ParamId::SIREN_RATE_HZ, 6.0);
-    fx.set(ParamId::SIREN_DEPTH, 0.80);
-    fx.set(ParamId::SIREN_DRY, 0.85);
-    fx.set(ParamId::SIREN_ECHO_SEND, 0.55);
-    fx.set(ParamId::SIREN_REVERB_SEND, 0.22);
-    for index in 0..crate::audio::sampler::PAD_COUNT {
-        fx.set(ParamId::SAMPLE_ECHO_SEND[index], 0.22);
-        fx.set(ParamId::SAMPLE_REVERB_SEND[index], 0.10);
-    }
-    fx.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
-    fx.set_bool(ParamId::COLOR_FILTER_ENABLED, false);
-    fx.set_bool(ParamId::DECK_A_FX_ENABLED, true);
-    fx.set_bool(ParamId::DECK_B_FX_ENABLED, true);
-
-    let sound_system = ParamStore::new();
-    sound_system.set_bool(ParamId::BUS_GLUE_ENABLED, true);
-    sound_system.set(ParamId::BUS_GLUE_THRESHOLD_DB, -16.0);
-    sound_system.set(ParamId::BUS_GLUE_MIX, 0.35);
-    sound_system.set_bool(ParamId::ECHO_SYNC, true);
-    sound_system.set(ParamId::ECHO_DIVISION, 1.0);
-    sound_system.set(ParamId::ECHO_TIME_MS, 360.0);
-    sound_system.set(ParamId::ECHO_FEEDBACK, 0.62);
-    sound_system.set(ParamId::ECHO_TONE, 0.48);
-    sound_system.set(ParamId::ECHO_MODULATION, 0.28);
-    sound_system.set(ParamId::ECHO_RETURN, 0.66);
-    sound_system.set(ParamId::REVERB_TYPE, 0.0);
-    sound_system.set(ParamId::REVERB_DECAY, 0.78);
-    sound_system.set(ParamId::REVERB_TONE, 0.72);
-    sound_system.set(ParamId::REVERB_DAMPING, 0.30);
-    sound_system.set(ParamId::REVERB_RETURN, 0.62);
-    sound_system.set_bool(ParamId::FILTER_ENABLED, true);
-    sound_system.set(ParamId::FILTER_MODE, 0.0);
-    sound_system.set(ParamId::FILTER_CUTOFF_HZ, 8_000.0);
-    sound_system.set(ParamId::FILTER_RESONANCE, 0.8);
-    sound_system.set(ParamId::SIREN_ECHO_SEND, 0.35);
-    sound_system.set(ParamId::SIREN_REVERB_SEND, 0.15);
-    sound_system.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
-    sound_system.set_bool(ParamId::COLOR_FILTER_ENABLED, false);
-    sound_system.set_bool(ParamId::DECK_A_FX_ENABLED, true);
-    sound_system.set_bool(ParamId::DECK_B_FX_ENABLED, true);
-
-    let steppers = ParamStore::new();
-    steppers.set_bool(ParamId::BUS_GLUE_ENABLED, true);
-    steppers.set(ParamId::BUS_GLUE_THRESHOLD_DB, -14.0);
-    steppers.set(ParamId::BUS_GLUE_MIX, 0.30);
-    steppers.set_bool(ParamId::ECHO_SYNC, true);
-    steppers.set(ParamId::ECHO_DIVISION, 2.0);
-    steppers.set(ParamId::ECHO_TIME_MS, 160.0);
-    steppers.set(ParamId::ECHO_FEEDBACK, 0.56);
-    steppers.set(ParamId::ECHO_TONE, 0.66);
-    steppers.set(ParamId::ECHO_MODULATION, 0.12);
-    steppers.set(ParamId::ECHO_RETURN, 0.58);
-    steppers.set(ParamId::REVERB_TYPE, 1.0);
-    steppers.set(ParamId::REVERB_DECAY, 0.48);
-    steppers.set(ParamId::REVERB_TONE, 0.55);
-    steppers.set(ParamId::REVERB_DAMPING, 0.62);
-    steppers.set(ParamId::REVERB_RETURN, 0.45);
-    steppers.set(ParamId::SIREN_ECHO_SEND, 0.40);
-    steppers.set(ParamId::SIREN_REVERB_SEND, 0.15);
-    steppers.set(ParamId::COLOR_FILTER_SWEEP, 0.0);
-    steppers.set_bool(ParamId::COLOR_FILTER_ENABLED, false);
-    steppers.set_bool(ParamId::DECK_A_FX_ENABLED, true);
-    steppers.set_bool(ParamId::DECK_B_FX_ENABLED, true);
-
     vec![
-        SoundPreset::from_store(&default, "Default"),
-        SoundPreset::from_store(&heavy, "Heavy Dub"),
-        SoundPreset::from_store(&fx, "Siren / FX Ready"),
-        SoundPreset::from_store(&sound_system, "Sound System"),
-        SoundPreset::from_store(&steppers, "Steppers / Club"),
+        scene("Default", &[], None),
+        scene(
+            "Open Format",
+            &[
+                (ParamId::BUS_GLUE_ENABLED, 1.0),
+                (ParamId::BUS_GLUE_THRESHOLD_DB, -16.0),
+                (ParamId::BUS_GLUE_MIX, 0.30),
+                (ParamId::ECHO_SYNC, 1.0),
+                (ParamId::ECHO_DIVISION, 1.0),
+                (ParamId::ECHO_TIME_MS, 360.0),
+                (ParamId::ECHO_FEEDBACK, 0.45),
+                (ParamId::ECHO_TONE, 0.65),
+                (ParamId::ECHO_MODULATION, 0.08),
+                (ParamId::ECHO_RETURN, 0.60),
+                (ParamId::ECHO_TIME_MODE, 1.0),
+                (ParamId::REVERB_TYPE, 1.0),
+                (ParamId::REVERB_DECAY, 0.45),
+                (ParamId::REVERB_TONE, 0.60),
+                (ParamId::REVERB_DAMPING, 0.55),
+                (ParamId::REVERB_RETURN, 0.45),
+                (ParamId::FILTER_ENABLED, 1.0),
+                (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
+                (ParamId::FILTER_RESONANCE, 0.8),
+                (ParamId::FILTER_DRIVE, 0.0),
+                (ParamId::SIREN_WAVEFORM, 2.0),
+                (ParamId::SIREN_LFO_SHAPE, 3.0),
+                (ParamId::SIREN_PITCH_HZ, 500.0),
+                (ParamId::SIREN_RATE_HZ, 0.12),
+                (ParamId::SIREN_DEPTH, 1.0),
+                (ParamId::SIREN_DRY, 0.75),
+                (ParamId::SIREN_ECHO_SEND, 0.40),
+                (ParamId::SIREN_REVERB_SEND, 0.30),
+                (ParamId::MIC_HPF_HZ, 100.0),
+                (ParamId::MIC_EQ_LOW_DB, 1.5),
+                (ParamId::MIC_EQ_HIGH_DB, 2.5),
+                (ParamId::MIC_ECHO_SEND, 0.0),
+                (ParamId::MIC_REVERB_SEND, 0.08),
+                (ParamId::MIC_PITCH_ST, 0.0),
+            ],
+            None,
+        ),
+        scene(
+            "House / Techno",
+            &[
+                (ParamId::BUS_GLUE_ENABLED, 1.0),
+                (ParamId::BUS_GLUE_THRESHOLD_DB, -14.0),
+                (ParamId::BUS_GLUE_MIX, 0.35),
+                (ParamId::ECHO_SYNC, 1.0),
+                (ParamId::ECHO_DIVISION, 1.0),
+                (ParamId::ECHO_TIME_MS, 360.0),
+                (ParamId::ECHO_FEEDBACK, 0.54),
+                (ParamId::ECHO_TONE, 0.55),
+                (ParamId::ECHO_MODULATION, 0.10),
+                (ParamId::ECHO_RETURN, 0.55),
+                (ParamId::ECHO_TIME_MODE, 1.0),
+                (ParamId::ECHO_TO_REVERB_SEND, 0.20),
+                (ParamId::REVERB_TYPE, 1.0),
+                (ParamId::REVERB_DECAY, 0.72),
+                (ParamId::REVERB_TONE, 0.50),
+                (ParamId::REVERB_DAMPING, 0.50),
+                (ParamId::REVERB_RETURN, 0.50),
+                (ParamId::REVERB_PRE_DELAY_MS, 30.0),
+                (ParamId::FILTER_ENABLED, 1.0),
+                (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
+                (ParamId::FILTER_RESONANCE, 2.5),
+                (ParamId::FILTER_DRIVE, 0.0),
+                (ParamId::SIREN_WAVEFORM, 0.0),
+                (ParamId::SIREN_LFO_SHAPE, 3.0),
+                (ParamId::SIREN_PITCH_HZ, 400.0),
+                (ParamId::SIREN_RATE_HZ, 0.08),
+                (ParamId::SIREN_DEPTH, 1.0),
+                (ParamId::SIREN_DRY, 0.65),
+                (ParamId::SIREN_ECHO_SEND, 0.45),
+                (ParamId::SIREN_REVERB_SEND, 0.40),
+            ],
+            None,
+        ),
+        scene(
+            "Hip-Hop / Scratch",
+            &[
+                (ParamId::ECHO_SYNC, 1.0),
+                (ParamId::ECHO_DIVISION, 0.0),
+                (ParamId::ECHO_TIME_MS, 480.0),
+                (ParamId::ECHO_FEEDBACK, 0.46),
+                (ParamId::ECHO_TONE, 0.72),
+                (ParamId::ECHO_MODULATION, 0.0),
+                (ParamId::ECHO_RETURN, 0.65),
+                (ParamId::ECHO_TIME_MODE, 1.0),
+                (ParamId::REVERB_TYPE, 0.0),
+                (ParamId::REVERB_DECAY, 0.35),
+                (ParamId::REVERB_TONE, 0.65),
+                (ParamId::REVERB_DAMPING, 0.45),
+                (ParamId::REVERB_RETURN, 0.35),
+                (ParamId::FILTER_ENABLED, 1.0),
+                (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
+                (ParamId::FILTER_RESONANCE, 1.5),
+                (ParamId::FILTER_DRIVE, 0.0),
+                (ParamId::SIREN_WAVEFORM, 1.0),
+                (ParamId::SIREN_LFO_SHAPE, 2.0),
+                (ParamId::SIREN_PITCH_HZ, 900.0),
+                (ParamId::SIREN_RATE_HZ, 3.0),
+                (ParamId::SIREN_DEPTH, 1.0),
+                (ParamId::SIREN_DRY, 0.85),
+                (ParamId::SIREN_ECHO_SEND, 0.35),
+                (ParamId::SIREN_REVERB_SEND, 0.10),
+                (ParamId::MIC_HPF_HZ, 120.0),
+                (ParamId::MIC_EQ_LOW_DB, -1.0),
+                (ParamId::MIC_EQ_HIGH_DB, 2.0),
+                (ParamId::MIC_ECHO_SEND, 0.12),
+                (ParamId::MIC_REVERB_SEND, 0.0),
+                (ParamId::MIC_PITCH_ST, 0.0),
+            ],
+            None,
+        ),
+        scene(
+            "Latin / Sonidero",
+            &[
+                (ParamId::ECHO_SYNC, 0.0),
+                (ParamId::ECHO_DIVISION, 1.0),
+                (ParamId::ECHO_TIME_MS, 380.0),
+                (ParamId::ECHO_FEEDBACK, 0.64),
+                (ParamId::ECHO_TONE, 0.50),
+                (ParamId::ECHO_MODULATION, 0.20),
+                (ParamId::ECHO_RETURN, 0.78),
+                (ParamId::ECHO_TIME_MODE, 0.0),
+                (ParamId::ECHO_TO_REVERB_SEND, 0.30),
+                (ParamId::REVERB_TYPE, 1.0),
+                (ParamId::REVERB_DECAY, 0.84),
+                (ParamId::REVERB_TONE, 0.60),
+                (ParamId::REVERB_DAMPING, 0.32),
+                (ParamId::REVERB_RETURN, 0.68),
+                (ParamId::REVERB_PRE_DELAY_MS, 25.0),
+                (ParamId::FILTER_ENABLED, 1.0),
+                (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
+                (ParamId::FILTER_RESONANCE, 0.8),
+                (ParamId::FILTER_DRIVE, 0.0),
+                (ParamId::SIREN_WAVEFORM, 1.0),
+                (ParamId::SIREN_LFO_SHAPE, 2.0),
+                (ParamId::SIREN_PITCH_HZ, 700.0),
+                (ParamId::SIREN_RATE_HZ, 6.5),
+                (ParamId::SIREN_DEPTH, 0.85),
+                (ParamId::SIREN_DRY, 0.85),
+                (ParamId::SIREN_ECHO_SEND, 0.55),
+                (ParamId::SIREN_REVERB_SEND, 0.30),
+                (ParamId::MIC_HPF_HZ, 110.0),
+                (ParamId::MIC_EQ_LOW_DB, 1.5),
+                (ParamId::MIC_EQ_HIGH_DB, 0.5),
+                (ParamId::MIC_ECHO_SEND, 0.35),
+                (ParamId::MIC_REVERB_SEND, 0.30),
+                (ParamId::MIC_PITCH_ST, -3.0),
+            ],
+            Some((0.35, 0.20)),
+        ),
+        scene(
+            "Bass / EDM",
+            &[
+                (ParamId::BUS_GLUE_ENABLED, 1.0),
+                (ParamId::BUS_GLUE_THRESHOLD_DB, -18.0),
+                (ParamId::BUS_GLUE_MIX, 0.40),
+                (ParamId::ECHO_SYNC, 1.0),
+                (ParamId::ECHO_DIVISION, 2.0),
+                (ParamId::ECHO_TIME_MS, 240.0),
+                (ParamId::ECHO_FEEDBACK, 0.62),
+                (ParamId::ECHO_TONE, 0.72),
+                (ParamId::ECHO_MODULATION, 0.0),
+                (ParamId::ECHO_RETURN, 0.55),
+                (ParamId::ECHO_TIME_MODE, 1.0),
+                (ParamId::REVERB_TYPE, 1.0),
+                (ParamId::REVERB_DECAY, 0.55),
+                (ParamId::REVERB_TONE, 0.70),
+                (ParamId::REVERB_DAMPING, 0.40),
+                (ParamId::REVERB_RETURN, 0.45),
+                (ParamId::FX_RETURN_HPF_HZ, 150.0),
+                (ParamId::FILTER_ENABLED, 1.0),
+                (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
+                (ParamId::FILTER_RESONANCE, 3.0),
+                (ParamId::FILTER_DRIVE, 0.25),
+                (ParamId::SIREN_WAVEFORM, 0.0),
+                (ParamId::SIREN_LFO_SHAPE, 2.0),
+                (ParamId::SIREN_PITCH_HZ, 110.0),
+                (ParamId::SIREN_RATE_HZ, 0.35),
+                (ParamId::SIREN_DEPTH, 0.90),
+                (ParamId::SIREN_DRY, 1.0),
+                (ParamId::SIREN_ECHO_SEND, 0.10),
+                (ParamId::SIREN_REVERB_SEND, 0.10),
+            ],
+            None,
+        ),
+        scene(
+            "Reggae / Dub",
+            &[
+                (ParamId::BUS_GLUE_ENABLED, 1.0),
+                (ParamId::BUS_GLUE_THRESHOLD_DB, -16.0),
+                (ParamId::BUS_GLUE_MIX, 0.35),
+                (ParamId::ECHO_SYNC, 1.0),
+                (ParamId::ECHO_DIVISION, 1.0),
+                (ParamId::ECHO_TIME_MS, 360.0),
+                (ParamId::ECHO_FEEDBACK, 0.68),
+                (ParamId::ECHO_TONE, 0.42),
+                (ParamId::ECHO_MODULATION, 0.30),
+                (ParamId::ECHO_RETURN, 0.78),
+                (ParamId::ECHO_TIME_MODE, 0.0),
+                (ParamId::ECHO_SATURATION, 0.45),
+                (ParamId::ECHO_TO_REVERB_SEND, 0.15),
+                (ParamId::REVERB_TYPE, 0.0),
+                (ParamId::REVERB_DECAY, 0.80),
+                (ParamId::REVERB_TONE, 0.55),
+                (ParamId::REVERB_DAMPING, 0.50),
+                (ParamId::REVERB_RETURN, 0.62),
+                (ParamId::FILTER_ENABLED, 1.0),
+                (ParamId::FILTER_CUTOFF_HZ, 20_000.0),
+                (ParamId::FILTER_RESONANCE, 1.0),
+                (ParamId::FILTER_DRIVE, 0.0),
+                (ParamId::SIREN_WAVEFORM, 0.0),
+                (ParamId::SIREN_LFO_SHAPE, 3.0),
+                (ParamId::SIREN_PITCH_HZ, 300.0),
+                (ParamId::SIREN_RATE_HZ, 1.6),
+                (ParamId::SIREN_DEPTH, 0.90),
+                (ParamId::SIREN_DRY, 0.82),
+                (ParamId::SIREN_ECHO_SEND, 0.60),
+                (ParamId::SIREN_REVERB_SEND, 0.18),
+                (ParamId::MIC_HPF_HZ, 140.0),
+                (ParamId::MIC_EQ_LOW_DB, -2.0),
+                (ParamId::MIC_EQ_HIGH_DB, 1.0),
+                (ParamId::MIC_ECHO_SEND, 0.35),
+                (ParamId::MIC_REVERB_SEND, 0.12),
+                (ParamId::MIC_PITCH_ST, 0.0),
+            ],
+            Some((0.30, 0.12)),
+        ),
     ]
 }
 
@@ -2293,57 +2439,6 @@ mod tests {
         Some(preset.name)
     }
 
-    fn expected_module_params(module: ModuleKind) -> Vec<ParamId> {
-        match module {
-            ModuleKind::Siren => vec![
-                ParamId::SIREN_WAVEFORM,
-                ParamId::SIREN_LFO_SHAPE,
-                ParamId::SIREN_PITCH_HZ,
-                ParamId::SIREN_RATE_HZ,
-                ParamId::SIREN_DEPTH,
-                ParamId::SIREN_DRY,
-                ParamId::SIREN_ECHO_SEND,
-                ParamId::SIREN_REVERB_SEND,
-            ],
-            ModuleKind::Echo => vec![
-                ParamId::ECHO_SYNC,
-                ParamId::ECHO_DIVISION,
-                ParamId::ECHO_TIME_MS,
-                ParamId::ECHO_FEEDBACK,
-                ParamId::ECHO_TONE,
-                ParamId::ECHO_MODULATION,
-                ParamId::ECHO_RETURN,
-            ],
-            ModuleKind::Reverb => vec![
-                ParamId::REVERB_TYPE,
-                ParamId::REVERB_DECAY,
-                ParamId::REVERB_TONE,
-                ParamId::REVERB_DAMPING,
-                ParamId::REVERB_RETURN,
-            ],
-            ModuleKind::Mic => vec![
-                ParamId::MIC_HPF_HZ,
-                ParamId::MIC_EQ_LOW_DB,
-                ParamId::MIC_EQ_HIGH_DB,
-                ParamId::MIC_ECHO_SEND,
-                ParamId::MIC_REVERB_SEND,
-            ],
-            ModuleKind::Filter => vec![
-                ParamId::FILTER_ENABLED,
-                ParamId::FILTER_MODE,
-                ParamId::FILTER_CUTOFF_HZ,
-                ParamId::FILTER_RESONANCE,
-                ParamId::DUB_FILTER_ROUTING,
-                ParamId::FILTER_DRIVE,
-                ParamId::FILTER_LFO_RATE_HZ,
-                ParamId::FILTER_LFO_DEPTH,
-                ParamId::FILTER_MIX,
-                ParamId::FILTER_LFO_SYNC,
-                ParamId::FILTER_LFO_WAVE,
-            ],
-        }
-    }
-
     #[test]
     fn sound_presets_stay_inside_fx_scope() {
         {
@@ -2356,8 +2451,8 @@ mod tests {
                 .collect::<Vec<_>>();
             actual.sort_by_key(|id| id.index());
             assert_eq!(actual, expected);
-            assert_eq!(actual.len(), 113);
-            assert_eq!(non_fx_ids().len(), ParamId::COUNT - 113);
+            assert_eq!(actual.len(), 116);
+            assert_eq!(non_fx_ids().len(), ParamId::COUNT - 116);
 
             // Deck/transport/isolator/master-state parameters must never be FX-scoped.
             for id in [
@@ -2589,7 +2684,7 @@ mod tests {
                 ModuleKind::Filter,
                 ModuleKind::Mic,
             ];
-            const EXPECTED_COUNTS: [usize; ModuleKind::COUNT] = [21, 7, 7, 7, 6];
+            const EXPECTED_COUNTS: [usize; ModuleKind::COUNT] = [18, 8, 7, 9, 7];
             for (module, expected_count) in MODULES.into_iter().zip(EXPECTED_COUNTS) {
                 assert_eq!(
                     module.presets().len(),
@@ -2603,7 +2698,7 @@ mod tests {
                     "{} should start with a Default patch for resetting the module",
                     module.key()
                 );
-                let mut expected = expected_module_params(module);
+                let mut expected = expected_module_params(module).to_vec();
                 expected.sort_by_key(|id| id.index());
                 let allowed = expected
                     .iter()
@@ -2611,7 +2706,20 @@ mod tests {
                     .collect::<std::collections::HashSet<_>>();
 
                 let mut names = std::collections::HashSet::new();
+                let mut voicings = std::collections::HashSet::new();
                 for preset in module.presets() {
+                    let mut voicing = preset
+                        .values
+                        .iter()
+                        .map(|&(id, value)| (id.index(), value.to_bits()))
+                        .collect::<Vec<_>>();
+                    voicing.sort_unstable();
+                    assert!(
+                        voicings.insert(voicing),
+                        "{} preset {:?} repeats another preset",
+                        module.key(),
+                        preset.name
+                    );
                     assert!(
                         names.insert(preset.name),
                         "{} has a duplicate preset name {:?}",
@@ -2991,7 +3099,7 @@ mod tests {
         {
             // Factory presets stay in spec reset fx and keep invariants.
             let presets = factory_presets();
-            assert_eq!(presets.len(), 5);
+            assert_eq!(presets.len(), 7);
             for preset in &presets {
                 assert_eq!(preset.parameters.len(), ParamId::COUNT);
             }
@@ -2999,12 +3107,32 @@ mod tests {
                 presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
                 [
                     "Default",
-                    "Heavy Dub",
-                    "Siren / FX Ready",
-                    "Sound System",
-                    "Steppers / Club"
+                    "Open Format",
+                    "House / Techno",
+                    "Hip-Hop / Scratch",
+                    "Latin / Sonidero",
+                    "Bass / EDM",
+                    "Reggae / Dub"
                 ]
             );
+            for (index, preset) in presets.iter().enumerate() {
+                assert!(
+                    presets[..index]
+                        .iter()
+                        .all(|other| other.parameters != preset.parameters),
+                    "{} repeats another factory preset",
+                    preset.name
+                );
+                for id in ParamId::all().filter(|&id| !is_fx_scoped(id)) {
+                    assert_eq!(
+                        preset.parameters[&id.key()],
+                        id.spec().default,
+                        "{} sets {}, which recall ignores",
+                        preset.name,
+                        id.name()
+                    );
+                }
+            }
             let store = ParamStore::new();
             presets[1].apply(&store).unwrap();
             assert!(store.get_bool(ParamId::FILTER_ENABLED));
@@ -3130,17 +3258,17 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing factory preset {name}"))
             };
 
-            let sound_system = ParamStore::new();
-            by_name("Sound System").apply(&sound_system).unwrap();
-            assert!(sound_system.get_bool(ParamId::BUS_GLUE_ENABLED));
-            assert_eq!(sound_system.get(ParamId::BUS_GLUE_THRESHOLD_DB), -16.0);
-            assert_eq!(sound_system.get(ParamId::BUS_GLUE_MIX), 0.35);
+            let open_format = ParamStore::new();
+            by_name("Open Format").apply(&open_format).unwrap();
+            assert!(open_format.get_bool(ParamId::BUS_GLUE_ENABLED));
+            assert_eq!(open_format.get(ParamId::BUS_GLUE_THRESHOLD_DB), -16.0);
+            assert_eq!(open_format.get(ParamId::BUS_GLUE_MIX), 0.30);
 
-            let steppers = ParamStore::new();
-            by_name("Steppers / Club").apply(&steppers).unwrap();
-            assert!(steppers.get_bool(ParamId::BUS_GLUE_ENABLED));
-            assert_eq!(steppers.get(ParamId::BUS_GLUE_THRESHOLD_DB), -14.0);
-            assert_eq!(steppers.get(ParamId::BUS_GLUE_MIX), 0.30);
+            let sonidero = ParamStore::new();
+            by_name("Latin / Sonidero").apply(&sonidero).unwrap();
+            assert_eq!(sonidero.get(ParamId::MIC_PITCH_ST), -3.0);
+            assert!(sonidero.get(ParamId::MIC_ECHO_SEND) > 0.0);
+            assert!(sonidero.get(ParamId::MIC_REVERB_SEND) > 0.0);
 
             // The neutral reference must not turn bus glue on.
             let default = ParamStore::new();
@@ -3264,18 +3392,72 @@ mod tests {
         }
     }
 
+    const SIREN_MODULE: &[ParamId] = &[
+        ParamId::SIREN_WAVEFORM,
+        ParamId::SIREN_LFO_SHAPE,
+        ParamId::SIREN_PITCH_HZ,
+        ParamId::SIREN_RATE_HZ,
+        ParamId::SIREN_DEPTH,
+        ParamId::SIREN_DRY,
+        ParamId::SIREN_ECHO_SEND,
+        ParamId::SIREN_REVERB_SEND,
+    ];
+    const ECHO_MODULE: &[ParamId] = &[
+        ParamId::ECHO_SYNC,
+        ParamId::ECHO_DIVISION,
+        ParamId::ECHO_TIME_MS,
+        ParamId::ECHO_FEEDBACK,
+        ParamId::ECHO_TONE,
+        ParamId::ECHO_MODULATION,
+        ParamId::ECHO_RETURN,
+        ParamId::ECHO_TIME_MODE,
+    ];
+    const REVERB_MODULE: &[ParamId] = &[
+        ParamId::REVERB_TYPE,
+        ParamId::REVERB_DECAY,
+        ParamId::REVERB_TONE,
+        ParamId::REVERB_DAMPING,
+        ParamId::REVERB_RETURN,
+    ];
+    const MIC_MODULE: &[ParamId] = &[
+        ParamId::MIC_HPF_HZ,
+        ParamId::MIC_EQ_LOW_DB,
+        ParamId::MIC_EQ_HIGH_DB,
+        ParamId::MIC_ECHO_SEND,
+        ParamId::MIC_REVERB_SEND,
+        ParamId::MIC_PITCH_ST,
+        ParamId::MIC_VOICE_FILTER,
+    ];
+    const FILTER_MODULE: &[ParamId] = &[
+        ParamId::FILTER_ENABLED,
+        ParamId::FILTER_MODE,
+        ParamId::FILTER_CUTOFF_HZ,
+        ParamId::FILTER_RESONANCE,
+        ParamId::DUB_FILTER_ROUTING,
+        ParamId::FILTER_DRIVE,
+        ParamId::FILTER_LFO_RATE_HZ,
+        ParamId::FILTER_LFO_DEPTH,
+        ParamId::FILTER_MIX,
+        ParamId::FILTER_LFO_SYNC,
+        ParamId::FILTER_LFO_WAVE,
+    ];
+
+    fn expected_module_params(module: ModuleKind) -> &'static [ParamId] {
+        match module {
+            ModuleKind::Siren => SIREN_MODULE,
+            ModuleKind::Echo => ECHO_MODULE,
+            ModuleKind::Reverb => REVERB_MODULE,
+            ModuleKind::Mic => MIC_MODULE,
+            ModuleKind::Filter => FILTER_MODULE,
+        }
+    }
+
+    /// Module-preset parameters plus the FX parameters that no module preset writes.
     fn expected_fx_ids() -> Vec<ParamId> {
         let mut ids = vec![
             // Tape Echo
-            ParamId::ECHO_SYNC,
-            ParamId::ECHO_DIVISION,
             ParamId::ECHO_CLOCK_SYNC,
             ParamId::ECHO_ENABLED,
-            ParamId::ECHO_TIME_MS,
-            ParamId::ECHO_FEEDBACK,
-            ParamId::ECHO_TONE,
-            ParamId::ECHO_MODULATION,
-            ParamId::ECHO_RETURN,
             ParamId::ECHO_SEND,
             ParamId::ECHO_SEND_BANDPASS_HZ,
             ParamId::ECHO_SEND_BANDPASS_Q,
@@ -3283,42 +3465,17 @@ mod tests {
             ParamId::DECK_A_ECHO_SEND,
             ParamId::DECK_B_ECHO_SEND,
             // Reverb
-            ParamId::REVERB_TYPE,
             ParamId::REVERB_ENABLED,
-            ParamId::REVERB_DECAY,
-            ParamId::REVERB_DAMPING,
-            ParamId::REVERB_TONE,
-            ParamId::REVERB_RETURN,
             ParamId::REVERB_SEND,
             ParamId::REVERB_SEND_BANDPASS_HZ,
             ParamId::REVERB_SEND_BANDPASS_Q,
             ParamId::REVERB_PUNCH,
             ParamId::DECK_A_REVERB_SEND,
             ParamId::DECK_B_REVERB_SEND,
-            // Dub Filter
-            ParamId::FILTER_CUTOFF_HZ,
-            ParamId::FILTER_RESONANCE,
-            ParamId::FILTER_MODE,
-            ParamId::FILTER_ENABLED,
-            ParamId::DUB_FILTER_ROUTING,
-            ParamId::FILTER_DRIVE,
-            ParamId::FILTER_LFO_RATE_HZ,
-            ParamId::FILTER_LFO_DEPTH,
-            ParamId::FILTER_MIX,
-            ParamId::FILTER_LFO_SYNC,
-            ParamId::FILTER_LFO_WAVE,
             // Dub Siren
-            ParamId::SIREN_WAVEFORM,
-            ParamId::SIREN_PITCH_HZ,
-            ParamId::SIREN_RATE_HZ,
-            ParamId::SIREN_DEPTH,
             ParamId::SIREN_TRIGGER,
-            ParamId::SIREN_ECHO_SEND,
-            ParamId::SIREN_REVERB_SEND,
-            ParamId::SIREN_DRY,
             ParamId::SIREN_LATCH,
             ParamId::SIREN_ENABLED,
-            ParamId::SIREN_LFO_SHAPE,
             // Master Inserts
             ParamId::COLOR_FILTER_ENABLED,
             ParamId::COLOR_FILTER_SWEEP,
@@ -3346,16 +3503,20 @@ mod tests {
             ParamId::FX_RETURN_KILL,
             // Mic Channel DSP & FX sends
             ParamId::MIC_GAIN_DB,
-            ParamId::MIC_HPF_HZ,
-            ParamId::MIC_EQ_LOW_DB,
-            ParamId::MIC_EQ_HIGH_DB,
             ParamId::MIC_MUTE,
             ParamId::MIC_TALKOVER_ENABLED,
             ParamId::MIC_TALKOVER_DEPTH_DB,
             ParamId::MIC_TALKOVER_THRESHOLD_DB,
-            ParamId::MIC_ECHO_SEND,
-            ParamId::MIC_REVERB_SEND,
         ];
+        for params in [
+            SIREN_MODULE,
+            ECHO_MODULE,
+            REVERB_MODULE,
+            FILTER_MODULE,
+            MIC_MODULE,
+        ] {
+            ids.extend_from_slice(params);
+        }
         ids.extend(ParamId::SAMPLE_ECHO_SEND);
         ids.extend(ParamId::SAMPLE_REVERB_SEND);
         ids

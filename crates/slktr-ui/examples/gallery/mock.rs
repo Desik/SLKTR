@@ -11,11 +11,11 @@ pub const SIREN_WAVES: [&str; 5] = ["SINE", "SQR", "SAW", "TRI", "REED"];
 pub const SIREN_LFOS: [&str; 6] = ["SINE", "SQR", "DOWN", "UP", "CHOP", "CLASH"];
 pub const LOOP_BEATS: [usize; 6] = [1, 2, 4, 8, 16, 32];
 
-pub const ECHO_PRESETS: [&str; 4] = ["DUB", "LONG", "SPACE", "LO-FI"];
+pub const ECHO_PRESETS: [&str; 4] = ["Classic Dub", "Club 3/4", "Space Slap", "Tight Roll"];
 pub const ECHO_FAVORITES: [usize; 2] = [0, 2];
-pub const FILTER_PRESETS: [&str; 4] = ["SWEEP", "DUB", "HIGH", "BAND"];
+pub const FILTER_PRESETS: [&str; 4] = ["Sub Sweep", "Radio Skank", "Club Wobble", "LFO Build"];
 pub const FILTER_FAVORITES: [usize; 2] = [1, 3];
-pub const SIREN_PRESETS: [&str; 4] = ["ALARM", "WAIL", "CHOP", "TEST"];
+pub const SIREN_PRESETS: [&str; 4] = ["Slow Wail", "Chopper", "Sweep Riser", "Laser Drop"];
 pub const SIREN_FAVORITES: [usize; 2] = [0, 2];
 
 /// Platter artwork chosen in the mock deck props.
