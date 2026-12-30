@@ -13,7 +13,7 @@ use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE,
     TYPE_TRACK, label, panel_col,
 };
-use super::tooltip::TooltipExt;
+use super::tooltip::{TooltipExt, tr};
 use crate::audio::clock::ClockFrame;
 use crate::autodj::{HandoffDirection, NextArmState, SingleDeckMixState};
 use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
@@ -256,6 +256,32 @@ pub(crate) fn deck_header_title(state: &State, deck: usize) -> String {
         } else {
             name.to_owned()
         }
+    }
+}
+
+/// The Spanish of the handoff button's live state.
+fn handoff_spanish(
+    state: &State,
+    handoff: &crate::autodj::DeckHandoffState,
+    deck: usize,
+) -> String {
+    let this = if deck == 0 { "A" } else { "B" };
+    let other = if deck == 0 { "B" } else { "A" };
+    let single = state.settings.layout == LayoutMode::SingleDeck;
+    match handoff.arm_state {
+        NextArmState::Mixing if single => "Pasando a la siguiente pista".to_owned(),
+        NextArmState::Mixing => format!("Pasando al plato {other}"),
+        NextArmState::ArmedWaitingDownbeat | NextArmState::Decoding => {
+            "Cancelar el relevo preparado".to_owned()
+        }
+        NextArmState::Idle if single && handoff.enabled => "Pasar a la siguiente pista".to_owned(),
+        NextArmState::Idle if handoff.is_standby && !handoff.enabled => {
+            format!("El plato {this} está en espera")
+        }
+        NextArmState::Idle if !handoff.enabled => {
+            "Relevo no disponible (entrada LIVE o sin pista lista)".to_owned()
+        }
+        NextArmState::Idle => format!("Pasar al plato {other}"),
     }
 }
 
@@ -655,6 +681,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         handoff.tooltip(deck)
     };
 
+    let handoff_note = tr(tooltip.clone(), handoff_spanish(state, &handoff, deck));
     let target_accent = deck::deck_accent(p, 1 - deck.min(1));
     let handoff_colors = deck_button_colors(p, target_accent, engaged, dimmed);
     let (face_fill, border_color, icon_color) = (
@@ -708,7 +735,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
             None
         },
     })
-    .tooltip_with_note(TooltipId::DeckHandoff, tooltip);
+    .tooltip_with_note(TooltipId::DeckHandoff, handoff_note);
     if interactive {
         next_button = next_button.on_press(move |s: &mut State| {
             if handoff.enabled && !s.autodj.is_busy() {
@@ -731,20 +758,28 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
     } else {
         deck as u8
     };
-    next_button = next_button.key_mode_press(state, ActionId::DeckHandoff(handoff_key));
-    next_button = next_button.child(handoff_glyph);
+    // The KEY mode cover goes over the arrow, so a click on it picks the control.
+    next_button = next_button
+        .child(handoff_glyph)
+        .key_mode_press(state, ActionId::DeckHandoff(handoff_key));
 
     let swap_disabled = !handoff.can_swap_standby;
-    let swap_tooltip = if swap_disabled {
-        "Swap unavailable".to_owned()
+    let (swap_tooltip, swap_spanish) = if swap_disabled {
+        ("Swap unavailable", "No se puede cambiar la pista")
     } else if state.settings.layout == LayoutMode::SingleDeck {
-        "Swap UP NEXT shadow track".to_owned()
+        (
+            "Swap UP NEXT shadow track",
+            "Cambiar la pista UP NEXT en espera",
+        )
     } else {
-        "Swap standby track for next candidate".to_owned()
+        (
+            "Swap standby track for next candidate",
+            "Cambiar la pista en espera por la siguiente candidata",
+        )
     };
     let mut swap_button = slktr_ui::toggle::icon_tile_face(slktr_ui::toggle::IconTileSpec {
         key: format!("dj-deck-{deck}-swap"),
-        accessible: swap_tooltip.clone(),
+        accessible: swap_tooltip.to_owned(),
         checked: None,
         focusable: true,
         width: HEADER_SWAP_W,
@@ -765,7 +800,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         opacity: Some(if swap_disabled { 0.45 } else { 1.0 }),
         pulse: None,
     })
-    .tooltip_with_note(TooltipId::DeckSwap, swap_tooltip);
+    .tooltip_with_note(TooltipId::DeckSwap, tr(swap_tooltip, swap_spanish));
     if !swap_disabled {
         swap_button = swap_button.on_press(move |s: &mut State| {
             if handoff.can_swap_standby {
@@ -783,17 +818,17 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
 
     let can_double = state.deck_can_instant_double(deck);
     let double_active = state.instant_double_flash[deck] > 0.0;
-    let double_tooltip = if !can_double {
-        "Instant Double unavailable".to_owned()
+    let (double_tooltip, double_spanish) = if !can_double {
+        ("Instant Double unavailable", "Instant Double no disponible")
     } else if deck == 0 {
-        "Instant Double -> Deck B (Alt+Right)".to_owned()
+        ("Instant Double -> Deck B", "Instant Double -> plato B")
     } else {
-        "Instant Double -> Deck A (Alt+Left)".to_owned()
+        ("Instant Double -> Deck A", "Instant Double -> plato A")
     };
     let double_colors = deck_button_colors(p, target_accent, double_active, !can_double);
     let mut double_button = slktr_ui::toggle::icon_tile_face(slktr_ui::toggle::IconTileSpec {
         key: format!("dj-deck-{deck}-double"),
-        accessible: double_tooltip.clone(),
+        accessible: double_tooltip.to_owned(),
         checked: Some(double_active),
         focusable: true,
         width: HEADER_DOUBLE_W,
@@ -810,7 +845,10 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
             None
         },
     })
-    .tooltip_with_note(TooltipId::DeckInstantDoubles, double_tooltip);
+    .tooltip_with_note(
+        TooltipId::DeckInstantDoubles,
+        tr(double_tooltip, double_spanish),
+    );
     if can_double {
         double_button = double_button.on_press(move |s: &mut State| {
             s.instant_double(deck);
@@ -944,21 +982,43 @@ impl DvsPill {
     }
 }
 
-fn dvs_pill_help(mode: DvsMode, pill: DvsPill, signal: DvsSignal) -> &'static str {
+fn dvs_pill_help(mode: DvsMode, pill: DvsPill, signal: DvsSignal) -> (&'static str, &'static str) {
     match (pill, signal) {
-        (_, DvsSignal::Coasting) if pill == DvsPill::Lost => {
-            "Signal lost · running at the last speed"
-        }
-        (DvsPill::Lost, _) => "Signal lost · fallback to INT",
-        (DvsPill::Acquiring, _) => "Acquiring timecode...",
-        (DvsPill::Stopped, _) => "Record stopped, or no signal",
-        (DvsPill::SwitchedFrom, _) => "A cue jump switched to REL · Press to return to the needle",
-        (DvsPill::SwitchedTo, _) => "In use since the last cue jump · Press to stay in REL",
+        (_, DvsSignal::Coasting) if pill == DvsPill::Lost => (
+            "Signal lost · running at the last speed",
+            "Señal perdida · sigue a la última velocidad",
+        ),
+        (DvsPill::Lost, _) => (
+            "Signal lost · fallback to INT",
+            "Señal perdida · vuelve a INT",
+        ),
+        (DvsPill::Acquiring, _) => ("Acquiring timecode...", "Buscando el timecode..."),
+        (DvsPill::Stopped, _) => ("Record stopped, or no signal", "Disco parado, o sin señal"),
+        (DvsPill::SwitchedFrom, _) => (
+            "A cue jump switched to REL · Press to return to the needle",
+            "Un salto de cue cambió a REL · Pulsa para volver a la aguja",
+        ),
+        (DvsPill::SwitchedTo, _) => (
+            "In use since the last cue jump · Press to stay in REL",
+            "En uso desde el último salto de cue · Pulsa para quedarte en REL",
+        ),
         (DvsPill::Off | DvsPill::Active, _) => match mode {
-            DvsMode::Int => "INT: SLKTR controls the deck",
-            DvsMode::Abs => "ABS: the deck follows the needle position",
-            DvsMode::Rel => "REL: the deck follows the record speed",
-            DvsMode::Thru => "THRU: pass the record straight to the mixer",
+            DvsMode::Int => (
+                "INT: SLKTR controls the deck",
+                "INT: SLKTR controla el plato",
+            ),
+            DvsMode::Abs => (
+                "ABS: the deck follows the needle position",
+                "ABS: el plato sigue la posición de la aguja",
+            ),
+            DvsMode::Rel => (
+                "REL: the deck follows the record speed",
+                "REL: el plato sigue la velocidad del disco",
+            ),
+            DvsMode::Thru => (
+                "THRU: pass the record straight to the mixer",
+                "THRU: el disco pasa directo al mezclador",
+            ),
         },
     }
 }
@@ -980,7 +1040,7 @@ fn dvs_mode_dropdown(
     let effective = state.dvs_effective_mode(deck);
     let signal = DvsSignal::of(state, deck);
     let pill = DvsPill::classify(wanted, wanted, effective, signal);
-    let help = dvs_pill_help(wanted, pill, signal);
+    let (help, ayuda) = dvs_pill_help(wanted, pill, signal);
     let caption = super::dvs_transport::dvs_mode_caption(wanted);
     let tip = super::dvs_transport::mode_dropdown_tooltip();
     let id = DropdownId::DvsMode(deck);
@@ -1018,7 +1078,7 @@ fn dvs_mode_dropdown(
     trigger = if matches!(pill, DvsPill::Off | DvsPill::Active) {
         trigger.tooltip(tip)
     } else {
-        trigger.tooltip_with_note(tip, help)
+        trigger.tooltip_with_note(tip, tr(help, ayuda))
     };
     Some(
         row()
@@ -1404,7 +1464,13 @@ fn dj_row2_toggles(
         pad,
     )
     .label("Quantize cues and loops (Shift: set downbeat)")
-    .tooltip_with_note(TooltipId::DeckQuantize, "Shift: set the downbeat.")
+    .tooltip_with_note(
+        TooltipId::DeckQuantize,
+        tr(
+            "Shift: set the downbeat.",
+            "Shift: fija el primer tiempo del compás.",
+        ),
+    )
     .on_press(move |state: &mut State| {
         if state.shift_held {
             state.set_deck_downbeat(deck);
@@ -1443,9 +1509,12 @@ fn dj_row2_toggles(
     .label("Master clock")
     .on_press(move |state: &mut State| state.toggle_deck_master(deck))
     .learn_press(state, ParamId::DECK_MASTERS[deck])
-    .dynamic_tooltip(
-        "Tempo master",
-        Some("Make this deck set the tempo that synced decks follow.".to_owned()),
+    .text_tooltip(
+        tr("Tempo master", "Máster de tempo"),
+        Some(tr(
+            "Make this deck set the tempo that synced decks follow.",
+            "Este plato marca el tempo que siguen los platos sincronizados.",
+        )),
     );
     sided(
         row()
@@ -2559,7 +2628,10 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
             } else {
                 TooltipId::DeckNudgeBack
             },
-            "Click: step pitch 0.1% · Hold: repeat · Shift+hold: nudge",
+            tr(
+                "Click: step pitch 0.1% · Hold: repeat · Shift+hold: nudge",
+                "Clic: ajusta el pitch 0,1 % · Mantén: repite · Shift+mantén: empujón",
+            ),
         )
         .key_mode_press(
             state,
@@ -2622,9 +2694,12 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
         move |s| s.deck_wave_zoom_fraction(deck),
         move |s, f| s.set_deck_wave_zoom_fraction(deck, f),
     )
-    .dynamic_tooltip(
-        "Waveform zoom",
-        Some("Set how much of the track the large waveform shows.".to_owned()),
+    .text_tooltip(
+        tr("Waveform zoom", "Zoom de la forma de onda"),
+        Some(tr(
+            "Set how much of the track the large waveform shows.",
+            "Elige cuánta pista muestra la forma de onda grande.",
+        )),
     )
     .shrink_by(0.0);
     let gain_container_h = HEADER_ROW_H + META_ROW_H + HEADER_STACK_GAP;
@@ -2924,12 +2999,21 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
 
     let cancel = deck_drop_button(p, "deck-drop-cancel", "CANCEL", accent, false)
         .label("Cancel loading track (Esc)")
-        .dynamic_tooltip("Keep the current track (Esc)", None)
+        .text_tooltip(
+            tr(
+                "Keep the current track (Esc)",
+                "Conservar la pista actual (Esc)",
+            ),
+            None,
+        )
         .autofocus()
         .on_press(|state: &mut State| state.cancel_pending_deck_drop());
     let load = deck_drop_button(p, "deck-drop-confirm", "LOAD", accent, true)
         .label("Load track")
-        .dynamic_tooltip("Replace the playing track", None)
+        .text_tooltip(
+            tr("Replace the playing track", "Sustituir la pista que suena"),
+            None,
+        )
         .on_press(|state: &mut State| state.confirm_pending_deck_drop());
     let actions = row()
         .w_full()
@@ -3014,12 +3098,21 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
 
     let cancel = deck_drop_button(p, "source-switch-cancel", "CANCEL", accent, false)
         .label("Cancel source switch (Esc)")
-        .dynamic_tooltip("Keep the current deck source (Esc)", None)
+        .text_tooltip(
+            tr(
+                "Keep the current deck source (Esc)",
+                "Conservar la fuente actual del plato (Esc)",
+            ),
+            None,
+        )
         .autofocus()
         .on_press(|state: &mut State| state.cancel_pending_source_switch());
     let confirm = deck_drop_button(p, "source-switch-confirm", confirm_caption, accent, true)
         .label("Confirm source switch")
-        .dynamic_tooltip("Switch the deck source", None)
+        .text_tooltip(
+            tr("Switch the deck source", "Cambiar la fuente del plato"),
+            None,
+        )
         .on_press(|state: &mut State| state.confirm_pending_source_switch());
     let actions = row()
         .w_full()

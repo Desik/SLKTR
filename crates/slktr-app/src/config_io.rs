@@ -6,6 +6,9 @@
 use std::path::{Path, PathBuf};
 
 use rune::{FileDialogOptions, Tx};
+use slktr_core::asio_detect::AudioBackend;
+use slktr_core::audio::dvs::DvsMode;
+use slktr_core::audio::routing::AudioRoutingConfig;
 use slktr_core::params::ParamId;
 use slktr_core::portable::{
     ImportSummary, export_from_config_dir, import_into_config_dir, read_portable_file,
@@ -16,7 +19,8 @@ use slktr_ui::theme::{MATTE, Palette};
 
 use crate::diagnostics::LogCategory;
 use crate::preset::{self, AppSettings, Theme, config_dir, normalize_skin_id};
-use crate::{MasterSideMode, State, dvs};
+use crate::ui::settings::SettingsTab;
+use crate::{MasterSideMode, State, deck_label, dvs};
 
 /// Where the user's own skin files are kept.
 pub(crate) fn skins_dir() -> PathBuf {
@@ -50,23 +54,42 @@ fn skin_paths(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// The user skins that can be selected, one per id, by name. Broken files are left out.
-pub(crate) fn scan_user_skins(dir: &Path) -> Vec<(SkinFile, Palette)> {
+/// The skins folder: what can be selected, and the files left out with the reason.
+struct SkinScan {
+    skins: Vec<(SkinFile, Palette)>,
+    rejected: Vec<(PathBuf, String)>,
+}
+
+fn scan_skins(dir: &Path) -> SkinScan {
     let mut skins: Vec<(SkinFile, Palette)> = Vec::new();
+    let mut rejected = Vec::new();
     for path in skin_paths(dir) {
-        let Ok((file, palette)) = load_skin_file(&path) else {
-            continue;
+        let reason = match load_skin_file(&path) {
+            Err(error) => error.to_string(),
+            Ok((file, _)) if !usable_skin_id(&file.id) => {
+                format!("the id {:?} is not allowed for a custom skin", file.id)
+            }
+            Ok((file, _))
+                if skins
+                    .iter()
+                    .any(|(other, _)| other.id.eq_ignore_ascii_case(&file.id)) =>
+            {
+                format!("another file already uses the id {:?}", file.id)
+            }
+            Ok(skin) => {
+                skins.push(skin);
+                continue;
+            }
         };
-        if usable_skin_id(&file.id)
-            && !skins
-                .iter()
-                .any(|(other, _)| other.id.eq_ignore_ascii_case(&file.id))
-        {
-            skins.push((file, palette));
-        }
+        rejected.push((path, reason));
     }
     skins.sort_by(|a, b| a.0.name.cmp(&b.0.name));
-    skins
+    SkinScan { skins, rejected }
+}
+
+/// The user skins that can be selected, one per id, by name. Broken files are left out.
+pub(crate) fn scan_user_skins(dir: &Path) -> Vec<(SkinFile, Palette)> {
+    scan_skins(dir).skins
 }
 
 /// Finds the skin `slug` in `dir`: `<slug>.json`, or else any file with that id.
@@ -91,7 +114,35 @@ fn load_user_skin(dir: &Path, slug: &str) -> Result<(SkinFile, Palette), String>
     }
 }
 
+/// What an imported audio setup could not switch at once.
+#[derive(Default)]
+struct ImportedAudio {
+    /// Routing that differs from what is running. It waits for APPLY.
+    pending: Option<AudioRoutingConfig>,
+    /// Decks that play, so their input and DVS settings were kept.
+    held: [bool; 2],
+}
+
 impl State {
+    /// Writes each broken skin file to Diagnostics once. A file that was fixed and breaks again
+    /// is written again.
+    pub(crate) fn report_broken_skins(&mut self, dir: &Path) {
+        let rejected = scan_skins(dir).rejected;
+        for (path, reason) in &rejected {
+            if !self.reported_skins.contains(path) {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                self.diagnostics_log.warn(
+                    LogCategory::Skin,
+                    format!(
+                        "Skin file {} is left out: {reason}.",
+                        name.to_string_lossy()
+                    ),
+                );
+            }
+        }
+        self.reported_skins = rejected.into_iter().map(|(path, _)| path).collect();
+    }
+
     /// Saves the settings and reports a failure.
     pub(crate) fn save_settings(&mut self) {
         if let Err(error) = preset::save_settings(&self.settings) {
@@ -265,10 +316,10 @@ impl State {
 
     /// Takes the imported files into memory, so that no later save writes the old values back.
     fn reload_imported_files(&mut self, summary: &ImportSummary) {
-        let mut restart_audio = false;
+        let mut audio = ImportedAudio::default();
         if summary.settings {
             match preset::load_settings() {
-                Ok(Some(settings)) => restart_audio = self.adopt_settings(settings),
+                Ok(Some(settings)) => audio = self.adopt_settings(settings),
                 Ok(None) => {}
                 Err(error) => {
                     self.portable_failed(format!("Imported settings could not be read: {error}"));
@@ -292,25 +343,99 @@ impl State {
         }
         // A replaced skin file may be the selected one.
         self.reload_active_palette();
+        self.report_broken_skins(&skins_dir());
         let mut status = format!(
             "Settings imported: {} MIDI preset(s), {} skin(s). Earlier files are in {}.",
             summary.midi_presets,
             summary.skins,
             summary.backup_dir.display()
         );
-        if restart_audio {
-            status.push_str(" Restart SLKTR to use the imported audio devices.");
+        if let Some(routing) = audio.pending
+            && self.stage_imported_routing(routing)
+        {
+            status.push_str(" Press APPLY in Audio Routing to use the imported audio setup.");
+        }
+        for deck in (0..2).filter(|&deck| audio.held[deck]) {
+            let warning = format!(
+                "{} is playing, so its input and DVS settings stay as they were. \
+                 Stop it and import again.",
+                deck_label(deck)
+            );
+            self.diagnostics_log
+                .warn(LogCategory::Config, warning.clone());
+            status.push(' ');
+            status.push_str(&warning);
         }
         self.diagnostics_log
             .info(LogCategory::Config, status.clone());
         self.status = status;
     }
 
-    /// Applies loaded settings to the running app, as startup does. Audio outputs keep playing
-    /// where they are; returns true when the new routing needs a restart.
-    fn adopt_settings(&mut self, mut settings: AppSettings) -> bool {
+    /// Shows an imported routing as unapplied edits on Audio Routing, so APPLY measures it
+    /// against what is running. Returns false when nothing is left to apply.
+    fn stage_imported_routing(&mut self, routing: AudioRoutingConfig) -> bool {
+        self.open_settings(SettingsTab::Audio);
+        self.reload_audio_routing_ui();
+        let backend = routing
+            .master
+            .device
+            .as_ref()
+            .map_or(AudioBackend::Wasapi, crate::audio::devices::backend_of)
+            .or_available(AudioBackend::compiled());
+        let ui = &mut self.audio_routing_ui;
+        ui.draft = routing;
+        ui.set_backend(backend);
+        let pending = ui.has_unapplied_edits();
+        if pending {
+            ui.notice = Some(
+                "Imported audio setup. Press APPLY to use it, or REVERT to keep this one."
+                    .to_owned(),
+            );
+        }
+        pending
+    }
+
+    /// The settings to run now: `imported`, except that the outputs stay where they play and a
+    /// playing deck keeps its input and DVS settings.
+    fn hold_live_audio(&self, imported: &mut AppSettings) -> ImportedAudio {
+        let wanted = imported.audio_routing.clone();
+        let mut running = self.settings.audio_routing.clone();
+        running.booth_gain_tenth_db = wanted.booth_gain_tenth_db;
+        let busy: [bool; 2] = std::array::from_fn(|deck| self.engine.deck_in_use(deck));
+        let mut held = [false; 2];
+        for deck in 0..2 {
+            let (old, new) = (&running.decks[deck], &wanted.decks[deck]);
+            let changes = old.device != new.device
+                || old.pair != new.pair
+                || self.settings.dvs[deck].sanitized() != imported.dvs[deck].sanitized();
+            if busy[deck] && changes {
+                held[deck] = true;
+                imported.dvs[deck] = self.settings.dvs[deck];
+                // A held record still needs DVS on.
+                imported.dvs_enabled |= imported.dvs[deck].mode != DvsMode::Int;
+            } else {
+                running.decks[deck] = new.clone();
+            }
+        }
+        if busy == [false; 2] {
+            running.mic = wanted.mic.clone();
+        }
+        let mut pending = wanted;
+        for deck in 0..2 {
+            // The mode follows the DVS settings, not the routing.
+            pending.decks[deck].mode = running.decks[deck].mode;
+        }
+        let pending = (pending != running).then_some(pending);
+        imported.audio_routing = running;
+        imported.mirror_routing_to_legacy_fields();
+        ImportedAudio { pending, held }
+    }
+
+    /// Applies loaded settings to the running app, as startup does, but leaves live audio alone
+    /// and returns what still waits.
+    fn adopt_settings(&mut self, mut settings: AppSettings) -> ImportedAudio {
         dvs::enforce_dvs_gate(&mut settings);
-        let routing_changed = settings.audio_routing != self.settings.audio_routing;
+        let audio = self.hold_live_audio(&mut settings);
         self.close_dropdown();
         self.tooltip.dismiss();
         self.keybind_capture = None;
@@ -341,7 +466,7 @@ impl State {
         self.wide_pitch = [mixer.default_pitch_range == preset::DefaultPitchRange::Pct12; 2];
         self.engine
             .set_booth_gain_db(self.settings.audio_routing.booth_gain_db());
-        dvs::restore_inputs(&self.engine, &mut self.settings);
+        dvs::restore_inputs_except(&self.engine, &mut self.settings, audio.held);
         self.dvs_preview = [None; 2];
 
         self.master_side_mode = [MasterSideMode::for_console_mode(self.settings.console_mode); 2];
@@ -375,13 +500,14 @@ impl State {
         self.apply_learn_options();
         self.apply_layout_visibility();
         self.sync_audio_routing_ui();
-        routing_changed
+        audio
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slktr_core::audio::routing::ChannelPair;
 
     #[test]
     fn a_user_skin_loads_by_id_and_a_broken_one_falls_back_to_matte() {
@@ -410,15 +536,21 @@ mod tests {
         std::fs::remove_file(dir.join("other-name.json")).unwrap();
         state.diagnostics_log.clear();
         state.reload_active_palette_from(&dir);
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(state.active_palette.bg, MATTE.bg);
         let entries = state.diagnostics_log.entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].category, LogCategory::Skin);
+
+        // A broken file is reported once, also when it is not the selected skin.
+        state.diagnostics_log.clear();
+        state.report_broken_skins(&dir);
+        state.report_broken_skins(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(state.diagnostics_log.entries().len(), 1);
     }
 
     #[test]
-    fn the_saved_layout_drives_visibility_and_keeps_mirrored_decks() {
+    fn saved_settings_drive_layout_and_imported_outputs_wait_for_apply() {
         let mut state = State::new();
         state.settings.sampler_hidden = false;
         let layout = &mut state.settings.layout_config;
@@ -438,5 +570,15 @@ mod tests {
         assert!(saved.layout_config.mirrored_decks);
         assert!(saved.layout_config.show_fx_rack && saved.layout_config.show_library);
         assert!(!saved.layout_config.show_sampler);
+
+        // An imported output must stay different from the running one until APPLY.
+        let running = state.settings.audio_routing.master.clone();
+        let mut imported = state.settings.clone();
+        imported.audio_routing.master.pair = ChannelPair::new(2);
+        let audio = state.adopt_settings(imported);
+        assert_eq!(state.settings.audio_routing.master, running);
+        assert!(state.stage_imported_routing(audio.pending.unwrap()));
+        state.sync_audio_routing_ui();
+        assert!(state.audio_routing_ui.has_unapplied_edits());
     }
 }

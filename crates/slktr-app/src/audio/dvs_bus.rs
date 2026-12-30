@@ -706,6 +706,11 @@ impl DvsDeckSlot {
             }
             DvsAudioCommand::ConfigureMachine(settings) => {
                 let sanitized = settings.sanitized();
+                // INT stops listening to the turntable, so a running measurement ends with it.
+                if sanitized.mode == DvsMode::Int && self.machine.settings().mode != DvsMode::Int {
+                    self.calibrator.cancel();
+                    self.status.publish_calibration(self.calibrator.state());
+                }
                 self.machine.configure(sanitized);
                 let config = sanitized.to_dvs_config();
                 if let Some(decoder) = &mut self.decoder {
@@ -761,10 +766,11 @@ impl DvsDeckSlot {
     ) -> DvsDriveAction {
         let want_thru = thru_audible || self.machine.effective_mode() == DvsMode::Thru;
         let block = self.process_block(engine_frames, want_thru.then_some(thru_out));
-        if let Some(b) = block.as_ref()
-            && self.calibrator.is_measuring()
-        {
-            self.calibrator.feed(b, engine_frames as u32);
+        if self.calibrator.is_measuring() {
+            match &block {
+                Some(block) => self.calibrator.feed(block, engine_frames as u32),
+                None => self.calibrator.wait(engine_frames as u32),
+            }
             self.status.publish_calibration(self.calibrator.state());
         }
         let action = self.machine.step(&DvsStepInput {

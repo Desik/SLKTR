@@ -5,7 +5,7 @@
 use super::{SettingsTab, hairline, pane};
 use crate::State;
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label};
-use crate::ui::tooltip::TooltipExt;
+use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cursor, El, Icon, col, el, icon, row};
 use slktr_core::tooltips::TooltipId;
 
@@ -81,7 +81,7 @@ fn links(p: &Palette) -> El {
         .child(
             link(p, "settings-about-website", "slktr.app", p.green)
                 .on_press(|state: &mut State| state.open_external_url("https://slktr.app/"))
-                .dynamic_tooltip("Open the SLKTR website", None),
+                .text_tooltip(tr("Open the SLKTR website", "Abrir la web de SLKTR"), None),
         )
         .child(
             link(p, "settings-help-manual", "Manual ↗", p.green)
@@ -96,7 +96,10 @@ fn links(p: &Palette) -> El {
                 p.ink,
             )
             .on_press(State::check_updates_now)
-            .tooltip_with_note(TooltipId::CheckUpdatesToggle, "Check now."),
+            .tooltip_with_note(
+                TooltipId::CheckUpdatesToggle,
+                tr("Check now.", "Comprobar ahora."),
+            ),
         )
 }
 
@@ -134,18 +137,14 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
             .child(links(p))
             .child(hairline(p)),
     );
-    // Shown once there is something to report, or so automatic checks can be turned back on.
+    // Always here: the automatic checks switch must not wait for a result that may never come.
     let update = &state.update;
-    let report =
-        update.checking || update.latest_version.is_some() || !state.settings.check_for_updates;
-    if report || (state.settings_ui.search.text.trim() != "" && shows("updates")) {
-        body = body.child(crate::ui::update_badge::update_section(
-            p,
-            state.settings.check_for_updates,
-            update.checking,
-            update.latest_version.as_deref(),
-            update.update_available,
-        ));
-    }
-    body.child(artwork(p))
+    body.child(crate::ui::update_badge::update_section(
+        p,
+        state.settings.check_for_updates,
+        update.checking,
+        update.latest_version.as_deref(),
+        update.update_available,
+    ))
+    .child(artwork(p))
 }

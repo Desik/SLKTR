@@ -60,6 +60,10 @@ After the 0.2.2 update:
 - **Mixer.** **GAIN** is now the trim, from -12 to +12 dB. **A VOL** and **B VOL** are the deck volumes, from silent to 0 dB. Choose **Sound System**, **Club** or **Standard** in [Decks & Mixer](decks-and-mixing.md#set-how-the-decks-and-mixer-feel). See [Choose the isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
 - **Tracks wait for PLAY.** Only **PREV**, **NEXT** and AutoDJ start the next track.
 
+## Settings does not close
+
+**Audio Routing** has changes that you have not applied. Press **APPLY** to use them, or **REVERT** to undo them. Then close Settings.
+
 ## No sound in the headphones
 
 - In **Audio Routing**, choose a device and pair under **Cue / Phones**, and press **APPLY**. **Off** means there is no separate output.

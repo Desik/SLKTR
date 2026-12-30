@@ -12,7 +12,7 @@ use crate::ui::dvs_scope::{
     timecode_text, unit,
 };
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
-use crate::ui::tooltip::TooltipExt;
+use crate::ui::tooltip::{Text, TooltipExt, tr};
 use crate::{DropdownId, State};
 use rune::{Color, Cursor, El, canvas_with, col, el, row};
 use slktr_core::audio::dvs::{
@@ -20,6 +20,13 @@ use slktr_core::audio::dvs::{
 };
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::settings::{ToggleSwitchSpec, toggle_switch};
+
+const ENABLE_WORDS: &str = "enable dvs timecode vinyl";
+/// The scope card, which is always shown.
+const HERO_WORDS: &str = "signal xy scope riaa correction phono";
+const TRACKING_WORDS: &str = "lead-in sticker lock signal-loss hold auto re-lock";
+const TUNING_WORDS: &str = "signal calibration input gain threshold swap channels phase level";
+pub(super) const KEYWORDS: &[&str] = &[ENABLE_WORDS, HERO_WORDS, TRACKING_WORDS, TUNING_WORDS];
 
 const SCOPE_SIZE: f32 = 176.0;
 /// Height of the scope with the L and R meters under it.
@@ -33,6 +40,11 @@ const HOLD_STEP_MS: u16 = 50;
 
 fn deck_name(deck: usize) -> &'static str {
     if deck == 0 { "Deck A" } else { "Deck B" }
+}
+
+/// The Spanish of [`deck_name`], for tooltips.
+fn plato(deck: usize) -> &'static str {
+    if deck == 0 { "plato A" } else { "plato B" }
 }
 
 fn deck_accent(p: &Palette, deck: usize) -> Color {
@@ -172,6 +184,8 @@ fn top_strip(state: &State, p: &Palette, enable: bool) -> El {
     }
     strip.child(el().grow(1.0).min_w(0.0)).child(
         row()
+            // Keeps the deck tabs the same elements when a search hides the switch before them.
+            .key("settings-dvs-deck-tabs")
             .shrink_by(0.0)
             .gap(2.0)
             .children([0, 1].map(|deck| deck_tab(state, p, deck))),
@@ -336,7 +350,16 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
         PhaseHealth::NoSignal => ("No signal", p.muted),
         PhaseHealth::Good => ("Signal healthy", p.muted),
     };
-    let input = format!("In {} · {health}", state.hardware_input_pair_label(deck));
+    let pair = state.hardware_input_pair_label(deck);
+    let input = format!("In {pair} · {health}");
+    let salud = match health {
+        "INT mode" => "Modo INT",
+        "Try Swap L/R" => "Prueba Swap L/R",
+        "Check needle" => "Revisa la aguja",
+        "No signal" => "Sin señal",
+        _ => "Señal correcta",
+    };
+    let input_help = tr(input.clone(), format!("Entrada {pair} · {salud}"));
     let riaa = settings.riaa == PhonoEq::Riaa;
     let head = row()
         .w_full()
@@ -353,7 +376,13 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
                 deck_on(state, deck),
                 move |state| set_deck_on(state, deck, !deck_on(state, deck)),
             )
-            .dynamic_tooltip(format!("Timecode on {}", deck_name(deck)), None),
+            .text_tooltip(
+                tr(
+                    format!("Timecode on {}", deck_name(deck)),
+                    format!("Timecode en el {}", plato(deck)),
+                ),
+                None,
+            ),
         );
     let routing = row()
         .w_full()
@@ -364,7 +393,7 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0)
-                .dynamic_tooltip(input.clone(), None),
+                .text_tooltip(input_help, None),
         )
         .child(
             chip(
@@ -378,7 +407,10 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
             )
             .h(22.0)
             .min_h(22.0)
-            .dynamic_tooltip("Choose the input pairs", None),
+            .text_tooltip(
+                tr("Choose the input pairs", "Elegir los pares de entrada"),
+                None,
+            ),
         );
     col()
         .grow(1.0)
@@ -460,13 +492,14 @@ fn step_button(
     key: String,
     caption: &str,
     name: String,
+    spanish: String,
     edit: impl Fn(&mut DvsDeckSettings) + 'static,
     deck: usize,
 ) -> El {
     small_chip(p, key, caption, name.clone(), move |state| {
         edit_settings(state, deck, &edit);
     })
-    .dynamic_tooltip(name, None)
+    .text_tooltip(tr(name, spanish), None)
 }
 
 /// One option card: a heading, then rows parted by hairlines.
@@ -499,6 +532,7 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
             format!("settings-dvs-lead-{key}-{deck}"),
             caption,
             format!("{} lead-in {delta:+.1} s", deck_name(deck)),
+            format!("Lead-in del {}: {delta:+.1} s", plato(deck)),
             move |next| next.set_lead_in_seconds(next.lead_in_seconds() + delta),
             deck,
         )
@@ -512,6 +546,10 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
             format!(
                 "{} signal-loss hold {sign}{HOLD_STEP_MS} ms",
                 deck_name(deck)
+            ),
+            format!(
+                "Espera sin señal del {}: {sign}{HOLD_STEP_MS} ms",
+                plato(deck)
             ),
             move |next| {
                 next.hold_ms = if longer {
@@ -565,19 +603,22 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
             SignalLossPolicy::FallbackInt,
             "INT",
             "On signal loss, keep playing at the pitch fader's speed",
+            "Sin señal, sigue a la velocidad del fader de pitch",
         ),
         (
             SignalLossPolicy::Hold,
             "HOLD",
             "On signal loss, hold the playhead until the signal returns",
+            "Sin señal, detiene el cabezal hasta que vuelva",
         ),
         (
             SignalLossPolicy::Stop,
             "STOP",
             "On signal loss, pause the deck",
+            "Sin señal, pone el plato en pausa",
         ),
     ]
-    .map(|(policy, face, accessible)| {
+    .map(|(policy, face, accessible, spanish)| {
         chip(
             p,
             format!("dvs-loss-{policy:?}-{deck}"),
@@ -590,7 +631,7 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
         .h(21.0)
         .min_h(21.0)
         .px(5.0)
-        .dynamic_tooltip(face, Some(accessible.to_owned()))
+        .text_tooltip(Text::from(face), Some(tr(accessible, spanish)))
     });
     card(p, "TRACKING & RECOVERY")
         .child(option_row(
@@ -604,13 +645,23 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
             ),
         ))
         .child(divider(p))
-        .child(option_row(p, "Sticker Lock", sticker))
-        .children(state.settings_ui.sticker_note[deck].as_ref().map(|note| {
-            label(note, TYPE_META, 500.0, p.muted)
-                .wrap()
+        // One slot for the row and its note, so the note never moves the rows below to new
+        // identities.
+        .child(
+            col()
+                .key("settings-dvs-sticker")
                 .w_full()
                 .shrink_by(0.0)
-        }))
+                .gap(6.0)
+                .child(option_row(p, "Sticker Lock", sticker))
+                .children(state.settings_ui.sticker_note[deck].as_ref().map(|note| {
+                    label(note, TYPE_META, 500.0, p.muted)
+                        .key("settings-dvs-sticker-note")
+                        .wrap()
+                        .w_full()
+                        .shrink_by(0.0)
+                })),
+        )
         .child(divider(p))
         .child(option_row(
             p,
@@ -641,9 +692,12 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
                     edit_settings(state, deck, |next| next.auto_relock = !next.auto_relock);
                 },
             )
-            .dynamic_tooltip(
-                "Auto re-lock",
-                Some("Return to timecode by itself when the signal comes back.".to_owned()),
+            .text_tooltip(
+                tr("Auto re-lock", "Reenganche automático"),
+                Some(tr(
+                    "Return to timecode by itself when the signal comes back.",
+                    "Vuelve solo al timecode cuando regresa la señal.",
+                )),
             ),
         ))
 }
@@ -681,9 +735,12 @@ fn calibration_card(state: &State, p: &Palette, deck: usize) -> El {
             .h(20.0)
             .min_h(20.0)
             .px(6.0)
-            .dynamic_tooltip(
-                "Swap channels",
-                Some("Swap the left and right timecode channels.".to_owned()),
+            .text_tooltip(
+                tr("Swap channels", "Intercambiar canales"),
+                Some(tr(
+                    "Swap the left and right timecode channels.",
+                    "Intercambia los canales izquierdo y derecho del timecode.",
+                )),
             ),
         );
     let threshold_db = settings.threshold_db();
@@ -749,15 +806,15 @@ fn calibration_card(state: &State, p: &Palette, deck: usize) -> El {
 pub(super) fn view(state: &State, p: &Palette) -> El {
     let shows = |words| state.settings_shows(SettingsTab::Dvs, words);
     let deck = state.settings_ui.dvs_deck.min(1);
-    let tracking = shows("lead-in sticker lock signal-loss hold auto re-lock");
-    let tuning = shows("input gain threshold swap channels");
+    let tracking = shows(TRACKING_WORDS);
+    let tuning = shows(TUNING_WORDS);
     let half = || col().grow(1.0).w(0.0).min_w(0.0);
     col()
         .w_full()
         .shrink_by(0.0)
         .pt(4.0)
         .gap(8.0)
-        .child(top_strip(state, p, shows("enable dvs timecode vinyl")))
+        .child(top_strip(state, p, shows(ENABLE_WORDS)))
         .child(hero_card(state, p, deck))
         .child(
             row()

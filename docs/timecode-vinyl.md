@@ -63,7 +63,7 @@ Changes on this page work at once.
 1. Choose **ABS** in the deck's mode list. For Traktor MK2, choose **REL**.
 2. In **DVS**, choose that deck under **Deck A | Deck B**. Choose your **Timecode** and set **RIAA Phono EQ**. You can also click the five bars on the deck to open this page.
 3. Play the record at normal speed.
-4. Press **Auto-Calibrate Input** and keep the record playing until it finishes.
+4. Press **Auto-Calibrate Input** and keep the record playing until it finishes. Changing the deck to **INT** cancels it.
 5. Press **Apply Recommended**, if it is shown.
 6. Choose the other deck and do the same.
 
@@ -75,7 +75,7 @@ Changes on this page work at once.
 | **Try Swap L/R** | Press **Swap L/R**. |
 | **Check needle**, with a line or flat oval | One side may be missing. Clean the needle and check both cables. |
 | An uneven or fuzzy circle | Clean the record and the needle. Check the ground wire. |
-| **No steady signal** | Check the needle, cables and preamp. Then calibrate again. |
+| **No steady signal** | Check the needle, cables and preamp. Then calibrate again. SLKTR shows this after 5 seconds without a signal. |
 
 If the signal is weak, turn up the interface first and **Input Gain** second.
 

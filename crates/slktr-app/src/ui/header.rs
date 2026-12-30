@@ -10,7 +10,7 @@ use super::learn::{KeyModeControl, LearnControl};
 use super::theme::{
     HARDWARE_RADIUS, HEADER_H, ICON_MD, Palette, TYPE_BRAND, label, mono, panel_col,
 };
-use super::tooltip::TooltipExt;
+use super::tooltip::{TooltipExt, tr};
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
 use crate::preset::{ConsoleMode, LayoutMode};
@@ -26,6 +26,18 @@ static SLKTR_MARK: Icon = Icon::svg(
     "slktr-mark",
     include_str!("../../../../assets/icons/slktr-dub-stripes-color-black.svg"),
 );
+
+impl State {
+    /// Whether the sampler is on screen. A short window shows it as a drawer that opens and closes
+    /// without changing the saved choice. The header and the Layout tab both read this.
+    pub(crate) fn sampler_shown(&self) -> bool {
+        if self.window_size()[1] < super::INLINE_SAMPLER_HEIGHT {
+            self.sampler_drawer
+        } else {
+            self.sampler_visible()
+        }
+    }
+}
 
 /// Fixed height of both split slim header wings (strictly above Deck A and Deck B).
 pub(super) const HEADER_WING_H: f32 = HEADER_H;
@@ -135,20 +147,29 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
         armed
     };
     let open = state.is_header_popover_open(HeaderPopover::Mix);
-    let tooltip = if single {
-        format!(
-            "Mix to next track ({}) · Right-click: cycle style",
-            config.style.label()
+    let style = config.style.label();
+    let (tip, help) = if single {
+        (
+            TooltipId::MixNow,
+            tr(
+                format!("Style: {style} · Right-click: cycle style"),
+                format!("Estilo: {style} · Clic derecho: cambiar estilo"),
+            ),
         )
     } else {
-        format!(
-            "Mix ({}) · Left-click: toggle · Right-click: cycle style",
-            config.style.label()
+        (
+            TooltipId::MixToggle,
+            tr(
+                format!("Style: {style} · Left-click: toggle · Right-click: cycle style"),
+                format!(
+                    "Estilo: {style} · Clic: activar o desactivar · Clic derecho: cambiar estilo"
+                ),
+            ),
         )
     };
     let mix = keycap(p, "mix-toggle", "M I X", None, lit, p.amber, 40.)
         .label("MIX")
-        .tooltip_with_note(TooltipId::MixToggle, tooltip)
+        .tooltip_with_note(tip, help)
         .on_press(State::mix_button_press)
         .on_secondary_press(
             |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| state.cycle_mix_style(),
@@ -317,7 +338,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                 .size(width, HEADER_CONTROL_H)
                 .min_h(HEADER_CONTROL_H)
                 .shrink_by(0.0)
-                .on_press(State::toggle_crossfader_curve)
+                .on_press(State::cycle_crossfader_curve)
                 .learn_press(state, ParamId::CROSSFADER_CURVE)
         }))
         .child(auto_mix)
@@ -417,9 +438,16 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
 
     let control = row()
         .key(format!("header-master-deck-{deck}-toggle"))
-        .dynamic_tooltip(
-            format!("Deck {} side of Master", if deck == 0 { "A" } else { "B" }),
-            Some("Show this deck's effect sends or its isolator.".to_owned()),
+        .text_tooltip(
+            if deck == 0 {
+                tr("Deck A side of Master", "Lado del plato A en el máster")
+            } else {
+                tr("Deck B side of Master", "Lado del plato B en el máster")
+            },
+            Some(tr(
+                "Show this deck's effect sends or its isolator.",
+                "Muestra los envíos de efectos de este plato o su aislador.",
+            )),
         )
         .h(22.0)
         .gap(4.0)
@@ -495,12 +523,6 @@ pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) ->
 /// Workspace toggles, presets, skin and MIDI. The window buttons are not part of it, so it is
 /// what gives way if the wing is ever too narrow.
 fn right_group(state: &State, p: &Palette, c: bool) -> El {
-    let short = state.window_size()[1] < super::INLINE_SAMPLER_HEIGHT;
-    let sampler = if short {
-        state.sampler_drawer
-    } else {
-        state.sampler_visible()
-    };
     let workspace_key = |id, name, glyph, active, accent, w| {
         workspace_toggle(p, id, name, glyph, active, accent, if c { 26.0 } else { w })
     };
@@ -517,9 +539,13 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 p.deck_b,
                 72.,
             )
-            .dynamic_tooltip(
-                "Show library (Tab)",
-                Some("Open or close the track library.".to_owned()),
+            .keyed_tooltip(
+                ActionId::ToggleLibrary,
+                tr("Show library", "Mostrar la biblioteca"),
+                tr(
+                    "Open or close the track library.",
+                    "Abre o cierra la biblioteca de pistas.",
+                ),
             )
             .on_press(State::toggle_dj_library)
             .learn_press(state, MidiAction::CrateToggle)
@@ -534,9 +560,13 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 p.amber,
                 78.,
             )
-            .dynamic_tooltip(
-                "Show console (F1)",
-                Some("Open or close the console and effects rack.".to_owned()),
+            .keyed_tooltip(
+                ActionId::ToggleFxConsole,
+                tr("Show console", "Mostrar la consola"),
+                tr(
+                    "Open or close the console and effects rack.",
+                    "Abre o cierra la consola y el rack de efectos.",
+                ),
             )
             .on_press(State::toggle_fx_console)
             .key_mode_press(state, ActionId::ToggleFxConsole),
@@ -546,7 +576,7 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 "sampler-toggle",
                 "SAMPLER",
                 &icons::SAMPLER,
-                sampler,
+                state.sampler_shown(),
                 p.amber,
                 74.,
             )
@@ -559,20 +589,34 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 "mic-toggle",
                 "MIC",
                 &icons::MIC,
-                state.mic_visible || state.params.get_bool(ParamId::MIC_ENABLED),
+                state.mic_visible,
                 p.violet,
                 52.,
             )
-            .dynamic_tooltip(
-                "Show microphone",
-                Some("Open or close the microphone controls.".to_owned()),
+            // A live mic shows as a dot, whether or not its panel is open.
+            .children(state.params.get_bool(ParamId::MIC_ENABLED).then(|| {
+                el().key("mic-live-dot")
+                    .pin(None, Some(1.0), Some(1.0), None)
+                    .size(7.0, 7.0)
+                    .radius(3.5)
+                    .fill(p.green)
+                    .border(1.0, p.bg)
+                    .inert()
+            }))
+            .text_tooltip(
+                tr("Show microphone", "Mostrar el micrófono"),
+                Some(tr(
+                    "Open or close the microphone controls.",
+                    "Abre o cierra los controles del micrófono.",
+                )),
             )
             .on_press(State::toggle_mic_panel)
             .key_mode_press(state, ActionId::ToggleMicPanel),
         );
     let preset =
         super::presets::preset_strip(state, c).key_mode_press(state, ActionId::TogglePresetMenu);
-    let skin = header_selector(state, p, DropdownId::Skin, p.violet, 56.);
+    let skin = header_selector(state, p, DropdownId::Skin, p.violet, 56.)
+        .key_mode_press(state, ActionId::CycleSkin);
     let key_mode = accent_keycap(
         p,
         "key-mode",

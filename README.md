@@ -27,16 +27,13 @@
 
 ## What’s new in 0.2.3
 
-- **All settings in one place, with your own keys.** Click **SETTINGS** (`≡`) to set up sound, decks, timecode, MIDI, looks and your library without leaving the decks. Choose your own keyboard shortcuts, and SLKTR warns you when two actions want the same key.
-- **Set up the screen your way.** Mirror Deck B’s controls, move and hide the effects, sampler, microphone and library, or add your own colors with a skin file. The decks and mixer stay where your hands expect them.
-- **Plug it back in and carry on.** A MIDI controller or a **LIVE** input that drops out reconnects when it returns. Save your whole setup to one `slktr-settings.json` file and load it on another computer.
-- **Make the decks feel like yours.** Set vinyl start and brake times, the crossfader cut-in, the crossover points and the default pitch range.
-- **More control without a terminal.** Booth gain, timecode lead-in, hold and re-lock, and named MIDI setups are now on screen.
-- **See what is wrong.** **Diagnostics** shows your sound and MIDI status and recent problems, ready to copy into a bug report.
+- **All settings in one place, with your own keys.** Click **SETTINGS** (`≡`) to set up sound, decks, timecode, MIDI, looks and your library. To set a shortcut, click **KEY**, click a control and press a key. SLKTR warns you when the key is already used.
+- **Set up the screen your way.** Mirror Deck B’s controls, move and hide the panels, choose one of six microphone presets or add your own colors with a skin file. On **Performance**, limit how often the screen redraws.
+- **Check your gear without a terminal.** **Diagnostics** now runs the guided equipment tests with **Assisted Test**, one step at a time. A MIDI controller or **LIVE** input that drops out reconnects when it returns, and one `slktr-settings.json` file moves your setup to another computer.
 
 > **Please read before a gig:** 0.2.3 was tested with simulated devices, not with real equipment yet. That includes reconnecting MIDI and **LIVE**, the new vinyl ramps, Booth gain and timecode. It has not had a first-start check on a real Mac or Linux computer either. Try it with your own setup first. The [changelog](CHANGELOG.md) lists the open tests.
 >
-> **Upgrading?** `≡` now opens **SETTINGS**. The old menu and the old audio and timecode windows are gone. Your saved settings and MIDI setup still load. **PLAY** and **PAUSE** now speed up and slow down like a turntable for a moment. To change this, open **SETTINGS → Deck / Mixer**.
+> **Upgrading?** `≡` now opens **SETTINGS**. The old menu and the old audio and timecode windows are gone. Your saved settings and MIDI setup still load. **PLAY** and **PAUSE** now speed up and slow down like a turntable for a moment. To change this, open **SETTINGS → Decks & Mixer**.
 >
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
@@ -65,7 +62,7 @@ Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`,
 
 1. Under **Assets** on the [releases page](https://github.com/Desik/SLKTR/releases), choose the ZIP ending in `windows-x64.zip`.
 2. Extract the whole folder. Keep **Library** next to **slktr.exe** so the sample kits load. The kit guides and credits are also in **Library**. The folder also holds **slktr-cli.exe** and **slktr-mcp.exe** for [scripts](#command-line-control-slktr-cli) and [AI assistants](#ai-assistants-slktr-mcp), and **Manual.html** for offline help.
-3. Open **slktr.exe**. Click **SETTINGS** (`≡`), open **Audio / Routing** and check the device for your speakers. Turn your speakers down, close Settings and press **Space**. While your library is empty, Deck A starts with a demo riddim.
+3. Open **slktr.exe**. Click **SETTINGS** (`≡`), open **Audio Routing** and check the device for your speakers. Turn your speakers down, close Settings and press **Space**. While your library is empty, Deck A starts with a demo riddim.
 
 The portable build is tested on Windows 11 x64. It’s unsigned and needs no installer.
 
@@ -128,7 +125,7 @@ Your system needs:
 
 **Lock the clock and edit cues.** Choose **MASTER** on a deck, then **SYNC** the other deck to match tempo and beat phase; **KEY** keeps pitch steady while speed changes, and Tape Echo **CLK** locks repeats to the master clock. Each deck has four hot-cue pads. Hold `Shift` and click **Q** to set the first beat of the bar. You also get beat-grid ticks, downbeat markers, hot-cue flags and the live phase-lock indicator.
 
-**Cue the next tune.** Open **SETTINGS → Audio / Routing**, choose a second device for **Cue / Phones**, or channels 3/4 on a four-channel interface, and click **APPLY**. You can set a **Booth** output there too. Press **A CUE** or **B CUE** and adjust **CUE MIX** in your headphones.
+**Cue the next tune.** Open **SETTINGS → Audio Routing**, choose a second device for **Cue / Phones**, or channels 3/4 on a four-channel interface, and click **APPLY**. You can set a **Booth** output there too. Press **A CUE** or **B CUE** and adjust **CUE MIX** in your headphones.
 
 **Find your sounds.** Sound Crate includes six kits covering Reggae, Roots, Steppers, Grime, UK Garage and Wheels + FX. [Browse all 96 pads](assets/presets/PADS.md) or [check keys and tempos](assets/presets/PRESETS.md). Drop your own sound onto a pad, then use **EDIT PAD** to trim the start or loop it.
 

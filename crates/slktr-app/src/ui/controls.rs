@@ -11,7 +11,7 @@ use super::theme::{
     DROPDOWN_MAX_ROWS, DROPDOWN_PAD, DROPDOWN_ROW_H, HARDWARE_RADIUS, ICON_SM, Palette, TYPE_KNOB,
     TYPE_VALUE,
 };
-use super::tooltip::TooltipExt;
+use super::tooltip::{Text, TooltipExt, tr};
 use crate::State;
 use crate::autodj::CrossfadeDirection;
 use crate::midi::mapping::MidiAction;
@@ -253,9 +253,9 @@ pub(super) fn power_button(
 }
 
 /// A tooltip that names the current choice and explains it with `id`'s localized text.
-fn named_tooltip(element: El, state: &State, title: String, id: TooltipId) -> El {
-    let detail = tooltip_for(id, state.settings.locale).detail;
-    element.dynamic_tooltip(title, Some(detail.to_owned()))
+fn named_tooltip(element: El, title: Text, id: TooltipId) -> El {
+    let detail = |locale| tooltip_for(id, locale).detail;
+    element.text_tooltip(title, Some(tr(detail(Locale::En), detail(Locale::Es))))
 }
 
 /// The tooltip for a control bound to `id`. Every knob, band fader and power switch goes
@@ -275,16 +275,22 @@ fn param_tooltip(element: El, id: ParamId) -> El {
         ParamId::MASTER_GAIN => Tip::MixerMasterGain,
         ParamId::PHONES_LEVEL => Tip::MixerPhonesGain,
         ParamId::CUE_MIX => Tip::MixerCueMix,
-        ParamId::MIC_ENABLED => Tip::MixerMicMute,
+        ParamId::MIC_ENABLED => Tip::MixerMicPower,
         ParamId::MIC_GAIN_DB => Tip::MixerMicGain,
-        ParamId::MIC_HPF_HZ => return element.tooltip_with_note(Tip::MixerMicTone, "Low cut"),
-        ParamId::MIC_EQ_LOW_DB => return element.tooltip_with_note(Tip::MixerMicTone, "Low tone"),
-        ParamId::MIC_EQ_HIGH_DB => {
-            return element.tooltip_with_note(Tip::MixerMicTone, "High tone");
+        ParamId::MIC_HPF_HZ => {
+            return element.tooltip_with_note(Tip::MixerMicTone, tr("Low cut", "Corte de graves"));
         }
-        ParamId::MIC_ECHO_SEND => return element.tooltip_with_note(Tip::MixerMicFxSend, "Echo"),
+        ParamId::MIC_EQ_LOW_DB => {
+            return element.tooltip_with_note(Tip::MixerMicTone, tr("Low tone", "Tono grave"));
+        }
+        ParamId::MIC_EQ_HIGH_DB => {
+            return element.tooltip_with_note(Tip::MixerMicTone, tr("High tone", "Tono agudo"));
+        }
+        ParamId::MIC_ECHO_SEND => {
+            return element.tooltip_with_note(Tip::MixerMicFxSend, tr("Echo", "Eco"));
+        }
         ParamId::MIC_REVERB_SEND => {
-            return element.tooltip_with_note(Tip::MixerMicFxSend, "Reverb");
+            return element.tooltip_with_note(Tip::MixerMicFxSend, tr("Reverb", "Reverb"));
         }
         ParamId::ECHO_ENABLED => Tip::FxTapeEchoToggle,
         ParamId::ECHO_TIME_MS => Tip::FxTapeEchoTime,
@@ -327,10 +333,8 @@ fn param_tooltip_in(element: El, state: &State, id: ParamId) -> El {
         if mode == IsolatorMode::SoundSystem {
             return element.tooltip(BANDS[band.min(3)]);
         }
-        let note = match state.settings.locale {
-            Locale::En => format!("Band: {}", mode.band_label(band)),
-            Locale::Es => format!("Banda: {}", mode.band_label(band)),
-        };
+        let band = mode.band_label(band);
+        let note = tr(format!("Band: {band}"), format!("Banda: {band}"));
         return element.tooltip_with_note(Tip::MixerIsoBand, note);
     }
     param_tooltip(element, id)
@@ -868,7 +872,20 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
         })
         .role("button")
         .label(clip_label)
-        .dynamic_tooltip(clip_label, Some("Clear the clip warning light.".to_owned()))
+        .text_tooltip(
+            tr(
+                clip_label,
+                if ch == 0 {
+                    "Borrar el aviso de saturación izquierdo del máster"
+                } else {
+                    "Borrar el aviso de saturación derecho del máster"
+                },
+            ),
+            Some(tr(
+                "Clear the clip warning light.",
+                "Apaga la luz de saturación.",
+            )),
+        )
         .focusable(true)
         .size(clip_pill_w, 14.0)
         .min_w(clip_pill_w)
@@ -1387,6 +1404,44 @@ fn dropdown_name(id: DropdownId) -> &'static str {
     }
 }
 
+/// The Spanish of [`dropdown_name`], for tooltips.
+fn dropdown_name_es(id: DropdownId) -> &'static str {
+    match id {
+        DropdownId::Output => "Salida máster",
+        DropdownId::PhonesOutput => "Salida de auriculares",
+        DropdownId::Skin => "Tema",
+        DropdownId::SoundPreset => "Preajuste de sonido",
+        DropdownId::SampleKit => "Preajuste de samples",
+        DropdownId::DeckInput(0) => "Entrada del plato A",
+        DropdownId::DeckInput(_) => "Entrada del plato B",
+        DropdownId::MicInput => "Entrada de micrófono",
+        DropdownId::ModulePreset(ModuleKind::Siren) => "Preajuste de dub siren",
+        DropdownId::ModulePreset(ModuleKind::Echo) => "Preajuste de eco de cinta",
+        DropdownId::ModulePreset(ModuleKind::Reverb) => "Preajuste de reverb",
+        DropdownId::ModulePreset(ModuleKind::Filter) => "Preajuste de filtro dub",
+        DropdownId::ModulePreset(ModuleKind::Mic) => "Preajuste de micrófono",
+        DropdownId::DvsMode(0) => "Modo DVS del plato A",
+        DropdownId::DvsMode(_) => "Modo DVS del plato B",
+        DropdownId::MidiPreset => "Preajuste MIDI",
+        DropdownId::AudioMatrix(AudioMatrixSlot::Master) => "Máster",
+        DropdownId::AudioMatrix(AudioMatrixSlot::Cue) => "Auriculares",
+        DropdownId::AudioMatrix(AudioMatrixSlot::Booth) => "Cabina",
+        DropdownId::AudioMatrix(AudioMatrixSlot::DeckA) => "Entrada del plato A",
+        DropdownId::AudioMatrix(AudioMatrixSlot::DeckB) => "Entrada del plato B",
+        DropdownId::AudioMatrix(AudioMatrixSlot::Mic) => "Entrada de micrófono",
+        DropdownId::AudioRate => "Frecuencia de muestreo",
+        DropdownId::AudioBuffer => "Tamaño del búfer",
+        DropdownId::AudioPair(AudioMatrixSlot::Master) => "Par de canales del máster",
+        DropdownId::AudioPair(AudioMatrixSlot::Cue) => "Par de canales de auriculares",
+        DropdownId::AudioPair(AudioMatrixSlot::Booth) => "Par de canales de cabina",
+        DropdownId::AudioPair(AudioMatrixSlot::DeckA) => "Canales de entrada del plato A",
+        DropdownId::AudioPair(AudioMatrixSlot::DeckB) => "Canales de entrada del plato B",
+        DropdownId::AudioPair(AudioMatrixSlot::Mic) => "Canales de entrada del micrófono",
+        DropdownId::DvsFormat(0) => "Vinilo de timecode del plato A",
+        DropdownId::DvsFormat(_) => "Vinilo de timecode del plato B",
+    }
+}
+
 fn dropdown_value(state: &State, id: DropdownId) -> String {
     match id {
         DropdownId::Output => state.output_device_label(),
@@ -1452,6 +1507,10 @@ fn dropdown_trigger_impl(state: &State, p: &Palette, id: crate::DropdownId, acce
     let open = state.dropdown_is_open(id);
     let full_value = dropdown_value(state, id);
     let label = format!("{}: {full_value}", dropdown_name(id));
+    let title = tr(
+        label.clone(),
+        format!("{}: {full_value}", dropdown_name_es(id)),
+    );
     let (value, tweaked) = match full_value.strip_suffix(" *") {
         Some(value) => (value.to_owned(), true),
         None => (full_value, false),
@@ -1496,30 +1555,35 @@ fn dropdown_trigger_impl(state: &State, p: &Palette, id: crate::DropdownId, acce
     // Long device and preset names are cut off on the trigger, so the tooltip spells them out.
     match id {
         DropdownId::SoundPreset => trigger.tooltip_with_note(TooltipId::PresetMenu, value.clone()),
-        DropdownId::Skin => trigger.tooltip_with_note(TooltipId::ThemeToggle, value.clone()),
-        DropdownId::ModulePreset(_) | DropdownId::DvsMode(_) | DropdownId::MidiPreset => {
-            trigger.dynamic_tooltip(label, None)
+        DropdownId::Skin => {
+            let note = match state.settings.keybinds.format_label(ActionId::CycleSkin) {
+                Some(key) => tr(
+                    format!("{value}\n{key} switches to the next skin."),
+                    format!("{value}\n{key} cambia al siguiente tema."),
+                ),
+                None => Text::from(value.clone()),
+            };
+            trigger.tooltip_with_note(TooltipId::ThemeToggle, note)
         }
-        DropdownId::SampleKit => named_tooltip(trigger, state, label, TooltipId::SamplerBank),
+        DropdownId::ModulePreset(_) | DropdownId::DvsMode(_) | DropdownId::MidiPreset => {
+            trigger.text_tooltip(title, None)
+        }
+        DropdownId::SampleKit => named_tooltip(trigger, title, TooltipId::SamplerBank),
         DropdownId::Output
         | DropdownId::PhonesOutput
         | DropdownId::DeckInput(_)
         | DropdownId::MicInput
         | DropdownId::AudioMatrix(_) => {
-            named_tooltip(trigger, state, label, TooltipId::AudioSettingsDevice)
+            named_tooltip(trigger, title, TooltipId::AudioSettingsDevice)
         }
-        DropdownId::AudioRate => {
-            named_tooltip(trigger, state, label, TooltipId::AudioSettingsSampleRate)
-        }
+        DropdownId::AudioRate => named_tooltip(trigger, title, TooltipId::AudioSettingsSampleRate),
         DropdownId::AudioBuffer => {
-            named_tooltip(trigger, state, label, TooltipId::AudioSettingsBufferSize)
+            named_tooltip(trigger, title, TooltipId::AudioSettingsBufferSize)
         }
         DropdownId::AudioPair(_) => {
-            named_tooltip(trigger, state, label, TooltipId::AudioSettingsChannelPair)
+            named_tooltip(trigger, title, TooltipId::AudioSettingsChannelPair)
         }
-        DropdownId::DvsFormat(_) => {
-            named_tooltip(trigger, state, label, TooltipId::DvsScopeFormatSelect)
-        }
+        DropdownId::DvsFormat(_) => named_tooltip(trigger, title, TooltipId::DvsScopeFormatSelect),
     }
 }
 
@@ -1875,12 +1939,12 @@ fn dropdown_row(
     let starred = favorite_slot.is_some();
     let max_favs = module.max_favorites();
     let can_star = starred || favorites.len() < max_favs;
-    let star_title = if starred {
-        "Remove favorite"
+    let (star_title, star_spanish) = if starred {
+        ("Remove favorite", "Quitar de favoritos")
     } else if can_star {
-        "Favorite"
+        ("Favorite", "Favorito")
     } else {
-        "Favorites full"
+        ("Favorites full", "Favoritos llenos")
     };
     let mark = match favorite_slot {
         Some(slot) => FavoriteMark::Number(slot + 1),
@@ -1895,7 +1959,7 @@ fn dropdown_row(
         mark,
         accent,
     )
-    .dynamic_tooltip(star_title, None)
+    .text_tooltip(tr(star_title, star_spanish), None)
     .on_press(move |state: &mut State| {
         state.toggle_fx_preset_favorite(module, preset_index);
     });

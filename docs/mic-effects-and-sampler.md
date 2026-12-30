@@ -6,7 +6,7 @@ order: 5
 
 # Effects, Microphone and Sampler
 
-This chapter covers everything you add on top of the music. If you cannot see the panels, click **CONSOLE**, **MIC** or **SAMPLER** in the top bar. To change their order, see [Choose the layout](settings-and-files.md#choose-the-layout).
+This chapter covers everything you add on top of the music. If you cannot see the panels, click **CONSOLE**, **SAMPLER** or **MIC** in the top bar. To change their order, see [Choose the layout](settings-and-files.md#choose-the-layout).
 
 ## How effects work
 
@@ -137,7 +137,7 @@ See [the picture of this view](the-screen.md#isolator-view).
 ![The left side of the microphone panel with seven numbered controls](images/microphone.webp)
 
 1. **On or off.** The badge on the right shows the state of the microphone.
-2. **Preset.** Choose a voice preset (tone and effects) without changing your microphone input, gain, mute or talkover settings.
+2. **Preset.** Choose one of six voice presets: **Default**, **Voice**, **Warm**, **Bright**, **Dub Echo** or **Space**. A preset changes the tone and effects. It does not change your microphone input, gain, mute or talkover settings.
 3. **GAIN.** How loud your voice is. The **MIC** knob in the mixer is the same control.
 4. **HPF.** Removes rumble and handling noise.
 5. **LOW** and **HIGH.** The tone of your voice.

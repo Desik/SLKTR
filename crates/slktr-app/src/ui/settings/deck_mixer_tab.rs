@@ -13,11 +13,18 @@ use crate::ui::controls::wheel_notches;
 use crate::ui::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_VALUE, label, mono,
 };
-use crate::ui::tooltip::TooltipExt;
+use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Cursor, Drag, El, Phase, Shape, Tx, WheelEvent, canvas_with, col, el, row};
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::knob::{KnobArc, KnobSpec, knob_dial};
 use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
+
+const ISOLATOR_WORDS: &str =
+    "isolator mode crossovers frequencies sub bass mid hz isolator preview faders knobs";
+const PITCH_WORDS: &str = "default pitch range 8 12";
+const CURVE_WORDS: &str = "crossfader curve blend cut linear cut-in lag";
+const VINYL_WORDS: &str = "vinyl start brake ramp";
+pub(super) const KEYWORDS: &[&str] = &[ISOLATOR_WORDS, PITCH_WORDS, CURVE_WORDS, VINYL_WORDS];
 
 const CURVE_H: f32 = 64.0;
 const FIELD_W: f32 = 46.0;
@@ -45,6 +52,7 @@ fn stepper(
     p: &Palette,
     key: &'static str,
     name: &'static str,
+    spanish: &'static str,
     text: String,
     step: f32,
     reset: f32,
@@ -86,9 +94,12 @@ fn stepper(
             true
         })
         .on_double_press(move |state: &mut State| set(state, reset, true))
-        .dynamic_tooltip(
-            name,
-            Some("Drag or scroll to change. Double-click to reset.".to_owned()),
+        .text_tooltip(
+            tr(name, spanish),
+            Some(tr(
+                "Drag or scroll to change. Double-click to reset.",
+                "Arrastra o usa la rueda para cambiar. Doble clic para restablecer.",
+            )),
         )
         .child(mono(text, TYPE_BUTTON_SMALL, 500.0, p.muted))
 }
@@ -195,7 +206,11 @@ fn crossover_row(state: &State, p: &Palette) -> El {
     let splits = crossovers(state);
     let mode = state.settings.isolator_mode;
     let defaults = mode.crossovers_hz();
-    let names = ["Sub crossover", "Bass crossover", "Mid crossover"];
+    let names = [
+        ("Sub crossover", "Cruce de subgraves"),
+        ("Bass crossover", "Cruce de graves"),
+        ("Mid crossover", "Cruce de medios"),
+    ];
     let captions = ["SUB", "BASS", "MID"];
     let keys = [
         "settings-crossover-sub",
@@ -212,7 +227,8 @@ fn crossover_row(state: &State, p: &Palette) -> El {
             .child(stepper(
                 p,
                 keys[band],
-                names[band],
+                names[band].0,
+                names[band].1,
                 format!("{:.0}", splits[band]),
                 steps[band],
                 defaults[band],
@@ -233,9 +249,12 @@ fn crossover_row(state: &State, p: &Palette) -> El {
             false,
             reset_crossovers,
         )
-        .dynamic_tooltip(
-            "Reset crossovers",
-            Some("Use the splits of the isolator mode.".to_owned()),
+        .text_tooltip(
+            tr("Reset crossovers", "Restablecer cruces"),
+            Some(tr(
+                "Use the splits of the isolator mode.",
+                "Usa los cortes del modo de aislador.",
+            )),
         ),
     );
     setting_line(p, "Crossovers · Hz", fields)
@@ -463,13 +482,39 @@ fn pitch_row(state: &State, p: &Palette) -> El {
     setting_line(p, "Default Pitch Range", row().gap(2.0).children(pills))
 }
 
+impl State {
+    /// The header's curve button: steps to the next curve and saves it.
+    pub(crate) fn cycle_crossfader_curve(&mut self) {
+        let before = self.params.get_choice(ParamId::CROSSFADER_CURVE);
+        self.toggle_crossfader_curve();
+        // Unchanged means the press only armed MIDI Learn.
+        if self.params.get_choice(ParamId::CROSSFADER_CURVE) != before {
+            self.remember_crossfader_curve();
+        }
+    }
+
+    /// Writes the curve in use to the settings file.
+    pub(crate) fn remember_crossfader_curve(&mut self) {
+        self.settings.deck_mixer.crossfader_curve =
+            CrossfaderCurveSetting::from_choice(self.params.get_choice(ParamId::CROSSFADER_CURVE));
+        persist(self);
+    }
+
+    /// Ends an AutoDJ transition, which would otherwise put the old curve back when it finishes.
+    fn take_over_crossfader_curve(&mut self) {
+        if self.autodj.is_busy() {
+            self.disengage_manual_override();
+        }
+    }
+}
+
 fn set_curve(state: &mut State, choice: usize) {
     if state.arm_learn(ParamId::CROSSFADER_CURVE) {
         return;
     }
+    state.take_over_crossfader_curve();
     state.params.set(ParamId::CROSSFADER_CURVE, choice as f32);
-    state.settings.deck_mixer.crossfader_curve = CrossfaderCurveSetting::from_choice(choice);
-    persist(state);
+    state.remember_crossfader_curve();
 }
 
 fn set_cut_in(state: &mut State, percent: f32, save: bool) {
@@ -562,6 +607,7 @@ fn curve_section(state: &State, p: &Palette) -> El {
                 p,
                 "settings-cut-in",
                 "Cut-in lag",
+                "Retardo de entrada",
                 format!("{percent:.1}"),
                 0.5,
                 DeckMixerSettings::default().crossfader_cut_in_pct,
@@ -622,6 +668,7 @@ fn vinyl_row(state: &State, p: &Palette) -> El {
             p,
             "settings-vinyl-start",
             "Vinyl start time",
+            "Tiempo de arranque del vinilo",
             format!("{start:.0}"),
             10.0,
             f32::from(defaults.vinyl_start_ms),
@@ -633,6 +680,7 @@ fn vinyl_row(state: &State, p: &Palette) -> El {
             p,
             "settings-vinyl-brake",
             "Vinyl brake time",
+            "Tiempo de frenado del vinilo",
             format!("{brake:.0}"),
             10.0,
             f32::from(defaults.vinyl_brake_ms),
@@ -649,6 +697,7 @@ fn reset_tab(state: &mut State) {
         split_mono_cue: state.settings.deck_mixer.split_mono_cue,
         ..DeckMixerSettings::default()
     };
+    state.take_over_crossfader_curve();
     state.params.set(
         ParamId::CROSSFADER_CURVE,
         defaults.crossfader_curve.to_choice() as f32,
@@ -672,19 +721,16 @@ fn reset_tab(state: &mut State) {
 pub(super) fn view(state: &State, p: &Palette) -> El {
     let shows = |words| state.settings_shows(SettingsTab::Mixer, words);
     let mut sections = Vec::new();
-    if shows("isolator mode")
-        || shows("isolator crossovers frequencies sub bass mid hz")
-        || shows("isolator preview faders knobs")
-    {
+    if shows(ISOLATOR_WORDS) {
         sections.push(isolator_card(state, p));
     }
-    if shows("default pitch range") {
+    if shows(PITCH_WORDS) {
         sections.push(pitch_row(state, p));
     }
-    if shows("crossfader curve cut-in lag") {
+    if shows(CURVE_WORDS) {
         sections.push(curve_section(state, p));
     }
-    if shows("vinyl start brake ramp") {
+    if shows(VINYL_WORDS) {
         sections.push(vinyl_row(state, p));
     }
     let mut body = pane().gap(7.0);
@@ -703,9 +749,12 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
                 false,
                 reset_tab,
             )
-            .dynamic_tooltip(
-                "Reset to default",
-                Some("Restore the deck and mixer settings on this tab.".to_owned()),
+            .text_tooltip(
+                tr("Reset to default", "Restablecer"),
+                Some(tr(
+                    "Restore the deck and mixer settings on this tab.",
+                    "Restaura los ajustes de platos y mezclador de esta pestaña.",
+                )),
             ),
         ),
     )

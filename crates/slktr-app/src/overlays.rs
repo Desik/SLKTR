@@ -426,6 +426,7 @@ mod tests {
 
             rt.try_click("audio-settings-cue-device").unwrap();
             rt.frame(FRAME);
+            // First Escape closes the open dropdown; second Escape hits the unapplied-edits guard.
             for list_open in [true, false] {
                 assert_eq!(rt.state.dropdown_open().is_some(), list_open);
                 assert!(rt.state.settings_open());
@@ -435,6 +436,15 @@ mod tests {
                 });
                 rt.frame(FRAME);
             }
+            assert!(rt.state.settings_open());
+            // Reverting unapplied audio edits lets Escape close Settings cleanly.
+            rt.try_click("audio-settings-cancel").unwrap();
+            rt.frame(FRAME);
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(FRAME);
             assert!(!rt.state.settings_open());
         }
 

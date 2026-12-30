@@ -3,7 +3,7 @@
 
 use super::controls::{down_chevron, tiny_button, tiny_button_tx};
 use super::theme::{HARDWARE_RADIUS, ICON_SM, Palette, TYPE_BUTTON_SMALL, label, mono};
-use super::tooltip::TooltipExt;
+use super::tooltip::{Text, TooltipExt, tr};
 use crate::State;
 use crate::midi::mapping::{
     BindingKind, BindingResolution, BindingSource, LearnTarget, MappingTable, MidiAction,
@@ -172,12 +172,15 @@ impl KeyModeControl for El {
                 .role("button")
                 .label(format!("{name} shortcut: {chord}"))
                 .cursor(Cursor::Pointer)
-                .dynamic_tooltip(
-                    format!("{name} · Key: {chord}"),
-                    Some(
-                        "Click to arm, then press a key to bind. Backspace/Delete unbinds."
-                            .to_owned(),
+                .text_tooltip(
+                    tr(
+                        format!("{name} · Key: {chord}"),
+                        format!("{name} · Tecla: {chord}"),
                     ),
+                    Some(tr(
+                        "Click to arm, then press a key to bind. Backspace/Delete unbinds.",
+                        "Haz clic y pulsa una tecla para asignarla. Retroceso o Supr la quita.",
+                    )),
                 )
                 .on_press(move |state: &mut State| state.arm_keybind(id))
                 .on_secondary_press(|_: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {}),
@@ -215,28 +218,32 @@ pub(super) fn key_mode_bar(state: &State) -> El {
     let p = &state.active_palette;
     let conflict = state.keybind_conflict;
     let color = if conflict.is_some() { p.red } else { p.amber };
-    let (target, detail) = if let Some((target, chord, other)) = conflict {
-        (
-            Some(target),
-            format!("{chord} is already used by {}", other.meta().label),
-        )
+    let (target, detail, help) = if let Some((target, chord, other)) = conflict {
+        let other = other.meta().label;
+        let detail = format!("{chord} is already used by {other}");
+        let help = tr(detail.clone(), format!("{chord} ya la usa {other}"));
+        (Some(target), detail, help)
     } else if let Some(target) = state.keybind_capture {
-        (
-            Some(target),
-            "Press a key · Backspace removes it · Esc cancels".to_owned(),
-        )
+        let detail = "Press a key · Backspace removes it · Esc cancels";
+        let help = tr(detail, "Pulsa una tecla · Retroceso la quita · Esc cancela");
+        (Some(target), detail.to_owned(), help)
     } else if state.status.starts_with("Could not save shortcuts") {
-        (None, state.status.clone())
+        (None, state.status.clone(), Text::from(state.status.clone()))
     } else {
-        (
-            None,
-            "Click a highlighted control, then press its key · Esc exits".to_owned(),
-        )
+        let detail = "Click a highlighted control, then press its key · Esc exits";
+        let help = tr(
+            detail,
+            "Haz clic en un control iluminado y pulsa su tecla · Esc sale",
+        );
+        (None, detail.to_owned(), help)
     };
-    let button = |key: &'static str, caption: &'static str, accessible: &'static str| {
+    let button = |key: &'static str,
+                  caption: &'static str,
+                  accessible: &'static str,
+                  spanish: &'static str| {
         compact_button(tiny_button(p, key, caption, false, p.amber, |_| {}))
             .label(accessible)
-            .dynamic_tooltip(accessible, None)
+            .text_tooltip(tr(accessible, spanish), None)
     };
     let mut bar = mode_bar("key-mode-bar", "KEY MODE", color, p.bg);
     if let Some(target) = target {
@@ -259,24 +266,42 @@ pub(super) fn key_mode_bar(state: &State) -> El {
             );
     }
     bar = bar.child(
-        mono(detail.clone(), 12., 700., color)
+        mono(detail, 12., 700., color)
             .truncate()
             .min_w(0.)
             .grow(1.)
-            .dynamic_tooltip(detail, None),
+            .text_tooltip(help, None),
     );
     if conflict.is_some() {
         bar = bar
             .child(
-                button("key-mode-swap", "Swap", "Swap the two keys")
-                    .on_press(State::swap_keybind_conflict),
+                button(
+                    "key-mode-swap",
+                    "Swap",
+                    "Swap the two keys",
+                    "Intercambiar las dos teclas",
+                )
+                .on_press(State::swap_keybind_conflict),
             )
             .child(
-                button("key-mode-cancel", "Cancel", "Keep the old keys")
-                    .on_press(State::cancel_keybind_capture),
+                button(
+                    "key-mode-cancel",
+                    "Cancel",
+                    "Keep the old keys",
+                    "Conservar las teclas anteriores",
+                )
+                .on_press(State::cancel_keybind_capture),
             );
     }
-    bar.child(button("key-mode-exit", "EXIT", "Exit key mode (Esc)").on_press(State::exit_key_mode))
+    bar.child(
+        button(
+            "key-mode-exit",
+            "EXIT",
+            "Exit key mode (Esc)",
+            "Salir del modo de teclas (Esc)",
+        )
+        .on_press(State::exit_key_mode),
+    )
 }
 
 /// `CH 1 CC 14 (14-bit)`. A binding without a channel listens on all of them.
@@ -328,42 +353,56 @@ pub(super) fn feedback(state: &State) -> Option<El> {
     }
     let p = &state.active_palette;
     let Some(target) = state.learn.selected() else {
-        let detail = if state.status.is_empty() {
-            "Click a highlighted control, then move a controller · Esc exits".to_owned()
+        let (detail, help) = if state.status.is_empty() {
+            let detail = "Click a highlighted control, then move a controller · Esc exits";
+            let help = tr(
+                detail,
+                "Haz clic en un control iluminado y mueve el controlador · Esc sale",
+            );
+            (detail.to_owned(), help)
         } else {
-            state.status.clone()
+            (state.status.clone(), Text::from(state.status.clone()))
         };
         return Some(
             mode_bar("learn-feedback", "MIDI LEARN", p.learn, p.bg).child(
-                mono(detail.clone(), 12., 700., p.learn)
+                mono(detail, 12., 700., p.learn)
                     .key("status")
                     .truncate()
                     .min_w(0.)
                     .grow(1.)
-                    .dynamic_tooltip(detail, None),
+                    .text_tooltip(help, None),
             ),
         );
     };
     let binding = binding_summary(&state.mapping, target);
-    let (badge, color, detail, current) = match state.learn.confirmation() {
-        None => (
-            "WAITING",
-            p.learn,
-            "Move a knob or fader, or press a button".to_owned(),
-            Some(format!(
-                "Current: {}",
-                binding.as_deref().unwrap_or("Unmapped")
-            )),
-        ),
+    let (badge, color, detail, help, current) = match state.learn.confirmation() {
+        None => {
+            let detail = "Move a knob or fader, or press a button";
+            (
+                "WAITING",
+                p.learn,
+                detail.to_owned(),
+                tr(detail, "Mueve un mando o fader, o pulsa un botón"),
+                Some(format!(
+                    "Current: {}",
+                    binding.as_deref().unwrap_or("Unmapped")
+                )),
+            )
+        }
         Some((event, saved)) => {
             // The table knows what the event cannot: a 14-bit upgrade or a relative encoder.
             let source = binding.unwrap_or_else(|| source_summary(event.into()));
-            let result = if saved {
-                "Saved"
+            let (result, resultado) = if saved {
+                ("Saved", "Guardado")
             } else {
-                "Not saved · use Save to retry"
+                (
+                    "Not saved · use Save to retry",
+                    "Sin guardar · usa Save para reintentar",
+                )
             };
-            ("MAPPED", p.green, format!("{source} · {result}"), None)
+            let detail = format!("{source} · {result}");
+            let help = tr(detail.clone(), format!("{source} · {resultado}"));
+            ("MAPPED", p.green, detail, help, None)
         }
     };
     let target_name = learn_target_name(target);
@@ -379,6 +418,8 @@ pub(super) fn feedback(state: &State) -> Option<El> {
         }))
         .child(
             label(&target_name, 13., 750., p.ink)
+                // Keyed: the countdown before it comes and goes.
+                .key("learn-target")
                 .truncate()
                 .max_w(220.)
                 .dynamic_tooltip(target_name.clone(), None),
@@ -391,19 +432,18 @@ pub(super) fn feedback(state: &State) -> Option<El> {
                 .shrink_by(0.)
         }))
         .child(
-            mono(detail.clone(), 12., 700., color)
+            mono(detail, 12., 700., color)
+                .key("learn-detail")
                 .truncate()
                 .min_w(0.)
                 .grow(1.)
-                .dynamic_tooltip(detail, None),
+                .text_tooltip(help, None),
         );
     if state.learn.confirmation().is_some() && state.window_size()[0] >= 1600. {
-        bar = bar.child(label(
-            "Click again to remap  ·  Esc to exit",
-            12.,
-            650.,
-            p.muted,
-        ));
+        bar = bar.child(
+            label("Click again to remap  ·  Esc to exit", 12., 650., p.muted)
+                .key("learn-remap-hint"),
+        );
     }
     Some(bar)
 }
@@ -504,7 +544,10 @@ fn preset_picker(state: &State, p: &Palette) -> El {
         .cursor(Cursor::Pointer)
         .tooltip_with_note(
             TooltipId::MidiLearnPresetPicker,
-            format!("Choose controller mapping. Presets: {names}"),
+            tr(
+                format!("Choose controller mapping. Presets: {names}"),
+                format!("Elige la asignación del controlador. Preajustes: {names}"),
+            ),
         )
         .on_press(|state: &mut State| state.toggle_dropdown(crate::DropdownId::MidiPreset))
         .on_layout(|state: &mut State, rect: [f32; 4]| {
@@ -530,6 +573,7 @@ fn toggle_pill(
     color: Color,
     tip: TooltipId,
     help: String,
+    spanish: String,
 ) -> El {
     let (fill, border, ink) = match (on, lit) {
         (true, true) => (color, color, p.bg),
@@ -556,15 +600,21 @@ fn toggle_pill(
             press_fill: None,
         },
     )
-    .tooltip_with_note(tip, help)
+    .tooltip_with_note(tip, tr(help, spanish))
 }
 
 fn takeover_pill(state: &State, p: &Palette) -> El {
     let on = state.settings.midi.soft_takeover;
-    let help = if on {
-        "Pickup ON: a knob or fader waits until it reaches the on-screen value"
+    let (help, spanish) = if on {
+        (
+            "Pickup ON: a knob or fader waits until it reaches the on-screen value",
+            "Pickup activado: un mando o fader espera hasta alcanzar el valor en pantalla",
+        )
     } else {
-        "Pickup OFF: a knob or fader takes over at once, so values can jump"
+        (
+            "Pickup OFF: a knob or fader takes over at once, so values can jump",
+            "Pickup desactivado: un mando o fader actúa al instante y los valores pueden saltar",
+        )
     };
     toggle_pill(
         p,
@@ -575,6 +625,7 @@ fn takeover_pill(state: &State, p: &Palette) -> El {
         p.green,
         TooltipId::MidiLearnPickupToggle,
         help.into(),
+        spanish.into(),
     )
     .on_press(|state: &mut State| {
         let next = !state.settings.midi.soft_takeover;
@@ -591,10 +642,19 @@ fn takeover_pill(state: &State, p: &Palette) -> El {
 fn led_pill(state: &State, p: &Palette) -> El {
     let on = state.midi_host.out.enabled();
     let port = state.midi_host.out.port();
-    let help = match (on, port) {
-        (true, Some(port)) => format!("Controller lights ON: {port}"),
-        (true, None) => "Controller lights ON, but no MIDI output is connected".to_owned(),
-        (false, _) => "Controller lights OFF".to_owned(),
+    let (help, spanish) = match (on, port) {
+        (true, Some(port)) => (
+            format!("Controller lights ON: {port}"),
+            format!("Luces del controlador activadas: {port}"),
+        ),
+        (true, None) => (
+            "Controller lights ON, but no MIDI output is connected".to_owned(),
+            "Luces del controlador activadas, pero no hay salida MIDI conectada".to_owned(),
+        ),
+        (false, _) => (
+            "Controller lights OFF".to_owned(),
+            "Luces del controlador desactivadas".to_owned(),
+        ),
     };
     let color = if port.is_some() { p.green } else { p.amber };
     toggle_pill(
@@ -606,6 +666,7 @@ fn led_pill(state: &State, p: &Palette) -> El {
         color,
         TooltipId::MidiLearnLedToggle,
         help,
+        spanish,
     )
     .on_press(|state: &mut State| {
         let next = !state.midi_host.out.enabled();
@@ -632,15 +693,30 @@ pub(crate) fn learn_bar(state: &State) -> El {
     let p = &state.active_palette;
     let bar = row().gap(4.0).h(PILL_H).items_center().shrink_by(0.);
     // Short captions, so each button spells out what it does.
-    let named = |button: El, text: &'static str| {
+    let named = |button: El, text: &'static str, spanish: &'static str| {
         compact_button(button)
             .label(text)
-            .dynamic_tooltip(text, None)
+            .text_tooltip(tr(text, spanish), None)
     };
-    let identified = |button: El, text: &'static str, tip| {
+    let identified = |button: El, text: &'static str, note: Text, tip| {
         compact_button(button)
             .label(text)
-            .tooltip_with_note(tip, text)
+            .tooltip_with_note(tip, note)
+    };
+    // The key that leaves MIDI Learn is the one that opened it.
+    let (exit, salir) = match state
+        .settings
+        .keybinds
+        .format_label(ActionId::ToggleMidiLearn)
+    {
+        Some(key) => (
+            format!("Exit MIDI Learn ({key})"),
+            format!("Salir de MIDI Learn ({key})"),
+        ),
+        None => (
+            "Exit MIDI Learn".to_owned(),
+            "Salir de MIDI Learn".to_owned(),
+        ),
     };
     bar.child(preset_picker(state, p))
         .child(takeover_pill(state, p))
@@ -655,6 +731,10 @@ pub(crate) fn learn_bar(state: &State) -> El {
                 |state| state.clear_armed_mapping(),
             ),
             "Clear the selected control's mapping",
+            tr(
+                "Clear the selected control's mapping",
+                "Borrar la asignación del control seleccionado",
+            ),
             TooltipId::MidiLearnClearBinding,
         ))
         .child(named(
@@ -662,36 +742,42 @@ pub(crate) fn learn_bar(state: &State) -> El {
                 state.reset_mapping_to_builtin()
             }),
             "Restore the built-in mapping; this replaces the current one",
+            "Restaurar la asignación de fábrica; sustituye la actual",
         ))
         .child(named(
             tiny_button(p, "map-save", "Save", false, p.blue, |state| {
-                state.save_mapping_to_config()
+                state.save_mapping_and_preset()
             }),
             "Save the mapping",
+            "Guardar la asignación",
         ))
         .child(named(
             tiny_button(p, "map-load", "Load", false, p.blue, |state| {
                 state.load_mapping_from_config()
             }),
             "Load the saved mapping",
+            "Cargar la asignación guardada",
         ))
         .child(named(
             tiny_button_tx(p, "map-export", "Export", false, p.blue, |_, tx| {
                 super::actions::export_mapping(tx)
             }),
             "Export the mapping to a file",
+            "Exportar la asignación a un archivo",
         ))
         .child(named(
             tiny_button_tx(p, "map-import", "Import", false, p.blue, |_, tx| {
                 super::actions::import_mapping(tx)
             }),
             "Import a mapping from a file",
+            "Importar una asignación de un archivo",
         ))
         .child(identified(
             tiny_button(p, "learn-exit", "EXIT", false, p.learn, |state| {
                 state.toggle_midi_learn()
             }),
-            "Exit MIDI Learn (F6)",
+            "Exit MIDI Learn",
+            tr(exit, salir),
             TooltipId::MidiLearnExit,
         ))
 }

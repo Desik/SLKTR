@@ -120,6 +120,10 @@ pub struct DvsDeckSettings {
     /// `0.0..=3600.0`; non-finite values read as 0. Applied in ABS mode.
     #[serde(default)]
     pub lead_in_offset_secs: f32,
+    /// Counts the DJ's mode picks, so picking the saved mode again still reaches the machine.
+    /// Set it through [`Self::select_mode`]. Never saved.
+    #[serde(skip)]
+    pub selection: u32,
 }
 
 // Sanitized settings are always finite, so the marker trait holds for every value the app uses.
@@ -139,11 +143,19 @@ impl Default for DvsDeckSettings {
             hold_ms: 300,
             auto_relock: true,
             lead_in_offset_secs: 0.0,
+            selection: 0,
         }
     }
 }
 
 impl DvsDeckSettings {
+    /// The DJ picks a mode. Unlike writing `mode`, this takes effect even when `mode` is already
+    /// saved, for example to return to ABS after a cue switched the deck to REL.
+    pub fn select_mode(&mut self, mode: DvsMode) {
+        self.mode = mode;
+        self.selection = self.selection.wrapping_add(1);
+    }
+
     /// Copy with every number inside its documented range.
     pub fn sanitized(self) -> Self {
         Self {
@@ -380,13 +392,19 @@ impl DvsMachine {
     }
 
     /// Applies saved settings. Safe to call on every block: the mode changes only when the
-    /// setting itself changes, so an automatic ABS to REL switch is kept.
+    /// setting changes or the DJ picks it again, so an automatic ABS to REL switch is kept.
     pub fn configure(&mut self, settings: DvsDeckSettings) {
-        let mode_changed = settings.mode != self.settings.mode;
-        self.settings = settings.sanitized();
-        if mode_changed {
+        let settings = settings.sanitized();
+        let picked =
+            settings.mode != self.settings.mode || settings.selection != self.settings.selection;
+        // A new lead-in or Sticker Lock moves the track under the needle: follow it at once.
+        let remapped = settings.lead_in_tenths_sec != self.settings.lead_in_tenths_sec
+            || settings.lead_in_offset_secs != self.settings.lead_in_offset_secs;
+        self.settings = settings;
+        if picked {
             self.set_mode(settings.mode);
         }
+        self.align |= remapped;
     }
 
     /// Selects a mode. Choosing ABS again after an automatic switch to REL returns to the needle
@@ -725,6 +743,7 @@ fn scale_frames(frames: u32, from: u32, to: u32) -> u32 {
 
 /// Calibration runs for this many seconds at the calibrator's sample rate.
 const CALIBRATION_SECONDS: u32 = 2;
+const CALIBRATION_TIMEOUT_SECONDS: u32 = 5;
 /// Per-channel RMS level that calibration aims for.
 const CALIBRATION_LEVEL_DB: f32 = -12.0;
 /// Distance from the calibrated level down to the signal threshold.
@@ -767,6 +786,8 @@ pub struct DvsCalibrator {
     state: DvsCalibrationState,
     applied_gain_db: f32,
     confidence_sum: f64,
+    /// Frames since the last decoded block of a running measurement.
+    silent_frames: u32,
 }
 
 impl Default for DvsCalibrator {
@@ -788,6 +809,7 @@ impl DvsCalibrator {
             state: DvsCalibrationState::default(),
             applied_gain_db: 0.0,
             confidence_sum: 0.0,
+            silent_frames: 0,
         }
     }
 
@@ -814,6 +836,7 @@ impl DvsCalibrator {
             // These two are sums weighted by frames, so scaling them keeps the same averages.
             *phase_err_sum *= scale;
             self.confidence_sum *= scale;
+            self.silent_frames = scale_frames(self.silent_frames, from, sample_rate);
         }
         self.sample_rate = sample_rate;
     }
@@ -836,6 +859,7 @@ impl DvsCalibrator {
     pub fn start_with_gain(&mut self, gain_db: f32) {
         self.applied_gain_db = if gain_db.is_finite() { gain_db } else { 0.0 };
         self.confidence_sum = 0.0;
+        self.silent_frames = 0;
         self.state = DvsCalibrationState::Measuring {
             elapsed_frames: 0,
             target_frames: self.sample_rate.saturating_mul(CALIBRATION_SECONDS),
@@ -858,6 +882,18 @@ impl DvsCalibrator {
         *self = Self::with_sample_rate(self.sample_rate);
     }
 
+    /// Counts `frames` of output time that brought no decoded block. A running measurement fails
+    /// after five seconds of them, so it cannot wait forever for a missing input.
+    pub fn wait(&mut self, frames: u32) {
+        if !self.is_measuring() {
+            return;
+        }
+        self.silent_frames = self.silent_frames.saturating_add(frames);
+        if self.silent_frames >= self.sample_rate.saturating_mul(CALIBRATION_TIMEOUT_SECONDS) {
+            self.state = DvsCalibrationState::Failed;
+        }
+    }
+
     /// Adds one decoded block covering `frames`. Does nothing unless a measurement is running.
     pub fn feed(&mut self, block: &DvsBlock, frames: u32) {
         let DvsCalibrationState::Measuring {
@@ -871,6 +907,7 @@ impl DvsCalibrator {
         else {
             return;
         };
+        self.silent_frames = 0;
         *elapsed_frames = elapsed_frames.saturating_add(frames);
         let [left, right] = block.level_db;
         let usable = block.confidence >= KEEP_CONFIDENCE
@@ -1063,7 +1100,9 @@ mod tests {
             }
             assert!((rig.deck.position() / RATE - 20.0).abs() < 0.01);
 
-            rig.machine.set_mode(DvsMode::Abs);
+            let mut picked = settings(DvsMode::Abs);
+            picked.select_mode(DvsMode::Abs);
+            rig.machine.configure(picked);
             let action = rig.step(Some(block(0.0, Some(5.0))));
             assert_eq!(action.state, DvsMachineState::Locked);
             assert_eq!(action.seek_to_frame, Some(5 * u64::from(ENGINE_RATE)));
@@ -1286,6 +1325,12 @@ mod tests {
             while calibrator.is_measuring() {
                 calibrator.feed(&DvsBlock::default(), 512);
             }
+            assert_eq!(calibrator.state(), DvsCalibrationState::Failed);
+            // With no decoded block at all, the run fails instead of staying at 0%.
+            calibrator.start();
+            calibrator.wait(ENGINE_RATE * 4);
+            assert!(calibrator.is_measuring());
+            calibrator.wait(ENGINE_RATE);
             assert_eq!(calibrator.state(), DvsCalibrationState::Failed);
             calibrator.start();
             calibrator.cancel();

@@ -12,7 +12,7 @@ order: 8
 2. Check the bottom line. It shows the name of your controller.
 3. Move a fader to see if something moves on screen.
 
-If you unplug it, SLKTR waits and connects again when it returns. The lights come back too. If it does nothing, load a preset or assign the controls yourself.
+If you unplug it, SLKTR waits and connects again when it returns. The lights come back too. SLKTR turns the lights off when you close it or choose another **Output**. If it does nothing, load a preset or assign the controls yourself.
 
 ## The MIDI page
 
@@ -56,7 +56,7 @@ Choosing a preset replaces your current setup, and turns off the lights of the o
 3. Move the knob or fader, or press the button on your controller. The bar shows **MAPPED**.
 4. Repeat for other controls, then click **EXIT** or press `Esc`.
 
-Turning on **MIDI** ends [KEY mode](keyboard-and-mouse.md#set-keys-on-the-console), which sets keyboard shortcuts. SLKTR saves each assignment at once, and your controller keeps working while you assign. A newly assigned sound band knob is normal (0 dB) when it points straight up (CC 64).
+Turning on **MIDI** ends [KEY mode](keyboard-and-mouse.md#set-keys-on-the-console), which sets keyboard shortcuts. Opening Settings ends MIDI Learn. SLKTR saves each assignment at once, and your controller keeps working while you assign. A newly assigned sound band knob is normal (0 dB) when it points straight up (CC 64).
 
 While the bar is open, click the control on screen and press `Backspace` to remove its assignment.
 
@@ -77,7 +77,7 @@ While the bar is open, click the control on screen and press `Backspace` to remo
 
 The same five buttons are in the bar and on the **MIDI** page.
 
-On the **MIDI** page, when a setup that you saved by name is selected, **Save** also updates it. **Delete** removes it after you click **Confirm delete**. The loaded mapping stays.
+When a setup that you saved by name is selected, **Save** also updates it, both in the bar and on the page. On the **MIDI** page, **Delete** removes it after you click **Confirm delete**. The loaded mapping stays.
 
 ## Setups from before 0.2.2
 

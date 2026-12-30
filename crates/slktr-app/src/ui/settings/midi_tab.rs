@@ -10,7 +10,7 @@ use crate::ui::learn::{
     forget_midi_preset_names, is_saved_midi_preset, learn_target_name, midi_preset_names,
 };
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
-use crate::ui::tooltip::TooltipExt;
+use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row};
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::{MidiPresetLoadParams, MidiPresetSaveParams, MidiSetParams};
@@ -56,6 +56,11 @@ impl MidiTabState {
     /// Forgets what must not survive leaving the tab.
     pub(crate) fn leave(&mut self) {
         *self = Self::default();
+    }
+
+    /// Closes the open list, if there is one. True when it did.
+    pub(crate) fn close_open_dropdown(&mut self) -> bool {
+        self.menu.take().is_some()
     }
 }
 
@@ -265,7 +270,7 @@ pub(super) fn header_action(_state: &State, p: &Palette) -> Option<El> {
             .tooltip(TooltipId::MidiLearn)
             .on_press(|state: &mut State| {
                 state.close_settings();
-                if !state.learn.active() {
+                if !state.settings_open() && !state.learn.active() {
                     state.toggle_midi_learn();
                 }
             }),
@@ -334,7 +339,16 @@ fn device_section(state: &State, p: &Palette) -> El {
             label(&note, TYPE_META, 500.0, p.muted)
                 .truncate()
                 .w_full()
-                .dynamic_tooltip(note.clone(), Some(state.midi.status().to_owned())),
+                .text_tooltip(
+                    tr(
+                        note.clone(),
+                        format!(
+                            "Elegido: {} · Restaura los LED al reconectar",
+                            wanted_in.unwrap_or("Automático")
+                        ),
+                    ),
+                    Some(state.midi.status().into()),
+                ),
         )
         .child(
             row()
@@ -436,19 +450,22 @@ fn load_preset(state: &mut State, index: usize) {
     }
 }
 
-/// Saves the mapping, and writes it back into the saved preset in use.
-fn save_mapping(state: &mut State) {
-    state.save_mapping_to_config();
-    let name = state.midi_host.active_preset.clone();
-    if !is_saved_midi_preset(&name) {
-        return;
-    }
-    let params = MidiPresetSaveParams {
-        name,
-        overwrite: true,
-    };
-    if let Err(error) = state.ipc_midi_preset_save(params) {
-        state.status = format!("Could not save MIDI preset: {}", error.message);
+impl State {
+    /// Save, in Settings and in the MIDI Learn bar: saves the mapping, and writes it back into
+    /// the saved preset in use.
+    pub(crate) fn save_mapping_and_preset(&mut self) {
+        self.save_mapping_to_config();
+        let name = self.midi_host.active_preset.clone();
+        if !is_saved_midi_preset(&name) {
+            return;
+        }
+        let params = MidiPresetSaveParams {
+            name,
+            overwrite: true,
+        };
+        if let Err(error) = self.ipc_midi_preset_save(params) {
+            self.status = format!("Could not save MIDI preset: {}", error.message);
+        }
     }
 }
 
@@ -481,30 +498,48 @@ fn preset_section(state: &State, p: &Palette) -> El {
         .gap(5.0)
         .child(
             button_face(p, "settings-midi-default", "Default", false)
-                .dynamic_tooltip(
-                    "Restore the built-in mapping; this replaces the current one",
+                .text_tooltip(
+                    tr(
+                        "Restore the built-in mapping; this replaces the current one",
+                        "Restaurar la asignación de fábrica; sustituye la actual",
+                    ),
                     None,
                 )
                 .on_press(State::reset_mapping_to_builtin),
         )
         .child(
             button_face(p, "settings-midi-save", "Save", false)
-                .dynamic_tooltip("Save the mapping", None)
-                .on_press(save_mapping),
+                .text_tooltip(tr("Save the mapping", "Guardar la asignación"), None)
+                .on_press(State::save_mapping_and_preset),
         )
         .child(
             button_face(p, "settings-midi-load", "Load", false)
-                .dynamic_tooltip("Load the saved mapping", None)
+                .text_tooltip(
+                    tr("Load the saved mapping", "Cargar la asignación guardada"),
+                    None,
+                )
                 .on_press(State::load_mapping_from_config),
         )
         .child(
             button_face(p, "settings-midi-export", "Export", false)
-                .dynamic_tooltip("Export the mapping to a file", None)
+                .text_tooltip(
+                    tr(
+                        "Export the mapping to a file",
+                        "Exportar la asignación a un archivo",
+                    ),
+                    None,
+                )
                 .on_press(|_: &mut State, tx: &mut Tx| crate::ui::actions::export_mapping(tx)),
         )
         .child(
             button_face(p, "settings-midi-import", "Import", false)
-                .dynamic_tooltip("Import a mapping from a file", None)
+                .text_tooltip(
+                    tr(
+                        "Import a mapping from a file",
+                        "Importar una asignación de un archivo",
+                    ),
+                    None,
+                )
                 .on_press(|_: &mut State, tx: &mut Tx| crate::ui::actions::import_mapping(tx)),
         );
 
@@ -534,7 +569,10 @@ fn preset_section(state: &State, p: &Palette) -> El {
                 .children(saved.then(|| {
                     let caption = if armed { "Confirm delete" } else { "Delete" };
                     button_face(p, "settings-midi-delete", caption, armed)
-                        .dynamic_tooltip("Delete this saved preset", None)
+                        .text_tooltip(
+                            tr("Delete this saved preset", "Borrar este preajuste guardado"),
+                            None,
+                        )
                         .on_press(delete_preset)
                 })),
         )
@@ -567,9 +605,12 @@ fn behavior_section(state: &State, p: &Palette) -> El {
         .gap(5.0)
         .child(
             toggle_pill(p, "settings-midi-14bit", "14-BIT", fine)
-                .dynamic_tooltip(
-                    "Learn 14-bit controls",
-                    Some("A matching fine message raises a new mapping to 14-bit.".to_owned()),
+                .text_tooltip(
+                    tr("Learn 14-bit controls", "Aprender controles de 14 bits"),
+                    Some(tr(
+                        "A matching fine message raises a new mapping to 14-bit.",
+                        "Un mensaje fino coincidente sube la asignación a 14 bits.",
+                    )),
                 )
                 .on_press(move |state: &mut State| {
                     state.midi_host.learn_options.fourteen_bit = !fine;
@@ -610,7 +651,13 @@ fn behavior_section(state: &State, p: &Palette) -> El {
                 encoder_name.to_owned(),
                 ENCODER_W,
             )
-            .dynamic_tooltip("How new knob mappings read an endless encoder", None),
+            .text_tooltip(
+                tr(
+                    "How new knob mappings read an endless encoder",
+                    "Cómo leen un encoder sin fin las nuevas asignaciones",
+                ),
+                None,
+            ),
         ))
 }
 

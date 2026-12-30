@@ -280,6 +280,21 @@ impl MidiHost {
             let _ = self.out.enqueue_batch(&self.out_batch);
         }
     }
+
+    /// Changes the output port. The old controller gets "all LEDs off" first, and the new one is
+    /// lit again on the next sync.
+    fn switch_output(&mut self, wanted: Option<&str>) {
+        self.all_off();
+        // Closing the old port sends everything still queued for it.
+        self.out.select_port(wanted);
+        self.feedback.invalidate();
+    }
+
+    /// Turns every controller light off and closes the output once that has been sent. For exit.
+    pub(crate) fn shutdown_outputs(&mut self) {
+        self.all_off();
+        self.out.close();
+    }
 }
 
 enum MidiMonitorInput {
@@ -923,8 +938,7 @@ impl State {
         if let Some(ref output_raw) = params.output_port {
             let wanted = normalize_port_request(output_raw);
             self.settings.midi.output_port = wanted.map(str::to_owned);
-            self.midi_host.out.select_port(wanted);
-            self.midi_host.feedback.invalidate();
+            self.midi_host.switch_output(wanted);
         }
         if let Some(feedback) = params.feedback_enabled {
             self.settings.midi.feedback_enabled = feedback;
@@ -1378,6 +1392,22 @@ mod tests {
             assert_eq!(state.midi_host.out.take_mock_sent(), off);
             state.sync_midi_feedback();
             assert!(!state.midi_host.out.take_mock_sent().is_empty());
+
+            // Changing the output port and quitting turn the lights off too.
+            off.clear();
+            state.midi_host.feedback.all_off(&mut off);
+            let params = MidiSetParams {
+                output_port: Some("Other".into()),
+                feedback_enabled: Some(false),
+                ..MidiSetParams::default()
+            };
+            state
+                .ipc_midi_set(params, &mut false)
+                .expect("switch output");
+            assert!(state.midi_host.out.take_mock_sent().starts_with(&off));
+            state.midi_host.out.set_enabled(true);
+            state.midi_host.shutdown_outputs();
+            assert_eq!(state.midi_host.out.take_mock_sent(), off);
         }
 
         // Dvs mode feedback drives mock midi out on state change.

@@ -72,7 +72,7 @@ macro_rules! tooltip_ids {
 tooltip_ids! {
     // Header and layout
     HamburgerMenu, LayoutSingleDeck, LayoutDualDeck, ConsoleSelector,
-    ConsoleMaster, ThemeToggle, MidiLearn, KeybindModeToggle, AutoDjToggle, AutoDjSettings, MixToggle, MixSettings,
+    ConsoleMaster, ThemeToggle, MidiLearn, KeybindModeToggle, AutoDjToggle, AutoDjSettings, MixToggle, MixNow, MixSettings,
     WindowMinimize, WindowMaximize, WindowClose, AudioMatrix, DvsScopeOpen,
     DvsEnableToggle, TooltipModeSelector, LanguageSelector, CheckUpdatesToggle, ResetLibrary,
     PresetMenu, SamplerToggle, HelpManual, WaveformMode, WaveformStyle, WaveformColorPreset,
@@ -87,7 +87,7 @@ tooltip_ids! {
     // Mixer
     MixerIsoHigh, MixerIsoMid, MixerIsoMidLow, MixerIsoLow, MixerIsoBand, MixerIsoKill,
     MixerChannelGain, MixerChannelFader, MixerChannelCue, MixerChannelFxPunch, MixerChannelFxSend, MixerMasterGain,
-    MixerMicMute, MixerMicPtt, MixerMicGain, MixerMicTone, MixerMicFxSend, MixerPhonesGain,
+    MixerMicPower, MixerMicMute, MixerMicPtt, MixerMicGain, MixerMicTone, MixerMicFxSend, MixerPhonesGain,
     MixerCueMix, MixerSplitCue, MixerCrossfader, MixerCrossfaderCurve,
     // Library, crates, queue and sampler
     LibrarySearch, LibrarySearchClear, LibraryAddFolder, LibraryEnterTarget, LibraryRelink,
@@ -109,7 +109,7 @@ tooltip_ids! {
     AudioBackendWasapi, AudioBackendAsio, AudioBackendAsioLocked, AudioBackendAsioSdk,
     DvsScopeDeckSelect, DvsScopeFormatSelect, DvsScopeRiaaToggle, DvsScopeGainTrim,
     DvsScopeNoiseThreshold, DvsScopeCalibrate, DvsStickerLockSet, DvsStickerLockReset,
-    DvsScopeClose, MidiLearnPresetPicker,
+    SettingsClose, MidiLearnPresetPicker,
     MidiLearnPickupToggle, MidiLearnLedToggle, MidiLearnClearBinding, MidiLearnExit,
     SmartCrateAddRule, SmartCrateRemoveRule, SmartCrateSave, SmartCrateCancel, ExitModalCancel,
     ExitModalConfirm, PresetReplace,
@@ -150,7 +150,7 @@ const fn key(title: &'static str, detail: &'static str, shortcut: &'static str) 
 fn en_spec(id: TooltipId) -> TooltipSpec {
     use TooltipId as Id;
     match id {
-        Id::HamburgerMenu => tip("Settings", "Open audio routing and general app options."),
+        Id::HamburgerMenu => tip("Settings", "Open or close Settings."),
         Id::KeybindModeToggle => tip(
             "Key mode",
             "Click a highlighted control, then press the key you want for it.",
@@ -169,7 +169,7 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "DJ console",
             "Show the mixer controls laid out for blending two decks.",
         ),
-        Id::ThemeToggle => key("Change theme", "Open the color theme picker.", "/"),
+        Id::ThemeToggle => key("Change theme", "Choose a color skin from the list.", "/"),
         Id::MidiLearn => key(
             "MIDI learn",
             "Assign a button or knob on your controller to an app control.",
@@ -187,6 +187,7 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Automatic mix",
             "Turn automatic transitions between the decks on or off.",
         ),
+        Id::MixNow => tip("Mix now", "Mix to the next track now."),
         Id::MixSettings => tip(
             "Mix settings",
             "Choose the style and length of automatic transitions.",
@@ -420,6 +421,10 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Choose whether this deck goes through the effects.",
         ),
         Id::MixerMasterGain => tip("Master volume", "Set how loud the main speakers are."),
+        Id::MixerMicPower => tip(
+            "Microphone on or off",
+            "Turn the microphone channel on or off.",
+        ),
         Id::MixerMicMute => tip("Mute microphone", "Switch the microphone off or on."),
         Id::MixerMicPtt => tip(
             "Push to talk",
@@ -465,7 +470,7 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         ),
         Id::LibraryEnterTarget => key(
             "Enter target",
-            "Choose which deck loads the selected track when you press Enter. Click to switch decks.",
+            "Choose which deck loads the selected track when you press the load key. Click to switch decks.",
             "Enter",
         ),
         Id::LibraryRelink => tip(
@@ -601,10 +606,9 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Choose which pair of sockets on the device gets this sound.",
         ),
         Id::AudioSettingsApply => tip("Apply audio settings", "Use these audio choices now."),
-        Id::AudioSettingsCancel => key(
-            "Cancel audio changes",
-            "Close without changing the audio settings.",
-            "Esc",
+        Id::AudioSettingsCancel => tip(
+            "Undo unapplied changes",
+            "Go back to the audio settings in use now.",
         ),
         Id::AudioSettingsRefresh => {
             tip("Refresh devices", "Look again for connected sound devices.")
@@ -669,11 +673,14 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Reset Sticker Lock",
             "Return the ABS timecode zero point to the start of the record.",
         ),
-        Id::DvsScopeClose => key("Close scope", "Close the timecode scope.", "Esc"),
-        Id::MidiLearnPresetPicker => tip(
-            "Controller preset",
-            "Load or save a set of controller assignments.",
+        Id::SettingsClose => key(
+            "Close settings",
+            "Close Settings and go back to the app.",
+            "Esc",
         ),
+        Id::MidiLearnPresetPicker => {
+            tip("Controller preset", "Load a set of controller assignments.")
+        }
         Id::MidiLearnPickupToggle => tip(
             "Soft takeover",
             "Ignore a knob until it reaches the current value, to avoid jumps.",

@@ -159,6 +159,10 @@ pub const SOUND_PRESET_LABELS: [&str; 5] = [
     "Steppers / Club",
 ];
 
+/// How often MIDI, DVS and automation run. It does not follow the frame cap.
+const CONTROL_STEP: Duration = Duration::from_millis(8);
+/// How often the open Appearance tab looks for broken skin files.
+const SKIN_CHECK_SECONDS: f64 = 2.0;
 /// A full two-unit throw (Deck A to Deck B) takes this long at the UI poll rate.
 const AUTO_CROSSFADE_SECONDS: f32 = 1.5;
 /// Title shown in the custom in-app exit confirmation modal.
@@ -1304,6 +1308,14 @@ pub struct State {
     clip_until: f64,
     clip_until_lr: [f64; 2],
     last_poll: f64,
+    /// Poll clock of the last control step, which runs faster than the view step at `last_poll`.
+    last_control: f64,
+    /// A control step changed something the next view step has to draw.
+    view_dirty: bool,
+    /// Poll clock of the last look for broken skin files.
+    last_skin_check: f64,
+    /// Skin files already reported to Diagnostics as broken.
+    reported_skins: HashSet<PathBuf>,
     last_gr_tenths: i32,
     last_elapsed_secs: [i64; 2],
     last_remaining_secs: [i64; 2],
@@ -1333,6 +1345,8 @@ pub struct QueuePanelItem {
 impl State {
     fn new() -> Self {
         let mut state = Self::with_library(library_target());
+        // An Assisted Test cut off by a crash or a quit leaves its changes on the undo list.
+        state.restore_assisted_test_changes();
         state.start_ipc_if_enabled();
         state.start_update_checker();
         state
@@ -1977,6 +1991,10 @@ impl State {
             clip_until: 0.0,
             clip_until_lr: [0.0; 2],
             last_poll: -1.0,
+            last_control: -1.0,
+            view_dirty: false,
+            last_skin_check: 0.0,
+            reported_skins: HashSet::new(),
             last_gr_tenths: i32::MIN,
             last_elapsed_secs: [i64::MIN; 2],
             last_remaining_secs: [i64::MIN; 2],
@@ -1998,6 +2016,7 @@ impl State {
         }
         state.apply_learn_options();
         state.reload_active_palette();
+        state.report_broken_skins(&config_io::skins_dir());
         // Tests share one settings folder, so a test starts with every panel at its default.
         if !cfg!(test) {
             state.apply_layout_visibility();
@@ -2214,6 +2233,10 @@ impl State {
             self.learn.toggle();
         }
         self.close_settings();
+        // Unapplied audio edits keep Settings open, and KEY mode works on the console behind it.
+        if self.settings_open() {
+            return;
+        }
         self.close_top_popover();
         self.cancel_keybind_capture();
         self.key_mode = true;
@@ -8539,7 +8562,21 @@ impl State {
     }
 
     fn handle_midi(&mut self, event: MidiEvent, tx: &mut Tx) -> bool {
-        self.handle_midi_event(event, tx)
+        let curve = self.params.get_choice(ParamId::CROSSFADER_CURVE);
+        let split = self.params.get_bool(ParamId::CUE_SPLIT_MONO);
+        let handled = self.handle_midi_event(event, tx);
+        // A mapped control writes these two directly, so save them as the on-screen buttons do.
+        if self.params.get_choice(ParamId::CROSSFADER_CURVE) != curve {
+            self.remember_crossfader_curve();
+        }
+        let split_now = self.params.get_bool(ParamId::CUE_SPLIT_MONO);
+        if split_now != split {
+            self.settings.deck_mixer.split_mono_cue = split_now;
+            if let Err(error) = self.save_mixer_choice() {
+                self.status = format!("Could not save settings: {error}");
+            }
+        }
+        handled
     }
 
     pub fn toggle_recording(&mut self, tx: &mut Tx) {
@@ -8784,58 +8821,26 @@ impl State {
         rebuild
     }
 
-    fn poll(&mut self, time: f64, tx: &mut Tx) -> bool {
-        use std::fmt::Write as _;
-        // Re-arm wake cadence according to the persisted Performance settings.
-        let minimized = self.window_size()[0] <= 1.0 || self.window_size()[1] <= 1.0;
-        let wake_ms = if self.settings.performance.reduce_when_minimized && minimized {
-            250
-        } else {
-            match self.settings.performance.waveform_fps_cap.target_fps() {
-                Some(30) => 33,
-                Some(60) => 16,
-                Some(fps) => (1000 / u64::from(fps.max(1))).max(8),
-                None => 8,
-            }
-        };
-        tx.wake_after(Duration::from_millis(wake_ms));
-        // Before the gate so a wake from an IPC client is answered at once.
-        let ipc_changed = self.drain_ipc();
-        let min_step = wake_ms as f64 / 1000.0;
-        if time - self.last_poll < min_step - 1.0e-6 {
-            return ipc_changed;
-        }
-        let elapsed = if self.last_poll < 0.0 {
+    /// Everything that reaches the sound or a controller. It runs at [`CONTROL_STEP`] whatever
+    /// the frame cap or the window state, so neither adds latency. Returns true when the view has
+    /// to be rebuilt.
+    fn poll_controls(&mut self, time: f64, tx: &mut Tx) -> bool {
+        let elapsed = if self.last_control < 0.0 {
             0.0
         } else {
-            (time - self.last_poll) as f32
+            (time - self.last_control).max(0.0) as f32
         };
-        self.last_poll = time;
+        self.last_control = time;
 
-        let midi_health_changed = self.poll_midi_host();
-        let dvs_changed = self.poll_dvs();
-        // The platter marker repaints through its own live revision, so it does not rebuild the view.
-        if !(self.settings.performance.pause_hidden_previews && self.settings_open()) {
-            self.poll_dvs_platter(elapsed);
-        }
+        let mut changed = self.poll_midi_host();
+        self.engine.poll_dvs_bus(&self.settings.dvs);
         let crossfader_before_midi = self.params.get(ParamId::CROSSFADER);
-        let mut midi_changed = false;
         self.midi.drain_into(&mut self.midi_batch);
         for index in 0..self.midi_batch.len() {
             let event = self.midi_batch[index];
-            midi_changed |= self.handle_midi(event, tx);
-        }
-        // A handled CC requests a redraw, but must not consume the housekeeping tick.
-        let mut changed = ipc_changed || midi_health_changed || dvs_changed || midi_changed;
-        changed |= self.poll_assisted_test();
-        for flash in &mut self.instant_double_flash {
-            if *flash > 0.0 {
-                *flash = (*flash - elapsed).max(0.0);
-                changed = true;
-            }
+            changed |= self.handle_midi(event, tx);
         }
         let now = Instant::now();
-        changed |= self.tooltip.tick(now);
         for deck in 0..2 {
             if let Some((direction, deadline)) = self.pitch_repeat[deck]
                 && now >= deadline
@@ -8846,6 +8851,128 @@ impl State {
                 self.pitch_repeat[deck] = Some((direction, now + Duration::from_millis(90)));
             }
         }
+        changed |= self
+            .auto_crossfade
+            .after_midi(&self.params, crossfader_before_midi, elapsed);
+
+        let ended = [
+            self.engine.take_deck_ended(0),
+            self.engine.take_deck_ended(1),
+        ];
+        changed |= ended[0] || ended[1];
+        for (deck, &deck_ended) in ended.iter().enumerate() {
+            if self.autodj.config.auto_enabled
+                || self.autodj.is_transitioning()
+                || !deck_ended
+                || !self.crate_for(deck).auto_next
+                || self.params.get_bool(ParamId::DECK_LOOPS[deck])
+                || self.params.get_bool(ParamId::DECK_LOOP_ABS[deck])
+            {
+                continue;
+            }
+            if self.crate_for(deck).loaded_virtual.is_some() {
+                match self.crate_for(deck).active_virtual_neighbor(1) {
+                    Some(id) => {
+                        self.load_virtual_neighbor_for(deck, id);
+                    }
+                    None => {
+                        self.status = format!(
+                            "Auto-next: no playable imported track follows on {}.",
+                            deck_label(deck)
+                        );
+                    }
+                }
+                changed = true;
+                continue;
+            }
+            if self.crate_for(deck).entries.is_empty() {
+                self.status = format!(
+                    "Auto-next: crate {} is empty.",
+                    if deck == 0 { "A" } else { "B" }
+                );
+            } else {
+                let (base, len) = {
+                    let list = self.crate_for(deck);
+                    (list.loaded.unwrap_or(list.selected), list.entries.len())
+                };
+                let next = (base + 1) % len;
+                self.crate_for_mut(deck).selected = next;
+                self.load_crate_index_for(deck, next);
+            }
+            changed = true;
+        }
+
+        changed |= self.adopt_deck_loads();
+        changed |= self.mark_playing_tracks();
+        for deck in 0..2 {
+            let playing = self.engine.is_playing_deck(deck);
+            changed |= playing != self.deck_playing[deck];
+            self.deck_playing[deck] = playing;
+        }
+        // Dispatch only after MIDI, load completions and both decks' play states are current.
+        let clock = self.engine.rendered_seconds();
+        let audio_elapsed = (clock - self.autodj_clock).max(0.0) as f32;
+        self.autodj_clock = clock;
+        changed |= self.step_autodj(audio_elapsed, ended);
+        changed |= self.follow_fading_volume_knob();
+        changed
+    }
+
+    fn poll(&mut self, time: f64, tx: &mut Tx) -> bool {
+        use std::fmt::Write as _;
+        // The view step follows the Performance settings. Controls keep their own cadence.
+        let reduced = self.settings.performance.reduce_when_minimized && !tx.window_visible();
+        let view_ms = if reduced {
+            250
+        } else {
+            match self.settings.performance.waveform_fps_cap.target_fps() {
+                Some(30) => 33,
+                Some(60) => 16,
+                Some(fps) => (1000 / u64::from(fps.max(1))).max(8),
+                None => 8,
+            }
+        };
+        tx.wake_after(CONTROL_STEP);
+        // Before the gate so a wake from an IPC client is answered at once.
+        let ipc_changed = self.drain_ipc();
+        let controls_changed = self.poll_controls(time, tx);
+        self.view_dirty |= controls_changed;
+        let view_step = view_ms as f64 / 1000.0;
+        let since_view = time - self.last_poll;
+        if since_view < view_step - 1.0e-6 {
+            tx.wake_after(Duration::from_secs_f64(
+                (view_step - since_view).clamp(0.0, view_step),
+            ));
+            return ipc_changed;
+        }
+        let elapsed = if self.last_poll < 0.0 {
+            0.0
+        } else {
+            since_view as f32
+        };
+        self.last_poll = time;
+
+        let dvs_changed = self.poll_dvs();
+        // The platter marker repaints through its own live revision, so it does not rebuild the view.
+        if !(self.settings.performance.pause_hidden_previews && self.settings_open()) {
+            self.poll_dvs_platter(elapsed);
+        }
+        let mut changed = std::mem::take(&mut self.view_dirty) || ipc_changed || dvs_changed;
+        if time - self.last_skin_check >= SKIN_CHECK_SECONDS
+            && self.settings_showing(ui::settings::SettingsTab::Appearance)
+        {
+            self.last_skin_check = time;
+            self.report_broken_skins(&config_io::skins_dir());
+        }
+        changed |= self.poll_assisted_test();
+        for flash in &mut self.instant_double_flash {
+            if *flash > 0.0 {
+                *flash = (*flash - elapsed).max(0.0);
+                changed = true;
+            }
+        }
+        let now = Instant::now();
+        changed |= self.tooltip.tick(now);
         // MIDI Learn can also be armed from a controller or the CLI, and Settings from anywhere.
         if self.key_mode && (self.learn.active() || self.settings_open()) {
             self.exit_key_mode();
@@ -8875,9 +9002,6 @@ impl State {
             changed = true;
         }
         changed |= self.poll_library_io();
-        changed |= self
-            .auto_crossfade
-            .after_midi(&self.params, crossfader_before_midi, elapsed);
         if let RecordingUi::Capturing(previous) = self.recording {
             let seconds = self.engine.recorded_seconds();
             if seconds >= audio::engine::RECORD_MAX_SECONDS {
@@ -9019,55 +9143,6 @@ impl State {
             }
         }
 
-        let ended = [
-            self.engine.take_deck_ended(0),
-            self.engine.take_deck_ended(1),
-        ];
-        changed |= ended[0] || ended[1];
-        for (deck, &deck_ended) in ended.iter().enumerate() {
-            if self.autodj.config.auto_enabled
-                || self.autodj.is_transitioning()
-                || !deck_ended
-                || !self.crate_for(deck).auto_next
-                || self.params.get_bool(ParamId::DECK_LOOPS[deck])
-                || self.params.get_bool(ParamId::DECK_LOOP_ABS[deck])
-            {
-                continue;
-            }
-            if self.crate_for(deck).loaded_virtual.is_some() {
-                match self.crate_for(deck).active_virtual_neighbor(1) {
-                    Some(id) => {
-                        self.load_virtual_neighbor_for(deck, id);
-                    }
-                    None => {
-                        self.status = format!(
-                            "Auto-next: no playable imported track follows on {}.",
-                            deck_label(deck)
-                        );
-                    }
-                }
-                changed = true;
-                continue;
-            }
-            if self.crate_for(deck).entries.is_empty() {
-                self.status = format!(
-                    "Auto-next: crate {} is empty.",
-                    if deck == 0 { "A" } else { "B" }
-                );
-            } else {
-                let (base, len) = {
-                    let list = self.crate_for(deck);
-                    (list.loaded.unwrap_or(list.selected), list.entries.len())
-                };
-                let next = (base + 1) % len;
-                self.crate_for_mut(deck).selected = next;
-                self.load_crate_index_for(deck, next);
-            }
-            changed = true;
-        }
-
-        changed |= self.adopt_deck_loads();
-        changed |= self.mark_playing_tracks();
         changed |= self.poll_deck_waveform_caches();
         changed |= self.poll_asio_probe();
         changed |= self.poll_asio_checks();
@@ -9512,9 +9587,7 @@ impl State {
                 self.live_remaining_tenths[deck].set(text.as_str());
             }
 
-            let playing = self.engine.is_playing_deck(deck);
-            changed |= playing != self.deck_playing[deck];
-            self.deck_playing[deck] = playing;
+            let playing = self.deck_playing[deck];
             let looping = self.params.get_bool(ParamId::DECK_LOOPS[deck])
                 || self.params.get_bool(ParamId::DECK_LOOP_ABS[deck]);
             let threshold = (duration * 0.2).min(30.0);
@@ -9531,15 +9604,9 @@ impl State {
             };
             self.live_time_warning[deck].set(pulse);
         }
-        // Dispatch only after MIDI, load completions and both audio playheads are current.
-        let clock = self.engine.rendered_seconds();
-        let audio_elapsed = (clock - self.autodj_clock).max(0.0) as f32;
-        self.autodj_clock = clock;
-        changed |= self.step_autodj(audio_elapsed, ended);
         // Keep continuous control visuals (crossfader, isolators) live even when AutoDJ only
         // moves parameters and the structural view rebuild flag stays false.
         self.publish_live_controls();
-        changed |= self.follow_fading_volume_knob();
         changed |= self.poll_title_marquees(elapsed);
         if changed {
             return true;
@@ -10371,7 +10438,7 @@ fn escape_overlay(state: &mut State, tx: &mut Tx) {
     } else if tx.text_focused() {
         tx.blur();
     } else {
-        state.close_settings();
+        state.escape_settings();
     }
 }
 
@@ -10481,7 +10548,7 @@ fn run_action(state: &mut State, id: ActionId, event: &KeyEvent, tx: &mut Tx) ->
             state.toggle_param(ParamId::DECK_KEY_LOCKS[deck]);
         }
         Id::DeckCueMonitor(deck) => state.toggle_headphone_cue(deck.into()),
-        Id::ToggleSplitCue => state.toggle_cue_split(),
+        Id::ToggleSplitCue => state.toggle_cue_split_saved(),
         Id::ToggleAutoDj => state.toggle_auto_dj(),
         Id::TriggerMix => state.mix_button_press(),
         Id::DeckLoopToggle(deck) => state.toggle_deck_loop(deck.into()),
@@ -10895,7 +10962,8 @@ fn app() -> rune::App<State> {
         .on_close_request(on_close_request)
         .on_close(|state, _| {
             // Put back what a running Assisted Test changed, before the final save.
-            state.stop_assisted_test();
+            state.restore_assisted_test_changes();
+            state.midi_host.shutdown_outputs();
             state.finish_library_save();
         })
         .on_quit_request(on_quit_request)

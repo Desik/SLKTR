@@ -330,7 +330,12 @@ pub(crate) fn enforce_dvs_gate(settings: &mut AppSettings) -> bool {
 /// Gives the engine the saved input devices, channels and DVS modes at launch. A deck saved in
 /// ABS, REL or THRU starts listening to its turntable straight away.
 pub(crate) fn restore_inputs(engine: &Engine, settings: &mut AppSettings) {
-    for deck in 0..2 {
+    restore_inputs_except(engine, settings, [false; 2]);
+}
+
+/// [`restore_inputs`] that leaves the capture and decoder of the playing decks in `keep` alone.
+pub(crate) fn restore_inputs_except(engine: &Engine, settings: &mut AppSettings, keep: [bool; 2]) {
+    for deck in (0..2).filter(|&deck| !keep[deck]) {
         let dvs = settings.dvs[deck].sanitized();
         let assignment = &mut settings.audio_routing.decks[deck];
         assignment.mode = input_mode_for(dvs.mode);
@@ -416,7 +421,7 @@ impl State {
             self.set_deck_source(deck, false);
         }
         let mut next = self.dvs_settings(deck);
-        next.mode = mode;
+        next.select_mode(mode);
         self.apply_dvs_settings(deck, next);
     }
 
@@ -462,8 +467,8 @@ impl State {
         }
     }
 
-    /// Re-arms a timecode deck after a signal-loss fallback by stepping the decoder machine
-    /// through INT and straight back to the chosen ABS/REL mode, so it waits for a fresh lock.
+    /// Re-arms a timecode deck after a signal-loss fallback by picking the chosen ABS/REL mode
+    /// again, so it waits for a fresh lock.
     pub(crate) fn dvs_relock(&mut self, deck: usize) {
         let deck = deck.min(1);
         if !self.settings.dvs_enabled {
@@ -474,10 +479,10 @@ impl State {
             return;
         }
         self.dvs_preview[deck] = None;
-        let mut rearm = current;
-        rearm.mode = CoreDvsMode::Int;
-        self.engine.configure_dvs_deck(deck, rearm);
-        self.engine.configure_dvs_deck(deck, current);
+        let mut next = current;
+        next.select_mode(current.mode);
+        self.settings.dvs[deck] = next;
+        self.engine.configure_dvs_deck(deck, next);
         let mode = if current.mode == CoreDvsMode::Rel {
             "REL"
         } else {
@@ -651,10 +656,9 @@ impl State {
         calibration_result_to_ipc(id, reported)
     }
 
-    /// Drains retired DVS resources off the audio thread, attaches any newly opened capture rings,
-    /// and reports whether the UI needs a redraw for DVS pills or the live calibration scope.
+    /// Publishes DVS signal quality, and reports whether the UI needs a redraw for DVS pills or
+    /// the live calibration scope.
     pub(crate) fn poll_dvs(&mut self) -> bool {
-        self.engine.poll_dvs_bus(&self.settings.dvs);
         let handles = self.engine.dvs_read_handles();
         let mut changed = self.settings_showing(crate::ui::settings::SettingsTab::Dvs);
         for deck in 0..2 {

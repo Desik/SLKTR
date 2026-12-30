@@ -192,7 +192,8 @@ impl SettingsTab {
         }
     }
 
-    /// Control names the search box matches, lower case. Keep in step with each tab.
+    /// Control names the search box matches, lower case. A tab that hides sections while
+    /// searching lists the same words it filters them by.
     const fn keywords(self) -> &'static [&'static str] {
         match self {
             Self::Audio => &[
@@ -204,39 +205,17 @@ impl SettingsTab {
                 "live mic inputs deck a deck b channel",
             ],
             Self::Recording => &["recording record wav take folder"],
-            Self::Mixer => &[
-                "isolator mode crossovers hz sub bass mid",
-                "default pitch range 8 12",
-                "crossfader curve blend cut linear cut-in lag",
-                "vinyl start brake ramp isolator preview",
-            ],
-            Self::Dvs => &[
-                "enable dvs timecode vinyl",
-                "signal calibration xy scope",
-                "riaa correction phono",
-                "lead-in sticker lock signal-loss hold auto re-lock",
-                "input gain threshold swap channels",
-            ],
+            Self::Mixer => deck_mixer_tab::KEYWORDS,
+            Self::Dvs => dvs_tab::KEYWORDS,
             Self::Midi => {
                 &["midi controller preset learn device input output led 14-bit pickup encoder"]
             }
             Self::Keybinds => {
                 &["keybinds keyboard shortcuts keys rebind swap reset transport cues fx"]
             }
-            Self::Appearance => &[
-                "skin matte reggae preamp roots custom json folder",
-                "waveform display 3-band mono smooth bars colors",
-                "tooltips detailed simple off language en es",
-                "key notation camelot open key standard reset appearance",
-            ],
-            Self::Layout => &[
-                "layout panels deck",
-                "mirrored decks slot order fx rack sampler library mic reset",
-            ],
-            Self::Library => &[
-                "folders add folder remove auto-analyze new tracks",
-                "clear played reset library maintenance",
-            ],
+            Self::Appearance => appearance_tab::KEYWORDS,
+            Self::Layout => layout_tab::KEYWORDS,
+            Self::Library => library_tab::KEYWORDS,
             Self::Performance => &[
                 performance_tab::GRAPHICS_WORDS,
                 performance_tab::BUDGET_WORDS,
@@ -334,6 +313,10 @@ impl State {
     pub(crate) fn open_settings(&mut self, tab: SettingsTab) {
         self.release_mic_ptt_holds();
         self.popover = None;
+        // MIDI Learn works on the console, which the popup covers.
+        if self.learn.active() {
+            self.toggle_midi_learn();
+        }
         if !self.settings_ui.open {
             self.settings_ui.open = true;
             self.settings_ui.search = TextEdit::default();
@@ -354,11 +337,29 @@ impl State {
         }
     }
 
-    /// Closes the popup. Routing changes that were not applied are dropped.
+    /// The one way out of the popup. While audio routing edits are not applied it stays open on
+    /// Audio Routing and says so, so a caller that goes on to something else must check
+    /// `settings_open` first.
     pub(crate) fn close_settings(&mut self) {
+        if self.settings_ui.open {
+            self.sync_audio_routing_ui();
+            if self.audio_routing_ui.has_unapplied_edits() {
+                self.select_settings_tab(SettingsTab::Audio);
+                self.audio_routing_ui.notice =
+                    Some("Your changes are not applied yet. Press APPLY or REVERT.".to_owned());
+                return;
+            }
+        }
         self.close_dropdown();
         self.settings_ui.leave_tab();
         self.settings_ui.open = false;
+    }
+
+    /// Escape: closes an open MIDI list first, then the popup.
+    pub(crate) fn escape_settings(&mut self) {
+        if !self.settings_ui.midi.close_open_dropdown() {
+            self.close_settings();
+        }
     }
 
     pub(crate) fn toggle_settings(&mut self) {
@@ -389,16 +390,6 @@ impl State {
         let x = x.clamp(0.0, (window_w - width).max(0.0));
         let y = y.clamp(0.0, (window_h - height).max(0.0));
         self.settings_ui.offset = [x - (window_w - width) * 0.5, y - (window_h - height) * 0.5];
-    }
-
-    /// A click beside the popup closes it, unless that would lose routing edits.
-    fn press_settings_backdrop(&mut self) {
-        if self.audio_routing_ui.has_unapplied_edits() {
-            self.audio_routing_ui.notice =
-                Some("Your changes are not applied yet. Press APPLY or REVERT.".to_owned());
-        } else {
-            self.close_settings();
-        }
     }
 }
 
@@ -601,9 +592,8 @@ fn sidebar(state: &State, p: &Palette, shown: Option<SettingsTab>) -> El {
         .child(list)
 }
 
-fn close_button(p: &Palette, tab: Option<SettingsTab>) -> El {
-    let button = el()
-        .key("settings-close-btn")
+fn close_button(p: &Palette) -> El {
+    el().key("settings-close-btn")
         .role("button")
         .label("Close settings")
         .focusable(true)
@@ -621,11 +611,8 @@ fn close_button(p: &Palette, tab: Option<SettingsTab>) -> El {
         .hover_border(p.control_hover_line)
         .cursor(Cursor::Pointer)
         .on_press(State::close_settings)
-        .child(label("×", 15.0, 800.0, p.ink));
-    match tab {
-        Some(SettingsTab::Dvs) => button.tooltip(TooltipId::DvsScopeClose),
-        _ => button.dynamic_tooltip("Close settings (Esc)", None),
-    }
+        .child(label("×", 15.0, 800.0, p.ink))
+        .tooltip(TooltipId::SettingsClose)
 }
 
 fn pane_body(state: &State, p: &Palette, tab: SettingsTab) -> El {
@@ -669,7 +656,7 @@ fn content(state: &State, p: &Palette, shown: Option<SettingsTab>) -> El {
                     .filter(|tab| *tab == SettingsTab::Midi)
                     .and_then(|_| midi_tab::header_action(state, p)),
             )
-            .child(close_button(p, shown)),
+            .child(close_button(p)),
     );
     let slug = shown.map_or("none", SettingsTab::slug);
     let scroll_key = format!("settings-pane-body-{slug}");
@@ -762,8 +749,8 @@ pub(super) fn settings_overlay(state: &State, cx: &Cx<State>, window_controls: E
         .fill(Color::BLACK.alpha(0.6))
         .transition_motion(Anim::INSTANT, Anim::INSTANT)
         .instant_entrances()
-        .modal(false, State::close_settings)
-        .on_background_press(State::press_settings_backdrop)
+        .modal(false, State::escape_settings)
+        .on_background_press(State::close_settings)
         .child(popup)
         // Drawn inside the modal so they stay usable; they cover the header's own.
         .child(window_controls.pin(

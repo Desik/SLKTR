@@ -12,7 +12,7 @@ use super::learn::{KeyModeControl, LearnControl};
 use super::theme::{
     Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label, mono, panel_col,
 };
-use super::tooltip::TooltipExt;
+use super::tooltip::{TooltipExt, tr};
 use crate::State;
 use crate::audio::capture::CaptureState;
 use crate::held::HeldControl;
@@ -152,7 +152,13 @@ fn ptt_button(state: &State, p: &Palette, width: f32) -> El {
     .px(0.0)
     .py(0.0)
     .center()
-    .tooltip_with_note(TooltipId::MixerMicPtt, "Overrides MUTE while held.")
+    .tooltip_with_note(
+        TooltipId::MixerMicPtt,
+        tr(
+            "Overrides MUTE while held.",
+            "Anula MUTE mientras lo mantienes.",
+        ),
+    )
     .learn_press(state, MidiAction::MicPtt)
     .key_mode_press(state, ActionId::MicPtt)
 }
@@ -167,9 +173,12 @@ fn talk_button(state: &State, p: &Palette, width: f32) -> El {
     .py(0.0)
     .center()
     .learn_press(state, ParamId::MIC_TALKOVER_ENABLED)
-    .dynamic_tooltip(
-        "Talkover",
-        Some("Turn the music down while you speak.".to_owned()),
+    .text_tooltip(
+        tr("Talkover", "Talkover"),
+        Some(tr(
+            "Turn the music down while you speak.",
+            "Baja la música mientras hablas.",
+        )),
     )
     .key_mode_press(state, ActionId::MicTalkover)
 }

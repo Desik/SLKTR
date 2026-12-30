@@ -6,13 +6,14 @@ All settings in one place, your own keyboard shortcuts, a screen you can arrange
 
 ### Settings and keybinds
 
-- **Settings.** The **SETTINGS** (`≡`) button, or `Ctrl`/`Cmd` + `,`, opens a window over the decks. It covers **Audio / Routing**, **Recording**, **Deck / Mixer**, **DVS**, **MIDI**, **Keybinds**, **Appearance**, **Layout**, **Library**, **Performance**, **Diagnostics** and **About**. You can drag it and search its sections.
+- **Settings.** The **SETTINGS** (`≡`) button, or `Ctrl`/`Cmd` + `,`, opens a window over the decks. It covers **Audio Routing**, **Recording**, **Decks & Mixer**, **DVS**, **MIDI**, **Keybinds**, **Appearance**, **Layout**, **Library**, **Performance**, **Diagnostics** and **About**. You can drag it and search its sections.
 - **`≡` now opens Settings.** The old menu and the old audio and timecode windows are gone. Their controls are in Settings. Press `F11` for full screen. **AUTO** and **MIX** still open from the top bar.
-- **A smaller top bar.** **1** / **2** for decks, **SL** / **DJ** for modes, a microphone icon, and **KEY** beside **MIDI**.
-- **KEY mode.** Set keyboard shortcuts by clicking controls on the console.
+- **A tidier top bar.** New icons, **KEY** beside **MIDI**, and **LIBRARY**, **CONSOLE**, **SAMPLER** and **MIC** in that order. On a small window, the deck and mode buttons read **1**, **2**, **SEL** and **DJ**. A dot on **MIC** shows that the microphone is on.
+- **KEY mode.** Set keyboard shortcuts by clicking controls on the console. Controls you can set get an amber tint, and four corner brackets mark the one you chose. **MIDI Learn** marks controls the same way in teal.
+- **Unapplied audio changes are safe.** Settings stays open on **Audio Routing** until you press **APPLY** or **REVERT**.
 - **Your own keys.** Change or remove keyboard shortcuts in **Keybinds**. If a key is already used, choose **Swap** or **Cancel**. **Reset All** brings the starting keys back. Tooltips show your keys in English and Spanish.
 - **More on screen.** Booth gain (-24 to +6 dB) and the timecode **Lead-in**, **Signal-Loss Hold** and **Auto Re-Lock** no longer need the command line.
-- **One file for your setup.** **Diagnostics** can export and import `slktr-settings.json`. It holds your settings, keys, layout, sound preset, MIDI mappings and skins. It does not hold your music library. SLKTR backs up your current files before an import.
+- **One file for your setup.** **Diagnostics** can export and import `slktr-settings.json`. It holds your settings, keys, layout, sound preset, MIDI mappings and skins. It does not hold your music library. SLKTR backs up your current files before an import. Imported audio devices wait for **APPLY**.
 
 ### Console layout and skins
 
@@ -22,10 +23,16 @@ All settings in one place, your own keyboard shortcuts, a screen you can arrange
 
 ### Mixer and turntables
 
-- **Vinyl start and brake.** **PLAY** now speeds up and **PAUSE** slows down like a turntable. The times start at 10 ms and 80 ms. Set your own, also for the backspin, under **Deck / Mixer**. Cue jumps stay instant.
+- **Vinyl start and brake.** **PLAY** now speeds up and **PAUSE** slows down like a turntable. The times start at 10 ms and 80 ms. Set your own, also for the backspin, under **Decks & Mixer**. Cue jumps stay instant.
 - **Crossfader cut-in.** Choose how far the crossfader moves before the other deck is heard, from 0 to 25%. It starts at 1%.
 - **Your own crossovers.** Set the split points of the sound bands. They are kept after a restart.
-- **Starting choices.** SLKTR remembers the pitch range (±8% or ±12%), the crossfader curve and split-mono cue.
+- **Starting choices.** SLKTR remembers the pitch range (±8% or ±12%), the crossfader curve and split-mono cue, wherever you change them.
+- **One card for the sound bands.** The isolator mode, the crossovers and a preview are together on **Decks & Mixer**.
+- **DVS, one deck at a time.** **Deck A | Deck B** chooses the deck, so its scope and settings have room.
+
+### Microphone
+
+- **Six voice presets:** **Default**, **Voice**, **Warm**, **Bright**, **Dub Echo** and **Space**.
 - **LIVE comes back.** If the device of a **LIVE** deck is unplugged, the deck stays on **LIVE**, silent. It resumes on the same channels when the device returns.
 
 ### Dub Filter
@@ -43,12 +50,17 @@ All settings in one place, your own keyboard shortcuts, a screen you can arrange
 - **Controller check.** See the channel, control, value and target of what you just moved.
 - **Better MIDI Learn.** Choose **14-BIT** and the type of endless encoder for new mappings. SLKTR remembers both.
 - **Full words.** The MIDI row now says **Default**, **Save**, **Load**, **Export** and **Import**, not **DEF**, **SAV**, **LOD**, **EXP** and **IMP**.
-- **Diagnostics.** See your sound engine, delay, dropouts, MIDI, timecode and recent warnings. **Copy Diagnostic Details** and **Export Log File** make a text report, with your home folder hidden. **Assisted Test** runs the guided equipment tests inside SLKTR, with the same result files as `slktr-cli test`.
-- **Performance.** Cap how often waveforms redraw (**30 fps**, **60 fps** or **Display rate**), redraw less while minimized, pause hidden previews and see the live render budget.
+- **Diagnostics.** See your sound engine, delay, dropouts, MIDI, timecode and recent warnings. **Copy Diagnostic Details** and **Export Log File** make a text report, with your home folder hidden. **Assisted Test** runs the 23 guided equipment tests inside SLKTR, with the same result files as `slktr-cli test`. **Restore** or **Keep mine** settles a setting that a test left changed.
+- **Performance.** Cap how often waveforms redraw (**30 fps**, **60 fps** or **Display rate**), redraw less while minimized, pause hidden previews and see the live render budget. These change the screen only: MIDI, timecode and AutoDJ respond as fast as before.
 
 ### Fixed
 
-- **Lights no longer stay on** after you switch MIDI presets.
+- **Lights no longer stay on** after you switch MIDI presets, change the output or close SLKTR.
+- **ABS works when you choose it again** after a cue or jump changed the deck to **REL**.
+- **Sticker Lock** no longer subtracts the lead-in twice.
+- **Auto-Calibrate Input** stops with **No steady signal** after 5 seconds without a signal, instead of staying at 0%.
+- **A broken skin file** is now named in **Diagnostics**.
+- **Spanish tooltips** cover the top bar, the microphone and Settings.
 - **The preset name is right** after you load or import a mapping.
 - **MIDI no longer stalls the screen** while SLKTR looks for your controller.
 - **Fewer surprise shortcuts.** `F11` does nothing while you type, keys do not act on the decks while a menu is open, and a held key no longer flips a switch again and again. `Shift` no longer sticks after you switch windows.
@@ -70,7 +82,7 @@ All settings in one place, your own keyboard shortcuts, a screen you can arrange
   - **MIDI:** unplugging and plugging in a controller, lights after a preset change, 14-bit and endless encoders.
   - **Real turntables:** timecode tracking, the calibration scopes, **Sticker Lock** and the recovery settings.
   - **macOS and Linux:** the first start on a real computer.
-  - **Older tests:** the 23 guided tests from 0.2.2 are still open.
+  - **Guided tests:** all 23 are still open.
 - **No Accessibility page yet** in Settings.
 - **No skin editor.** Make or change a skin file in a text editor.
 

@@ -1,6 +1,7 @@
 //! Hover tooltips: a mix-friendly delay, immediate dismissal on any input, and a passive card
 //! drawn above everything that never takes pointer events.
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use rune::{BoolHandler, Cursor, El, PointerEvent, PointerHandler, WheelHandler, col, el, row};
@@ -10,18 +11,56 @@ use slktr_core::tooltips::{Locale, TooltipId, TooltipMode, tooltip_for};
 use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
 use crate::State;
 
+/// Tooltip text that is not in the [`TooltipId`] registry: a translated pair from [`tr`], or data
+/// such as a track or device name, which reads the same in every language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Text {
+    en: Cow<'static, str>,
+    es: Cow<'static, str>,
+}
+
+impl Text {
+    fn get(&self, locale: Locale) -> &str {
+        match locale {
+            Locale::En => &self.en,
+            Locale::Es => &self.es,
+        }
+    }
+}
+
+/// English and Spanish tooltip text, picked when the card is drawn.
+pub(crate) fn tr(en: impl Into<Cow<'static, str>>, es: impl Into<Cow<'static, str>>) -> Text {
+    Text {
+        en: en.into(),
+        es: es.into(),
+    }
+}
+
+impl From<String> for Text {
+    fn from(data: String) -> Self {
+        tr(data.clone(), data)
+    }
+}
+
+impl From<&str> for Text {
+    fn from(data: &str) -> Self {
+        data.to_owned().into()
+    }
+}
+
 /// What a hovered control wants to say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TooltipTarget {
     Id(TooltipId),
     IdWithNote {
         id: TooltipId,
-        note: String,
+        note: Text,
     },
     Dynamic {
-        title: String,
-        detail: Option<String>,
-        shortcut: Option<String>,
+        title: Text,
+        detail: Option<Text>,
+        /// The action whose current key shows in the badge.
+        action: Option<ActionId>,
     },
 }
 
@@ -56,15 +95,11 @@ pub(crate) fn resolve_tooltip(
     };
     let mut resolved = match target {
         TooltipTarget::Id(id) => from_id(*id, None),
-        TooltipTarget::IdWithNote { id, note } => from_id(*id, Some(note)),
-        TooltipTarget::Dynamic {
-            title,
-            detail,
-            shortcut,
-        } => ResolvedTooltip {
-            title: title.clone(),
-            detail: detail.clone(),
-            shortcut: shortcut.clone(),
+        TooltipTarget::IdWithNote { id, note } => from_id(*id, Some(note.get(locale))),
+        TooltipTarget::Dynamic { title, detail, .. } => ResolvedTooltip {
+            title: title.get(locale).to_owned(),
+            detail: detail.as_ref().map(|text| text.get(locale).to_owned()),
+            shortcut: None,
         },
     };
     if mode == TooltipMode::Simple {
@@ -100,6 +135,7 @@ fn bound_shortcut(id: TooltipId, map: &KeybindMap) -> Option<Option<String>> {
         Id::LayoutSingleDeck | Id::LayoutDualDeck => key(Act::ToggleLayoutMode),
         Id::ThemeToggle => key(Act::CycleSkin),
         Id::MidiLearn => key(Act::ToggleMidiLearn),
+        Id::MixToggle | Id::MixNow => key(Act::TriggerMix),
         Id::PresetMenu => key(Act::TogglePresetMenu),
         Id::SamplerToggle => key(Act::ToggleSampler),
         Id::DeckPlay => both(
@@ -391,11 +427,18 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
     let (mut tip, anchor) = state
         .tooltip
         .visible_tooltip(state.settings.tooltip_mode, state.settings.locale)?;
-    if let Some(TooltipTarget::Id(id) | TooltipTarget::IdWithNote { id, .. }) =
-        state.tooltip.hovered()
-        && let Some(shortcut) = bound_shortcut(*id, &state.settings.keybinds)
-    {
-        tip.shortcut = shortcut;
+    let keybinds = &state.settings.keybinds;
+    match state.tooltip.hovered() {
+        Some(TooltipTarget::Id(id) | TooltipTarget::IdWithNote { id, .. }) => {
+            if let Some(shortcut) = bound_shortcut(*id, keybinds) {
+                tip.shortcut = shortcut;
+            }
+        }
+        Some(TooltipTarget::Dynamic {
+            action: Some(action),
+            ..
+        }) => tip.shortcut = keybinds.format_label(*action),
+        _ => {}
     }
     let p = &state.active_palette;
     let viewport = state.window_size();
@@ -449,8 +492,13 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
 /// the element's own `on_pointer_move`, `on_hover_change`, `on_any_press` and `on_wheel`.
 pub(crate) trait TooltipExt: Sized {
     fn tooltip(self, id: TooltipId) -> Self;
-    fn tooltip_with_note(self, id: TooltipId, note: impl Into<String>) -> Self;
+    fn tooltip_with_note(self, id: TooltipId, note: impl Into<Text>) -> Self;
+    /// A tooltip made of data, shown as it is. Words for the reader go through
+    /// [`TooltipExt::text_tooltip`].
     fn dynamic_tooltip(self, title: impl Into<String>, detail: Option<String>) -> Self;
+    fn text_tooltip(self, title: impl Into<Text>, detail: Option<Text>) -> Self;
+    /// Like [`TooltipExt::text_tooltip`], with the current key of `action` in the badge.
+    fn keyed_tooltip(self, action: ActionId, title: Text, detail: Text) -> Self;
 }
 
 impl TooltipExt for El {
@@ -458,21 +506,31 @@ impl TooltipExt for El {
         attach(self, TooltipTarget::Id(id))
     }
 
-    fn tooltip_with_note(self, id: TooltipId, note: impl Into<String>) -> Self {
+    fn tooltip_with_note(self, id: TooltipId, note: impl Into<Text>) -> Self {
         let note = note.into();
         attach(self, TooltipTarget::IdWithNote { id, note })
     }
 
     fn dynamic_tooltip(self, title: impl Into<String>, detail: Option<String>) -> Self {
-        let title = title.into();
-        attach(
-            self,
-            TooltipTarget::Dynamic {
-                title,
-                detail,
-                shortcut: None,
-            },
-        )
+        self.text_tooltip(title.into(), detail.map(Text::from))
+    }
+
+    fn text_tooltip(self, title: impl Into<Text>, detail: Option<Text>) -> Self {
+        let target = TooltipTarget::Dynamic {
+            title: title.into(),
+            detail,
+            action: None,
+        };
+        attach(self, target)
+    }
+
+    fn keyed_tooltip(self, action: ActionId, title: Text, detail: Text) -> Self {
+        let target = TooltipTarget::Dynamic {
+            title,
+            detail: Some(detail),
+            action: Some(action),
+        };
+        attach(self, target)
     }
 }
 

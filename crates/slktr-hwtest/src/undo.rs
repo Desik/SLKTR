@@ -105,6 +105,31 @@ impl UndoEntry {
         }
     }
 
+    /// True when `before` and `after` are equal, so the entry changes nothing.
+    fn is_noop(&self) -> bool {
+        match self {
+            Self::IsolatorMode { before, after } => before == after,
+            Self::Pickup { before, after } => before == after,
+            Self::Buffer { before, after, .. } => before == after,
+            Self::TestTracks { .. } => false,
+        }
+    }
+
+    /// True when `newer` carries on from this entry: it starts where this one ended, or it says
+    /// that a change was not made. Otherwise someone else changed the value in between, and
+    /// `newer.before` is the DJ's own setting.
+    fn continued_by(&self, newer: &Self) -> bool {
+        newer.is_noop()
+            || match (self, newer) {
+                (Self::IsolatorMode { after, .. }, Self::IsolatorMode { before, .. }) => {
+                    after == before
+                }
+                (Self::Pickup { after, .. }, Self::Pickup { before, .. }) => after == before,
+                (Self::Buffer { after, .. }, Self::Buffer { before, .. }) => after == before,
+                _ => true,
+            }
+    }
+
     /// Keeps the first `before` and takes the newest `after` (or newest folder).
     fn merged_with(self, newer: Self) -> Self {
         match (self, newer) {
@@ -167,12 +192,16 @@ impl<'a> UndoList<'a> {
         self.store.write_json(UNDO_FILE, &entries.to_vec())
     }
 
-    /// Call before the change. A second change of the same thing keeps the first `before`.
+    /// Call before the change, with the value as it is now. A second change of the same thing
+    /// keeps the first `before`, unless the value was changed by someone else in between.
     pub fn record(&self, entry: UndoEntry) -> Result<(), String> {
         let mut entries = self.pending()?;
         if let Some(slot) = entries.iter_mut().find(|old| old.same_kind(&entry)) {
-            let old = slot.clone();
-            *slot = old.merged_with(entry);
+            *slot = if slot.continued_by(&entry) {
+                slot.clone().merged_with(entry)
+            } else {
+                entry
+            };
         } else {
             entries.push(entry);
         }
@@ -230,6 +259,10 @@ fn restore_one(
     entry: UndoEntry,
     overwrite: bool,
 ) -> Result<Restored, AppError> {
+    // A change that was never made leaves nothing to put back, whatever the value is now.
+    if entry.is_noop() {
+        return Ok(Restored::Done(entry));
+    }
     match entry.clone() {
         UndoEntry::IsolatorMode { before, after } => {
             let current = app.isolator_mode()?;
@@ -683,6 +716,33 @@ mod tests {
                     },
                 ]
             );
+        }
+        // A value the DJ changed in between becomes the new `before`; a change that was not made
+        // keeps the first one and leaves nothing to overwrite.
+        {
+            let temp = TempDir::new("stale");
+            let store = Store::open(temp.path()).unwrap();
+            let list = undo(&store);
+            let pickup = |before, after| UndoEntry::Pickup { before, after };
+            let buffer = |before, after| UndoEntry::Buffer {
+                before,
+                after,
+                device: None,
+            };
+            list.record(buffer(256, 64)).unwrap();
+            list.record(buffer(512, 64)).unwrap();
+            assert_eq!(list.pending().unwrap(), vec![buffer(512, 64)]);
+            list.record(buffer(64, 128)).unwrap();
+            list.record(buffer(64, 64)).unwrap();
+            assert_eq!(list.pending().unwrap(), vec![buffer(512, 64)]);
+            list.forget().unwrap();
+            list.record(pickup(false, true)).unwrap();
+            list.record(pickup(false, false)).unwrap();
+            let mut app = FakeApp::new();
+            app.pickup = true;
+            let restored = list.restore(&mut app, false).unwrap();
+            assert!(matches!(restored.as_slice(), [Restored::Done(_)]));
+            assert!(app.pickup);
         }
         // Restore puts back the old value when the current value is still the tests.
         {

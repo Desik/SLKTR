@@ -10,10 +10,16 @@ use super::{SettingsTab, hairline, pane, section_title, setting_line};
 use crate::ui::actions::choose_crate_folder;
 use crate::ui::controls::{tiny_button, tiny_button_tx};
 use crate::ui::theme::{Palette, TYPE_BUTTON_SMALL, TYPE_META, label};
-use crate::ui::tooltip::TooltipExt;
+use crate::ui::tooltip::{TooltipExt, tr};
 use crate::{LibraryAction, State};
 use rune::{El, col, row};
 use slktr_core::tooltips::TooltipId;
+
+const FOLDER_WORDS: &str = "folders add folder remove analysis analyze";
+const LOADING_WORDS: &str = "loading double-click track deck";
+const PLAYED_WORDS: &str = "clear played tracks library maintenance";
+const RESET_WORDS: &str = "reset library maintenance";
+pub(super) const KEYWORDS: &[&str] = &[FOLDER_WORDS, LOADING_WORDS, PLAYED_WORDS, RESET_WORDS];
 
 /// How long folder track counts are kept before the library is counted again.
 const RECOUNT_EVERY: Duration = Duration::from_secs(1);
@@ -120,9 +126,15 @@ fn folder_row(p: &Palette, index: usize, folder: PathBuf, tracks: usize) -> El {
             )
             .px(8.0)
             .label(format!("Remove folder {path}"))
-            .dynamic_tooltip(
-                "Remove this folder from the library",
-                Some("The files stay on your disk.".to_owned()),
+            .text_tooltip(
+                tr(
+                    "Remove this folder from the library",
+                    "Quitar esta carpeta de la biblioteca",
+                ),
+                Some(tr(
+                    "The files stay on your disk.",
+                    "Los archivos siguen en tu disco.",
+                )),
             ),
         )
 }
@@ -148,20 +160,24 @@ fn folders_section(state: &State, p: &Palette) -> El {
             .child(hairline(p));
     }
     let analyzing = state.bulk_analysis_active();
-    section.child(setting_line(
-        p,
-        "Analyze the tracks in the library view",
-        tiny_button(
+    section.child(
+        setting_line(
             p,
-            "settings-analyze",
-            if analyzing { "CANCEL" } else { "ANALYZE" },
-            analyzing,
-            p.green,
-            State::toggle_analysis,
+            "Analyze the tracks in the library view",
+            tiny_button(
+                p,
+                "settings-analyze",
+                if analyzing { "CANCEL" } else { "ANALYZE" },
+                analyzing,
+                p.green,
+                State::toggle_analysis,
+            )
+            .px(8.0)
+            .tooltip(TooltipId::LibraryAnalyze),
         )
-        .px(8.0)
-        .tooltip(TooltipId::LibraryAnalyze),
-    ))
+        // Stays the same element when a removed folder shifts it up.
+        .key("settings-analyze-row"),
+    )
 }
 
 fn loading_section(p: &Palette) -> El {
@@ -253,23 +269,23 @@ fn reset_row(state: &State, p: &Palette) -> El {
                 |state| state.settings_ui.reset_library_armed = false,
             )
             .px(5.0)
-            .dynamic_tooltip("Keep the library", None),
+            .text_tooltip(tr("Keep the library", "Conservar la biblioteca"), None),
         )
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {
     let shows = |words| state.settings_shows(SettingsTab::Library, words);
     let mut body = pane();
-    if shows("add folders analysis analyze") {
+    if shows(FOLDER_WORDS) {
         body = body
             .child(add_folder_row(p))
             .child(folders_section(state, p));
     }
-    if shows("loading double-click") {
+    if shows(LOADING_WORDS) {
         body = body.child(loading_section(p));
     }
-    let played = shows("clear played maintenance");
-    let reset = shows("reset library maintenance");
+    let played = shows(PLAYED_WORDS);
+    let reset = shows(RESET_WORDS);
     if played || reset {
         body = body.child(heading(p, "LIBRARY MAINTENANCE"));
     }

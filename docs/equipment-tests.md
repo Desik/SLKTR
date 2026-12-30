@@ -37,6 +37,8 @@ Then follow each step. The buttons change with the step:
 | **Stop & Resume later** | Puts back what the test changed and keeps your place. |
 | **Go to console** | Closes Settings so you can use the decks. The test keeps running. The status bar shows the next step. |
 
+If you close SLKTR during a test, it puts back what the test changed. If something stays changed, **Assisted Test** lists it. Click **Restore** to put back the setting from before the test, or **Keep mine** to keep it as it is now.
+
 At the end of a test you can write a note for the report. Do not put names or folder paths in it.
 
 ## Test from the command line
@@ -111,7 +113,7 @@ Some tests change a setting, such as the sound buffer or the isolator mode.
 
 - SLKTR asks before each change and puts your own setting back.
 - Before a test, it makes a safety copy of your settings, sound preset, MIDI mapping and presets, and library. It keeps the last five safety copies.
-- If SLKTR or the terminal closes during a test, SLKTR offers to put your settings back the next time. You can also type `.\slktr-cli test restore`.
+- If you close SLKTR during a test, it puts your settings back. If SLKTR or the terminal stops without closing, SLKTR puts them back the next time it starts, or offers to in the terminal. You can also type `.\slktr-cli test restore`.
 - If your sound buffer was on automatic, SLKTR puts it back as a fixed size. To change it, choose the buffer in **Settings**, then **Audio Routing**.
 - The **RELINK** test adds three short tracks of its own to your library, and removes them at the end. It does not move or change your own files.
 

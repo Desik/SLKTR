@@ -1162,11 +1162,8 @@ mod tests {
             let mut app = FakeApp::new(true);
             let test = first_change_test();
             advance_to_consent(&world, &mut app, test);
-            let after = answer_ok(&world, &mut app, Answer::Yes, None, true);
-            if phase(&after) == "measuring" {
-                let _ = wait_at(&world.store, &mut app, 5).unwrap();
-            }
-            // Simulate someone changing the isolator mode after the test changed it.
+            let _after = answer_ok(&world, &mut app, Answer::Yes, None, true);
+            // Simulate someone changing the isolator mode while the test's own change is still live.
             let someone_else = if app.isolator == IsolatorMode::Club {
                 IsolatorMode::Standard
             } else {

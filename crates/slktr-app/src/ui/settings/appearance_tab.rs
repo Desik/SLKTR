@@ -15,7 +15,7 @@ use crate::track_meta::KeyNotation;
 use crate::ui::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
 };
-use crate::ui::tooltip::TooltipExt;
+use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cursor, El, Shape, canvas_with, col, el, row};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
@@ -43,6 +43,23 @@ thread_local! {
 // ── Shared pieces ────────────────────────────────────────────────────────────────────────────
 
 type UserSkins = Vec<(SkinFile, Palette)>;
+
+const PREVIEW_WORDS: &str = "waveform mode style colors skin preview";
+const SKIN_WORDS: &str = "skin matte reggae preamp roots custom json folder";
+const DISPLAY_WORDS: &str = "waveform mode style display 3-band mono smooth bars";
+const COLOR_WORDS: &str = "waveform colors rgb 3-band dub cool infrared";
+const TOOLTIP_WORDS: &str = "tooltips detailed simple off language english spanish en es";
+const KEY_WORDS: &str = "key notation camelot open key standard";
+const RESET_WORDS: &str = "reset appearance";
+pub(super) const KEYWORDS: &[&str] = &[
+    PREVIEW_WORDS,
+    SKIN_WORDS,
+    DISPLAY_WORDS,
+    COLOR_WORDS,
+    TOOLTIP_WORDS,
+    KEY_WORDS,
+    RESET_WORDS,
+];
 
 /// A recessed strip that holds [`segment`]s.
 fn segment_group() -> El {
@@ -256,7 +273,17 @@ fn preview(state: &State, p: &Palette) -> El {
         segment(p, key, caption, deck == index, move |_| {
             PREVIEW_DECK.set(index);
         })
-        .dynamic_tooltip(format!("Preview the {caption} colour"), None)
+        .text_tooltip(
+            tr(
+                format!("Preview the {caption} colour"),
+                if index == 0 {
+                    "Ver el color del plato A"
+                } else {
+                    "Ver el color del plato B"
+                },
+            ),
+            None,
+        )
     });
     let title = format!(
         "{} / {}",
@@ -395,7 +422,13 @@ fn empty_custom_card(p: &Palette) -> El {
         .cursor(Cursor::Pointer)
         .on_press(open_skins_folder)
         .child(label("Custom", TYPE_META, 500.0, p.muted).truncate())
-        .dynamic_tooltip("Add a skin file to the skins folder", None)
+        .text_tooltip(
+            tr(
+                "Add a skin file to the skins folder",
+                "Añade un archivo de tema a la carpeta de temas",
+            ),
+            None,
+        )
 }
 
 fn skin_section(state: &State, p: &Palette) -> El {
@@ -411,7 +444,13 @@ fn skin_section(state: &State, p: &Palette) -> El {
             let key = format!("settings-skin-{}", theme.key());
             skin_card(p, palette(theme), key, &shown, selected == theme.key())
                 .on_press(move |state: &mut State| state.set_theme(theme))
-                .tooltip_with_note(TooltipId::ThemeToggle, name)
+                .text_tooltip(
+                    tr(
+                        format!("Use the {name} skin"),
+                        format!("Usar el tema {name}"),
+                    ),
+                    None,
+                )
         })
         .collect();
 
@@ -432,7 +471,13 @@ fn skin_section(state: &State, p: &Palette) -> El {
                 slot.is_some(),
             )
             .on_press(move |state: &mut State| state.set_skin_id(&id))
-            .dynamic_tooltip(format!("Use the {} skin", file.name), None)
+            .text_tooltip(
+                tr(
+                    format!("Use the {} skin", file.name),
+                    format!("Usar el tema {}", file.name),
+                ),
+                None,
+            )
         }
         None => empty_custom_card(p),
     });
@@ -445,13 +490,25 @@ fn skin_section(state: &State, p: &Palette) -> El {
         header = header.child(
             action_button(p, "settings-skin-next", "Next custom skin")
                 .on_press(move |state: &mut State| state.set_skin_id(&next))
-                .dynamic_tooltip("Use the next skin file in the Custom card", None),
+                .text_tooltip(
+                    tr(
+                        "Use the next skin file in the Custom card",
+                        "Usar el siguiente archivo de tema en la tarjeta Custom",
+                    ),
+                    None,
+                ),
         );
     }
     header = header.child(
         action_button(p, "settings-skins-folder", "Open skins folder")
             .on_press(open_skins_folder)
-            .dynamic_tooltip("Open the folder for skin files", None),
+            .text_tooltip(
+                tr(
+                    "Open the folder for skin files",
+                    "Abrir la carpeta de archivos de tema",
+                ),
+                None,
+            ),
     );
     debug_assert_eq!(cards.len(), SKINS_PER_ROW);
     col().w_full().shrink_by(0.0).gap(6.0).child(header).child(
@@ -665,20 +722,21 @@ fn reset_appearance(state: &mut State) {
     state.set_waveform_color_preset(defaults.waveform_color_preset);
     state.set_tooltip_mode(defaults.tooltip_mode);
     state.set_locale(defaults.locale);
+    state.set_key_notation(defaults.key_notation);
     state.status = "Appearance reset.".into();
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {
     let shows = |words| state.settings_shows(SettingsTab::Appearance, words);
     let mut body = pane().gap(8.0);
-    if shows("waveform mode style colors skin preview") {
+    if shows(PREVIEW_WORDS) {
         body = body.child(preview(state, p));
     }
-    if shows("skin") {
+    if shows(SKIN_WORDS) {
         body = body.child(skin_section(state, p));
     }
-    let display = shows("waveform mode style");
-    let colors = shows("waveform colors");
+    let display = shows(DISPLAY_WORDS);
+    let colors = shows(COLOR_WORDS);
     if display || colors {
         body = body.child(section_title(p, "WAVEFORMS")).child(hairline(p));
     }
@@ -688,8 +746,8 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
     if colors {
         body = body.child(color_cards(state, p));
     }
-    let tooltips = shows("tooltips language");
-    let keys = shows("key notation camelot open key");
+    let tooltips = shows(TOOLTIP_WORDS);
+    let keys = shows(KEY_WORDS);
     if tooltips || keys {
         body = body.child(section_title(p, "INTERFACE")).child(hairline(p));
     }
@@ -706,10 +764,10 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
         row().w_full().shrink_by(0.0).pt(4.0).child(
             action_button(p, "settings-reset-appearance", "↺ Reset appearance")
                 .on_press(reset_appearance)
-                .dynamic_tooltip(
-                    "Restore the default skin, waveforms, tooltips and language",
-                    None,
-                ),
+                .text_tooltip(tr(
+                        "Restore the default skin, waveforms, tooltips, language and key notation",
+                        "Restaura el tema, las ondas, las ayudas, el idioma y la notación de tonalidad",
+                    ), None),
         ),
     )
 }

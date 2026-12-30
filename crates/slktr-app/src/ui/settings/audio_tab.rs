@@ -9,7 +9,7 @@ use crate::ipc_host::AudioEngineState;
 use crate::ui::audio_settings::{AudioRoutingUiState, Slot, buffer_hint, rate_mismatch_note};
 use crate::ui::controls::{dropdown_trigger, wheel_notches};
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
-use crate::ui::tooltip::TooltipExt;
+use crate::ui::tooltip::{TooltipExt, tr};
 use crate::{DropdownId, State};
 use rune::{Cursor, Drag, El, Phase, Tx, WheelEvent, col, el, row};
 use slktr_core::asio_detect::{
@@ -536,9 +536,12 @@ fn booth_control(state: &State, p: &Palette) -> El {
             state.set_booth_gain(db.clamp(BOOTH_MIN_DB, BOOTH_MAX_DB), true);
             true
         })
-        .dynamic_tooltip(
-            "Booth gain",
-            Some("Trims the booth output. Double-click for 0 dB.".to_owned()),
+        .text_tooltip(
+            tr("Booth gain", "Ganancia de cabina"),
+            Some(tr(
+                "Trims the booth output. Double-click for 0 dB.",
+                "Ajusta la salida de cabina. Doble clic para 0 dB.",
+            )),
         )
         .child(el().absolute(0.0, 7.0).size(SLIDER_W, 2.0).fill(p.line))
         .child(
@@ -561,6 +564,24 @@ fn booth_control(state: &State, p: &Palette) -> El {
         )))
 }
 
+impl State {
+    /// Turns split-mono cueing on or off and saves it, for Settings and the console alike.
+    pub(crate) fn toggle_cue_split_saved(&mut self) {
+        let split = crate::params::ParamId::CUE_SPLIT_MONO;
+        let before = self.params.get_bool(split);
+        self.toggle_cue_split();
+        let on = self.params.get_bool(split);
+        // Unchanged means the press only armed MIDI Learn.
+        if on == before {
+            return;
+        }
+        self.settings.deck_mixer.split_mono_cue = on;
+        if let Err(error) = self.save_mixer_choice() {
+            self.status = format!("Could not save settings: {error}");
+        }
+    }
+}
+
 /// Split-mono cueing: name and switch, at the right end of the row.
 fn split_control(state: &State, p: &Palette) -> El {
     let on = state
@@ -577,19 +598,14 @@ fn split_control(state: &State, p: &Palette) -> El {
             disabled: false,
             accent: None,
         },
-        |state: &mut State| {
-            state.toggle_cue_split();
-            state.settings.deck_mixer.split_mono_cue = state
-                .params
-                .get_bool(crate::params::ParamId::CUE_SPLIT_MONO);
-            if !cfg!(test) {
-                let _ = crate::preset::save_settings(&state.settings);
-            }
-        },
+        State::toggle_cue_split_saved,
     )
-    .dynamic_tooltip(
-        "Split-mono cueing",
-        Some("Master in the left ear, cue in the right.".to_owned()),
+    .text_tooltip(
+        tr("Split-mono cueing", "Escucha en mono dividido"),
+        Some(tr(
+            "Master in the left ear, cue in the right.",
+            "Máster en el oído izquierdo, escucha en el derecho.",
+        )),
     );
     row()
         .grow(1.0)
@@ -789,7 +805,12 @@ fn banner(
                 .into_iter()
                 .map(|(ink, line)| label(&line, TYPE_BUTTON_SMALL, 500.0, ink).wrap().w_full()),
         );
-    let mut actions = row().w_full().items_center().gap(6.0);
+    let mut actions = row()
+        // The number of warning lines above must not change which row this is.
+        .key("audio-settings-banner-actions")
+        .w_full()
+        .items_center()
+        .gap(6.0);
     if waiting {
         actions = actions.child(
             button(
@@ -800,7 +821,7 @@ fn banner(
                 true,
                 |state| state.select_settings_tab(SettingsTab::Diagnostics),
             )
-            .dynamic_tooltip("Open Diagnostics", None),
+            .text_tooltip(tr("Open Diagnostics", "Abrir Diagnostics"), None),
         );
     }
     actions = actions.child(el().grow(1.0).min_w(0.0));
@@ -865,7 +886,9 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
     let booth = shows("booth gain");
     let split = shows("split-mono cueing headphones");
     if booth || split {
+        // Keyed, like the ASIO section: the banner above comes and goes.
         let mut line = row()
+            .key("audio-settings-mix-line")
             .w_full()
             .min_h(32.0)
             .shrink_by(0.0)
@@ -880,7 +903,9 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
         body = body.child(hairline(p)).child(line);
     }
     if device {
-        body = body.child(hairline(p)).child(asio_section(p, state));
+        body = body
+            .child(hairline(p))
+            .child(asio_section(p, state).key("audio-settings-asio"));
     }
     body
 }

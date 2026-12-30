@@ -154,13 +154,14 @@ pub(super) fn locked_raw_seconds(snap: &DvsTelemetrySnapshot) -> Option<f64> {
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
 }
 
-/// Anchors the deck's zero timecode position at the current raw vinyl position.
+/// Anchors the deck's zero timecode position at the current raw vinyl position. The offset counts
+/// from the end of the lead-in, which the decoder machine already takes off.
 pub(super) fn set_sticker_lock(state: &mut State, deck: usize) {
     let snap = state.engine.dvs_telemetry_snapshot(deck);
     let note = match locked_raw_seconds(&snap) {
         Some(raw) => {
             let mut next = state.dvs_settings(deck);
-            next.set_lead_in_offset_secs(raw as f32);
+            next.set_lead_in_offset_secs((raw - f64::from(next.lead_in_seconds())) as f32);
             let applied = next.lead_in_offset_secs();
             state.apply_dvs_settings(deck, next);
             format!("Sticker Lock set at {applied:.2} s.")
@@ -729,6 +730,18 @@ mod tests {
 
             reset_sticker_lock(&mut state, 0);
             assert_eq!(state.dvs_settings(0).lead_in_offset_secs, 0.0);
+
+            // The lead-in is taken off once: the offset holds only what lies beyond it.
+            edit_settings(&mut state, 0, |next| next.set_lead_in_seconds(5.0));
+            assert!((0..128).any(|_| {
+                handles.telemetry[0].publish(&DvsBlock {
+                    lock: LockState::Locked,
+                    raw_position_seconds: Some(25.25),
+                    ..DvsBlock::default()
+                });
+                set_sticker_lock(&mut state, 0);
+                state.dvs_settings(0).lead_in_offset_secs == 20.25
+            }));
         }
     }
 }

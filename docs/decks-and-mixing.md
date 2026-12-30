@@ -143,7 +143,7 @@ The top card holds the isolator settings. Its preview shows the frequency range 
 1. **Isolator Mode.** See [Choose the isolator mode](#choose-the-isolator-mode).
 2. **Crossovers · Hz.** The frequencies where one sound band hands over to the next. Drag a number up or down, or turn the wheel over it. **Reset** goes back to the normal splits of the mode.
 3. **Default Pitch Range.** **±8%** or **±12%**, used each time SLKTR starts.
-4. **Crossfader Curve.** **Blend**, **Cut** or **Linear**. SLKTR remembers the curve you choose here.
+4. **Crossfader Curve.** **Blend**, **Cut** or **Linear**. SLKTR remembers your choice.
 5. **Cut-in Lag.** How far you move the crossfader from one end before you hear the other deck, from 0 to 25%. Normal is 1%.
 6. **Curve graph.** Shows the level of each deck across the crossfader.
 7. **Vinyl Start.** How long a deck takes to reach full speed after **PLAY**, from 0 to 2000 ms. Normal is 10 ms.
@@ -171,7 +171,7 @@ Your settings for each band stay stored when you change mode. A band above +6 dB
 
 Drag the crossfader towards the deck you want to hear, or click **A** or **B** beside it for a smooth fade. Double-click it to return to the middle.
 
-Click **BLEND** in the top bar to change how it behaves. To keep your choice after a restart, choose it in [Decks & Mixer](#set-how-the-decks-and-mixer-feel).
+Click **BLEND** in the top bar to change how it behaves, or choose it in [Decks & Mixer](#set-how-the-decks-and-mixer-feel). A controller can change it too. SLKTR remembers your choice.
 
 | Setting | Good for |
 | --- | --- |
@@ -218,7 +218,7 @@ You need a second output for your headphones. Set it up in [Audio Setup](audio-s
 2. Turn **CUE MIX** left to hear only that deck, or right to hear only the main mix.
 3. Set the volume with **PHONES**.
 
-Turn on **SPLIT** to hear the main mix in your left ear and the cued deck in your right ear.
+Turn on **SPLIT** to hear the main mix in your left ear and the cued deck in your right ear. SLKTR remembers it.
 
 ## Copy a track to the other deck
 

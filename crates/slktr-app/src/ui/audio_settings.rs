@@ -408,8 +408,25 @@ impl AudioRoutingUiState {
         (!lines.is_empty()).then(|| lines.join(" "))
     }
 
-    /// Scans the hardware again and says what changed. The draft is kept.
+    /// Takes the latest device list after a background scan. The draft and any error stay, and
+    /// the notice changes only when a device came or went.
     pub(crate) fn refresh_devices(&mut self, state: &State) {
+        if let Some((summary, true)) = self.load_devices(state) {
+            self.notice = Some(summary);
+        }
+    }
+
+    /// The user's own RESCAN: clears the error and always says what the scan found.
+    pub(crate) fn rescan_devices(&mut self, state: &State) {
+        self.error = None;
+        if let Some((summary, _)) = self.load_devices(state) {
+            self.notice = Some(summary);
+        }
+    }
+
+    /// Scans the hardware again. Returns what to say about it, and whether a device came or went.
+    /// The first list is not a change to report.
+    fn load_devices(&mut self, state: &State) -> Option<(String, bool)> {
         let next = state.ipc_audio_devices(AudioDevicesParams { refresh: true });
         let missing_from = |from: &[AudioDevice], other: &[AudioDevice]| -> Vec<String> {
             from.iter()
@@ -421,24 +438,23 @@ impl AudioRoutingUiState {
                 .map(|device| device.name.clone())
                 .collect()
         };
-        // The first list is not a change to report.
         if self.devices.devices.is_empty() {
             self.devices = next;
             self.clamp_pairs();
-            self.error = None;
-            return;
+            return None;
         }
         let added = missing_from(&next.devices, &self.devices.devices);
         let removed = missing_from(&self.devices.devices, &next.devices);
-        let mut notice = String::new();
+        let changed = !added.is_empty() || !removed.is_empty();
+        let mut summary = String::new();
         if !added.is_empty() {
-            notice = format!("Connected: {}. ", added.join(", "));
+            summary = format!("Connected: {}. ", added.join(", "));
         }
         if !removed.is_empty() {
-            notice.push_str(&format!("Disconnected: {}. ", removed.join(", ")));
+            summary.push_str(&format!("Disconnected: {}. ", removed.join(", ")));
         }
-        if notice.is_empty() {
-            notice.push_str("No device changes. ");
+        if !changed {
+            summary.push_str("No device changes. ");
         }
         let count = |channels: fn(&AudioDevice) -> u16| {
             next.devices
@@ -446,15 +462,14 @@ impl AudioRoutingUiState {
                 .filter(|device| channels(device) > 0)
                 .count()
         };
-        notice.push_str(&format!(
+        summary.push_str(&format!(
             "Available: {} out, {} in.",
             count(|device| device.output_channels),
             count(|device| device.input_channels)
         ));
         self.devices = next;
         self.clamp_pairs();
-        self.notice = Some(notice);
-        self.error = None;
+        Some((summary, changed))
     }
 
     /// Pairs moved by `clamp_pairs` are not the user's edits, so losing them needs no warning.
@@ -1006,7 +1021,7 @@ impl State {
     /// RESCAN DEVICES: audio devices and MIDI controllers.
     pub(crate) fn rescan_audio_routing(&mut self) {
         let mut ui = self.audio_routing_ui.clone();
-        ui.refresh_devices(self);
+        ui.rescan_devices(self);
         self.audio_routing_ui = ui;
         self.rescan_midi();
     }

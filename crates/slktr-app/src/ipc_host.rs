@@ -1002,7 +1002,7 @@ impl State {
         let deck = params.deck.index();
         let mut next = self.dvs_settings(deck);
         if let Some(mode) = params.mode {
-            next.mode = mode_from_ipc(mode);
+            next.select_mode(mode_from_ipc(mode));
         }
         if let Some(format) = params.format {
             next.format = format_from_ipc(format);

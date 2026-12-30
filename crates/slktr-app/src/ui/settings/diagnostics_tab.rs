@@ -22,13 +22,13 @@ use crate::diagnostics::{
 };
 use crate::preset::config_dir;
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
-use crate::ui::tooltip::TooltipExt;
+use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text_input};
 use slktr_core::tooltips::TooltipId;
 use slktr_hwtest::catalog::{self, TESTS};
 use slktr_hwtest::{
     AnsweredBy, App, AppError, Audience, Engine, Group, Input, Outcome, Phase, StepKind, Store,
-    TestDef, UndoList, View, YesNo, build_report, readiness, told_before,
+    TestDef, UndoEntry, UndoList, View, YesNo, build_report, readiness, told_before,
 };
 use slktr_ipc::protocol::{
     AppSetParams, AppStatusResult, AudioDevicesParams, AudioDevicesResult, AudioSetParams, Command,
@@ -220,17 +220,23 @@ fn actions(p: &Palette) -> El {
         .child(
             button_face(p, "settings-diagnostics-copy", "Copy Diagnostic Details")
                 .on_press(|state: &mut State, tx: &mut Tx| state.copy_diagnostic_details(tx))
-                .dynamic_tooltip(
-                    "Copy diagnostic details",
-                    Some("Copy these values and the recent log as plain text.".to_owned()),
+                .text_tooltip(
+                    tr("Copy diagnostic details", "Copiar datos de diagnóstico"),
+                    Some(tr(
+                        "Copy these values and the recent log as plain text.",
+                        "Copia estos valores y el registro reciente como texto.",
+                    )),
                 ),
         )
         .child(
             button_face(p, "settings-diagnostics-export", "Export Log File")
                 .on_press(|state: &mut State, tx: &mut Tx| state.export_diagnostic_log(tx))
-                .dynamic_tooltip(
-                    "Export log file",
-                    Some("Save the same text to a file you choose.".to_owned()),
+                .text_tooltip(
+                    tr("Export log file", "Exportar registro"),
+                    Some(tr(
+                        "Save the same text to a file you choose.",
+                        "Guarda el mismo texto en el archivo que elijas.",
+                    )),
                 ),
         )
 }
@@ -252,9 +258,12 @@ fn portable(p: &Palette) -> El {
                         .on_press(|state: &mut State, tx: &mut Tx| {
                             state.export_portable_settings(tx)
                         })
-                        .dynamic_tooltip(
-                            "Export settings",
-                            Some("Save your setup to a slktr-settings.json file.".to_owned()),
+                        .text_tooltip(
+                            tr("Export settings", "Exportar ajustes"),
+                            Some(tr(
+                                "Save your setup to a slktr-settings.json file.",
+                                "Guarda tu configuración en un archivo slktr-settings.json.",
+                            )),
                         ),
                 )
                 .child(
@@ -262,9 +271,12 @@ fn portable(p: &Palette) -> El {
                         .on_press(|state: &mut State, tx: &mut Tx| {
                             state.import_portable_settings(tx)
                         })
-                        .dynamic_tooltip(
-                            "Import settings",
-                            Some("Restore your setup from a slktr-settings.json file.".to_owned()),
+                        .text_tooltip(
+                            tr("Import settings", "Importar ajustes"),
+                            Some(tr(
+                                "Restore your setup from a slktr-settings.json file.",
+                                "Restaura tu configuración desde un archivo slktr-settings.json.",
+                            )),
                         ),
                 ),
         )
@@ -322,7 +334,10 @@ fn recent_log(state: &State, p: &Palette) -> El {
         .child(
             button_face(p, "settings-diagnostics-clear", "Clear")
                 .on_press(|state: &mut State| state.diagnostics_log.clear())
-                .dynamic_tooltip("Clear the log", Some("Remove every entry.".to_owned())),
+                .text_tooltip(
+                    tr("Clear the log", "Vaciar el registro"),
+                    Some(tr("Remove every entry.", "Borra todas las entradas.")),
+                ),
         );
     let well = if entries.is_empty() {
         card(p).child(note(p, "No warnings or errors recorded."))
@@ -400,6 +415,9 @@ pub(crate) struct AssistedTestUiState {
 /// [`App`] on the UI thread: the same command handler IPC uses, without a connection.
 struct InProcess<'a> {
     state: &'a mut State,
+    /// Lets an audio change interrupt a playing deck. Only for putting things back on exit and
+    /// launch; a test never does.
+    force: bool,
 }
 
 fn app_error(error: RpcError) -> AppError {
@@ -499,9 +517,8 @@ impl App for InProcess<'_> {
     }
 
     fn set_audio(&mut self, params: &AudioSetParams) -> Result<(), AppError> {
-        // Nothing here may use `force`.
         let mut params = params.clone();
-        params.force = None;
+        params.force = self.force.then_some(true);
         self.call(Command::AudioSet(params)).map(drop)
     }
 
@@ -557,13 +574,28 @@ fn saved_session() -> Option<(String, usize, usize)> {
     Some((id, current + 1, tests.len()))
 }
 
+/// The changes a test still has to put back, read without taking the folder's lock.
+fn saved_changes() -> Vec<UndoEntry> {
+    std::fs::read_to_string(equipment_tests_dir().join("undo.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
 /// Puts back what a test changed. Returns a sentence about anything that stayed changed.
-fn restore_changes(state: &mut State, engine: &mut Engine) -> Option<String> {
+/// `overwrite` also replaces values changed since the test; `force` interrupts a playing deck.
+fn restore_changes(
+    state: &mut State,
+    engine: &mut Engine,
+    overwrite: bool,
+    force: bool,
+) -> Option<String> {
     let pending = UndoList::new(engine.store()).pending().unwrap_or_default();
     if pending.is_empty() {
         return None;
     }
-    let restored = UndoList::new(engine.store()).restore(&mut InProcess { state }, false);
+    let restored =
+        UndoList::new(engine.store()).restore(&mut InProcess { state, force }, overwrite);
     let left = UndoList::new(engine.store()).pending().unwrap_or_default();
     if left.len() < pending.len()
         && let Err(error) = engine.restart_if_changed()
@@ -627,7 +659,7 @@ impl State {
     fn assisted_test_opened(&mut self, store: Store) -> Result<(), String> {
         let mut engine = Engine::open(store)?;
         // Changes left by a test that was cut off are put back first.
-        self.settings_ui.assisted.message = restore_changes(self, &mut engine);
+        self.settings_ui.assisted.message = restore_changes(self, &mut engine, false, false);
         if !self.settings_ui.assisted.resuming {
             let told = engine
                 .store()
@@ -635,8 +667,11 @@ impl State {
                 .last()
                 .map(|result| told_before(&result.gear))
                 .unwrap_or_default();
-            let found = readiness(&mut InProcess { state: self }, &told)
-                .map_err(|error| error.to_string())?;
+            let mut app = InProcess {
+                state: self,
+                force: false,
+            };
+            let found = readiness(&mut app, &told).map_err(|error| error.to_string())?;
             let ids = selected_ids(self.settings_ui.assisted.selection);
             engine.start(&ids, found.found.gear)?;
         }
@@ -654,7 +689,11 @@ impl State {
         let Some(mut engine) = self.settings_ui.assisted.engine.take() else {
             return;
         };
-        let answer = engine.input(&mut InProcess { state: self }, input, AnsweredBy::Person);
+        let mut app = InProcess {
+            state: self,
+            force: false,
+        };
+        let answer = engine.input(&mut app, input, AnsweredBy::Person);
         match answer {
             Ok(view) => {
                 let finished = matches!(view.phase, Phase::AllDone);
@@ -666,7 +705,7 @@ impl State {
                 assisted.view = Some(view);
                 REPORT.with_borrow_mut(|cache| *cache = None);
                 if finished {
-                    let left = restore_changes(self, &mut engine);
+                    let left = restore_changes(self, &mut engine, false, false);
                     let report = write_report(&engine).err();
                     let ended = engine.end().err();
                     let assisted = &mut self.settings_ui.assisted;
@@ -683,16 +722,53 @@ impl State {
 
     /// Puts changes back, keeps the place and releases the test folder.
     pub(crate) fn stop_assisted_test(&mut self) {
+        self.close_assisted_test(false);
+    }
+
+    /// For `main.rs`, on exit once audio has stopped and on launch: stops a running test and puts
+    /// back every change still on the undo list, also while a deck plays. Values the DJ changed
+    /// since stay as they are.
+    pub(crate) fn restore_assisted_test_changes(&mut self) {
+        if self.settings_ui.assisted.engine.is_some() {
+            self.close_assisted_test(true);
+        } else {
+            self.restore_saved_changes(false, true);
+        }
+    }
+
+    fn close_assisted_test(&mut self, force: bool) {
         let Some(mut engine) = self.settings_ui.assisted.engine.take() else {
             return;
         };
-        let left = restore_changes(self, &mut engine);
+        let left = restore_changes(self, &mut engine, false, force);
         let report = write_report(&engine).err();
         let assisted = &mut self.settings_ui.assisted;
         assisted.view = None;
         assisted.message = left.or(report);
         REPORT.with_borrow_mut(|cache| *cache = None);
         self.status = "Assisted test stopped. Your place is saved.".into();
+    }
+
+    /// Puts back changes left by a test that is no longer open.
+    fn restore_saved_changes(&mut self, overwrite: bool, force: bool) {
+        if saved_changes().is_empty() {
+            return;
+        }
+        let message = match Store::open(&equipment_tests_dir()).and_then(Engine::open) {
+            Ok(mut engine) => restore_changes(self, &mut engine, overwrite, force),
+            Err(error) => Some(error),
+        };
+        if let Some(message) = &message {
+            self.status = format!("Assisted test: {message}");
+        }
+        self.settings_ui.assisted.message = message;
+    }
+
+    /// Drops the undo list, so what the DJ has now stays.
+    fn keep_current_settings(&mut self) {
+        let forgotten =
+            Store::open(&equipment_tests_dir()).and_then(|store| UndoList::new(&store).forget());
+        self.settings_ui.assisted.message = forgotten.err();
     }
 
     /// Drives the running test. Returns true when the view must be rebuilt.
@@ -726,7 +802,10 @@ impl State {
             return false;
         };
         assisted.last_tick = Some(Instant::now());
-        let ticked = engine.tick(&mut InProcess { state: self });
+        let ticked = engine.tick(&mut InProcess {
+            state: self,
+            force: false,
+        });
         match ticked {
             Ok(view) => {
                 let assisted = &mut self.settings_ui.assisted;
@@ -754,7 +833,7 @@ impl State {
                 true
             }
             Err(error) => {
-                let left = restore_changes(self, &mut engine);
+                let left = restore_changes(self, &mut engine, false, false);
                 let assisted = &mut self.settings_ui.assisted;
                 assisted.message = Some(match left {
                     Some(left) => format!("{error} {left}"),
@@ -1001,21 +1080,25 @@ fn runner(p: &Palette, view: &View, assisted: &AssistedTestUiState) -> El {
     let mut console = vec![
         action_button(p, "assisted-console".into(), "Go to console")
             .on_press(|state: &mut State| state.close_settings())
-            .dynamic_tooltip(
-                "Go to console",
-                Some(
+            .text_tooltip(
+                tr("Go to console", "Ir a la consola"),
+                Some(tr(
                     "Close Settings to use the decks. The test keeps running; open Diagnostics to \
-                     go on."
-                        .to_owned(),
-                ),
+                     go on.",
+                    "Cierra los ajustes para usar los platos. La prueba sigue; abre Diagnostics \
+                     para continuar.",
+                )),
             ),
     ];
     console.push(
         action_button(p, "assisted-stop".into(), "Stop & Resume later")
             .on_press(|state: &mut State| state.stop_assisted_test())
-            .dynamic_tooltip(
-                "Stop and resume later",
-                Some("Put changes back and keep your place.".to_owned()),
+            .text_tooltip(
+                tr("Stop and resume later", "Parar y seguir más tarde"),
+                Some(tr(
+                    "Put changes back and keep your place.",
+                    "Deshace los cambios y guarda por dónde vas.",
+                )),
             ),
     );
     col()
@@ -1137,6 +1220,35 @@ fn summary(p: &Palette, report: &AssistedTestReport) -> El {
         )
 }
 
+/// Changes an earlier test could not put back, with the two ways to settle them.
+fn leftovers(p: &Palette, entries: &[UndoEntry]) -> El {
+    let list: Vec<String> = entries.iter().map(UndoEntry::describe).collect();
+    card(p)
+        .border(1.0, p.amber)
+        .child(text_line("An earlier test left these changes:", p.amber))
+        .child(bullet_list(p, &list))
+        .child(button_row(vec![
+            action_button(p, "assisted-restore".into(), "Restore")
+                .on_press(|state: &mut State| state.restore_saved_changes(true, false))
+                .text_tooltip(
+                    tr("Restore", "Restaurar"),
+                    Some(tr(
+                        "Put back the settings from before the test.",
+                        "Recupera los ajustes de antes de la prueba.",
+                    )),
+                ),
+            action_button(p, "assisted-keep".into(), "Keep mine")
+                .on_press(|state: &mut State| state.keep_current_settings())
+                .text_tooltip(
+                    tr("Keep mine", "Conservar los míos"),
+                    Some(tr(
+                        "Keep your settings as they are now and forget these.",
+                        "Mantiene tus ajustes actuales y olvida estos.",
+                    )),
+                ),
+        ]))
+}
+
 fn chooser(p: &Palette, assisted: &AssistedTestUiState) -> El {
     let report = latest_report();
     let cases: BTreeMap<&str, &AssistedTestCase> = report
@@ -1180,9 +1292,12 @@ fn chooser(p: &Palette, assisted: &AssistedTestUiState) -> El {
             buttons.push(
                 action_button(p, "assisted-start".into(), "Start")
                     .on_press(|state: &mut State| state.open_assisted_test(false))
-                    .dynamic_tooltip(
-                        "Start",
-                        Some("Save a safety copy, then run the chosen tests.".to_owned()),
+                    .text_tooltip(
+                        tr("Start", "Empezar"),
+                        Some(tr(
+                            "Save a safety copy, then run the chosen tests.",
+                            "Guarda una copia de seguridad y ejecuta las pruebas elegidas.",
+                        )),
                     ),
             );
         }
@@ -1194,9 +1309,12 @@ fn chooser(p: &Palette, assisted: &AssistedTestUiState) -> El {
                     &format!("Resume {id} ({number} of {of})"),
                 )
                 .on_press(|state: &mut State| state.open_assisted_test(true))
-                .dynamic_tooltip(
-                    "Resume",
-                    Some("Continue the interrupted test run.".to_owned()),
+                .text_tooltip(
+                    tr("Resume", "Continuar"),
+                    Some(tr(
+                        "Continue the interrupted test run.",
+                        "Sigue la serie de pruebas interrumpida.",
+                    )),
                 ),
             );
         }
@@ -1208,9 +1326,12 @@ fn chooser(p: &Palette, assisted: &AssistedTestUiState) -> El {
             "Open reports folder",
         )
         .on_press(|state: &mut State| state.open_equipment_reports_folder())
-        .dynamic_tooltip(
-            "Open reports folder",
-            Some("Show the saved test results and reports.".to_owned()),
+        .text_tooltip(
+            tr("Open reports folder", "Abrir la carpeta de informes"),
+            Some(tr(
+                "Show the saved test results and reports.",
+                "Muestra los resultados e informes guardados.",
+            )),
         ),
     );
     buttons.push(
@@ -1219,31 +1340,51 @@ fn chooser(p: &Palette, assisted: &AssistedTestUiState) -> El {
                 REPORT.with_borrow_mut(|cache| *cache = None);
                 state.status = "Test results refreshed.".into();
             })
-            .dynamic_tooltip("Refresh", Some("Read the test results again.".to_owned())),
+            .text_tooltip(
+                tr("Refresh", "Actualizar"),
+                Some(tr(
+                    "Read the test results again.",
+                    "Vuelve a leer los resultados de las pruebas.",
+                )),
+            ),
     );
     col()
         .w_full()
         .shrink_by(0.0)
         .gap(8.0)
-        .children(report.as_ref().map(|report| summary(p, report)))
+        .children(
+            report
+                .as_ref()
+                .map(|report| summary(p, report).key("assisted-summary")),
+        )
+        .children(
+            Some(saved_changes())
+                .filter(|entries| !entries.is_empty() && assisted.opening.is_none())
+                .map(|entries| leftovers(p, &entries).key("assisted-leftovers")),
+        )
         .child(
             row()
+                .key("assisted-selection")
                 .w_full()
                 .shrink_by(0.0)
                 .flex_wrap()
                 .gap(4.0)
                 .children(chips),
         )
-        .child(note(
-            p,
-            &format!(
-                "{count} chosen, about {minutes} minutes. Click one test to run only that one."
-            ),
-        ))
-        .child(button_row(buttons))
-        .child(heading(p, "TESTS"))
+        .child(
+            note(
+                p,
+                &format!(
+                    "{count} chosen, about {minutes} minutes. Click one test to run only that one."
+                ),
+            )
+            .key("assisted-count"),
+        )
+        .child(button_row(buttons).key("assisted-actions"))
+        .child(heading(p, "TESTS").key("assisted-heading"))
         .child(
             col()
+                .key("assisted-tests")
                 .w_full()
                 .shrink_by(0.0)
                 .gap(3.0)

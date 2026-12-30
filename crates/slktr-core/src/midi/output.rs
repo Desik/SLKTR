@@ -288,6 +288,19 @@ impl MidiOutHub {
         self.connect();
     }
 
+    /// Sends what is still queued, waits for it to leave and closes the port for good. Call on
+    /// exit, after queueing "all LEDs off". A mock keeps its queue for the test to read.
+    pub fn close(&mut self) {
+        if matches!(self.link, Link::Mock { .. }) {
+            return;
+        }
+        self.auto_connect = false;
+        self.scan.cancel();
+        self.link = Link::Closed;
+        self.port = None;
+        self.status = "No MIDI output".into();
+    }
+
     pub fn wanted_port(&self) -> Option<&str> {
         self.wanted.as_deref()
     }
@@ -517,7 +530,8 @@ mod tests {
                 .map(|note| MidiOutMessage::note_on(1, note, 0))
                 .collect();
             assert_eq!(hub.enqueue_batch(&batch), 100);
-            drop(hub);
+            hub.close();
+            assert!(!hub.enqueue(batch[0]) && !hub.poll_health());
             let flushed: Vec<_> = rx.iter().collect();
             assert!(
                 flushed

@@ -11,7 +11,7 @@ use super::learn::KeyModeControl;
 use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, panel_col,
 };
-use super::tooltip::TooltipExt;
+use super::tooltip::{TooltipExt, tr};
 use crate::State;
 use crate::preset::LayoutMode;
 use rune::{Color, Cursor, El, el, row, text_input};
@@ -49,7 +49,7 @@ fn filter_chip<F>(
     p: &Palette,
     key: &'static str,
     caption: &str,
-    accessible: &'static str,
+    (accessible, spanish): (&'static str, &'static str),
     active: bool,
     accent: Color,
     on_press: F,
@@ -70,7 +70,7 @@ where
         },
         TextButtonColors::solid(p, active, accent),
     )
-    .dynamic_tooltip(accessible, None)
+    .text_tooltip(tr(accessible, spanish), None)
     .on_press(move |state: &mut State| on_press(state))
 }
 
@@ -112,7 +112,17 @@ fn search_well(state: &State, p: &Palette) -> El {
                 .key("library-search-input")
                 .label("Search library by track, artist or crate")
                 .single_line()
-                .placeholder("SEARCH TRACKS, ARTIST, CRATE... (Ctrl+F)", p.dim)
+                .placeholder(
+                    match state
+                        .settings
+                        .keybinds
+                        .format_label(ActionId::LibrarySearchFocus)
+                    {
+                        Some(key) => format!("SEARCH TRACKS, ARTIST, CRATE... ({key})"),
+                        None => "SEARCH TRACKS, ARTIST, CRATE...".to_owned(),
+                    },
+                    p.dim,
+                )
                 .color(if has_text { p.ink } else { p.muted })
                 .caret_color(p.deck_a)
                 .selection_color(p.deck_a.alpha(0.30))
@@ -159,7 +169,10 @@ fn left_panel(state: &State, p: &Palette) -> El {
                     p,
                     "library-key-match",
                     &key_caption,
-                    "Toggle key match filter",
+                    (
+                        "Toggle key match filter",
+                        "Activar o quitar el filtro de tonalidad",
+                    ),
                     state.library_key_match_only,
                     p.green,
                     |state| state.library_toggle_key_match(),
@@ -168,7 +181,10 @@ fn left_panel(state: &State, p: &Palette) -> El {
                     p,
                     "library-bpm-match",
                     &bpm_caption,
-                    "Toggle BPM window filter",
+                    (
+                        "Toggle BPM window filter",
+                        "Activar o quitar el filtro de BPM",
+                    ),
                     state.library_bpm_window_active,
                     p.amber,
                     |state| state.library_toggle_bpm_window(),
@@ -276,9 +292,13 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
         )
         .child(
             action("library-import", "IMPORT", &super::icons::IMPORT, 54.)
-                .dynamic_tooltip(
-                    "Import crate (F9)",
-                    Some("Bring crates from other DJ software into the library.".to_owned()),
+                .keyed_tooltip(
+                    ActionId::LibraryImportCrate,
+                    tr("Import crate", "Importar crate"),
+                    tr(
+                        "Bring crates from other DJ software into the library.",
+                        "Trae crates de otros programas de DJ a la biblioteca.",
+                    ),
                 )
                 .on_press(|_: &mut State, tx: &mut rune::Tx| import_crate(tx))
                 .key_mode_press(state, ActionId::LibraryImportCrate),
@@ -297,9 +317,9 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
             .tooltip_with_note(
                 TooltipId::LibraryAnalyze,
                 if active {
-                    "Click to cancel."
+                    tr("Click to cancel.", "Haz clic para cancelar.")
                 } else {
-                    "Click to start."
+                    tr("Click to start.", "Haz clic para empezar.")
                 },
             )
             .on_press(State::toggle_analysis)

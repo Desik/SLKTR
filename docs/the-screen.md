@@ -32,9 +32,9 @@ To learn a control while you play, hold the pointer over it for a moment. A shor
 ![The left side of the top bar with seven numbered controls](images/screen-header.webp)
 
 1. **SETTINGS** (`≡`). Opens and closes the [Settings window](settings-and-files.md#open-settings): audio devices, DVS, MIDI, shortcuts, looks, layout and more. Press `Ctrl` + `,`.
-2. **1 DECK / 2 DECK.** **1 DECK** shows one large deck. **2 DECK** shows both side by side. Press `\` to switch.
+2. **1 DECK / 2 DECK.** **1 DECK** shows one large deck. **2 DECK** shows both side by side. Press `\` to switch. On a small window, these buttons read **1** and **2**, and **SELECTOR** and **DJ MODE** read **SEL** and **DJ**.
 3. **SELECTOR / DJ MODE.** Chooses what the mixer columns show first. **SELECTOR** shows each deck's effects. **DJ MODE** shows the sound bands.
-4. **BLEND.** How sharply the crossfader changes from one deck to the other. Click it for **CUT** or **LINEAR**.
+4. **BLEND.** How sharply the crossfader changes from one deck to the other. Click it for **CUT** or **LINEAR**. SLKTR remembers your choice.
 5. **AUTO.** SLKTR loads and mixes the next track for you. The arrow opens its settings.
 6. **MIX.** Turns automatic transitions between the decks on or off. The arrow opens the style and length.
 7. **FX / ISO.** Changes this deck's column in the mixer. **FX** shows echo, reverb and filter. **ISO** shows the four sound bands.
@@ -43,7 +43,7 @@ To learn a control while you play, hold the pointer over it for a moment. A shor
 
 ![The right side of the top bar with five numbered controls](images/screen-header-right.webp)
 
-1. **LIBRARY, CONSOLE, SAMPLER and MIC.** Show or hide each panel. A filled button means the panel is open. On a small window, these buttons show only their icons.
+1. **LIBRARY, CONSOLE, SAMPLER and MIC.** Show or hide each panel. A filled button means the panel is open. A small dot on **MIC** means the microphone is on, even when its panel is closed. On a small window, these buttons show only their icons.
 2. **PRESET.** Save or recall a set of sound settings.
 3. **Skin.** Choose **MATTE**, **REGGAE**, **PREAMP** or **ROOTS**. Press `/` to try the next one. For your own skin, use [Appearance](settings-and-files.md#change-how-it-looks).
 4. **KEY** (the letter K). Turns on [KEY mode](keyboard-and-mouse.md#set-keys-on-the-console), to set keyboard shortcuts on the screen.

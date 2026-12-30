@@ -49,7 +49,7 @@ Click **APPLY**. Then see [Listen ahead in your headphones](decks-and-mixing.md#
 
 Each output and input has one row. Under **OUTPUTS** (**Master**, **Cue / Phones** and **Booth**) and **LIVE & MIC INPUTS** (**Deck A**, **Deck B** and **Mic**), you also choose the pair of sockets, such as **Out 1/2** or **In 3/4**. Your own device names will be different. The window scrolls if it does not all fit.
 
-The **Booth** level and **Split-Mono** work at once. Device, pair, rate and buffer changes wait until you press **APPLY**. **REVERT** undoes them. If you close Settings without **APPLY**, they are lost.
+The **Booth** level and **Split-Mono** work at once. Device, pair, rate and buffer changes wait until you press **APPLY**. **REVERT** undoes them. While changes wait, Settings does not close: it shows **Audio Routing** and asks you to press **APPLY** or **REVERT**.
 
 - **Cue / Phones** and **Booth** can use the main device or another Windows audio device.
 - Outputs on the same device need different pairs, such as **1/2** and **3/4**.

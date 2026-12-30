@@ -18,7 +18,9 @@ Click **SETTINGS** (`≡`) at the top left, or press `Ctrl` + `,`. On a Mac, use
 4. **Page heading.** The name of the open page.
 5. **×.** Closes the window. You can also press `Esc`.
 
-Your music keeps playing while Settings is open. Keyboard shortcuts for the decks and the mouse wheel on the console do not work until you close it.
+Your music keeps playing while Settings is open. Keyboard shortcuts for the decks and the mouse wheel on the console do not work until you close it. Opening Settings ends [KEY mode](keyboard-and-mouse.md#set-keys-on-the-console) and MIDI Learn.
+
+If **Audio Routing** has changes that you have not applied, Settings does not close. Press **APPLY** or **REVERT** first. On the **MIDI** page, `Esc` closes an open list first.
 
 | Section | What it holds |
 | --- | --- |
@@ -55,7 +57,7 @@ Under **INTERFACE**:
 - **EN** or **ES:** English or Spanish. This changes the tooltips only. The buttons stay in English.
 - **Key notation:** how the library and decks show musical keys. **Standard** shows names such as Am, **Camelot** shows numbers such as 8A, and **Open Key** shows numbers such as 1m.
 
-**Reset appearance** puts back the normal skin, waveforms, tooltips and language.
+**Reset appearance** puts back the normal skin, waveforms, tooltips, language and key names.
 
 You can also pick a skin from the colored squares in the top bar, or press `/` for the next one. Press `F11` for full screen. Drag the edge of the crate list or the queue to change its width, and double-click the edge to reset it.
 
@@ -90,7 +92,7 @@ A skin file looks like this. Every color is `#` and six characters.
 }
 ```
 
-Use your own `id`, made of letters, numbers, `-` and `_`. If the file has a mistake, SLKTR does not offer it. If the skin you use stops loading, SLKTR shows **Matte** and writes the reason in **Diagnostics**.
+Use your own `id`, made of letters, numbers, `-` and `_`. If the file has a mistake, SLKTR does not offer it, and names it in **Diagnostics**. If the skin you use stops loading, SLKTR shows **Matte** and writes the reason in **Diagnostics**.
 
 ## Choose the layout
 
@@ -104,11 +106,11 @@ The two decks and the mixer always stay at the top, with the crossfader below th
 
 **Reset to Default** puts everything back.
 
-The **LIBRARY**, **CONSOLE**, **MIC** and **SAMPLER** buttons in the top bar also show and hide these panels.
+The **LIBRARY**, **CONSOLE**, **SAMPLER** and **MIC** buttons in the top bar also show and hide these panels.
 
 ## Set how often the screen redraws
 
-Open Settings and choose **Performance**. Change these only if the screen is slow or your computer runs hot. SLKTR remembers them.
+Open Settings and choose **Performance**. Change these only if the screen is slow or your computer runs hot. SLKTR remembers them. They change the screen only. Your controller, timecode records and AutoDJ respond as fast as before.
 
 ![The Performance page with three numbered controls](images/settings-performance.webp)
 
@@ -162,6 +164,8 @@ Open Settings and choose **Diagnostics**. It has two pages: **Overview** and **A
 
 **Clear** empties the recent log.
 
+If an equipment test left one of your settings changed, **Assisted Test** lists it. Click **Restore** to put back the setting from before the test, or **Keep mine** to keep it as it is now.
+
 ## Move your setup to another computer
 
 **Export Settings** saves your settings, keyboard shortcuts, sound preset, MIDI mapping and presets, and skins in one file, `slktr-settings.json`. It does not contain your library, music, recordings or test results.
@@ -169,7 +173,11 @@ Open Settings and choose **Diagnostics**. It has two pages: **Overview** and **A
 1. In **Diagnostics**, click **Export Settings** and choose where to save the file.
 2. On the other computer, click **Import Settings** and choose the file.
 
-SLKTR checks the whole file first. It then copies your current files to `backups/pre-import-<date and time>` in [the settings folder](#where-slktr-keeps-its-files), and uses the new ones at once. The sound can stop for a moment, so do not import during a set. MIDI presets and skins that are not in the file stay. Device names differ between computers, so check **Audio Routing** afterwards.
+SLKTR checks the whole file first. It then copies your current files to `backups/pre-import-<date and time>` in [the settings folder](#where-slktr-keeps-its-files), and uses most of the new ones at once. MIDI presets and skins that are not in the file stay.
+
+The audio setup can wait for you. If the file uses other devices or channels, SLKTR opens **Audio Routing** with them filled in. Click **APPLY** to use them, or **REVERT** to keep your own. Device names differ between computers, so check them first.
+
+A deck that is playing keeps its input and DVS settings. Stop it and import again. The sound can stop for a moment, so do not import during a set.
 
 ## The manual
 
@@ -180,7 +188,7 @@ Open Settings, choose **About** and click **Manual ↗**. It opens `Manual.html`
 SLKTR looks for a new version once a day. When there is one, a small label appears in the top bar. Click it to open the download page.
 
 - To check now, open Settings, choose **About** and click **Check for Updates**.
-- To stop the daily check, turn off **CHECK FOR UPDATES**, which appears on the same page after a check.
+- To stop the daily check, turn off **AUTOMATIC UPDATE CHECKS** on the same page. This also works without the internet.
 
 SLKTR never downloads or installs anything by itself.
 

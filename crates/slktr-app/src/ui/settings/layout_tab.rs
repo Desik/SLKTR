@@ -6,13 +6,21 @@ use super::{SettingsTab, hairline, pane, placeholder, section_title, setting_lin
 use crate::State;
 use crate::preset::{FullRowId, LayoutConfig, LayoutMode, UnitSlotId};
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_META, label};
-use crate::ui::tooltip::TooltipExt;
+use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cursor, El, Icon, col, el, icon, row};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use slktr_ui::icons::{MENU_DOWN, MENU_UP};
 use slktr_ui::settings::{
     SlotKind, SlotReorderSpec, ToggleSwitchSpec, slot_chip, slot_reorder_row, toggle_switch,
 };
+
+const DECKS_WORDS: &str = "decks deck b mirrored mirror symmetrical waveforms";
+const ROWS_WORDS: &str =
+    "full-width rows order move show hide panels library fx rack sampler isolators";
+const UNITS_WORDS: &str =
+    "unit slots order move mic tape echo reverb dub filter aux punch dub siren fx rack";
+const RESET_WORDS: &str = "reset default layout";
+pub(super) const KEYWORDS: &[&str] = &[DECKS_WORDS, ROWS_WORDS, UNITS_WORDS, RESET_WORDS];
 
 /// Copies the live panel visibility into the layout and writes the settings.
 fn persist(state: &mut State) {
@@ -46,16 +54,17 @@ fn set_mic(state: &mut State, show: bool) {
 }
 
 fn set_sampler(state: &mut State, show: bool) {
-    state.settings.sampler_hidden = !show;
-    // Short windows show the sampler as a drawer, so it follows the choice too.
-    state.sampler_drawer = show && state.window_size()[1] < crate::ui::INLINE_SAMPLER_HEIGHT;
+    // The header's own toggle, so both behave the same at every window height.
+    if state.sampler_shown() != show {
+        state.toggle_sampler_panel();
+    }
 }
 
 fn row_visible(state: &State, id: FullRowId) -> bool {
     match id {
         FullRowId::Library => state.library_visible,
         FullRowId::FxRack => state.fx_visible,
-        FullRowId::Sampler => !state.settings.sampler_hidden,
+        FullRowId::Sampler => state.sampler_shown(),
     }
 }
 
@@ -90,6 +99,8 @@ fn reset(state: &mut State) {
     set_library(state, defaults.show_library);
     set_fx_rack(state, defaults.show_fx_rack);
     set_mic(state, defaults.show_mic);
+    // A short window's drawer leaves the saved choice alone, so reset that as well.
+    state.settings.sampler_hidden = !defaults.show_sampler;
     set_sampler(state, defaults.show_sampler);
     state.settings.layout_config = defaults;
     persist(state);
@@ -304,9 +315,12 @@ fn reset_row(p: &Palette) -> El {
         TextButtonColors::solid(p, false, p.ink),
     )
     .on_press(reset)
-    .dynamic_tooltip(
-        "Reset layout",
-        Some("Put every panel back in its original place.".to_owned()),
+    .text_tooltip(
+        tr("Reset layout", "Restablecer diseño"),
+        Some(tr(
+            "Put every panel back in its original place.",
+            "Devuelve cada panel a su sitio original.",
+        )),
     );
     row().w_full().shrink_by(0.0).child(button)
 }
@@ -315,16 +329,16 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
     let shows = |words| state.settings_shows(SettingsTab::Layout, words);
     let layout = state.settings.layout_config.sanitized();
     let mut sections = Vec::new();
-    if shows("decks deck b mirrored mirror symmetrical waveforms") {
+    if shows(DECKS_WORDS) {
         sections.push(decks(state, p));
     }
-    if shows("full-width rows order move show hide library fx rack sampler isolators") {
+    if shows(ROWS_WORDS) {
         sections.push(full_rows(state, p, &layout.full_rows));
     }
-    if shows("unit slots order move mic tape echo reverb dub filter aux punch dub siren fx rack") {
+    if shows(UNITS_WORDS) {
         sections.push(unit_slots(state, p, &layout.unit_slots));
     }
-    if sections.is_empty() && !shows("reset default layout") {
+    if sections.is_empty() && !shows(RESET_WORDS) {
         return pane().child(placeholder(p, "No setting matches your search."));
     }
     let mut body = pane();

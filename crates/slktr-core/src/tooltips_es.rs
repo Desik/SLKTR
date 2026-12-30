@@ -13,10 +13,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
     use TooltipId as Id;
     match id {
         // Header and layout
-        Id::HamburgerMenu => Some(tip(
-            "Ajustes",
-            "Abre el enrutamiento de audio y las opciones generales de la app.",
-        )),
+        Id::HamburgerMenu => Some(tip("Ajustes", "Abre o cierra los ajustes.")),
         Id::KeybindModeToggle => Some(tip(
             "Modo de teclas",
             "Haz clic en un control iluminado y pulsa la tecla que quieras asignarle.",
@@ -41,7 +38,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::ThemeToggle => Some(key(
             "Cambiar tema",
-            "Abre el selector de tema de color.",
+            "Elige un tema de color de la lista.",
             "/",
         )),
         Id::MidiLearn => Some(key(
@@ -61,6 +58,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Mezcla automática",
             "Activa o desactiva las transiciones automáticas entre los platos.",
         )),
+        Id::MixNow => Some(tip("Mezclar ahora", "Mezcla con la siguiente pista ahora.")),
         Id::MixSettings => Some(tip(
             "Ajustes de mezcla",
             "Elige el estilo y la duración de las transiciones automáticas.",
@@ -326,6 +324,10 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Volumen maestro",
             "Establece cuán fuertes suenan los altavoces principales.",
         )),
+        Id::MixerMicPower => Some(tip(
+            "Encender o apagar el micrófono",
+            "Activa o desactiva el canal del micrófono.",
+        )),
         Id::MixerMicMute => Some(tip("Silenciar micrófono", "Apaga o enciende el micrófono.")),
         Id::MixerMicPtt => Some(tip(
             "Pulsar para hablar",
@@ -380,7 +382,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::LibraryEnterTarget => Some(key(
             "Destino de ENTER",
-            "Elige qué plato carga la pista seleccionada al pulsar ENTER. Haz clic para cambiar de plato.",
+            "Elige qué plato carga la pista seleccionada al pulsar la tecla de carga. Haz clic para cambiar de plato.",
             "Enter",
         )),
         Id::LibraryRelink => Some(tip(
@@ -594,10 +596,9 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Aplicar ajustes de audio",
             "Usa ahora estas opciones de audio.",
         )),
-        Id::AudioSettingsCancel => Some(key(
-            "Cancelar cambios de audio",
-            "Cierra sin cambiar los ajustes de audio.",
-            "Esc",
+        Id::AudioSettingsCancel => Some(tip(
+            "Deshacer cambios sin aplicar",
+            "Vuelve a los ajustes de audio que se están usando.",
         )),
         Id::AudioSettingsRefresh => Some(tip(
             "Actualizar dispositivos",
@@ -667,14 +668,14 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Restablecer Sticker Lock",
             "Devuelve el punto cero del timecode ABS al inicio del vinilo.",
         )),
-        Id::DvsScopeClose => Some(key(
-            "Cerrar osciloscopio",
-            "Cierra el osciloscopio de timecode.",
+        Id::SettingsClose => Some(key(
+            "Cerrar ajustes",
+            "Cierra los ajustes y vuelve a la app.",
             "Esc",
         )),
         Id::MidiLearnPresetPicker => Some(tip(
             "Preajuste del controlador MIDI",
-            "Carga o guarda un conjunto de asignaciones MIDI.",
+            "Carga un conjunto de asignaciones MIDI.",
         )),
         Id::MidiLearnPickupToggle => Some(tip(
             "Captura suave",

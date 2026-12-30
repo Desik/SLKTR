@@ -335,7 +335,7 @@ fn cue_pills(state: &State, p: &Palette) -> El {
             state.params.get_bool(ParamId::CUE_SPLIT_MONO),
             p.amber,
             CUE_PILL_H,
-            |s| s.toggle_cue_split(),
+            State::toggle_cue_split_saved,
         )
         .label("Split cue")
         .tooltip(TooltipId::MixerSplitCue)
