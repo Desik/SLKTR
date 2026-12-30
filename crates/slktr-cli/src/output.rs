@@ -13,9 +13,9 @@ use slktr_ipc::protocol::{
     AppSettingsResult, AppStatusResult, AudioDevicesResult, AudioStatusResult, ConsoleKind, DeckId,
     DeckSource, DeckStatusResult, DvsCalibrateResult, DvsCalibrationState, DvsDeckStatus,
     DvsLockState, DvsMode, DvsSignalLossPolicy, DvsStatusResult, DvsTelemetryResult,
-    DvsTimecodeFormat, EchoDivision, FxStatusResult, HotplugState, IsolatorMode, LayoutKind,
-    Locale, MicCaptureKind, MicStatusResult, PingResult, ReloadResult, ReverbKind, TooltipMode,
-    UpdateStatusResult,
+    DvsTimecodeFormat, EchoDivision, EchoTimeMode, FxStatusResult, HotplugState, IsolatorMode,
+    LayoutKind, Locale, MicCaptureKind, MicStatusResult, PingResult, ReloadResult, ReverbKind,
+    TooltipMode, UpdateStatusResult,
 };
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -1028,6 +1028,13 @@ fn echo_division_label(division: EchoDivision) -> &'static str {
     }
 }
 
+fn echo_time_mode_label(mode: EchoTimeMode) -> &'static str {
+    match mode {
+        EchoTimeMode::Tape => "tape",
+        EchoTimeMode::Clean => "clean",
+    }
+}
+
 fn reverb_kind_label(kind: ReverbKind) -> &'static str {
     match kind {
         ReverbKind::Spring => "spring",
@@ -1076,6 +1083,14 @@ impl Render for MicStatusResult {
             ("ptt", on_off(self.ptt_active)),
             ("talkover", talkover),
             (
+                "voice",
+                format!(
+                    "pitch {:+.1} st, filter {:.0}%",
+                    self.pitch_st,
+                    self.voice_filter * 100.0
+                ),
+            ),
+            (
                 "sends",
                 format!(
                     "echo {:.0}%, reverb {:.0}%",
@@ -1115,6 +1130,10 @@ impl Render for FxStatusResult {
                         on_off(self.echo.sync),
                         echo_division_label(self.echo.division)
                     ),
+                ),
+                (
+                    "time mode",
+                    echo_time_mode_label(self.echo.echo_time_mode).into(),
                 ),
                 ("feedback", format!("{:.0}%", self.echo.feedback * 100.0)),
                 ("tone", format!("{:.0}%", self.echo.tone * 100.0)),

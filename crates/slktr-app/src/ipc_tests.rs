@@ -798,6 +798,8 @@ fn mixer_mic_fx_and_status_over_ipc() {
                 talkover_threshold_db: Some(-30.0),
                 echo_send: Some(0.35),
                 reverb_send: Some(0.25),
+                pitch_st: Some(-3.0),
+                voice_filter: Some(0.6),
             })
         })
         .unwrap();
@@ -814,6 +816,8 @@ fn mixer_mic_fx_and_status_over_ipc() {
         assert!((updated_mic.talkover_threshold_db - (-30.0)).abs() < 1e-4);
         assert!((updated_mic.echo_send - 0.35).abs() < 1e-4);
         assert!((updated_mic.reverb_send - 0.25).abs() < 1e-4);
+        assert!((updated_mic.pitch_st - (-3.0)).abs() < 1e-4);
+        assert!((updated_mic.voice_filter - 0.6).abs() < 1e-4);
         assert_eq!(
             drive(&mut state, || client.call::<MicStatus>(&NoParams {})).unwrap(),
             updated_mic
@@ -856,6 +860,7 @@ fn mixer_mic_fx_and_status_over_ipc() {
             client.call::<FxSet>(&FxSetParams {
                 echo_enabled: Some(true),
                 echo_time_ms: Some(420.0),
+                echo_time_mode: Some(slktr_ipc::protocol::EchoTimeMode::Clean),
                 echo_sync: Some(true),
                 echo_division: Some(EchoDivision::Eighth),
                 echo_feedback: Some(0.7),

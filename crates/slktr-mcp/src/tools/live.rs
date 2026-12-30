@@ -561,8 +561,8 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             Effect::Read,
             true,
             "Reads the Mic Channel state: enable flag, configured and active input device, capture \
-             status, preamp gain, HPF, 2-band EQ, mute, PTT, talkover ducking state, FX sends, and \
-             live peak/RMS levels.",
+             status, preamp gain, HPF, 2-band EQ, mute, PTT, talkover ducking state, FX sends, \
+             voice pitch and filter, and live peak/RMS levels.",
             object(json!({}), &[]),
         ),
         tool(
@@ -571,8 +571,8 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             Effect::Change,
             true,
             "Updates one or more Mic Channel settings on the running app (enable, device, gain, \
-             HPF, 2-band EQ, mute, talkover enable/depth/threshold, echo/reverb sends) and returns \
-             the resulting Mic Channel status. Takes effect immediately in audio output.",
+             HPF, 2-band EQ, mute, talkover enable/depth/threshold, echo/reverb sends, voice pitch \
+             and filter) and returns the resulting Mic Channel status. Takes effect immediately in audio output.",
             object(
                 json!({
                     "enabled": flag("Enable or disable the mic channel."),
@@ -587,6 +587,8 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                     "talkover_threshold_db": num(-48.0, -6.0, "Talkover trigger threshold in dB (-48 to -6)."),
                     "echo_send": num(0.0, 1.0, "Mic send level to Tape Echo (0 to 1)."),
                     "reverb_send": num(0.0, 1.0, "Mic send level to Reverb (0 to 1)."),
+                    "pitch_st": num(-12.0, 12.0, "Voice pitch shift in semitones (-12 to 12; 0 is off)."),
+                    "voice_filter": num(0.0, 1.0, "Megaphone voice filter amount (0 to 1)."),
                 }),
                 &[],
             ),
@@ -618,6 +620,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                     "echo_tone": num(0.0, 1.0, "Tape Echo dark/bright tone filter (0 to 1)."),
                     "echo_filter_hz": num(20.0, 20000.0, "Tape Echo send bandpass frequency in Hz (20 to 20000)."),
                     "echo_saturation": num(0.0, 1.0, "Tape Echo saturation drive (0 to 1)."),
+                    "echo_time_mode": {"type": "string", "enum": ["tape", "clean"], "description": "What a Tape Echo delay time change sounds like: `tape` glides in pitch, `clean` crossfades."},
                     "echo_ping_pong": flag("Enable stereo ping-pong delay."),
                     "echo_to_reverb_send": num(0.0, 1.0, "Send amount from Tape Echo output into Reverb (0 to 1)."),
                     "echo_return_level": num(0.0, 1.5, "Tape Echo return level (0 to 1.5)."),

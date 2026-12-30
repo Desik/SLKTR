@@ -125,6 +125,7 @@ fn bad_arguments_and_rules_are_refused_before_anything_happens() {
             ("slktr_app_set", json!({})),
             ("slktr_mic_set", json!({"hpf_hz": 10.0})),
             ("slktr_fx_set", json!({})),
+            ("slktr_fx_set", json!({"echo_time_mode": "digital"})),
             ("slktr_fx_set", json!({"return_hpf_hz": 999.0})),
             ("slktr_audio_set", json!({"force": true})),
             ("slktr_audio_set", json!({"booth_gain_db": 7})),

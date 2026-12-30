@@ -33,8 +33,8 @@ use slktr_ipc::protocol::{
     APP_CLOSING, APP_TIMEOUT, AppMode, AppSetParams, AppSettingsResult, AppStatusResult,
     AudioDevice, AudioDevicesParams, AudioDevicesResult, AudioSetParams, AudioStatusResult,
     BandStatus, Command, ConsoleKind, DeckId, DeckMixerStatus, DeckSource, DeckStatusResult,
-    DvsCalibrateAction, DvsMode, DvsSetParams, EchoDivision, EchoStatus, FxReturnStatus,
-    FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult, FxSummary,
+    DvsCalibrateAction, DvsMode, DvsSetParams, EchoDivision, EchoStatus, EchoTimeMode,
+    FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult, FxSummary,
     HotplugState as IpcHotplugState, INVALID_PARAMS, InputRoute, IsolatorMode, LayoutKind,
     LiveInputStatus, Locale, MAX_DVS_SCOPE_POINTS, MicCaptureKind, MicSetParams, MicStatusResult,
     MicSummary, OutputRoute, PingResult, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
@@ -480,6 +480,20 @@ fn echo_division_to_param(division: EchoDivision) -> f32 {
         EchoDivision::Quarter => 0.0,
         EchoDivision::DottedEighth => 1.0,
         EchoDivision::Eighth => 2.0,
+    }
+}
+
+fn echo_time_mode_from_param(choice: usize) -> EchoTimeMode {
+    match choice {
+        0 => EchoTimeMode::Tape,
+        _ => EchoTimeMode::Clean,
+    }
+}
+
+fn echo_time_mode_to_param(mode: EchoTimeMode) -> f32 {
+    match mode {
+        EchoTimeMode::Tape => 0.0,
+        EchoTimeMode::Clean => 1.0,
     }
 }
 
@@ -1685,6 +1699,8 @@ impl State {
             talkover_active: duck_db >= 0.3,
             echo_send: finite_f32(self.params.get(ParamId::MIC_ECHO_SEND)),
             reverb_send: finite_f32(self.params.get(ParamId::MIC_REVERB_SEND)),
+            pitch_st: finite_f32(self.params.get(ParamId::MIC_PITCH_ST)),
+            voice_filter: finite_f32(self.params.get(ParamId::MIC_VOICE_FILTER)),
             peak_level: finite_f32(self.mic_peak_hold).max(0.0),
             rms_level: finite_f32(self.mic_rms_hold).max(0.0),
         }
@@ -1738,6 +1754,14 @@ impl State {
         let reverb_send = params
             .reverb_send
             .map(|v| validate_param("reverb_send", ParamId::MIC_REVERB_SEND, v))
+            .transpose()?;
+        let pitch_st = params
+            .pitch_st
+            .map(|v| validate_param("pitch_st", ParamId::MIC_PITCH_ST, v))
+            .transpose()?;
+        let voice_filter = params
+            .voice_filter
+            .map(|v| validate_param("voice_filter", ParamId::MIC_VOICE_FILTER, v))
             .transpose()?;
 
         if let Some(raw_device) = params.device {
@@ -1809,6 +1833,12 @@ impl State {
         if let Some(v) = reverb_send {
             self.params.set(ParamId::MIC_REVERB_SEND, v);
         }
+        if let Some(v) = pitch_st {
+            self.params.set(ParamId::MIC_PITCH_ST, v);
+        }
+        if let Some(v) = voice_filter {
+            self.params.set(ParamId::MIC_VOICE_FILTER, v);
+        }
         *changed = true;
         Ok(self.ipc_mic_status())
     }
@@ -1827,6 +1857,9 @@ impl State {
                 ping_pong: self.params.get_bool(ParamId::ECHO_PING_PONG),
                 to_reverb_send: finite_f32(self.params.get(ParamId::ECHO_TO_REVERB_SEND)),
                 return_level: finite_f32(self.params.get(ParamId::ECHO_RETURN)),
+                echo_time_mode: echo_time_mode_from_param(
+                    self.params.get_choice(ParamId::ECHO_TIME_MODE),
+                ),
             },
             reverb: ReverbStatus {
                 enabled: self.params.get_bool(ParamId::REVERB_ENABLED),
@@ -1992,6 +2025,10 @@ impl State {
         }
         if let Some(v) = params.echo_ping_pong {
             self.params.set_bool(ParamId::ECHO_PING_PONG, v);
+        }
+        if let Some(mode) = params.echo_time_mode {
+            self.params
+                .set(ParamId::ECHO_TIME_MODE, echo_time_mode_to_param(mode));
         }
         if let Some(v) = params.reverb_enabled {
             self.params.set_bool(ParamId::REVERB_ENABLED, v);
@@ -2388,5 +2425,44 @@ mod tests {
         state.engine.switch_output_device(None);
         assert!(!record.exists(), "the OUT menu");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_fx_and_echo_time_mode_reach_the_params_and_refuse_out_of_range() {
+        let mut state = State::new();
+        let mut changed = false;
+        for refused in [
+            MicSetParams {
+                pitch_st: Some(12.5),
+                voice_filter: Some(0.5),
+                ..Default::default()
+            },
+            MicSetParams {
+                pitch_st: Some(3.0),
+                voice_filter: Some(-0.1),
+                ..Default::default()
+            },
+        ] {
+            let error = state.ipc_mic_set(refused, &mut changed).unwrap_err();
+            assert_eq!(error.code, INVALID_PARAMS);
+        }
+        assert_eq!(state.params.get(ParamId::MIC_PITCH_ST), 0.0);
+        assert_eq!(state.params.get(ParamId::MIC_VOICE_FILTER), 0.0);
+
+        let mic = MicSetParams {
+            pitch_st: Some(-12.0),
+            voice_filter: Some(1.0),
+            ..Default::default()
+        };
+        let mic = state.ipc_mic_set(mic, &mut changed).unwrap();
+        assert_eq!((mic.pitch_st, mic.voice_filter), (-12.0, 1.0));
+
+        let fx = FxSetParams {
+            echo_time_mode: Some(EchoTimeMode::Clean),
+            ..Default::default()
+        };
+        let fx = state.ipc_fx_set(fx, &mut changed).unwrap();
+        assert_eq!(fx.echo.echo_time_mode, EchoTimeMode::Clean);
+        assert_eq!(state.params.get_choice(ParamId::ECHO_TIME_MODE), 1);
     }
 }

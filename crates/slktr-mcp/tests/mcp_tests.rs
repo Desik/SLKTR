@@ -13,13 +13,13 @@ use slktr_ipc::protocol::{
     AudioStatusParams, AudioStatusResult, BeatJumpParams, Command as AppCommand, DeckId,
     DeckLoadParams, DeckParams, DeckStatusResult, DvsCalibrateAction, DvsCalibrateParams,
     DvsDeckStatus, DvsMode, DvsSetParams, DvsStatusResult, DvsTelemetryParams, EchoDivision,
-    EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult,
-    InstantDoubleParams, IsolatorMode, Locale, MicCaptureKind, MicSetParams, MicStatusResult,
-    MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult, MidiMonitorParams,
-    MidiPortsParams, MidiPortsResult, MidiPresetListResult, MidiPresetLoadParams,
-    MidiPresetSaveParams, MidiPresetSaveResult, MidiRelativeEncoding, MidiSetParams,
-    MidiStatusResult, NoParams, REJECTED, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
-    TooltipMode,
+    EchoStatus, EchoTimeMode, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams,
+    FxStatusResult, InstantDoubleParams, IsolatorMode, Locale, MicCaptureKind, MicSetParams,
+    MicStatusResult, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
+    MidiMonitorParams, MidiPortsParams, MidiPortsResult, MidiPresetListResult,
+    MidiPresetLoadParams, MidiPresetSaveParams, MidiPresetSaveResult, MidiRelativeEncoding,
+    MidiSetParams, MidiStatusResult, NoParams, REJECTED, ReloadResult, Reply, ReverbKind,
+    ReverbStatus, RpcError, TooltipMode,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -340,6 +340,8 @@ fn mic_status() -> MicStatusResult {
         talkover_active: true,
         echo_send: 0.3,
         reverb_send: 0.2,
+        pitch_st: -4.0,
+        voice_filter: 0.6,
         peak_level: 0.55,
         rms_level: 0.3,
     }
@@ -359,6 +361,7 @@ fn fx_status() -> FxStatusResult {
             ping_pong: true,
             to_reverb_send: 0.35,
             return_level: 0.7,
+            echo_time_mode: EchoTimeMode::Clean,
         },
         reverb: ReverbStatus {
             enabled: true,
@@ -1172,9 +1175,13 @@ fn live_tools_reach_the_app_and_only_changes_reload_it() {
 
         let mic_set = mcp.ok(
             "slktr_mic_set",
-            json!({"enabled": true, "gain_db": -6.0, "hpf_hz": 90.0, "talkover_enabled": true}),
+            json!({
+                "enabled": true, "gain_db": -6.0, "hpf_hz": 90.0, "talkover_enabled": true,
+                "pitch_st": -4.0, "voice_filter": 0.6
+            }),
         );
         assert_eq!(mic_set["enabled"], true);
+        assert_eq!(mic_set["pitch_st"], -4.0);
         assert_eq!(
             take(&seen),
             [AppCommand::MicSet(MicSetParams {
@@ -1182,12 +1189,15 @@ fn live_tools_reach_the_app_and_only_changes_reload_it() {
                 gain_db: Some(-6.0),
                 hpf_hz: Some(90.0),
                 talkover_enabled: Some(true),
+                pitch_st: Some(-4.0),
+                voice_filter: Some(0.6),
                 ..Default::default()
             })]
         );
 
         let fx = mcp.ok("slktr_fx_status", json!({}));
         assert_eq!(fx["echo"]["division"], "1/8d");
+        assert_eq!(fx["echo"]["echo_time_mode"], "clean");
         assert_eq!(take(&seen), [AppCommand::FxStatus(NoParams {})]);
 
         let fx_set = mcp.ok(
@@ -1195,6 +1205,7 @@ fn live_tools_reach_the_app_and_only_changes_reload_it() {
             json!({
                 "echo_ping_pong": true,
                 "echo_division": "1/8",
+                "echo_time_mode": "clean",
                 "reverb_kind": "room",
                 "return_kill": true,
                 "deck_a_echo_send": 0.5
@@ -1206,6 +1217,7 @@ fn live_tools_reach_the_app_and_only_changes_reload_it() {
             [AppCommand::FxSet(FxSetParams {
                 echo_ping_pong: Some(true),
                 echo_division: Some(EchoDivision::Eighth),
+                echo_time_mode: Some(EchoTimeMode::Clean),
                 reverb_kind: Some(ReverbKind::Room),
                 return_kill: Some(true),
                 deck_a_echo_send: Some(0.5),

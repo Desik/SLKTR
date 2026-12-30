@@ -127,6 +127,8 @@ pub fn mic(ctx: &Context, command: &MicCommand) -> CliResult {
                 talkover_threshold_db: args.talkover_threshold_db,
                 echo_send: args.echo_send,
                 reverb_send: args.reverb_send,
+                pitch_st: args.pitch_st,
+                voice_filter: args.voice_filter,
             };
             ctx.out.emit(&call::<MicSet>(ctx, &params)?)
         }
@@ -149,6 +151,7 @@ pub fn fx(ctx: &Context, command: &FxCommand) -> CliResult {
                 echo_ping_pong: args.echo_ping_pong,
                 echo_to_reverb_send: args.echo_to_reverb_send,
                 echo_return_level: args.echo_return_level,
+                echo_time_mode: args.echo_time_mode.map(Into::into),
                 reverb_enabled: args.reverb_enabled,
                 reverb_kind: args.reverb_kind.map(Into::into),
                 reverb_decay: args.reverb_decay,

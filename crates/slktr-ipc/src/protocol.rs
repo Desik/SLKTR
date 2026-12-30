@@ -370,6 +370,17 @@ pub enum EchoDivision {
     Eighth,
 }
 
+/// How Tape Echo handles a change of delay time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EchoTimeMode {
+    /// The pitch glides, like a tape machine changing speed.
+    #[default]
+    Tape,
+    /// The old and new delay times crossfade without a pitch change.
+    Clean,
+}
+
 /// Reverb character model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -408,6 +419,12 @@ pub struct MicSetParams {
     pub echo_send: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb_send: Option<f32>,
+    /// Pitch shift in semitones, `-12.0..=12.0`; `0.0` leaves the voice unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_st: Option<f32>,
+    /// Megaphone voice filter amount, `0.0..=1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_filter: Option<f32>,
 }
 
 impl MicSetParams {
@@ -424,6 +441,8 @@ impl MicSetParams {
             && self.talkover_threshold_db.is_none()
             && self.echo_send.is_none()
             && self.reverb_send.is_none()
+            && self.pitch_st.is_none()
+            && self.voice_filter.is_none()
     }
 }
 
@@ -453,6 +472,8 @@ pub struct FxSetParams {
     pub echo_to_reverb_send: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub echo_return_level: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_time_mode: Option<EchoTimeMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -504,6 +525,7 @@ impl FxSetParams {
             && self.echo_ping_pong.is_none()
             && self.echo_to_reverb_send.is_none()
             && self.echo_return_level.is_none()
+            && self.echo_time_mode.is_none()
             && self.reverb_enabled.is_none()
             && self.reverb_kind.is_none()
             && self.reverb_decay.is_none()
@@ -1040,6 +1062,10 @@ pub struct MicStatusResult {
     pub talkover_active: bool,
     pub echo_send: f32,
     pub reverb_send: f32,
+    #[serde(default)]
+    pub pitch_st: f32,
+    #[serde(default)]
+    pub voice_filter: f32,
     pub peak_level: f32,
     pub rms_level: f32,
 }
@@ -1057,6 +1083,8 @@ pub struct EchoStatus {
     pub ping_pong: bool,
     pub to_reverb_send: f32,
     pub return_level: f32,
+    #[serde(default)]
+    pub echo_time_mode: EchoTimeMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

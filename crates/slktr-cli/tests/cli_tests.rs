@@ -14,13 +14,13 @@ use slktr_core::track_meta::{
 use slktr_ipc::protocol::{
     APP_TIMEOUT, AppSettingsResult, AppStatusResult, AudioDevicesResult, BeatJumpParams,
     Command as AppCommand, DeckId, DeckLoadParams, DeckParams, DeckStatusResult, EchoDivision,
-    EchoStatus, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult,
-    INTERNAL_ERROR, InstantDoubleParams, IsolatorMode, Locale, MicCaptureKind, MicSetParams,
-    MicStatusResult, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
-    MidiMonitorEvent, MidiMonitorResult, MidiPortsParams, MidiPortsResult, MidiPresetListResult,
-    MidiPresetLoadParams, MidiPresetSaveParams, MidiPresetSaveResult, MidiSetParams,
-    MidiStatusResult, MidiTargetsResult, NoParams, PingResult, REJECTED, ReloadResult, Reply,
-    ReverbKind, ReverbStatus, RpcError, TooltipMode,
+    EchoStatus, EchoTimeMode, FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams,
+    FxStatusResult, INTERNAL_ERROR, InstantDoubleParams, IsolatorMode, Locale, MicCaptureKind,
+    MicSetParams, MicStatusResult, MidiLearnBindParams, MidiLearnStartParams,
+    MidiLearnStatusResult, MidiMonitorEvent, MidiMonitorResult, MidiPortsParams, MidiPortsResult,
+    MidiPresetListResult, MidiPresetLoadParams, MidiPresetSaveParams, MidiPresetSaveResult,
+    MidiSetParams, MidiStatusResult, MidiTargetsResult, NoParams, PingResult, REJECTED,
+    ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError, TooltipMode,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::{Read, Write};
@@ -262,6 +262,8 @@ fn mic_status() -> MicStatusResult {
         talkover_active: false,
         echo_send: 0.3,
         reverb_send: 0.2,
+        pitch_st: -4.0,
+        voice_filter: 0.6,
         peak_level: 0.5,
         rms_level: 0.25,
     }
@@ -281,6 +283,7 @@ fn fx_status() -> FxStatusResult {
             ping_pong: true,
             to_reverb_send: 0.35,
             return_level: 0.7,
+            echo_time_mode: EchoTimeMode::Clean,
         },
         reverb: ReverbStatus {
             enabled: true,
@@ -1028,11 +1031,12 @@ fn live_commands_reach_the_app() {
 
         let mic_set = "mic set --enabled true --device Booth --gain -6 --hpf 90 --eq-low 2 \
                    --eq-high -1 --mute false --talkover true --talkover-depth -12 \
-                   --talkover-threshold -28 --echo-send 0.3 --reverb-send 0.2";
+                   --talkover-threshold -28 --echo-send 0.3 --reverb-send 0.2 \
+                   --pitch-st -4 --voice-filter 0.6";
         let fx_set = "fx set --echo-enabled true --echo-time 375 --echo-sync true \
                   --echo-division 1/8d --echo-feedback 0.65 --echo-tone 0.5 --echo-filter 2500 \
                   --echo-saturation 0.4 --echo-ping-pong true --echo-to-reverb 0.35 \
-                  --echo-return 1.25 --reverb-enabled false --reverb-kind room \
+                  --echo-return 1.25 --echo-time-mode CLEAN --reverb-enabled false --reverb-kind room \
                   --reverb-decay 0.7 --reverb-damping 0.45 --reverb-tone 0.6 \
                   --reverb-pre-delay 25 --reverb-return 1.5 --return-level 0.9 \
                   --return-hpf 120 --return-kill false --deck-a-echo 0.11 --deck-a-reverb 0.12 \
@@ -1061,6 +1065,8 @@ fn live_commands_reach_the_app() {
                     talkover_threshold_db: Some(-28.0),
                     echo_send: Some(0.3),
                     reverb_send: Some(0.2),
+                    pitch_st: Some(-4.0),
+                    voice_filter: Some(0.6),
                 }),
                 "/device",
                 json!("USB Mic"),
@@ -1085,6 +1091,7 @@ fn live_commands_reach_the_app() {
                     echo_ping_pong: Some(true),
                     echo_to_reverb_send: Some(0.35),
                     echo_return_level: Some(1.25),
+                    echo_time_mode: Some(EchoTimeMode::Clean),
                     reverb_enabled: Some(false),
                     reverb_kind: Some(ReverbKind::Room),
                     reverb_decay: Some(0.7),

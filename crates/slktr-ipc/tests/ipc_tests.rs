@@ -199,6 +199,8 @@ fn mic_status() -> MicStatusResult {
         talkover_active: true,
         echo_send: 0.3,
         reverb_send: 0.2,
+        pitch_st: -4.0,
+        voice_filter: 0.6,
         peak_level: 0.65,
         rms_level: 0.35,
     }
@@ -218,6 +220,7 @@ fn fx_status() -> FxStatusResult {
             ping_pong: true,
             to_reverb_send: 0.25,
             return_level: 0.75,
+            echo_time_mode: EchoTimeMode::Clean,
         },
         reverb: ReverbStatus {
             enabled: true,
@@ -1027,7 +1030,7 @@ fn the_wire_format_stays_compatible() {
                 "enabled": false, "device": "", "gain_db": 0.0, "hpf_hz": 0.0, "eq_low_db": 0.0,
                 "eq_high_db": 0.0, "mute": false, "talkover_enabled": false,
                 "talkover_depth_db": 0.0, "talkover_threshold_db": -6.0, "echo_send": 0.0,
-                "reverb_send": 0.0,
+                "reverb_send": 0.0, "pitch_st": 0.0, "voice_filter": 0.0,
             }),
         );
         check(
@@ -1037,7 +1040,8 @@ fn the_wire_format_stays_compatible() {
                 "echo_enabled": false, "echo_time_ms": 375.0, "echo_sync": false,
                 "echo_division": "1/4", "echo_feedback": 0.0, "echo_tone": 0.0,
                 "echo_filter_hz": 2500.0, "echo_saturation": 0.0, "echo_ping_pong": false,
-                "echo_to_reverb_send": 0.0, "echo_return_level": 0.0, "reverb_enabled": false,
+                "echo_to_reverb_send": 0.0, "echo_return_level": 0.0, "echo_time_mode": "tape",
+                "reverb_enabled": false,
                 "reverb_kind": "spring", "reverb_decay": 0.0, "reverb_damping": 0.0,
                 "reverb_tone": 0.0, "reverb_pre_delay_ms": 0.0, "reverb_return_level": 0.0,
                 "return_level": 0.0, "return_hpf_hz": 20.0, "return_kill": false,

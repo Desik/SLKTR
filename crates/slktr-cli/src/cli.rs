@@ -4,7 +4,8 @@ use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use slktr_ipc::protocol::{
     DeckId, DvsCalibrateAction, DvsMode, DvsSignalLossPolicy, DvsTimecodeFormat, EchoDivision,
-    IsolatorMode, Locale, MAX_DVS_SCOPE_POINTS, MidiRelativeEncoding, ReverbKind, TooltipMode,
+    EchoTimeMode, IsolatorMode, Locale, MAX_DVS_SCOPE_POINTS, MidiRelativeEncoding, ReverbKind,
+    TooltipMode,
 };
 use std::path::PathBuf;
 
@@ -284,6 +285,8 @@ pub enum MicCommand {
     "talkover_threshold_db",
     "echo_send",
     "reverb_send",
+    "pitch_st",
+    "voice_filter",
 ]))]
 pub struct MicSetArgs {
     /// Enable or disable the mic channel (`true` or `false`)
@@ -330,6 +333,12 @@ pub struct MicSetArgs {
     /// Mic send to Reverb (0..=1)
     #[arg(long = "reverb-send", value_name = "GAIN")]
     pub reverb_send: Option<f32>,
+    /// Voice pitch shift in semitones (-12..=12; 0 for off)
+    #[arg(long = "pitch-st", value_name = "ST", allow_negative_numbers = true)]
+    pub pitch_st: Option<f32>,
+    /// Megaphone voice filter amount (0..=1)
+    #[arg(long = "voice-filter", value_name = "GAIN")]
+    pub voice_filter: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -348,6 +357,21 @@ impl From<EchoDivisionArg> for EchoDivision {
             EchoDivisionArg::Quarter => Self::Quarter,
             EchoDivisionArg::DottedEighth => Self::DottedEighth,
             EchoDivisionArg::Eighth => Self::Eighth,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum EchoTimeModeArg {
+    Tape,
+    Clean,
+}
+
+impl From<EchoTimeModeArg> for EchoTimeMode {
+    fn from(value: EchoTimeModeArg) -> Self {
+        match value {
+            EchoTimeModeArg::Tape => Self::Tape,
+            EchoTimeModeArg::Clean => Self::Clean,
         }
     }
 }
@@ -388,6 +412,7 @@ pub enum FxCommand {
     "echo_ping_pong",
     "echo_to_reverb_send",
     "echo_return_level",
+    "echo_time_mode",
     "reverb_enabled",
     "reverb_kind",
     "reverb_decay",
@@ -430,6 +455,9 @@ pub struct FxSetArgs {
     pub echo_to_reverb_send: Option<f32>,
     #[arg(long = "echo-return", value_name = "GAIN")]
     pub echo_return_level: Option<f32>,
+    /// What a delay time change sounds like: `tape` glides in pitch, `clean` crossfades
+    #[arg(long = "echo-time-mode", ignore_case = true)]
+    pub echo_time_mode: Option<EchoTimeModeArg>,
     #[arg(long = "reverb-enabled", value_name = "BOOL")]
     pub reverb_enabled: Option<bool>,
     #[arg(long = "reverb-kind", ignore_case = true)]
@@ -1087,6 +1115,7 @@ mod tests {
                 }
             }
             same::<EchoDivisionArg, EchoDivision>();
+            same::<EchoTimeModeArg, EchoTimeMode>();
             same::<ReverbKindArg, ReverbKind>();
             same::<DvsModeArg, DvsMode>();
             same::<DvsFormatArg, DvsTimecodeFormat>();
