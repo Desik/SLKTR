@@ -98,11 +98,11 @@ fn try_begin(dir: &Path, driver: &DeviceRef) -> std::io::Result<Launch> {
             }
             Err(TryLockError::Error(error)) => return Err(error),
         }
+        if is_skipped(dir, driver) {
+            return Ok(Launch::Skip);
+        }
         if !path.exists() {
             // The other SLKTR removed it between our open and our lock.
-            if is_skipped(dir, driver) {
-                return Ok(Launch::Skip);
-            }
             continue;
         }
         let mut record = Vec::new();
