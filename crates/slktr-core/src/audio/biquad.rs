@@ -301,6 +301,11 @@ pub fn coeff_at_rate(coeff_48k: f32, sample_rate: f32) -> f32 {
     1.0 - (1.0 - coeff_48k).powf(48_000.0 / sample_rate.max(1.0))
 }
 
+/// Per-sample coefficient of a one-pole whose time constant is `seconds` at `sample_rate`.
+pub fn coeff_for_seconds(seconds: f32, sample_rate: f32) -> f32 {
+    1.0 - (-1.0 / (seconds * sample_rate.max(1.0))).exp()
+}
+
 /// A one-pole smoother with a fixed per-sample coefficient.
 #[derive(Clone, Copy, Debug)]
 pub struct Smoothed {
@@ -332,6 +337,11 @@ impl Smoothed {
         Self::with_coeff(value, coeff_at_rate(coeff_48k, sample_rate))
     }
 
+    /// A smoother with a time constant of `seconds` at `sample_rate`.
+    pub fn seconds(value: f32, seconds: f32, sample_rate: f32) -> Self {
+        Self::with_coeff(value, coeff_for_seconds(seconds, sample_rate))
+    }
+
     pub fn set(&mut self, value: f32) {
         self.target = value;
     }
@@ -358,6 +368,19 @@ impl Smoothed {
 
     pub fn current(&self) -> f32 {
         self.current
+    }
+
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    /// Lands on the target once within `tolerance` of it. Returns whether it is now there.
+    #[inline]
+    pub fn settle_within(&mut self, tolerance: f32) -> bool {
+        if (self.target - self.current).abs() <= tolerance {
+            self.current = self.target;
+        }
+        self.current == self.target
     }
 }
 

@@ -11,6 +11,8 @@ pub mod graph;
 pub mod inserts;
 pub mod keylock;
 pub mod master;
+
+pub use master::MasterDcBlocker;
 pub mod meter;
 pub mod mic;
 pub mod output_matrix;

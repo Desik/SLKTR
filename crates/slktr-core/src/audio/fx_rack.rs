@@ -1,6 +1,7 @@
 //! Sound System FX Rack: stereo Send/Return bus owning Dub Tape Delay / Echo,
 //! Spring / Room Reverb, reverb pre-delay, one-way Echo-to-Reverb cross-feed,
-//! wet return high-pass filter, master FX return level, and click-free return kill.
+//! a fixed reverb-return high-pass, the user wet-return high-pass, master FX return level, and
+//! click-free return kill.
 //!
 //! All delay buffers are pre-allocated in [`SoundSystemFxRack::new`]; [`SoundSystemFxRack::process`]
 //! and [`SoundSystemFxRack::clear`] never allocate or block.
@@ -16,6 +17,9 @@ use std::f32::consts::FRAC_1_SQRT_2;
 const GATE_SMOOTH_COEFF: f32 = 0.02;
 /// Maximum reverb pre-delay buffer allocation in seconds (spec max is 120 ms).
 const MAX_PRE_DELAY_SECONDS: f32 = 0.15;
+/// Fixed reverb-only return high-pass that keeps the tail out of the sub and kick range. It is
+/// independent of the echo's own filtering and of the user's `FX_RETURN_HPF_HZ`.
+const REVERB_HPF_HZ: f32 = 170.0;
 
 #[inline]
 fn sanitize(sample: f32) -> f32 {
@@ -59,6 +63,11 @@ pub struct SoundSystemFxRack {
     reverb_gate: Smoothed,
     reverb_return: Smoothed,
     reverb_type: Smoothed,
+    /// Whether each tank has been fed since it was last cleared.
+    spring_active: bool,
+    room_active: bool,
+    reverb_hpf_left: Biquad,
+    reverb_hpf_right: Biquad,
     echo_to_reverb: Smoothed,
     fx_return_level: Smoothed,
     fx_return_kill_gate: Smoothed,
@@ -81,6 +90,8 @@ impl SoundSystemFxRack {
         echo.set_modulation(ParamId::ECHO_MODULATION.spec().default);
         echo.set_saturation(ParamId::ECHO_SATURATION.spec().default);
         echo.set_ping_pong(ParamId::ECHO_PING_PONG.spec().default >= 0.5);
+        echo.set_clean_time_mode(ParamId::ECHO_TIME_MODE.spec().default >= 0.5);
+        echo.set_enabled(ParamId::ECHO_ENABLED.spec().default >= 0.5);
 
         let mut spring = SpringReverb::new(sample_rate);
         spring.set_decay(ParamId::REVERB_DECAY.spec().default);
@@ -90,6 +101,7 @@ impl SoundSystemFxRack {
         let mut room = Reverb::new(sample_rate);
         room.set_size(ParamId::REVERB_DECAY.spec().default);
         room.set_damping(ParamId::REVERB_DAMPING.spec().default);
+        room.set_tone(ParamId::REVERB_TONE.spec().default);
 
         Self {
             sample_rate,
@@ -112,6 +124,10 @@ impl SoundSystemFxRack {
                 sample_rate,
             ),
             reverb_type: Smoothed::at_rate(0.0, 0.001, sample_rate),
+            spring_active: false,
+            room_active: false,
+            reverb_hpf_left: Biquad::highpass(sample_rate, REVERB_HPF_HZ, FRAC_1_SQRT_2),
+            reverb_hpf_right: Biquad::highpass(sample_rate, REVERB_HPF_HZ, FRAC_1_SQRT_2),
             echo_to_reverb: Smoothed::at_rate(
                 ParamId::ECHO_TO_REVERB_SEND.spec().default,
                 0.002,
@@ -145,6 +161,11 @@ impl SoundSystemFxRack {
         (echo_in, reverb_in)
     }
 
+    /// Selects how the echo follows delay-time changes: tape glide (`false`) or clean (`true`).
+    pub fn set_echo_time_mode(&mut self, clean: bool) {
+        self.echo.set_clean_time_mode(clean);
+    }
+
     /// Refreshes all smoothed targets once per render block from `ParamStore`.
     pub fn set_targets(&mut self, params: &ParamStore, echo_time_s: f32) {
         self.echo_gate
@@ -160,6 +181,9 @@ impl SoundSystemFxRack {
                 0.0
             });
 
+        self.set_echo_time_mode(params.get_choice(ParamId::ECHO_TIME_MODE) != 0);
+        self.echo
+            .set_enabled(params.get_bool(ParamId::ECHO_ENABLED));
         self.echo.set_time(echo_time_s);
         self.echo.set_feedback(params.get(ParamId::ECHO_FEEDBACK));
         self.echo.set_tone(params.get(ParamId::ECHO_TONE));
@@ -175,6 +199,7 @@ impl SoundSystemFxRack {
         let reverb_tone = params.get(ParamId::REVERB_TONE);
         self.room.set_size(reverb_decay);
         self.room.set_damping(reverb_damping);
+        self.room.set_tone(reverb_tone);
         self.spring.set_decay(reverb_decay);
         self.spring.set_damping(reverb_damping);
         self.spring.set_tone(reverb_tone);
@@ -220,7 +245,7 @@ impl SoundSystemFxRack {
     }
 
     /// Processes one stereo frame through Tape Echo, optional one-way Echo->Reverb cross-feed,
-    /// Reverb pre-delay, Spring/Room tank, wet return HPF, and master FX return level/kill.
+    /// Reverb pre-delay, Spring/Room tank, reverb HPF, wet return HPF, and master FX return level/kill.
     #[inline]
     pub fn process(&mut self, echo_in: [f32; 2], reverb_in: [f32; 2]) -> FxRackOutput {
         let echo_in = [sanitize(echo_in[0]), sanitize(echo_in[1])];
@@ -249,11 +274,24 @@ impl SoundSystemFxRack {
         ];
 
         let reverb_mix = self.reverb_type.next();
+        // Once a type switch has finished, flush the unused tank so its old tail cannot return.
         let reverb = if reverb_mix <= 1.0e-5 {
+            if self.room_active {
+                self.room.clear();
+                self.room_active = false;
+            }
+            self.spring_active = true;
             self.spring.process(reverb_delayed)
         } else if reverb_mix >= 1.0 - 1.0e-5 {
+            if self.spring_active {
+                self.spring.clear();
+                self.spring_active = false;
+            }
+            self.room_active = true;
             self.room.process(reverb_delayed)
         } else {
+            self.spring_active = true;
+            self.room_active = true;
             let spring = self.spring.process(reverb_delayed);
             let room = self.room.process(reverb_delayed);
             [
@@ -262,6 +300,10 @@ impl SoundSystemFxRack {
             ]
         };
 
+        let reverb = [
+            self.reverb_hpf_left.process(reverb[0]),
+            self.reverb_hpf_right.process(reverb[1]),
+        ];
         let reverb_return_gain = self.reverb_return.next() * reverb_gate;
         let reverb_tap = [
             reverb[0] * reverb_return_gain,
@@ -299,10 +341,19 @@ impl SoundSystemFxRack {
     }
 
     /// Clears all delay lines, reverb tanks, pre-delay memory, and return HPF state in place.
+    ///
+    /// This zeroes about 1.6 MiB at once, on purpose. It runs once per Global Stop and takes about
+    /// 0.1 ms (0.2 ms with a cold cache) on a desktop CPU, well inside a 64-frame block. Spreading
+    /// it over several blocks would need valid-length tracking in every delay line to keep stale
+    /// audio out of the next frame.
     pub fn clear(&mut self) {
         self.echo.clear();
         self.spring.clear();
         self.room.clear();
+        self.spring_active = false;
+        self.room_active = false;
+        self.reverb_hpf_left.reset();
+        self.reverb_hpf_right.reset();
         self.pre_delay_left.clear();
         self.pre_delay_right.clear();
         self.return_hpf_left.reset();
@@ -638,6 +689,119 @@ mod tests {
             assert!(
                 wet_peak > 0.1,
                 "summed Deck A/B/Mic/Siren sends should return audible wet mix, got {wet_peak}"
+            );
+        }
+    }
+
+    /// RMS of the settled second half of one second of a sine at `freq`.
+    fn sine_rms(freq: f32, mut process: impl FnMut(f32) -> f32) -> f32 {
+        let mut energy = 0.0f64;
+        for index in 0..48_000 {
+            let out = process((TAU * freq * index as f32 / SR).sin() * 0.25);
+            if index >= 24_000 {
+                energy += f64::from(out) * f64::from(out);
+            }
+        }
+        (energy / 24_000.0).sqrt() as f32
+    }
+
+    #[test]
+    fn reverb_return_hpf_cuts_lows_and_leaves_echo_alone() {
+        let params = ParamStore::new();
+        params.set(ParamId::ECHO_TIME_MS, 25.0);
+        params.set(ParamId::ECHO_FEEDBACK, 0.0);
+        params.set(ParamId::ECHO_MODULATION, 0.0);
+        params.set(ParamId::ECHO_SATURATION, 0.0);
+        params.set(ParamId::ECHO_RETURN, 1.0);
+        params.set(ParamId::REVERB_RETURN, 1.0);
+        params.set(ParamId::REVERB_PRE_DELAY_MS, 0.0);
+        params.set(ParamId::FX_RETURN_HPF_HZ, 20.0);
+        params.set(ParamId::FX_RETURN_LEVEL, 1.0);
+
+        // Reverb: compare the rack with a bare tank to isolate the return filtering.
+        let reverb_gain = |freq: f32| {
+            let mut rack = SoundSystemFxRack::new(SR);
+            rack.set_targets(&params, 0.025);
+            settle(&mut rack, 24_000);
+            let through = sine_rms(freq, |x| rack.process([0.0, 0.0], [x, x]).wet[0]);
+
+            let mut tank = SpringReverb::new(SR);
+            tank.set_decay(params.get(ParamId::REVERB_DECAY));
+            tank.set_damping(params.get(ParamId::REVERB_DAMPING));
+            tank.set_tone(params.get(ParamId::REVERB_TONE));
+            for _ in 0..24_000 {
+                tank.process([0.0, 0.0]);
+            }
+            through / sine_rms(freq, |x| tank.process([x, x])[0])
+        };
+        let (low, mid) = (reverb_gain(60.0), reverb_gain(1_000.0));
+        assert!(
+            low < mid * 0.25,
+            "reverb return should cut 60 Hz (60 Hz gain={low}, 1 kHz gain={mid})"
+        );
+
+        // Echo: the rack must pass what the bare echo produces, lows included.
+        let mut rack = SoundSystemFxRack::new(SR);
+        rack.set_targets(&params, 0.025);
+        settle(&mut rack, 24_000);
+        let through = sine_rms(60.0, |x| rack.process([x, x], [0.0, 0.0]).wet[0]);
+
+        let mut echo = TapeEcho::new(SR);
+        echo.set_clean_time_mode(false);
+        echo.set_enabled(true);
+        echo.set_time(0.025);
+        echo.set_feedback(0.0);
+        echo.set_tone(params.get(ParamId::ECHO_TONE));
+        echo.set_modulation(0.0);
+        echo.set_saturation(0.0);
+        echo.set_ping_pong(params.get_bool(ParamId::ECHO_PING_PONG));
+        for _ in 0..24_000 {
+            echo.process([0.0, 0.0]);
+        }
+        let bare = sine_rms(60.0, |x| echo.process([x, x])[0]);
+        assert!(
+            (through / bare - 1.0).abs() < 0.05,
+            "the reverb HPF must not touch the echo (rack={through}, bare={bare})"
+        );
+    }
+
+    #[test]
+    fn switching_reverb_type_never_resurfaces_a_stale_tail() {
+        for first in [0.0f32, 1.0] {
+            let params = ParamStore::new();
+            params.set(ParamId::ECHO_RETURN, 0.0);
+            params.set(ParamId::REVERB_DECAY, 1.0);
+            params.set(ParamId::REVERB_RETURN, 1.0);
+            params.set(ParamId::REVERB_PRE_DELAY_MS, 0.0);
+            params.set(ParamId::REVERB_TYPE, first);
+
+            let mut rack = SoundSystemFxRack::new(SR);
+            rack.set_targets(&params, 0.3);
+            settle(&mut rack, 24_000);
+            for index in 0..4_800 {
+                let x = (TAU * 700.0 * index as f32 / SR).sin() * 0.8;
+                rack.process([0.0, 0.0], [x, x]);
+            }
+            let tail = (0..4_800)
+                .map(|_| rack.process([0.0, 0.0], [0.0, 0.0]).reverb_peak)
+                .fold(0.0f32, f32::max);
+            assert!(
+                tail > 0.01,
+                "type {first}: expected a ringing tail, got {tail}"
+            );
+
+            params.set(ParamId::REVERB_TYPE, 1.0 - first);
+            rack.set_targets(&params, 0.3);
+            settle(&mut rack, 24_000);
+
+            params.set(ParamId::REVERB_TYPE, first);
+            rack.set_targets(&params, 0.3);
+            let stale = (0..24_000)
+                .map(|_| rack.process([0.0, 0.0], [0.0, 0.0]).reverb_peak)
+                .fold(0.0f32, f32::max);
+            assert!(
+                stale < 1.0e-5,
+                "type {first}: stale tail returned at {stale}"
             );
         }
     }

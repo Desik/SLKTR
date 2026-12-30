@@ -1,11 +1,13 @@
-//! Dedicated MC Mic Channel DSP strip: input gain, high-pass filter, 2-band vocal EQ,
-//! click-free mute/PTT gate, Talkover ducking envelope, and post-fader FX sends.
+//! Dedicated MC Mic Channel DSP strip: input gain, high-pass filter, 2-band vocal EQ, voice FX
+//! (pitch shifter and megaphone filter), click-free mute/PTT gate, Talkover ducking envelope,
+//! and post-fader FX sends.
 //!
-//! All state is fixed-size and allocated inline; `process` never touches the heap or locks.
+//! The only heap buffer is the pitch delay line, allocated in [`MicChannel::new`]; `process` and
+//! the target setters never allocate or lock.
 
-use super::biquad::{Biquad, Smoothed};
+use super::biquad::{Biquad, Smoothed, coeff_for_seconds};
 use crate::params::{GAIN_MIN_DB, ParamId, ParamStore};
-use std::f32::consts::FRAC_1_SQRT_2;
+use std::f32::consts::{FRAC_1_SQRT_2, PI};
 
 pub const MIC_HPF_MIN_HZ: f32 = 20.0;
 pub const MIC_HPF_MAX_HZ: f32 = 300.0;
@@ -15,12 +17,30 @@ const MIC_EQ_HIGH_HZ: f32 = 4_500.0;
 const MIC_GATE_RAMP_SECONDS: f32 = 0.005;
 /// Click-free HPF engage crossfade (~4 ms).
 const MIC_HPF_FADE_SECONDS: f32 = 0.004;
-/// Talkover detector & gain-smoothing ballistics.
-const TALKOVER_DETECT_ATTACK_SECONDS: f32 = 0.010;
-const TALKOVER_DETECT_RELEASE_SECONDS: f32 = 0.250;
-const TALKOVER_HOLD_SECONDS: f32 = 0.120;
-const TALKOVER_DUCK_ATTACK_SECONDS: f32 = 0.015;
-const TALKOVER_DUCK_RELEASE_SECONDS: f32 = 0.250;
+/// Talkover detector & gain-smoothing ballistics. The hold bridges the gaps between words, so
+/// the music does not pump while the MC speaks.
+const TALKOVER_DETECT_ATTACK_SECONDS: f32 = 0.005;
+const TALKOVER_DETECT_RELEASE_SECONDS: f32 = 0.100;
+const TALKOVER_HOLD_SECONDS: f32 = 0.300;
+const TALKOVER_DUCK_ATTACK_SECONDS: f32 = 0.020;
+const TALKOVER_DUCK_RELEASE_SECONDS: f32 = 0.350;
+
+/// Pitch shifter grain: the span each of the two delay taps sweeps.
+const PITCH_WINDOW_SECONDS: f32 = 0.040;
+/// Shortest tap delay, so cubic interpolation never reads ahead of the write head.
+const PITCH_MIN_DELAY_FRAMES: f32 = 2.0;
+/// One-pole time constant of the pitch glide.
+const PITCH_GLIDE_SECONDS: f32 = 0.015;
+/// Pitch settings closer to zero than this bypass the shifter.
+const PITCH_BYPASS_ST: f32 = 0.01;
+const PITCH_MAX_ST: f32 = 12.0;
+/// Linear wet/dry ramp of both voice effects.
+const VOICE_FX_RAMP_SECONDS: f32 = 0.010;
+/// Megaphone band-pass edges, drive into `tanh`, and level trim.
+const VOICE_HPF_HZ: f32 = 400.0;
+const VOICE_LPF_HZ: f32 = 3_200.0;
+const VOICE_DRIVE: f32 = 2.0;
+const VOICE_MAKEUP: f32 = 1.4;
 
 /// Per-frame output from [`MicChannel::process`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -68,6 +88,8 @@ pub struct MicChannel {
     detect_release: f32,
     duck_attack: f32,
     duck_release: f32,
+    pitch: PitchShifter,
+    voice: VoiceFilter,
 }
 
 impl MicChannel {
@@ -109,11 +131,20 @@ impl MicChannel {
             talkover_hold_frames: (TALKOVER_HOLD_SECONDS * sample_rate).round().max(1.0) as usize,
             talkover_hold_remaining: 0,
             talkover_gain: 1.0,
-            detect_attack: time_coeff(TALKOVER_DETECT_ATTACK_SECONDS, sample_rate),
-            detect_release: time_coeff(TALKOVER_DETECT_RELEASE_SECONDS, sample_rate),
-            duck_attack: time_coeff(TALKOVER_DUCK_ATTACK_SECONDS, sample_rate),
-            duck_release: time_coeff(TALKOVER_DUCK_RELEASE_SECONDS, sample_rate),
+            detect_attack: coeff_for_seconds(TALKOVER_DETECT_ATTACK_SECONDS, sample_rate),
+            detect_release: coeff_for_seconds(TALKOVER_DETECT_RELEASE_SECONDS, sample_rate),
+            duck_attack: coeff_for_seconds(TALKOVER_DUCK_ATTACK_SECONDS, sample_rate),
+            duck_release: coeff_for_seconds(TALKOVER_DUCK_RELEASE_SECONDS, sample_rate),
+            pitch: PitchShifter::new(sample_rate),
+            voice: VoiceFilter::new(sample_rate),
         }
+    }
+
+    /// Sets the voice effect targets: pitch in semitones (`-12..=12`, `0` = dry) and megaphone
+    /// filter amount (`0..=1`). Both change click-free inside `process`.
+    pub fn set_voice_fx(&mut self, pitch_st: f32, voice_filter: f32) {
+        self.pitch.set_target(pitch_st);
+        self.voice.set_target(voice_filter);
     }
 
     /// Refreshes all smoothed targets and filter coefficients once per render block.
@@ -183,6 +214,11 @@ impl MicChannel {
             .get(ParamId::MIC_TALKOVER_THRESHOLD_DB)
             .clamp(-48.0, -6.0);
         self.talkover_threshold = db_to_gain(threshold_db);
+
+        self.set_voice_fx(
+            params.get(ParamId::MIC_PITCH_ST),
+            params.get(ParamId::MIC_VOICE_FILTER),
+        );
     }
 
     /// Resets filter memories and envelopes to silence without allocating.
@@ -197,6 +233,8 @@ impl MicChannel {
         self.talkover_env = 0.0;
         self.talkover_hold_remaining = 0;
         self.talkover_gain = 1.0;
+        self.pitch.reset();
+        self.voice.reset();
     }
 
     #[inline]
@@ -228,6 +266,9 @@ impl MicChannel {
         let eq_l = sanitize(self.eq_high[0].process(self.eq_low[0].process(hp[0])));
         let eq_r = sanitize(self.eq_high[1].process(self.eq_low[1].process(hp[1])));
 
+        // Voice FX run before the gate and the sends, so Echo and Reverb get the same voice.
+        let voiced = self.voice.process(self.pitch.process([eq_l, eq_r]));
+
         // Linear ~5 ms click-free mute / enable / PTT gate ramp.
         if self.gate_gain < self.gate_target {
             self.gate_gain = (self.gate_gain + self.gate_step).min(self.gate_target);
@@ -236,18 +277,20 @@ impl MicChannel {
         }
 
         let dry = [
-            sanitize(eq_l * self.gate_gain),
-            sanitize(eq_r * self.gate_gain),
+            sanitize(voiced[0] * self.gate_gain),
+            sanitize(voiced[1] * self.gate_gain),
         ];
         let peak = dry[0].abs().max(dry[1].abs());
 
-        // Talkover envelope follower reads post-HPF, post-EQ, post-gate Mic level.
-        let env_coeff = if peak > self.talkover_env {
+        // Talkover envelope follower reads post-HPF, post-EQ, post-gate Mic level, without the
+        // voice FX, so their level changes and pitch artefacts never move the ducking.
+        let detect = sanitize(eq_l.abs().max(eq_r.abs()) * self.gate_gain);
+        let env_coeff = if detect > self.talkover_env {
             self.detect_attack
         } else {
             self.detect_release
         };
-        let env = self.talkover_env + env_coeff * (peak - self.talkover_env);
+        let env = self.talkover_env + env_coeff * (detect - self.talkover_env);
         self.talkover_env = if env < 1.0e-20 { 0.0 } else { env };
 
         let depth_gain = self.talkover_depth_gain.next();
@@ -307,6 +350,183 @@ impl MicChannel {
     }
 }
 
+/// Moves `value` towards `target` by at most `step`.
+#[inline]
+fn ramp(value: f32, target: f32, step: f32) -> f32 {
+    if value < target {
+        (value + step).min(target)
+    } else {
+        (value - step).max(target)
+    }
+}
+
+/// Dual-tap delay-line pitch shifter. Two taps sweep one grain window, half a window apart, and
+/// crossfade with `sin^2` gains (which always sum to one), so each tap jumps only while silent.
+struct PitchShifter {
+    /// Stereo delay line; its length is a power of two.
+    line: Vec<[f32; 2]>,
+    write: usize,
+    window: f32,
+    phase: f32,
+    target_st: f32,
+    current_st: f32,
+    ratio: f32,
+    glide: f32,
+    mix: f32,
+    mix_step: f32,
+}
+
+impl PitchShifter {
+    fn new(sample_rate: f32) -> Self {
+        let window = (PITCH_WINDOW_SECONDS * sample_rate).round();
+        let len = (window as usize + 8).next_power_of_two();
+        Self {
+            line: vec![[0.0; 2]; len],
+            write: 0,
+            window,
+            phase: 0.0,
+            target_st: 0.0,
+            current_st: 0.0,
+            ratio: 1.0,
+            glide: coeff_for_seconds(PITCH_GLIDE_SECONDS, sample_rate),
+            mix: 0.0,
+            mix_step: 1.0 / (VOICE_FX_RAMP_SECONDS * sample_rate).max(1.0),
+        }
+    }
+
+    fn set_target(&mut self, semitones: f32) {
+        self.target_st = if semitones.is_finite() && semitones.abs() >= PITCH_BYPASS_ST {
+            semitones.clamp(-PITCH_MAX_ST, PITCH_MAX_ST)
+        } else {
+            0.0
+        };
+    }
+
+    fn reset(&mut self) {
+        self.line.fill([0.0; 2]);
+        self.bypass();
+        self.mix = 0.0;
+    }
+
+    fn bypass(&mut self) {
+        self.current_st = 0.0;
+        self.ratio = 1.0;
+        self.phase = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
+        let mask = self.line.len() - 1;
+        self.write = (self.write + 1) & mask;
+        self.line[self.write] = input;
+
+        let engaged = self.target_st != 0.0;
+        self.mix = ramp(self.mix, if engaged { 1.0 } else { 0.0 }, self.mix_step);
+        if self.mix <= 0.0 {
+            self.bypass();
+            return input;
+        }
+
+        if self.current_st != self.target_st {
+            let next = self.current_st + self.glide * (self.target_st - self.current_st);
+            self.current_st = if (self.target_st - next).abs() < 1.0e-3 {
+                self.target_st
+            } else {
+                next
+            };
+            self.ratio = (self.current_st / 12.0).exp2();
+        }
+        // A delay that shrinks by `ratio - 1` frames per frame reads at `ratio` speed.
+        self.phase += (1.0 - self.ratio) / self.window;
+        self.phase -= self.phase.floor();
+        let other = (self.phase + 0.5).fract();
+        let gain = (PI * self.phase).sin().powi(2);
+
+        let a = self.tap(PITCH_MIN_DELAY_FRAMES + self.phase * self.window);
+        let b = self.tap(PITCH_MIN_DELAY_FRAMES + other * self.window);
+        std::array::from_fn(|ch| {
+            let wet = a[ch] * gain + b[ch] * (1.0 - gain);
+            sanitize(input[ch] + (wet - input[ch]) * self.mix)
+        })
+    }
+
+    /// Cubic (Catmull-Rom) read `delay` frames behind the write head.
+    #[inline]
+    fn tap(&self, delay: f32) -> [f32; 2] {
+        let mask = self.line.len() - 1;
+        let whole = delay as usize;
+        let t = delay - whole as f32;
+        let newest = self.write.wrapping_sub(whole - 1);
+        let p: [[f32; 2]; 4] = std::array::from_fn(|i| self.line[newest.wrapping_sub(i) & mask]);
+        std::array::from_fn(|ch| {
+            let [p0, p1, p2, p3] = [p[0][ch], p[1][ch], p[2][ch], p[3][ch]];
+            let c1 = 0.5 * (p2 - p0);
+            let c2 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+            let c3 = 0.5 * (p3 - p0) + 1.5 * (p1 - p2);
+            ((c3 * t + c2) * t + c1) * t + p1
+        })
+    }
+}
+
+/// Megaphone / radio voice: Butterworth high-pass, `tanh` drive, Butterworth low-pass. The
+/// low-pass comes last so it also softens the drive harmonics.
+struct VoiceFilter {
+    hpf: [Biquad; 2],
+    lpf: [Biquad; 2],
+    target: f32,
+    mix: f32,
+    mix_step: f32,
+}
+
+impl VoiceFilter {
+    fn new(sample_rate: f32) -> Self {
+        Self {
+            hpf: [Biquad::highpass(sample_rate, VOICE_HPF_HZ, FRAC_1_SQRT_2); 2],
+            lpf: [Biquad::lowpass(sample_rate, VOICE_LPF_HZ, FRAC_1_SQRT_2); 2],
+            target: 0.0,
+            mix: 0.0,
+            mix_step: 1.0 / (VOICE_FX_RAMP_SECONDS * sample_rate).max(1.0),
+        }
+    }
+
+    fn set_target(&mut self, amount: f32) {
+        self.target = if amount.is_finite() {
+            amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    fn reset(&mut self) {
+        self.clear_filters();
+        self.mix = 0.0;
+    }
+
+    fn clear_filters(&mut self) {
+        for filter in self.hpf.iter_mut().chain(&mut self.lpf) {
+            filter.reset();
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
+        let was_idle = self.mix <= 0.0;
+        self.mix = ramp(self.mix, self.target, self.mix_step);
+        if self.mix <= 0.0 {
+            if !was_idle {
+                self.clear_filters();
+            }
+            return input;
+        }
+        std::array::from_fn(|ch| {
+            let band = self.hpf[ch].process(input[ch]);
+            let driven = (band * VOICE_DRIVE).tanh() * (VOICE_MAKEUP / VOICE_DRIVE);
+            let wet = sanitize(self.lpf[ch].process(driven));
+            sanitize(input[ch] + (wet - input[ch]) * self.mix)
+        })
+    }
+}
+
 /// Clamps Mic HPF frequency: non-finite or `< 20 Hz` means `0.0` (OFF); otherwise `20..=300 Hz`.
 #[inline]
 pub fn clamp_mic_hpf_hz(hz: f32) -> f32 {
@@ -324,11 +544,6 @@ fn sanitize(sample: f32) -> f32 {
     } else {
         0.0
     }
-}
-
-#[inline]
-fn time_coeff(seconds: f32, sample_rate: f32) -> f32 {
-    1.0 - (-1.0 / (seconds * sample_rate).max(1.0)).exp()
 }
 
 #[inline]
@@ -747,7 +962,7 @@ mod tests {
                     "rate={rate}: talkover attack must be smooth, max_step={max_step}"
                 );
 
-                // During the 120 ms hold window immediately following the burst, gain stays ducked.
+                // During the 300 ms hold window immediately following the burst, gain stays ducked.
                 let hold_check_frames = (0.08 * rate) as usize;
                 let mut out = MicOutput::default();
                 for _ in 0..hold_check_frames {
@@ -772,6 +987,163 @@ mod tests {
                 );
                 assert_eq!(out.duck_db, 0.0);
             }
+        }
+    }
+
+    /// An open Mic with the HPF off, so only the voice FX colour the signal.
+    fn open_mic(rate: f32, pitch_st: f32, voice_filter: f32) -> MicChannel {
+        let params = ParamStore::new();
+        params.set_bool(ParamId::MIC_ENABLED, true);
+        params.set(ParamId::MIC_HPF_HZ, 0.0);
+        let mut mic = MicChannel::new(rate);
+        mic.set_targets(&params, false);
+        mic.set_voice_fx(pitch_st, voice_filter);
+        mic
+    }
+
+    fn sine(freq_hz: f32, amp: f32, frame: usize, rate: f32) -> f32 {
+        (f64::from(TAU) * f64::from(freq_hz) * frame as f64 / f64::from(rate)).sin() as f32 * amp
+    }
+
+    /// Frequency from interpolated rising zero crossings, after the effect has settled.
+    fn output_hz(mic: &mut MicChannel, freq_hz: f32, rate: f32) -> f64 {
+        let (mut prev, mut first, mut last, mut cycles) = (0.0f32, None, 0.0f64, 0u32);
+        for i in 0..(rate as usize * 2) {
+            let out = mic.process([sine(freq_hz, 0.5, i, rate); 2]).dry[0];
+            if i > rate as usize / 2 && prev < 0.0 && out >= 0.0 {
+                let at = i as f64 - f64::from(out) / f64::from(out - prev);
+                match first {
+                    None => first = Some(at),
+                    Some(_) => cycles += 1,
+                }
+                last = at;
+            }
+            prev = out;
+        }
+        f64::from(cycles) * f64::from(rate) / (last - first.expect("no zero crossing"))
+    }
+
+    #[test]
+    fn mic_voice_fx_shift_filter_and_bypass() {
+        {
+            // Pitch shift moves the frequency by the semitone ratio at every rate.
+            for rate in [44_100.0f32, 48_000.0, 96_000.0] {
+                for semitones in [-4.0f32, 5.0] {
+                    let mut mic = open_mic(rate, semitones, 0.0);
+                    let got = output_hz(&mut mic, 1_000.0, rate);
+                    let want = 1_000.0 * f64::from(semitones / 12.0).exp2();
+                    assert!(
+                        (got - want).abs() / want < 0.005,
+                        "rate={rate} st={semitones}: want {want:.1} Hz, got {got:.1} Hz"
+                    );
+                }
+            }
+        }
+        {
+            // Zero pitch and filter are an exact dry bypass, also after use.
+            let mut mic = open_mic(RATE, 0.0, 0.0);
+            for i in 0..4_800 {
+                let x = sine(523.0, 0.4, i, RATE);
+                let out = mic.process([x, -x]);
+                if i >= 480 {
+                    assert_eq!(out.dry, [x, -x]);
+                }
+            }
+            mic.set_voice_fx(7.0, 1.0);
+            for i in 0..4_800 {
+                mic.process([sine(523.0, 0.4, i, RATE); 2]);
+            }
+            mic.set_voice_fx(0.005, 0.0);
+            for i in 0..4_800 {
+                let x = sine(523.0, 0.4, i, RATE);
+                let out = mic.process([x, -x]);
+                if i >= 960 {
+                    assert_eq!(out.dry, [x, -x]);
+                }
+            }
+        }
+        {
+            // The megaphone filter keeps 1 kHz and cuts 100 Hz and 8 kHz.
+            let level = |hz| sine_rms(&mut open_mic(RATE, 0.0, 1.0), hz, 0.1, 16_000);
+            let (low, mid, high) = (level(100.0), level(1_000.0), level(8_000.0));
+            assert!(mid > 0.05, "1 kHz should pass, got {mid}");
+            assert!(low < mid * 0.2, "100 Hz: {low} against {mid}");
+            assert!(high < mid * 0.2, "8 kHz: {high} against {mid}");
+        }
+    }
+
+    #[test]
+    fn mic_voice_fx_toggle_click_free_and_stay_stable() {
+        for rate in [44_100.0f32, 48_000.0, 96_000.0] {
+            // Toggling every 100 ms never steps more than the signal itself does.
+            let mut mic = open_mic(rate, 0.0, 0.0);
+            let block = (rate * 0.1) as usize;
+            let (mut prev, mut max_step) = (0.0f32, 0.0f32);
+            let settings = [
+                (0.0, 0.0),
+                (5.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 1.0),
+                (-4.0, 1.0),
+                (0.0, 0.0),
+            ];
+            for (step, (pitch, voice)) in settings.into_iter().cycle().take(18).enumerate() {
+                mic.set_voice_fx(pitch, voice);
+                for i in step * block..(step + 1) * block {
+                    let out = mic.process([sine(520.0, 0.3, i, rate); 2]);
+                    assert_clean_mic_output(out, "voice_fx_toggle");
+                    assert_eq!(out.dry[0], out.dry[1]);
+                    if step > 0 {
+                        max_step = max_step.max((out.dry[0] - prev).abs());
+                    }
+                    prev = out.dry[0];
+                }
+            }
+            assert!(max_step < 0.06, "rate={rate}: max_step={max_step}");
+
+            // Extreme and bad settings and input stay finite and bounded, with no DC.
+            let mut mic = open_mic(rate, 0.0, 0.0);
+            for (pitch, voice) in [
+                (12.0, 1.0),
+                (-12.0, 1.0),
+                (f32::NAN, f32::INFINITY),
+                (99.0, 2.0),
+            ] {
+                mic.set_voice_fx(pitch, voice);
+                for i in 0..block {
+                    let bad = if i % 997 == 0 {
+                        f32::NAN
+                    } else {
+                        sine(330.0, 0.9, i, rate)
+                    };
+                    let out = mic.process([bad, 1.0e-40]);
+                    assert_clean_mic_output(out, "voice_fx_extremes");
+                    assert!(out.peak < 2.0, "rate={rate}: peak={}", out.peak);
+                }
+            }
+            for (pitch, voice) in [(-4.0, 0.0), (0.0, 1.0), (5.0, 1.0)] {
+                let mut mic = open_mic(rate, pitch, voice);
+                let mut sum = 0.0f64;
+                for i in 0..(rate as usize * 2) {
+                    let out = mic.process([sine(1_000.0, 0.5, i, rate); 2]);
+                    if i >= rate as usize {
+                        sum += f64::from(out.dry[0]);
+                    }
+                }
+                let dc = sum / f64::from(rate as u32);
+                assert!(dc.abs() < 1.0e-3, "rate={rate} st={pitch}: dc={dc}");
+            }
+
+            // Muting silences the shifted voice at once, with no delay line tail.
+            let mut mic = open_mic(rate, -4.0, 0.0);
+            for i in 0..block {
+                mic.process([sine(520.0, 0.3, i, rate); 2]);
+            }
+            mic.gate_target = 0.0;
+            for _ in 0..(rate * 0.006) as usize {
+                mic.process([0.0, 0.0]);
+            }
+            assert_eq!(mic.process([0.0, 0.0]).dry, [0.0, 0.0]);
         }
     }
 }

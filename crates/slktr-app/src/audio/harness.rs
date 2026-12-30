@@ -452,18 +452,18 @@ mod tests {
         // Master smoothing decays instead of stepping.
         {
             let mut graph = OfflineGraph::new();
-            let dc = Track::from_pcm("dc", ENGINE_RATE, 2, &[0.25; 48_000 * 2]).unwrap();
-            graph.set_track(dc);
+            set_unity(&graph);
+            graph.set_track(sine_track_amp(1_000.0, 1.0, 0.25));
             graph.play();
             let _ = graph.render_frames(512);
             graph.params.set(ParamId::MASTER_GAIN, -60.0);
             let after = graph.render_frames(1_024);
-            let first = after[0].abs();
-            let last = after[after.len() - 2].abs();
+            let first = rms(&after[..128]);
+            let last = rms(&after[after.len() - 128..]);
             assert!(after.iter().all(|sample| sample.is_finite()));
-            assert!(first > 0.0, "the first frame should not jump to silence");
+            assert!(first > 0.05, "the first block should not jump to silence");
             assert!(
-                last < first,
+                last < first * 0.5,
                 "the master smoother should decay: {first} -> {last}"
             );
         }
@@ -568,29 +568,48 @@ mod tests {
         }
     }
 
-    fn dc_track(value: f32, seconds: f32) -> Track {
-        let frames = (seconds * ENGINE_RATE as f32) as usize;
-        Track::from_pcm("dc", ENGINE_RATE, 2, &vec![value; frames * 2]).unwrap()
+    /// 1 kHz stereo sine track at `amplitude` (passes the 10 Hz master DC blocker at unity).
+    fn tone_track(amplitude: f32, seconds: f32) -> Track {
+        sine_track_amp(1_000.0, seconds, amplitude)
     }
 
+    /// Interleaved stereo 1 kHz sine samples for simulated live/mic capture rings.
+    fn tone_samples(amplitude: f32, seconds: f32) -> Vec<f32> {
+        let frames = (seconds * ENGINE_RATE as f32) as usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let sample = (TAU * 1_000.0 * frame as f32 / ENGINE_RATE as f32).sin() * amplitude;
+            samples.push(sample);
+            samples.push(sample);
+        }
+        samples
+    }
+
+    /// Equivalent peak amplitude (`RMS * sqrt(2)`) of each stereo channel over the final `seconds`.
     fn settled_levels(output: &[f32], seconds: f32) -> (f32, f32) {
         let frames = (seconds * ENGINE_RATE as f32) as usize;
-        let start = output.len() / 2 - frames * 2;
-        let mut left = 0.0f32;
-        let mut right = 0.0f32;
-        for frame in start..output.len() / 2 {
-            left += output[frame * 2];
-            right += output[frame * 2 + 1];
+        let total_frames = output.len() / 2;
+        let start = total_frames.saturating_sub(frames);
+        let mut left_sq = 0.0f64;
+        let mut right_sq = 0.0f64;
+        for frame in start..total_frames {
+            let l = f64::from(output[frame * 2]);
+            let r = f64::from(output[frame * 2 + 1]);
+            left_sq += l * l;
+            right_sq += r * r;
         }
-        let count = (output.len() / 2 - start) as f32;
-        (left / count, right / count)
+        let count = (total_frames - start).max(1) as f64;
+        (
+            ((left_sq / count).sqrt() * std::f64::consts::SQRT_2) as f32,
+            ((right_sq / count).sqrt() * std::f64::consts::SQRT_2) as f32,
+        )
     }
 
     fn crossfade_level(position: f32, curve: f32) -> (f32, f32) {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
-        graph.set_deck_track(0, dc_track(0.1, 2.0));
-        graph.set_deck_track(1, dc_track(0.2, 2.0));
+        graph.set_deck_track(0, tone_track(0.1, 2.0));
+        graph.set_deck_track(1, tone_track(0.2, 2.0));
         graph.params.set(ParamId::CROSSFADER, position);
         graph.params.set(ParamId::CROSSFADER_CURVE, curve);
         graph.play_deck(0);
@@ -609,8 +628,8 @@ mod tests {
     ) -> (f32, f32) {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
-        graph.set_deck_track(0, dc_track(0.1, 2.0));
-        graph.set_deck_track(1, dc_track(deck_b_level, 2.0));
+        graph.set_deck_track(0, tone_track(0.1, 2.0));
+        graph.set_deck_track(1, tone_track(deck_b_level, 2.0));
         graph.params.set(ParamId::CROSSFADER, crossfader);
         graph.params.set_bool(ParamId::CUE_SPLIT_MONO, split);
         graph.params.set_bool(ParamId::DECK_A_CUE, cue_a);
@@ -629,10 +648,10 @@ mod tests {
             let mut graph = OfflineGraph::new();
             set_unity(&graph);
             graph.set_deck_live(0, true);
-            graph.set_deck_track(1, dc_track(0.05, 10.0));
+            graph.set_deck_track(1, tone_track(0.05, 10.0));
             graph.play_deck(1);
-            // Three seconds of stereo DC into Deck A's simulated capture ring.
-            graph.push_deck_input(0, &vec![0.2f32; 48_000 * 2 * 3]);
+            // Three seconds of stereo 1 kHz sine into Deck A's simulated capture ring.
+            graph.push_deck_input(0, &tone_samples(0.2, 3.0));
 
             // Deck A LIVE passes through its gain and flat isolator while Deck B FILE is fully out.
             let output = render_blocks(&mut graph, 24, 2_048);
@@ -696,8 +715,8 @@ mod tests {
                 graph.set_deck_live(deck, true);
             }
             graph.params.set(ParamId::CROSSFADER, 0.0);
-            graph.push_deck_input(0, &vec![0.15f32; 48_000 * 2 * 2]);
-            graph.push_deck_input(1, &vec![0.08f32; 48_000 * 2 * 2]);
+            graph.push_deck_input(0, &tone_samples(0.15, 2.0));
+            graph.push_deck_input(1, &tone_samples(0.08, 2.0));
 
             let output = render_blocks(&mut graph, 24, 2_048);
             assert_finite_bounded(&output, "both decks live");
@@ -710,12 +729,12 @@ mod tests {
 
             let frame = graph.meters();
             assert!(
-                frame.bands[0] > 0.05 && frame.bands.iter().all(|peak| peak.is_finite()),
+                frame.bands[2] > 0.05 && frame.bands.iter().all(|peak| peak.is_finite()),
                 "Deck A live meter should show energy: {:?}",
                 frame.bands
             );
             assert!(
-                frame.bands_b[0] > 0.02 && frame.bands_b.iter().all(|peak| peak.is_finite()),
+                frame.bands_b[2] > 0.02 && frame.bands_b.iter().all(|peak| peak.is_finite()),
                 "Deck B live meter should show energy: {:?}",
                 frame.bands_b
             );
@@ -734,8 +753,8 @@ mod tests {
             let mut graph = OfflineGraph::new();
             set_unity(&graph);
             graph.params.set(ParamId::CROSSFADER, 0.0);
-            graph.set_deck_track(0, dc_track(0.1, 10.0));
-            graph.set_deck_track(1, dc_track(0.06, 10.0));
+            graph.set_deck_track(0, tone_track(0.1, 10.0));
+            graph.set_deck_track(1, tone_track(0.06, 10.0));
             graph.play_deck(0);
             graph.play_deck(1);
 
@@ -746,7 +765,7 @@ mod tests {
 
             // FILE -> LIVE: the Deck A playhead freezes while its capture ring feeds the graph.
             graph.set_deck_live(0, true);
-            graph.push_deck_input(0, &vec![0.2f32; 48_000 * 2]);
+            graph.push_deck_input(0, &tone_samples(0.2, 1.0));
             output.extend(render_blocks(&mut graph, 8, 1_024));
             let a_live = graph.position_deck_seconds(0);
             let b_live = graph.position_deck_seconds(1);
@@ -885,7 +904,7 @@ mod tests {
         {
             let mut graph = OfflineGraph::new();
             set_unity(&graph);
-            graph.set_track(dc_track(0.1, 4.0));
+            graph.set_track(tone_track(0.1, 4.0));
             graph.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
             graph.params.set_bool(ParamId::DECK_MONITOR_CUES[0], true);
             graph.params.set(ParamId::CUE_MIX, 0.0);
@@ -944,21 +963,23 @@ mod tests {
                 "Deck A cue is pre-crossfader and should stay at 0.1, got {right:.4}"
             );
 
-            // The cue also follows the deck isolator: a killed Deck B band silences its cue.
+            // The cue also follows the deck isolator: muting Deck B's isolator silences its cue.
             let mut graph = OfflineGraph::new();
             set_unity(&graph);
-            graph.set_deck_track(0, dc_track(0.1, 2.0));
-            graph.set_deck_track(1, dc_track(0.2, 2.0));
+            graph.set_deck_track(0, tone_track(0.1, 2.0));
+            graph.set_deck_track(1, tone_track(0.2, 2.0));
             graph.params.set(ParamId::CROSSFADER, -1.0);
             graph.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
             graph.params.set_bool(ParamId::DECK_B_CUE, true);
-            graph.params.set(ParamId::BAND_GAINS[1][0], -60.0);
+            for band in 0..4 {
+                graph.params.set(ParamId::BAND_GAINS[1][band], -60.0);
+            }
             graph.play_deck(0);
             graph.play_deck(1);
             let output = graph.render_seconds(0.5);
             let (_, right) = settled_levels(&output, 0.15);
             assert!(
-                right < 1.0e-5,
+                right < 1.0e-4,
                 "a muted Deck B isolator should silence its cue, got {right:.4}"
             );
 
@@ -982,12 +1003,33 @@ mod tests {
             );
 
             // A hot cue never exceeds the protective monitor ceiling.
-            let (_, right) = cue_split_levels(true, false, true, 0.0, 8.0, -1.0);
-            assert!(
-                right <= crate::audio::engine::CUE_PROTECT_CEILING + 1.0e-4,
-                "hot cue escaped the protective ceiling: {right}"
-            );
-            assert!(right.is_finite(), "hot cue monitor level must stay finite");
+            {
+                let mut graph = OfflineGraph::new();
+                set_unity(&graph);
+                graph.set_deck_track(0, tone_track(0.1, 2.0));
+                graph.set_deck_track(1, tone_track(8.0, 2.0));
+                graph.params.set(ParamId::CROSSFADER, -1.0);
+                graph.params.set_bool(ParamId::CUE_SPLIT_MONO, true);
+                graph.params.set_bool(ParamId::DECK_A_CUE, false);
+                graph.params.set_bool(ParamId::DECK_B_CUE, true);
+                graph.params.set(ParamId::CUE_MIX, 0.0);
+                graph.play_deck(0);
+                graph.play_deck(1);
+                let output = graph.render_seconds(0.5);
+                let right_peak = output
+                    .iter()
+                    .skip(1)
+                    .step_by(2)
+                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+                assert!(
+                    right_peak <= crate::audio::engine::CUE_PROTECT_CEILING + 1.0e-4,
+                    "hot cue escaped the protective ceiling: {right_peak}"
+                );
+                assert!(
+                    output.iter().all(|s| s.is_finite()),
+                    "hot cue monitor level must stay finite"
+                );
+            }
 
             let mut graph = OfflineGraph::new();
             set_unity(&graph);
@@ -995,7 +1037,7 @@ mod tests {
             graph.params.set_bool(ParamId::DECK_A_CUE, true);
             graph.params.set(ParamId::CUE_MIX, 0.0);
             graph.params.set(ParamId::PHONES_LEVEL, 1.0);
-            graph.set_track(dc_track(0.1, 5.0));
+            graph.set_track(tone_track(0.1, 5.0));
             graph.play();
             let _ = graph.render_seconds(0.3);
             let (left, right) = settled_levels(&graph.render_seconds(0.3), 0.15);
@@ -1021,8 +1063,8 @@ mod tests {
     /// Renders both decks through their own isolators, settles the smoothers, then reports the
     /// per-deck band peaks, Deck B's peaks and Deck A's settled master level.
     fn deck_isolation_case(
-        deck_a_sub_db: f32,
-        deck_b_sub_db: f32,
+        deck_a_mid_db: f32,
+        deck_b_mid_db: f32,
         latch_a: bool,
         momentary_a: bool,
         latch_b: bool,
@@ -1031,22 +1073,22 @@ mod tests {
     ) -> ([f32; 4], [f32; 4], f32) {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
-        graph.set_deck_track(0, dc_track(0.1, 2.0));
-        graph.set_deck_track(1, dc_track(0.2, 2.0));
-        graph.params.set(ParamId::BAND_GAINS[0][0], deck_a_sub_db);
-        graph.params.set(ParamId::BAND_GAINS[1][0], deck_b_sub_db);
-        graph.params.set_bool(ParamId::BAND_KILLS[0][0], latch_a);
+        graph.set_deck_track(0, tone_track(0.1, 2.0));
+        graph.set_deck_track(1, tone_track(0.2, 2.0));
+        graph.params.set(ParamId::BAND_GAINS[0][2], deck_a_mid_db);
+        graph.params.set(ParamId::BAND_GAINS[1][2], deck_b_mid_db);
+        graph.params.set_bool(ParamId::BAND_KILLS[0][2], latch_a);
         graph
             .params
-            .set_bool(ParamId::BAND_KILL_MOMENTARIES[0][0], momentary_a);
-        graph.params.set_bool(ParamId::BAND_KILLS[1][0], latch_b);
+            .set_bool(ParamId::BAND_KILL_MOMENTARIES[0][2], momentary_a);
+        graph.params.set_bool(ParamId::BAND_KILLS[1][2], latch_b);
         graph
             .params
-            .set_bool(ParamId::BAND_KILL_MOMENTARIES[1][0], momentary_b);
+            .set_bool(ParamId::BAND_KILL_MOMENTARIES[1][2], momentary_b);
         graph.params.set(ParamId::CROSSFADER, crossfader);
         graph.play_deck(0);
         graph.play_deck(1);
-        let _ = graph.render_seconds(0.25); // settle gains, kills and the DC crossover
+        let _ = graph.render_seconds(0.25); // settle gains, kills and the crossover
         let _ = graph.meters(); // drop the filter and de-click ramps from the peak hold
         let output = graph.render_seconds(0.3);
         let frame = graph.meters();
@@ -1061,12 +1103,12 @@ mod tests {
             let (a_flat, b_flat, left) =
                 deck_isolation_case(0.0, 0.0, false, false, false, false, 0.0);
             assert!(
-                (a_flat[0] - 0.1).abs() < 0.005,
-                "Deck A flat sub: {a_flat:?}"
+                (a_flat[2] - 0.1).abs() < 0.005,
+                "Deck A flat mids: {a_flat:?}"
             );
             assert!(
-                (b_flat[0] - 0.2).abs() < 0.005,
-                "Deck B flat sub: {b_flat:?}"
+                (b_flat[2] - 0.2).abs() < 0.005,
+                "Deck B flat mids: {b_flat:?}"
             );
             let centre = 0.3 * std::f32::consts::FRAC_1_SQRT_2;
             assert!(
@@ -1074,20 +1116,20 @@ mod tests {
                 "centre sum should be {centre:.4}, got {left:.4}"
             );
 
-            // Boosting Deck A's sub only lifts Deck A's meter and master contribution.
+            // Boosting Deck A's mids only lifts Deck A's meter and master contribution.
             let boost = 0.1 * 10.0f32.powf(12.0 / 20.0);
             let (a_boost, b_boost, left) =
                 deck_isolation_case(12.0, 0.0, false, false, false, false, -1.0);
             assert!(
-                (a_boost[0] - boost).abs() < 0.005,
-                "Deck A boosted sub should be {boost:.4}, got {a_boost:?}"
+                (a_boost[2] - boost).abs() < 0.012,
+                "Deck A boosted mids should be {boost:.4}, got {a_boost:?}"
             );
             assert!(
-                (b_boost[0] - 0.2).abs() < 0.005,
-                "Deck B sub should survive a Deck A boost, got {b_boost:?}"
+                (b_boost[2] - 0.2).abs() < 0.006,
+                "Deck B mids should survive a Deck A boost, got {b_boost:?}"
             );
             assert!(
-                (left - boost).abs() < 0.005,
+                (left - boost).abs() < 0.012,
                 "Deck A master should be {boost:.4}, got {left:.4}"
             );
 
@@ -1096,12 +1138,12 @@ mod tests {
             let (a_cut, b_cut, left) =
                 deck_isolation_case(0.0, -12.0, false, false, false, false, -1.0);
             assert!(
-                (a_cut[0] - 0.1).abs() < 0.005,
-                "Deck A sub should survive a Deck B cut, got {a_cut:?}"
+                (a_cut[2] - 0.1).abs() < 0.005,
+                "Deck A mids should survive a Deck B cut, got {a_cut:?}"
             );
             assert!(
-                (b_cut[0] - cut).abs() < 0.005,
-                "Deck B cut sub should be {cut:.4}, got {b_cut:?}"
+                (b_cut[2] - cut).abs() < 0.005,
+                "Deck B cut mids should be {cut:.4}, got {b_cut:?}"
             );
             assert!(
                 (left - 0.1).abs() < 0.005,
@@ -1111,39 +1153,42 @@ mod tests {
             // Latching kills are per deck and do not bleed into the other isolator.
             let (a_killed, b_alive, left) =
                 deck_isolation_case(0.0, 0.0, true, false, false, false, -1.0);
-            assert!(a_killed[0] < 1.0e-5, "Deck A latch kill: {a_killed:?}");
+            assert!(a_killed[2] < 1.0e-4, "Deck A latch kill: {a_killed:?}");
             assert!(
-                (b_alive[0] - 0.2).abs() < 0.005,
+                (b_alive[2] - 0.2).abs() < 0.006,
                 "Deck B meter: {b_alive:?}"
             );
-            assert!(left < 1.0e-5, "Deck A latch kill should mute the master");
+            assert!(
+                left < 0.005,
+                "Deck A latch kill should mute mids on the master, got {left:.5}"
+            );
 
             // Momentary kills follow the same per-deck rule.
             let (a_killed, b_alive, left) =
                 deck_isolation_case(0.0, 0.0, false, true, false, false, -1.0);
-            assert!(a_killed[0] < 1.0e-5, "Deck A momentary kill: {a_killed:?}");
+            assert!(a_killed[2] < 1.0e-4, "Deck A momentary kill: {a_killed:?}");
             assert!(
-                (b_alive[0] - 0.2).abs() < 0.005,
+                (b_alive[2] - 0.2).abs() < 0.006,
                 "Deck B meter should survive a Deck A momentary kill: {b_alive:?}"
             );
             assert!(
-                left < 1.0e-5,
-                "Deck A momentary kill should mute the master"
+                left < 0.005,
+                "Deck A momentary kill should mute mids on the master, got {left:.5}"
             );
             let (a_alive, b_killed, _) =
                 deck_isolation_case(0.0, 0.0, false, false, false, true, 1.0);
             assert!(
-                (a_alive[0] - 0.1).abs() < 0.005,
+                (a_alive[2] - 0.1).abs() < 0.005,
                 "Deck A should stay alive: {a_alive:?}"
             );
-            assert!(b_killed[0] < 1.0e-5, "Deck B momentary kill: {b_killed:?}");
+            assert!(b_killed[2] < 1.0e-4, "Deck B momentary kill: {b_killed:?}");
 
             let (a_killed, b_killed, _) =
                 deck_isolation_case(0.0, 0.0, true, false, true, false, 0.0);
-            assert!(a_killed[0] < 1.0e-5 && b_killed[0] < 1.0e-5);
+            assert!(a_killed[2] < 1.0e-4 && b_killed[2] < 1.0e-4);
         }
 
-        // Crossover sum is flat on both decks.
+        // Crossover sum is flat on both decks (accounting for the 10 Hz master DC blocker).
         {
             for deck in 0..2 {
                 for frequency in [
@@ -1165,8 +1210,10 @@ mod tests {
                         .map(|sample| f64::from(*sample).powi(2))
                         .sum();
                     let output_rms = (energy / f64::from(ENGINE_RATE)).sqrt();
-                    let input_rms = 0.05 / f64::sqrt(2.0);
-                    let db = 20.0 * (output_rms / input_rms).log10();
+                    let dc_blocker_gain =
+                        1.0 / (1.0 + (10.0 / f64::from(frequency)).powi(2)).sqrt();
+                    let expected_rms = (0.05 / f64::sqrt(2.0)) * dc_blocker_gain;
+                    let db = 20.0 * (output_rms / expected_rms).log10();
                     assert!(
                         db.abs() < 0.1,
                         "deck {deck} crossover sum at {frequency} Hz deviated by {db:+.3} dB"
@@ -1217,8 +1264,8 @@ mod tests {
     fn single_deck_level(single: bool, curve: f32) -> f32 {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
-        graph.set_deck_track(0, dc_track(0.1, 2.0));
-        graph.set_deck_track(1, dc_track(0.2, 2.0));
+        graph.set_deck_track(0, tone_track(0.1, 2.0));
+        graph.set_deck_track(1, tone_track(0.2, 2.0));
         graph.params.set(ParamId::CROSSFADER, 1.0);
         graph.params.set(ParamId::CROSSFADER_CURVE, curve);
         graph.params.set_bool(ParamId::SINGLE_DECK_MODE, single);
@@ -2311,7 +2358,7 @@ mod tests {
             );
 
             graph.params.set_bool(ParamId::BAND_KILLS[0][1], true);
-            let _ = graph.render_seconds(0.05);
+            let _ = graph.render_seconds(0.15);
             let killed = graph.render_seconds(0.2);
             let peak = killed
                 .iter()
@@ -2692,7 +2739,7 @@ mod tests {
             assert!(rms(&graph.render_seconds(0.1)) > 0.01);
 
             graph.params.set_bool(ParamId::SIREN_ENABLED, false);
-            graph.render_seconds(0.05);
+            graph.render_seconds(0.2);
             assert!(rms(&graph.render_seconds(0.05)) < 1.0e-5);
             assert!(graph.params.get_bool(ParamId::SIREN_TRIGGER));
 
@@ -2966,7 +3013,7 @@ mod tests {
     fn backspin_graph(cue_seconds: f32) -> OfflineGraph {
         let mut graph = OfflineGraph::new();
         set_unity(&graph);
-        graph.set_deck_track(0, dc_track(0.2, 10.0));
+        graph.set_deck_track(0, tone_track(0.2, 10.0));
         graph.set_deck_cue(0, cue_seconds);
         graph.set_deck_position(0, 4 * u64::from(ENGINE_RATE));
         graph
@@ -2978,8 +3025,8 @@ mod tests {
         {
             let mut graph = OfflineGraph::new();
             set_unity(&graph);
-            // Deck A plays steady 0.2 DC with FX OFF (clean bypass) to confirm even FX-OFF decks duck.
-            graph.set_deck_track(0, dc_track(0.2, 5.0));
+            // Deck A plays steady 440 Hz tone with FX OFF (clean bypass) to confirm even FX-OFF decks duck.
+            graph.set_deck_track(0, sine_track_amp(440.0, 5.0, 0.2));
             graph.params.set_bool(ParamId::DECK_A_FX_ENABLED, false);
             graph.play_deck(0);
 
@@ -2994,21 +3041,21 @@ mod tests {
             // Close the global Dub Filter aggressively to prove Mic Direct bypasses it.
             close_music_filter(&graph);
 
-            // Push 2 seconds of 0.3 DC into Mic.
-            graph.push_mic_input(&vec![0.3f32; 48_000 * 2 * 2]);
+            // Push 2 seconds of 1 kHz stereo sine (0.3 peak) into Mic (orthogonal to Deck A's 440 Hz).
+            graph.push_mic_input(&tone_samples(0.3, 2.0));
             let output = render_blocks(&mut graph, 24, 2_048);
             assert_finite_bounded(&output, "mic + talkover + bypass deck");
             let (left, _) = settled_levels(&output, 0.2);
             let expected_ducked_deck = 0.2 * 10.0f32.powf(-12.0 / 20.0);
-            let expected_sum = expected_ducked_deck + 0.3;
+            let expected_sum = expected_ducked_deck.hypot(0.3);
             assert!(
                 (left - expected_sum).abs() < 0.02,
-                "expected ducked deck ({expected_ducked_deck:.3}) + unducked mic (0.3) = {expected_sum:.3}, got {left:.3}"
+                "expected orthogonal sum of ducked deck ({expected_ducked_deck:.3}) + unducked mic (0.3) = {expected_sum:.3}, got {left:.3}"
             );
 
             let meter = graph.meters();
             assert!(
-                meter.mic_peak > 0.25 && meter.mic_rms > 0.25,
+                meter.mic_peak > 0.25 && meter.mic_rms > 0.18,
                 "mic meters should publish peak & RMS: peak={}, rms={}",
                 meter.mic_peak,
                 meter.mic_rms
@@ -3028,7 +3075,7 @@ mod tests {
             graph.params.set(ParamId::SIREN_DEPTH, 0.0);
             graph.params.set(ParamId::SIREN_DRY, 1.0);
             graph.params.set_bool(ParamId::SIREN_TRIGGER, true);
-            graph.push_mic_input(&vec![0.3f32; 48_000 * 2]);
+            graph.push_mic_input(&tone_samples(0.3, 1.0));
             let with_siren = render_blocks(&mut graph, 10, 2_048);
             assert_finite_bounded(&with_siren, "mic talkover + siren");
             let siren_peak = with_siren
@@ -3079,6 +3126,284 @@ mod tests {
                 meter.mic_rms < 1.0e-3,
                 "direct mic RMS should be silent after PTT release, got {}",
                 meter.mic_rms
+            );
+        }
+    }
+
+    /// Settles a unity graph with the given effect punched-to wet path: global send and return
+    /// open, per-deck sends at zero, so only AUX PUNCH can feed the effect.
+    fn punch_graph(rate: u32, echo: bool) -> OfflineGraph {
+        let mut graph = OfflineGraph::at_rate(rate);
+        set_unity(&graph);
+        configure_punch_fx(&graph, echo);
+        // Let the send and return smoothers settle before any audio exists.
+        let _ = graph.render_seconds(0.5);
+        graph
+    }
+
+    fn configure_punch_fx(graph: &OfflineGraph, echo: bool) {
+        let params = &graph.params;
+        params.set_bool(ParamId::AUX_PUNCH_ENABLED, true);
+        params.set_bool(ParamId::ECHO_ENABLED, true);
+        params.set_bool(ParamId::REVERB_ENABLED, true);
+        params.set_bool(ParamId::ECHO_SYNC, false);
+        params.set(ParamId::ECHO_TIME_MS, 150.0);
+        params.set(ParamId::ECHO_FEEDBACK, 0.5);
+        params.set(ParamId::ECHO_MODULATION, 0.0);
+        params.set(ParamId::ECHO_SATURATION, 0.0);
+        params.set(ParamId::ECHO_SEND, 1.0);
+        params.set(ParamId::ECHO_SEND_BANDPASS_HZ, 220.0);
+        params.set(ParamId::ECHO_SEND_BANDPASS_Q, 1.0);
+        params.set(ParamId::REVERB_TYPE, 0.0);
+        params.set(ParamId::REVERB_DECAY, 0.7);
+        params.set(ParamId::REVERB_SEND, 1.0);
+        params.set(ParamId::REVERB_SEND_BANDPASS_HZ, 220.0);
+        params.set(ParamId::REVERB_SEND_BANDPASS_Q, 1.0);
+        params.set(ParamId::ECHO_RETURN, if echo { 1.0 } else { 0.0 });
+        params.set(ParamId::REVERB_RETURN, if echo { 0.0 } else { 1.0 });
+    }
+
+    fn punch_id(echo: bool) -> ParamId {
+        if echo {
+            ParamId::ECHO_PUNCH
+        } else {
+            ParamId::REVERB_PUNCH
+        }
+    }
+
+    /// Largest sample-to-sample change on either channel of interleaved stereo.
+    fn max_step(output: &[f32]) -> f32 {
+        output
+            .iter()
+            .zip(output.iter().skip(2))
+            .fold(0.0f32, |step, (a, b)| step.max((b - a).abs()))
+    }
+
+    /// The samples between two times, in interleaved stereo at `rate`.
+    fn window(output: &[f32], rate: u32, from: f32, to: f32) -> &[f32] {
+        let index = |seconds: f32| (seconds * rate as f32) as usize * 2;
+        &output[index(from)..index(to).min(output.len())]
+    }
+
+    fn difference(a: &[f32], b: &[f32]) -> Vec<f32> {
+        a.iter().zip(b).map(|(a, b)| a - b).collect()
+    }
+
+    #[test]
+    fn aux_punch_release_cuts_the_send_and_lets_tails_ring_out() {
+        for echo in [true, false] {
+            let name = if echo { "echo" } else { "reverb" };
+            let mut graph = punch_graph(ENGINE_RATE, echo);
+            // Mute the dry bands: the punch taps ahead of the kills, so the output is all wet.
+            for index in 0..4 {
+                graph.params.set(ParamId::BAND_GAIN[index], -60.0);
+            }
+            graph.set_track(sine_track_amp(220.0, 6.0, 0.2));
+            graph.play();
+            // Let the band gains finish closing before listening for silence.
+            let _ = graph.render_seconds(0.5);
+            let before = graph.render_seconds(0.2);
+            assert!(rms(&before) < 1.0e-6, "{name}: dry bus must be silent");
+
+            graph.params.set_bool(punch_id(echo), true);
+            let during = graph.render_seconds(0.8);
+            graph.params.set_bool(punch_id(echo), false);
+            let after = graph.render_seconds(2.5);
+
+            let held = rms(window(&during, ENGINE_RATE, 0.7, 0.8));
+            let released = rms(window(&after, ENGINE_RATE, 0.0, 0.1));
+            let early = rms(window(&after, ENGINE_RATE, 0.15, 0.4));
+            let late = rms(window(&after, ENGINE_RATE, 2.2, 2.5));
+            assert!(
+                held > 1.0e-3,
+                "{name}: punch did not reach the effect: {held}"
+            );
+            assert!(
+                released > held * 0.4,
+                "{name}: tail cut off on release: {held} -> {released}"
+            );
+            assert!(early > 5.0e-4, "{name}: tail is inaudible: {early}");
+            assert!(
+                late < early * 0.5,
+                "{name}: tail did not decay: {early} -> {late}"
+            );
+
+            let all: Vec<f32> = [before, during, after].concat();
+            assert_finite_bounded(&all, name);
+            assert!(
+                max_step(&all) < 0.05,
+                "{name}: punch press/release stepped by {}",
+                max_step(&all)
+            );
+        }
+    }
+
+    #[test]
+    fn echo_punch_rings_out_after_the_fader_or_crossfader_closes() {
+        for (control, id, closed) in [
+            (
+                "channel fader",
+                ParamId::DECK_FADERS[0],
+                crate::params::GAIN_MIN_DB,
+            ),
+            ("crossfader", ParamId::CROSSFADER, 1.0),
+        ] {
+            // Identical graphs, one without the echo return: the difference is the wet signal.
+            let render = |return_level: f32| {
+                let mut graph = punch_graph(ENGINE_RATE, true);
+                graph.params.set(ParamId::ECHO_RETURN, return_level);
+                let _ = graph.render_seconds(0.2);
+                graph.set_track(sine_track_amp(220.0, 6.0, 0.2));
+                graph.play();
+                graph.params.set_bool(ParamId::ECHO_PUNCH, true);
+                let open = graph.render_seconds(0.8);
+                graph.params.set(id, closed);
+                (open, graph.render_seconds(2.0))
+            };
+            let (open, shut) = render(1.0);
+            let (dry_open, dry_shut) = render(0.0);
+            let wet_open = difference(&open, &dry_open);
+            let wet_shut = difference(&shut, &dry_shut);
+
+            let dry_before = rms(window(&dry_open, ENGINE_RATE, 0.65, 0.8));
+            let dry_after = rms(window(&dry_shut, ENGINE_RATE, 0.15, 0.3));
+            assert!(dry_before > 0.05, "{control}: no dry signal: {dry_before}");
+            assert!(
+                dry_after < 1.0e-4,
+                "{control}: dry signal survived: {dry_after}"
+            );
+
+            let held = rms(window(&wet_open, ENGINE_RATE, 0.65, 0.8));
+            let released = rms(window(&wet_shut, ENGINE_RATE, 0.0, 0.14));
+            let early = rms(window(&wet_shut, ENGINE_RATE, 0.15, 0.4));
+            let late = rms(window(&wet_shut, ENGINE_RATE, 1.7, 2.0));
+            assert!(
+                held > 1.0e-3,
+                "{control}: punch did not reach the echo: {held}"
+            );
+            assert!(
+                released > held * 0.4,
+                "{control}: echo cut off: {held} -> {released}"
+            );
+            assert!(early > 1.0e-3, "{control}: echo tail is inaudible: {early}");
+            assert!(
+                late < early * 0.25,
+                "{control}: echo tail did not decay: {early} -> {late}"
+            );
+            assert_finite_bounded(&shut, control);
+            assert!(
+                max_step(&[open, shut].concat()) < 0.05,
+                "{control}: closing stepped"
+            );
+        }
+    }
+
+    #[test]
+    fn disabling_aux_punch_still_honors_the_global_fx_sends() {
+        for (echo, send, deck_send) in [
+            (true, ParamId::ECHO_SEND, ParamId::DECK_ECHO_SENDS[0]),
+            (false, ParamId::REVERB_SEND, ParamId::DECK_REVERB_SENDS[0]),
+        ] {
+            let name = if echo { "echo" } else { "reverb" };
+            let render = |level: f32, returns: bool| {
+                let mut graph = OfflineGraph::new();
+                set_unity(&graph);
+                configure_punch_fx(&graph, echo);
+                graph.params.set_bool(ParamId::AUX_PUNCH_ENABLED, false);
+                graph.params.set(send, level);
+                graph.params.set(deck_send, 1.0);
+                if !returns {
+                    graph.params.set(ParamId::ECHO_RETURN, 0.0);
+                    graph.params.set(ParamId::REVERB_RETURN, 0.0);
+                }
+                let _ = graph.render_seconds(0.5);
+                graph.set_track(sine_track_amp(220.0, 2.0, 0.2));
+                graph.play();
+                graph.render_seconds(0.8)
+            };
+            let dry = render(1.0, false);
+            let closed = difference(&render(0.0, true), &dry);
+            let open = difference(&render(1.0, true), &dry);
+            assert!(
+                rms(&closed) < 1.0e-5,
+                "{name}: a closed send must stay silent: {}",
+                rms(&closed)
+            );
+            assert!(
+                rms(&open) > 1.0e-3,
+                "{name}: an open send must reach the effect: {}",
+                rms(&open)
+            );
+        }
+    }
+
+    #[test]
+    fn aux_punch_takes_the_mic_after_its_gate() {
+        for echo in [true, false] {
+            let name = if echo { "echo" } else { "reverb" };
+            let render = |muted: bool, returns: bool| {
+                let mut graph = punch_graph(ENGINE_RATE, echo);
+                graph.params.set_bool(ParamId::MIC_ENABLED, true);
+                graph.params.set_bool(ParamId::MIC_MUTE, muted);
+                graph.params.set(ParamId::MIC_HPF_HZ, 0.0);
+                graph.params.set(ParamId::MIC_ECHO_SEND, 0.0);
+                graph.params.set(ParamId::MIC_REVERB_SEND, 0.0);
+                graph.params.set_bool(punch_id(echo), true);
+                if !returns {
+                    graph.params.set(ParamId::ECHO_RETURN, 0.0);
+                    graph.params.set(ParamId::REVERB_RETURN, 0.0);
+                }
+                let _ = graph.render_seconds(0.5);
+                let tone: Vec<f32> = (0..ENGINE_RATE)
+                    .flat_map(|frame| {
+                        let sample = (TAU * 220.0 * frame as f32 / ENGINE_RATE as f32).sin() * 0.3;
+                        [sample, sample]
+                    })
+                    .collect();
+                graph.push_mic_input(&tone);
+                render_blocks(&mut graph, 20, 2_048)
+            };
+
+            let wet = difference(&render(false, true), &render(false, false));
+            assert!(
+                rms(&wet) > 1.0e-3,
+                "{name}: the open mic did not reach the punch: {}",
+                rms(&wet)
+            );
+            let muted = render(true, true);
+            assert!(
+                rms(&muted) < 1.0e-6,
+                "{name}: the muted mic bled into the punch: {}",
+                rms(&muted)
+            );
+        }
+    }
+
+    #[test]
+    fn aux_punch_stays_click_free_when_the_sample_rate_changes() {
+        let mut graph = punch_graph(44_100, true);
+        graph.params.set(ParamId::REVERB_RETURN, 1.0);
+        for (index, rate) in [44_100u32, 96_000].into_iter().enumerate() {
+            if index > 0 {
+                graph.set_sample_rate(rate);
+            }
+            for band in 0..4 {
+                graph.params.set(ParamId::BAND_GAIN[band], -60.0);
+            }
+            graph.set_deck_track(0, sine_at(rate, rate, 220.0, 4.0));
+            graph.play();
+            let mut output = graph.render_seconds(0.5);
+            for engaged in [true, false, true, false] {
+                graph.params.set_bool(ParamId::ECHO_PUNCH, engaged);
+                graph.params.set_bool(ParamId::REVERB_PUNCH, engaged);
+                output.extend(graph.render_seconds(0.3));
+            }
+            assert_finite_bounded(&output, "aux punch after a rate change");
+            assert!(rms(&output) > 1.0e-3, "{rate} Hz: punch was silent");
+            assert!(
+                max_step(&output) < 0.08,
+                "{rate} Hz: punch stepped by {}",
+                max_step(&output)
             );
         }
     }

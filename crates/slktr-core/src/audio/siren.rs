@@ -5,6 +5,9 @@
 //! of the sweep or chop cycle. Square and ramp transitions pass through a short one-pole slew to
 //! remove DC clicks without softening the character of the sweep. Live shape changes reuse those
 //! slews, so cycling modes on a latched note glides instead of re-seeding mid-note.
+//!
+//! Pitch, rate and depth glide per sample, and a live waveform change crossfades the old and new
+//! carriers. Values are only seeded directly when a note starts from silence.
 
 #![allow(dead_code)]
 
@@ -21,6 +24,16 @@ const CHOP_SLEW_COEFF: f32 = 0.010;
 const DEPTH_OCTAVES: f32 = 1.5;
 const MIN_PITCH_HZ: f32 = 25.0;
 const MAX_PITCH_HZ: f32 = 14_000.0;
+/// One-pole glide for the pitch, rate and depth controls (~5 ms at 48 kHz).
+const PARAM_SLEW_COEFF: f32 = 0.004;
+/// One-pole glide for the reed harmonic levels (~2 ms at 48 kHz).
+const REED_SLEW_COEFF: f32 = 0.010;
+/// Length of the crossfade after a live waveform change.
+const WAVE_FADE_SECONDS: f32 = 0.006;
+/// Envelope level below which the voice counts as silent.
+const IDLE_GATE: f32 = 1.0e-3;
+/// Extra chopper level at full depth, which wins back most of the loudness the gate removes.
+const CHOPPER_MAKEUP: f32 = 0.3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SirenWaveform {
@@ -39,6 +52,18 @@ impl SirenWaveform {
             3 => Self::Triangle,
             4 => Self::Reed,
             _ => Self::Sine,
+        }
+    }
+
+    /// Carrier gain that brings every waveform to about the sine's loudness.
+    #[inline]
+    fn level(self) -> f32 {
+        match self {
+            Self::Sine => 1.0,
+            Self::Square => 0.70,
+            Self::Sawtooth => 1.10,
+            Self::Triangle => 1.20,
+            Self::Reed => 1.15,
         }
     }
 }
@@ -85,6 +110,25 @@ impl SirenLfoShape {
     }
 }
 
+/// A control value that glides to its target and then lands on it exactly.
+#[derive(Clone, Copy, Default)]
+struct Glide(f32);
+
+impl Glide {
+    #[inline]
+    fn next(&mut self, target: f32, coeff: f32) -> f32 {
+        if target.is_finite() {
+            let gap = target - self.0;
+            if gap.abs() <= target.abs() * 1.0e-4 {
+                self.0 = target;
+            } else {
+                self.0 += gap * coeff;
+            }
+        }
+        self.0
+    }
+}
+
 pub struct Siren {
     phase: f32,
     lfo_phase: f32,
@@ -92,14 +136,32 @@ pub struct Siren {
     chop_slew: f32,
     gate: f32,
     on: bool,
+    /// The carrier being heard, or faded to.
     waveform: SirenWaveform,
+    /// The carrier being faded out.
+    previous_waveform: SirenWaveform,
+    /// The latest selection. It starts its own fade once the current one ends.
+    requested_waveform: SirenWaveform,
+    wave_fade: f32,
+    pitch: Glide,
+    rate: Glide,
+    depth: Glide,
+    makeup: Glide,
+    reed_gains: [f32; 7],
+    seed_reed: bool,
     lfo_shape: SirenLfoShape,
     last_pitch_hz: f32,
+    /// The last sweep exponent and its frequency ratio, so a held sweep skips `powf`.
+    bend: f32,
+    bend_ratio: f32,
     lowpass: OnePole,
     sample_rate: f32,
     gate_coeff: f32,
     pitch_slew_coeff: f32,
     chop_slew_coeff: f32,
+    param_coeff: f32,
+    reed_coeff: f32,
+    wave_fade_step: f32,
 }
 
 impl Siren {
@@ -112,18 +174,40 @@ impl Siren {
             gate: 0.0,
             on: false,
             waveform: SirenWaveform::Sine,
+            previous_waveform: SirenWaveform::Sine,
+            requested_waveform: SirenWaveform::Sine,
+            wave_fade: 1.0,
+            pitch: Glide::default(),
+            rate: Glide::default(),
+            depth: Glide::default(),
+            makeup: Glide(1.0),
+            reed_gains: [0.0; 7],
+            seed_reed: true,
             lfo_shape: SirenLfoShape::Sine,
             last_pitch_hz: 0.0,
+            bend: 0.0,
+            bend_ratio: 1.0,
             lowpass: OnePole::new(sample_rate, 9_000.0),
             sample_rate,
             gate_coeff: coeff_at_rate(GATE_COEFF, sample_rate),
             pitch_slew_coeff: coeff_at_rate(PITCH_SLEW_COEFF, sample_rate),
             chop_slew_coeff: coeff_at_rate(CHOP_SLEW_COEFF, sample_rate),
+            param_coeff: coeff_at_rate(PARAM_SLEW_COEFF, sample_rate),
+            reed_coeff: coeff_at_rate(REED_SLEW_COEFF, sample_rate),
+            wave_fade_step: 1.0 / (WAVE_FADE_SECONDS * sample_rate.max(1.0)),
         }
     }
 
     pub fn set_waveform(&mut self, waveform: SirenWaveform) {
-        self.waveform = waveform;
+        self.requested_waveform = waveform;
+        if !self.is_live() {
+            self.waveform = waveform;
+            self.wave_fade = 1.0;
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        self.on || self.gate > IDLE_GATE
     }
 
     pub fn set_lfo_shape(&mut self, shape: SirenLfoShape) {
@@ -132,8 +216,7 @@ impl Siren {
             // one-pole slews carry the current pitch and chopper value into the new shape,
             // so cycling modes cannot step the note. The trigger edge remains the only
             // phase reset.
-            let live = self.on || self.gate > 1.0e-3;
-            if !live {
+            if !self.is_live() {
                 (self.lfo_slew, self.chop_slew) = shape.targets(self.lfo_phase);
             }
             self.lfo_shape = shape;
@@ -144,9 +227,33 @@ impl Siren {
     pub fn process(&mut self, on: bool, pitch: f32, rate: f32, depth: f32) -> f32 {
         let rising = on && !self.on;
         self.on = on;
+        let depth = depth.clamp(0.0, 1.0);
+        let rate = rate.max(0.0);
+        let makeup = if self.lfo_shape == SirenLfoShape::Chopper {
+            1.0 + CHOPPER_MAKEUP * depth
+        } else {
+            1.0
+        };
         if rising {
             self.lfo_phase = 0.0;
-            (self.lfo_slew, self.chop_slew) = self.lfo_shape.targets(0.0);
+            // A retrigger during the release tail keeps every value, so the slews glide into
+            // the new cycle. A note from silence starts on its targets.
+            if self.gate <= IDLE_GATE {
+                (self.lfo_slew, self.chop_slew) = self.lfo_shape.targets(0.0);
+                if pitch.is_finite() {
+                    self.pitch = Glide(pitch);
+                }
+                if rate.is_finite() {
+                    self.rate = Glide(rate);
+                }
+                if depth.is_finite() {
+                    self.depth = Glide(depth);
+                    self.makeup = Glide(makeup);
+                }
+                self.waveform = self.requested_waveform;
+                self.wave_fade = 1.0;
+                self.seed_reed = true;
+            }
         }
 
         let target = if on { 1.0 } else { 0.0 };
@@ -155,14 +262,21 @@ impl Siren {
             return 0.0;
         }
 
-        let depth = depth.clamp(0.0, 1.0);
+        let pitch = self.pitch.next(pitch, self.param_coeff);
+        let rate = self.rate.next(rate, self.param_coeff);
+        let depth = self.depth.next(depth, self.param_coeff);
+        let makeup = self.makeup.next(makeup, self.param_coeff);
         let (bend, level) = self.lfo_shape.targets(self.lfo_phase);
         self.lfo_slew += (bend - self.lfo_slew) * self.pitch_slew_coeff;
         self.chop_slew += (level - self.chop_slew) * self.chop_slew_coeff;
 
         // One-pole slews make the exponential exponent continuous even across square/ramp wraps.
-        let pitch_hz = (pitch * 2.0f32.powf(self.lfo_slew * depth * DEPTH_OCTAVES))
-            .clamp(MIN_PITCH_HZ, MAX_PITCH_HZ);
+        let bend = self.lfo_slew * depth * DEPTH_OCTAVES;
+        if bend != self.bend {
+            self.bend = bend;
+            self.bend_ratio = 2.0f32.powf(bend);
+        }
+        let pitch_hz = (pitch * self.bend_ratio).clamp(MIN_PITCH_HZ, MAX_PITCH_HZ);
         self.last_pitch_hz = pitch_hz;
 
         let step = (pitch_hz / self.sample_rate).clamp(0.0, 0.45);
@@ -171,12 +285,34 @@ impl Siren {
             self.phase -= 1.0;
         }
 
-        self.lfo_phase += rate.max(0.0) / self.sample_rate;
+        self.lfo_phase += rate / self.sample_rate;
         if self.lfo_phase >= 1.0 {
             self.lfo_phase -= 1.0;
         }
 
-        let tone = match self.waveform {
+        if self.wave_fade >= 1.0 && self.requested_waveform != self.waveform {
+            self.previous_waveform = self.waveform;
+            self.waveform = self.requested_waveform;
+            self.wave_fade = 0.0;
+        }
+        let mut tone = self.carrier(self.waveform, step, depth);
+        if self.wave_fade < 1.0 {
+            let previous = self.carrier(self.previous_waveform, step, depth);
+            tone = previous + (tone - previous) * self.wave_fade;
+            self.wave_fade += self.wave_fade_step;
+        }
+
+        // Depth scales the pitch bend and gate together.
+        let amplitude = 1.0 - depth * 0.5 * (1.0 - self.chop_slew);
+
+        let tone = self.lowpass.process(tone);
+        (tone * OUTPUT_GAIN * self.gate * amplitude * makeup).tanh()
+    }
+
+    /// One level-matched carrier sample at the current phase.
+    #[inline]
+    fn carrier(&mut self, waveform: SirenWaveform, step: f32, depth: f32) -> f32 {
+        let tone = match waveform {
             SirenWaveform::Sine => (TAU * self.phase).sin(),
             SirenWaveform::Square => {
                 let square = if self.phase < 0.5 { 1.0 } else { -1.0 };
@@ -186,15 +322,10 @@ impl Siren {
             SirenWaveform::Triangle => 1.0 - 4.0 * (self.phase - 0.5).abs(),
             SirenWaveform::Reed => self.reed(step, depth),
         };
-
-        // Depth scales the pitch bend and gate together.
-        let amplitude = 1.0 - depth * 0.5 * (1.0 - self.chop_slew);
-
-        let tone = self.lowpass.process(tone);
-        (tone * OUTPUT_GAIN * self.gate * amplitude).tanh()
+        tone * waveform.level()
     }
 
-    fn reed(&self, step: f32, depth: f32) -> f32 {
+    fn reed(&mut self, step: f32, depth: f32) -> f32 {
         let motion = if self.lfo_shape == SirenLfoShape::Clash {
             depth
         } else {
@@ -218,10 +349,15 @@ impl Siren {
         ];
         let steady = [0.82, 0.0, 0.15, 0.0, 0.19, 0.0, 0.05];
         let mut tone = 0.0;
+        let coeff = if self.seed_reed { 1.0 } else { self.reed_coeff };
+        self.seed_reed = false;
         for (i, gain) in gains.into_iter().enumerate() {
             let n = (i + 1) as f32;
             let fade = (10.0 - 20.0 * n * step).clamp(0.0, 1.0);
-            tone += (steady[i] + motion * (gain - steady[i])) * fade * (TAU * self.phase * n).sin();
+            // Slewed, so a retrigger or shape change cannot step the harmonic mix.
+            let target = steady[i] + motion * (gain - steady[i]);
+            self.reed_gains[i] += (target - self.reed_gains[i]) * coeff;
+            tone += self.reed_gains[i] * fade * (TAU * self.phase * n).sin();
         }
         (tone * 1.12).tanh()
     }
@@ -286,7 +422,7 @@ mod tests {
                             peak = peak.max(output.abs());
                         }
                         assert!(
-                            (0.01..0.35).contains(&peak),
+                            (0.01..0.45).contains(&peak),
                             "{waveform:?} {shape:?} peaked at {peak}"
                         );
                     }
@@ -391,6 +527,155 @@ mod tests {
                 "chopper should settle on the base pitch: {}",
                 siren.last_pitch_hz()
             );
+        }
+    }
+
+    const WAVEFORMS: [SirenWaveform; 5] = [
+        SirenWaveform::Sine,
+        SirenWaveform::Square,
+        SirenWaveform::Sawtooth,
+        SirenWaveform::Triangle,
+        SirenWaveform::Reed,
+    ];
+
+    fn held_rms(waveform: SirenWaveform, shape: SirenLfoShape, depth: f32) -> f32 {
+        let mut siren = Siren::new(48_000.0);
+        siren.set_waveform(waveform);
+        siren.set_lfo_shape(shape);
+        let mut energy = 0.0f32;
+        for index in 0..96_000 {
+            let y = siren.process(true, 440.0, 2.0, depth);
+            if index >= 48_000 {
+                energy += y * y;
+            }
+        }
+        (energy / 48_000.0).sqrt()
+    }
+
+    fn spread_db(levels: &[f32]) -> f32 {
+        let low = levels.iter().copied().fold(f32::MAX, f32::min);
+        let high = levels.iter().copied().fold(0.0, f32::max);
+        20.0 * (high / low).log10()
+    }
+
+    /// Largest sample-to-sample step over `frames`, with the pitch held.
+    fn peak_step(siren: &mut Siren, frames: usize, on: bool, previous: &mut f32) -> f32 {
+        let mut peak = 0.0f32;
+        for _ in 0..frames {
+            let y = siren.process(on, 220.0, 2.0, 0.5);
+            peak = peak.max((y - *previous).abs());
+            *previous = y;
+        }
+        peak
+    }
+
+    #[test]
+    fn loudness_matches_across_waveforms_and_shapes() {
+        let waves = WAVEFORMS.map(|w| held_rms(w, SirenLfoShape::Sine, 0.0));
+        assert!(spread_db(&waves) < 2.0, "waveform RMS spread: {waves:?}");
+        for waveform in WAVEFORMS {
+            let shapes: Vec<f32> = (0..=5)
+                .map(|c| held_rms(waveform, SirenLfoShape::from_choice(c), 1.0))
+                .collect();
+            assert!(
+                spread_db(&shapes) < 3.0,
+                "{waveform:?} shape RMS spread: {shapes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn controls_glide_and_first_note_starts_on_pitch() {
+        let mut siren = Siren::new(48_000.0);
+        let _ = siren.process(true, 700.0, 3.0, 0.0);
+        assert_eq!(siren.last_pitch_hz(), 700.0);
+
+        let mut previous = siren.last_pitch_hz();
+        for _ in 0..4_800 {
+            let _ = siren.process(true, 350.0, 3.0, 0.0);
+            let pitch = siren.last_pitch_hz();
+            assert!((previous - pitch).abs() < 2.0, "pitch stepped to {pitch}");
+            previous = pitch;
+        }
+        assert_eq!(previous, 350.0);
+
+        // A depth jump moves the pitch gradually too.
+        siren.set_lfo_shape(SirenLfoShape::Square);
+        for _ in 0..1_000 {
+            let _ = siren.process(true, 350.0, 0.0, 0.0);
+        }
+        let before = siren.last_pitch_hz();
+        let _ = siren.process(true, 350.0, 0.0, 1.0);
+        assert!(siren.last_pitch_hz() / before < 1.02);
+    }
+
+    #[test]
+    fn live_waveform_switch_and_release_retrigger_do_not_click() {
+        for from in WAVEFORMS {
+            for to in [
+                SirenWaveform::Sine,
+                SirenWaveform::Triangle,
+                SirenWaveform::Reed,
+            ] {
+                let mut siren = Siren::new(48_000.0);
+                siren.set_waveform(from);
+                let mut previous = 0.0;
+                let _ = peak_step(&mut siren, 4_800, true, &mut previous);
+                let steady = peak_step(&mut siren, 4_800, true, &mut previous);
+                siren.set_waveform(to);
+                let fading = peak_step(&mut siren, 100, true, &mut previous);
+                // Changing again mid-fade waits for the first fade to finish.
+                siren.set_waveform(from);
+                let again = peak_step(&mut siren, 600, true, &mut previous);
+                let after = peak_step(&mut siren, 4_800, true, &mut previous);
+                let mut target = Siren::new(48_000.0);
+                target.set_waveform(to);
+                let mut held = 0.0;
+                let _ = peak_step(&mut target, 4_800, true, &mut held);
+                let other = peak_step(&mut target, 4_800, true, &mut held);
+                let limit = steady.max(after).max(other) * 1.3;
+                assert!(
+                    fading <= limit && again <= limit,
+                    "{from:?} -> {to:?}: {fading} {again} over {limit}"
+                );
+            }
+        }
+
+        for shape in 0..=5 {
+            for waveform in [SirenWaveform::Sine, SirenWaveform::Reed] {
+                let mut siren = Siren::new(48_000.0);
+                siren.set_waveform(waveform);
+                siren.set_lfo_shape(SirenLfoShape::from_choice(shape));
+                let mut previous = 0.0;
+                let _ = peak_step(&mut siren, 15_000, true, &mut previous);
+                let _ = peak_step(&mut siren, 40, false, &mut previous);
+                let chop = siren.chop_slew;
+                let bend = siren.lfo_slew;
+                let step = peak_step(&mut siren, 1, true, &mut previous);
+                assert!((siren.chop_slew - chop).abs() < 0.03, "shape {shape} VCA");
+                assert!((siren.lfo_slew - bend).abs() < 0.03, "shape {shape} bend");
+                assert!(step < 0.04, "shape {shape} {waveform:?} stepped {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn riser_laser_and_sub_drop_sweeps_fit_the_pitch_range() {
+        for (shape, base) in [
+            (SirenLfoShape::RampUp, 400.0f32),
+            (SirenLfoShape::RampDown, 1_200.0),
+            (SirenLfoShape::RampDown, 90.0),
+        ] {
+            let mut siren = Siren::new(48_000.0);
+            siren.set_lfo_shape(shape);
+            let (mut low, mut high) = (f32::MAX, 0.0f32);
+            for _ in 0..47_000 {
+                let _ = siren.process(true, base, 1.0, 1.0);
+                low = low.min(siren.last_pitch_hz());
+                high = high.max(siren.last_pitch_hz());
+            }
+            assert!(low >= MIN_PITCH_HZ && high <= MAX_PITCH_HZ);
+            assert!(high / low > 6.0, "{shape:?} at {base}: {low}..{high}");
         }
     }
 

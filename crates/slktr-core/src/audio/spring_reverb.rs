@@ -12,6 +12,11 @@ const SPRING_COUNT: usize = 3;
 const DISPERSION_COUNT: usize = 6;
 const BASE_DELAYS_MS: [f32; SPRING_COUNT] = [29.0, 37.0, 47.0];
 const BASE_DISPERSION_MS: [f32; DISPERSION_COUNT] = [3.1, 5.3, 7.7, 11.3, 13.9, 17.1];
+/// Loop low-pass: `DAMP_BASE_HZ * TONE_RATIO^tone * DAMPING_RATIO^damping`. Tone and damping
+/// each act over their whole range, from about 440 Hz up to 9.9 kHz.
+const DAMP_BASE_HZ: f32 = 1_100.0;
+const TONE_RATIO: f32 = 9.0;
+const DAMPING_RATIO: f32 = 0.4;
 
 struct Allpass {
     buffer: Box<[f32]>,
@@ -54,6 +59,9 @@ struct SpringLine {
     allpasses: [Allpass; DISPERSION_COUNT],
     damp: OnePole,
     highpass: OnePole,
+    /// Seconds-per-pass relative to the matching left line, so both sides decay equally fast.
+    loop_ratio: f32,
+    feedback: f32,
 }
 
 impl SpringLine {
@@ -67,7 +75,14 @@ impl SpringLine {
             }),
             damp: OnePole::new(sample_rate, 6_000.0),
             highpass: OnePole::new(sample_rate, 90.0),
+            loop_ratio: 1.0,
+            feedback: 0.0,
         }
+    }
+
+    /// Delay plus the average delay of the dispersion chain, in milliseconds.
+    fn loop_ms(delay_ms: f32, spread: f32) -> f32 {
+        delay_ms + BASE_DISPERSION_MS.iter().sum::<f32>() * (1.0 + spread)
     }
 
     #[inline]
@@ -76,7 +91,7 @@ impl SpringLine {
     }
 
     #[inline]
-    fn process(&mut self, input: f32, feedback: f32) -> f32 {
+    fn process(&mut self, input: f32) -> f32 {
         let delayed = self.delay.read(self.delay_samples);
         let mut dispersed = delayed;
         for allpass in &mut self.allpasses {
@@ -84,7 +99,7 @@ impl SpringLine {
         }
         let damped = self.damp.process(dispersed);
         let feedback_signal = self.highpass.highpass(damped);
-        let next = 2.0 * ((input + feedback_signal * feedback) * 0.5).tanh();
+        let next = 2.0 * ((input + feedback_signal * self.feedback) * 0.5).tanh();
         self.delay
             .write(if next.abs() < 1.0e-20 { 0.0 } else { next });
         dispersed
@@ -108,6 +123,7 @@ pub struct SpringReverb {
     tone: Smoothed,
     cached_tone: f32,
     cached_damping: f32,
+    cached_feedback: f32,
     dc_left: OnePole,
     dc_right: OnePole,
     sample_rate: f32,
@@ -120,17 +136,19 @@ impl SpringReverb {
                 SpringLine::new(sample_rate, BASE_DELAYS_MS[index], index as f32 * 0.04)
             }),
             right: std::array::from_fn(|index| {
-                SpringLine::new(
-                    sample_rate,
-                    BASE_DELAYS_MS[index] * 1.11,
-                    0.035 + index as f32 * 0.05,
-                )
+                let delay_ms = BASE_DELAYS_MS[index] * 1.11;
+                let spread = 0.035 + index as f32 * 0.05;
+                let mut line = SpringLine::new(sample_rate, delay_ms, spread);
+                line.loop_ratio = SpringLine::loop_ms(delay_ms, spread)
+                    / SpringLine::loop_ms(BASE_DELAYS_MS[index], index as f32 * 0.04);
+                line
             }),
             decay: Smoothed::at_rate(0.7, 0.001, sample_rate),
             damping: Smoothed::at_rate(0.42, 0.001, sample_rate),
             tone: Smoothed::at_rate(0.5, 0.001, sample_rate),
             cached_tone: -1.0,
             cached_damping: -1.0,
+            cached_feedback: -1.0,
             dc_left: OnePole::new(sample_rate, 55.0),
             dc_right: OnePole::new(sample_rate, 55.0),
             sample_rate,
@@ -143,8 +161,7 @@ impl SpringReverb {
     fn update_tone_cutoffs(&mut self, tone: f32, damping: f32) {
         self.cached_tone = tone;
         self.cached_damping = damping;
-        let bright = (tone * (1.0 - damping * 0.55)).clamp(0.0, 1.0);
-        let cutoff = 700.0 * 18.0f32.powf(bright);
+        let cutoff = DAMP_BASE_HZ * TONE_RATIO.powf(tone) * DAMPING_RATIO.powf(damping);
         for spring in &mut self.left {
             spring.set_cutoff(self.sample_rate, cutoff);
         }
@@ -176,15 +193,21 @@ impl SpringReverb {
         {
             self.update_tone_cutoffs(tone, damping);
         }
+        if feedback != self.cached_feedback {
+            self.cached_feedback = feedback;
+            for spring in self.left.iter_mut().chain(&mut self.right) {
+                spring.feedback = feedback.powf(spring.loop_ratio);
+            }
+        }
         let input_gain = 0.20;
 
         let mut left = 0.0;
         let mut right = 0.0;
         for spring in &mut self.left {
-            left += spring.process(input[0] * input_gain, feedback);
+            left += spring.process(input[0] * input_gain);
         }
         for spring in &mut self.right {
-            right += spring.process(input[1] * input_gain, feedback);
+            right += spring.process(input[1] * input_gain);
         }
 
         left = self.dc_left.highpass(left) * 0.55;
@@ -251,6 +274,35 @@ mod tests {
                 assert!(output[0].is_finite() && output[1].is_finite());
             }
             assert!(peak < 4.0, "spring reverb ran away to {peak}");
+        }
+    }
+
+    #[test]
+    fn left_and_right_tanks_stay_balanced() {
+        for damping in [0.0, 0.5, 1.0] {
+            let mut reverb = SpringReverb::new(48_000.0);
+            reverb.set_decay(0.9);
+            reverb.set_damping(damping);
+            let mut noise = 0x1234_5678u32;
+            let mut energy = [0.0f64; 2];
+            for index in 0..48_000 * 4 {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                let x = if index < 48_000 {
+                    (noise as f32 / u32::MAX as f32 - 0.5) * 0.5
+                } else {
+                    0.0
+                };
+                let out = reverb.process([x, x]);
+                energy[0] += f64::from(out[0] * out[0]);
+                energy[1] += f64::from(out[1] * out[1]);
+            }
+            let balance_db = 10.0 * (energy[1] / energy[0]).log10();
+            assert!(
+                balance_db.abs() < 2.0,
+                "damping={damping}: right/left {balance_db:.2} dB"
+            );
         }
     }
 

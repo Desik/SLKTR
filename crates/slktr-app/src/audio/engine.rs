@@ -26,7 +26,7 @@ use super::input::{
 };
 use super::inserts::Inserts;
 use super::keylock::{KeylockAdapter, KeylockConfig};
-use super::master::LookaheadLimiter;
+use super::master::{LookaheadLimiter, MasterDcBlocker};
 use super::meter::{MeterBus, MeterFrame};
 use super::mic::MicChannel;
 use super::output::OutputController;
@@ -55,6 +55,51 @@ pub const DECK_COUNT: usize = 2;
 pub(crate) const RECORD_MAX_SECONDS: usize = 180;
 const KILL_SMOOTH_COEFF: f32 = 0.035; // ~4 ms to 99.9% at 48 kHz
 const PUNCH_SMOOTH_COEFF: f32 = 0.02; // ~4 ms de-click ramp at 48 kHz
+const AUX_PUNCH_RAMP_SECONDS: f32 = 0.008;
+
+/// Allocation-free raised-cosine gate for the Aux Punch input. Only the punched input is
+/// faded, so echo and reverb tails ring out after release.
+struct PunchEnvelope {
+    phase: f32,
+    target: f32,
+    step: f32,
+}
+
+impl PunchEnvelope {
+    fn new(sample_rate: f32) -> Self {
+        let mut envelope = Self {
+            phase: 0.0,
+            target: 0.0,
+            step: 0.0,
+        };
+        envelope.set_sample_rate(sample_rate);
+        envelope
+    }
+
+    fn set_active(&mut self, active: bool) {
+        self.target = if active { 1.0 } else { 0.0 };
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: f32) {
+        self.step = 1.0 / (AUX_PUNCH_RAMP_SECONDS * sample_rate.max(8_000.0)).max(1.0);
+    }
+
+    #[inline]
+    fn next(&mut self) -> f32 {
+        if self.phase < self.target {
+            self.phase = (self.phase + self.step).min(self.target);
+        } else if self.phase > self.target {
+            self.phase = (self.phase - self.step).max(self.target);
+        }
+        if self.phase <= 0.0 {
+            0.0
+        } else if self.phase >= 1.0 {
+            1.0
+        } else {
+            0.5 - 0.5 * (std::f32::consts::PI * self.phase).cos()
+        }
+    }
+}
 /// Headphone monitor ceiling, 0.5 dB below full scale.
 pub(crate) const CUE_PROTECT_CEILING: f32 = 0.944;
 const ORDER: Ordering = Ordering::Relaxed;
@@ -3458,10 +3503,22 @@ pub(crate) struct Crossover {
     sub_ap3: Biquad,
     bass_ap3: Biquad,
     sample_rate: f32,
-    sub_hz: f32,
-    bass_hz: f32,
-    mid_hz: f32,
+    /// Sub/bass, bass/mid and mid/high corners the coefficients currently use.
+    hz: [f32; 3],
+    target_hz: [f32; 3],
+    /// Share of the remaining distance covered by one glide step, set from the sample rate.
+    glide_coeff: f32,
+    /// Samples left until the next glide step.
+    glide_countdown: u32,
+    gliding: bool,
+    /// The first request is applied at once: nothing has played through the old corners.
+    configured: bool,
 }
+
+/// Samples between coefficient updates while the corners glide.
+const CROSSOVER_GLIDE_STEP: u32 = 32;
+/// Time constant of the glide.
+const CROSSOVER_GLIDE_SECONDS: f32 = 0.010;
 
 impl Crossover {
     pub(crate) fn new(sample_rate: f32) -> Self {
@@ -3476,31 +3533,67 @@ impl Crossover {
             sub_ap3: Biquad::allpass(sample_rate, 3_000.0, std::f32::consts::FRAC_1_SQRT_2),
             bass_ap3: Biquad::allpass(sample_rate, 3_000.0, std::f32::consts::FRAC_1_SQRT_2),
             sample_rate,
-            sub_hz: 90.0,
-            bass_hz: 300.0,
-            mid_hz: 3_000.0,
+            hz: [90.0, 300.0, 3_000.0],
+            target_hz: [90.0, 300.0, 3_000.0],
+            glide_coeff: 1.0
+                - (-(CROSSOVER_GLIDE_STEP as f32) / (CROSSOVER_GLIDE_SECONDS * sample_rate)).exp(),
+            glide_countdown: CROSSOVER_GLIDE_STEP,
+            gliding: false,
+            configured: false,
         };
-        crossover.set_frequencies(90.0, 300.0, 3_000.0);
+        crossover.apply_coefficients();
         crossover
     }
 
-    /// Updates the crossover coefficients without resetting filter state.
+    /// Sets the crossover corners without resetting filter state.
     ///
-    /// The internal frequencies are ordered so an out-of-range modulation cannot invert the
-    /// crossover tree. Coefficient updates happen at render-block boundaries.
+    /// The frequencies are ordered so an out-of-range modulation cannot invert the crossover
+    /// tree. After the first request, [`Self::split`] glides to new corners so a change cannot
+    /// click; it recomputes no coefficients once they have arrived.
     pub(crate) fn set_frequencies(&mut self, sub_hz: f32, bass_hz: f32, mid_hz: f32) {
         let sub = sub_hz.clamp(20.0, 1_000.0);
         let bass = bass_hz.clamp(sub * 1.2, 5_000.0);
         let mid = mid_hz.clamp(bass * 1.2, 12_000.0);
-        if (sub - self.sub_hz).abs() < 0.01
-            && (bass - self.bass_hz).abs() < 0.01
-            && (mid - self.mid_hz).abs() < 0.01
+        let target = [sub, bass, mid];
+        let first = !std::mem::replace(&mut self.configured, true);
+        if target
+            .iter()
+            .zip(&self.target_hz)
+            .all(|(new, old)| (new - old).abs() < 0.01)
         {
             return;
         }
-        self.sub_hz = sub;
-        self.bass_hz = bass;
-        self.mid_hz = mid;
+        self.target_hz = target;
+        if first {
+            self.hz = target;
+            self.apply_coefficients();
+        } else if !self.gliding {
+            self.gliding = true;
+            self.glide_countdown = 1;
+        }
+    }
+
+    /// Moves the corners one step towards their targets. All three move by the same share, so
+    /// their order is kept on the way.
+    fn glide(&mut self) {
+        self.glide_countdown = CROSSOVER_GLIDE_STEP;
+        for (hz, target) in self.hz.iter_mut().zip(self.target_hz) {
+            *hz += (target - *hz) * self.glide_coeff;
+        }
+        if self
+            .hz
+            .iter()
+            .zip(self.target_hz)
+            .all(|(hz, target)| (target - hz).abs() <= target * 0.001)
+        {
+            self.hz = self.target_hz;
+            self.gliding = false;
+        }
+        self.apply_coefficients();
+    }
+
+    fn apply_coefficients(&mut self) {
+        let [sub, bass, mid] = self.hz;
         self.sub_low.set_lowpass(self.sample_rate, sub);
         self.sub_high.set_highpass(self.sample_rate, sub);
         self.bass_low.set_lowpass(self.sample_rate, bass);
@@ -3517,6 +3610,12 @@ impl Crossover {
 
     #[inline]
     pub(crate) fn split(&mut self, input: f32) -> [f32; BAND_COUNT] {
+        if self.gliding {
+            self.glide_countdown -= 1;
+            if self.glide_countdown == 0 {
+                self.glide();
+            }
+        }
         let low1 = self.sub_low.process(input);
         let high1 = self.sub_high.process(input);
         let low2 = self.bass_low.process(high1);
@@ -3595,6 +3694,22 @@ impl LiveMixerProbe {
         self.dsp.cue_route.store(route, ORDER);
     }
 
+    /// Queues interleaved stereo Mic capture at the engine rate, as a running capture stream
+    /// does. Samples that do not fit are dropped. Does not allocate or lock.
+    pub fn push_mic(&mut self, samples: &[f32]) {
+        let producer = &mut self._inputs[DECK_COUNT];
+        for &sample in samples {
+            if producer.push(sample).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Requests the Global Stop effect-tail flush, applied by the next block.
+    pub fn clear_fx_tails(&self) {
+        self.shared.fx_tail_clear.fetch_add(1, Ordering::Release);
+    }
+
     /// Renders one block of `out.len() / BUS_CHANNELS` frames: master on 1/2, cue on 3/4.
     /// Does not allocate or lock.
     pub fn render_block(&mut self, out: &mut [f32]) {
@@ -3636,14 +3751,15 @@ pub(crate) struct Dsp {
     inserts: Inserts,
     echo_send: Smoothed,
     reverb_send: Smoothed,
-    echo_punch: Smoothed,
-    reverb_punch: Smoothed,
+    echo_punch: PunchEnvelope,
+    reverb_punch: PunchEnvelope,
     echo_punch_bp: SendBandpass,
     reverb_punch_bp: SendBandpass,
     master: Smoothed,
     limiter_ceiling: Smoothed,
     phones: Smoothed,
     limiter: LookaheadLimiter,
+    dc_blocker: MasterDcBlocker,
     siren: Siren,
     siren_dry: Smoothed,
     siren_echo: Smoothed,
@@ -3755,14 +3871,15 @@ impl Dsp {
             inserts: Inserts::new(),
             echo_send: Smoothed::with_coeff(1.0, 0.002),
             reverb_send: Smoothed::with_coeff(1.0, 0.002),
-            echo_punch: Smoothed::with_coeff(0.0, PUNCH_SMOOTH_COEFF),
-            reverb_punch: Smoothed::with_coeff(0.0, PUNCH_SMOOTH_COEFF),
+            echo_punch: PunchEnvelope::new(rate),
+            reverb_punch: PunchEnvelope::new(rate),
             echo_punch_bp: SendBandpass::new(rate),
             reverb_punch_bp: SendBandpass::new(rate),
             master: Smoothed::with_coeff(1.0, 0.002),
-            limiter_ceiling: Smoothed::with_coeff(db_to_gain(-0.5), 0.002),
+            limiter_ceiling: Smoothed::with_coeff(db_to_gain(-1.0), 0.002),
             phones: Smoothed::with_coeff(0.8, 0.004),
             limiter: LookaheadLimiter::new(ENGINE_RATE),
+            dc_blocker: MasterDcBlocker::new(rate),
             siren: Siren::new(rate),
             siren_dry: Smoothed::with_coeff(1.0, 0.002),
             siren_echo: Smoothed::with_coeff(0.3, 0.002),
@@ -3812,6 +3929,7 @@ impl Dsp {
         self.echo_punch_bp = SendBandpass::new(rate);
         self.reverb_punch_bp = SendBandpass::new(rate);
         self.limiter = LookaheadLimiter::new(sample_rate);
+        self.dc_blocker = MasterDcBlocker::new(rate);
         self.siren = Siren::new(rate);
         self.sampler.set_sample_rate(rate);
         for deck in &mut self.decks {
@@ -3857,14 +3975,11 @@ impl Dsp {
         for smoother in self.band_kill_gains.iter_mut().flatten() {
             retime(smoother, KILL_SMOOTH_COEFF);
         }
-        for smoother in self
-            .deck_fx_gates
-            .iter_mut()
-            .chain(&mut self.dvs_thru_fade)
-            .chain([&mut self.echo_punch, &mut self.reverb_punch])
-        {
+        for smoother in self.deck_fx_gates.iter_mut().chain(&mut self.dvs_thru_fade) {
             retime(smoother, PUNCH_SMOOTH_COEFF);
         }
+        self.echo_punch.set_sample_rate(rate);
+        self.reverb_punch.set_sample_rate(rate);
     }
 
     /// The output controller keeps this handle so a failed phone device can be detached with a
@@ -3903,6 +4018,8 @@ impl Dsp {
             }
             self.dub_filter_music.reset_if_active();
             self.dub_filter_master.reset_if_active();
+            self.dc_blocker.reset();
+            self.limiter.reset();
         }
         // Non-blocking adapter access. If a control thread is replacing an adapter, this block
         // runs varispeed instead of waiting. Guards are held for the block so the adapter cannot
@@ -4449,18 +4566,12 @@ impl Dsp {
         self.filter_routing
             .set(if filter_routing == 0 { 0.0 } else { 1.0 });
         let aux_enabled = params.get_bool(ParamId::AUX_PUNCH_ENABLED);
-        self.echo_send
-            .set(if aux_enabled { echo_send } else { 1.0 });
-        self.reverb_send
-            .set(if aux_enabled { reverb_send } else { 1.0 });
-        self.echo_punch
-            .set(if aux_enabled && echo_punch { 1.0 } else { 0.0 });
-        self.reverb_punch.set(if aux_enabled && reverb_punch {
-            1.0
-        } else {
-            0.0
-        });
+        self.echo_send.set(echo_send);
+        self.reverb_send.set(reverb_send);
+        self.echo_punch.set_active(aux_enabled && echo_punch);
+        self.reverb_punch.set_active(aux_enabled && reverb_punch);
         self.inserts.set_targets(params);
+
         self.echo_punch_bp.set(echo_punch_hz, echo_punch_q);
         self.reverb_punch_bp.set(reverb_punch_hz, reverb_punch_q);
         self.siren.set_waveform(siren_waveform);
@@ -4848,8 +4959,13 @@ impl Dsp {
 
             let echo_punch_gain = self.echo_punch.next();
             let reverb_punch_gain = self.reverb_punch.next();
-            let echo_punch_slice = self.echo_punch_bp.process(music_punch);
-            let reverb_punch_slice = self.reverb_punch_bp.process(music_punch);
+            // The Mic joins the punch tap after its gain, HPF, EQ and mute/PTT gate.
+            let punch_input = [
+                music_punch[0] + mic_out.dry[0],
+                music_punch[1] + mic_out.dry[1],
+            ];
+            let echo_punch_slice = self.echo_punch_bp.process(punch_input);
+            let reverb_punch_slice = self.reverb_punch_bp.process(punch_input);
             let echo_send = self.echo_send.next();
             let reverb_send = self.reverb_send.next();
             echo_input[0] = (echo_input[0] + echo_punch_slice[0] * echo_punch_gain) * echo_send;
@@ -4899,9 +5015,20 @@ impl Dsp {
             let ([left, right], glue_reduction_db) = self.inserts.process_glue([left, right]);
             let master_gain = self.master.next();
             let ceiling = self.limiter_ceiling.next();
-            let (master_left, master_right, limiter_gain, limited_l, limited_r) = self
-                .limiter
-                .process_gain(left * master_gain, right * master_gain, ceiling);
+            let (pre_l, pre_r) = (left * master_gain, right * master_gain);
+            let (blocked_l, blocked_r) = self.dc_blocker.process(pre_l, pre_r);
+            let (master_left, master_right, limiter_gain, limited_l, limited_r) =
+                self.limiter.process_gain(blocked_l, blocked_r, ceiling);
+            let master_left = if master_left.is_finite() {
+                master_left
+            } else {
+                0.0
+            };
+            let master_right = if master_right.is_finite() {
+                master_right
+            } else {
+                0.0
+            };
 
             // A dedicated phone route always leaves the main stream in clean stereo. The cue
             // monitor is still shaped by the per-deck cue switches, CUE MIX and PHONES, but it
@@ -4946,20 +5073,10 @@ impl Dsp {
                 0.0
             };
 
-            let meter_left = if master_left.is_finite() {
-                master_left
-            } else {
-                0.0
-            };
-            let meter_right = if master_right.is_finite() {
-                master_right
-            } else {
-                0.0
-            };
-            peak_l = peak_l.max(meter_left.abs());
-            peak_r = peak_r.max(meter_right.abs());
-            sum_sq_l += f64::from(meter_left) * f64::from(meter_left);
-            sum_sq_r += f64::from(meter_right) * f64::from(meter_right);
+            peak_l = peak_l.max(master_left.abs());
+            peak_r = peak_r.max(master_right.abs());
+            sum_sq_l += f64::from(master_left) * f64::from(master_left);
+            sum_sq_r += f64::from(master_right) * f64::from(master_right);
             glue_gain_reduction_db = glue_gain_reduction_db.max(glue_reduction_db);
             limiter_min_gain = limiter_min_gain.min(limiter_gain);
             clipped_l |= limited_l;
@@ -5334,7 +5451,10 @@ mod tests {
             let shared = test_shared();
             set_clean_chain(&shared, 1.0);
             let track_frames = 4 * ENGINE_RATE as usize;
-            Engine::publish_track(&shared, 0, test_dc(track_frames, 0.5), true, false).unwrap();
+            // AC keeps the signal through the master DC blocker while staying slow enough that
+            // the micro-fade step check still detects clicks.
+            Engine::publish_track(&shared, 0, test_sine(track_frames, 80.0, 0.5), true, false)
+                .unwrap();
             shared.params.set(ParamId::DECK_A_PITCH, 6.0);
             let mut analysis = TrackAnalysis::default();
             analysis.set_bpm(120.0, 1.0);
@@ -5351,7 +5471,7 @@ mod tests {
             assert!(source.playhead_samples > 50_000);
 
             let summary = shared.instant_double(0).unwrap();
-            assert_eq!(summary.name, "test-dc");
+            assert_eq!(summary.name, "test-sine");
             let source_track = shared.decks[0].track.load_full().unwrap();
             let target_track = shared.decks[1].track.load_full().unwrap();
             assert!(
@@ -5380,22 +5500,32 @@ mod tests {
             assert!(!shared.decks[1].snap_pitch.load(ORDER));
             assert!(!shared.decks[1].micro_fade_in.load(ORDER));
 
-            // The 3 ms limiter lookahead delays the master by 144 frames.
-            let lookahead = 144usize;
+            let peak_between = |start: usize, end: usize| {
+                output[start * 2..end * 2]
+                    .iter()
+                    .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+            };
+            // The limiter has no lookahead, so the first Instant Doubles frame is the
+            // micro-fade's zero-gain first sample.
             assert!(
-                output[lookahead * 2].abs() < 1.0e-5,
+                output[0].abs() < 1.0e-5,
                 "the first Instant Doubles frame should start at zero gain, got {}",
-                output[lookahead * 2]
+                output[0]
             );
-            let at_ramp_end = output[(lookahead + 192) * 2];
+            let early = peak_between(0, 48);
             assert!(
-                at_ramp_end > 0.4 && at_ramp_end < 0.51,
-                "micro fade should reach full amplitude after 4 ms, got {at_ramp_end}"
+                early < 0.15,
+                "the micro fade should ramp up gradually, early peak {early}"
             );
-            let settled = output[(lookahead + 192 + 240) * 2];
+            let at_ramp_end = peak_between(192, 192 + 960);
             assert!(
-                (settled - 0.5).abs() < 0.02,
-                "settled Instant Doubles level should match the DC track, got {settled}"
+                at_ramp_end > 0.45 && at_ramp_end < 0.54,
+                "micro fade should reach full amplitude after 4 ms, got peak {at_ramp_end}"
+            );
+            let settled = peak_between(192 + 240, 192 + 240 + 960);
+            assert!(
+                (settled - 0.5).abs() < 0.03,
+                "settled Instant Doubles level should match the test tone, got peak {settled}"
             );
             let max_step = output
                 .as_chunks::<2>()

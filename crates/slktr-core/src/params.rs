@@ -380,6 +380,7 @@ const FILTER_LFO_WAVES: &[&str] = &["SINE", "TRI", "SAW", "SQR"];
 const SIREN_WAVEFORMS: &[&str] = &["Sine", "Square", "Sawtooth", "Triangle", "Reed"];
 const SIREN_LFO_SHAPES: &[&str] = &["Sine", "Square", "Ramp Down", "Ramp Up", "Chopper", "Clash"];
 const ECHO_DIVISIONS: &[&str] = &["1/4", "1/8D", "1/8"];
+const ECHO_TIME_MODES: &[&str] = &["TAPE", "CLEAN"];
 const REVERB_TYPES: &[&str] = &["Spring", "Room"];
 const CROSSFADER_CURVES: &[&str] = &["Blend", "Cut", "Linear"];
 const INPUT_ROUTINGS: &[&str] = &["Thru", "Deck A", "Deck B"];
@@ -459,7 +460,7 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     boolean("Sampler through kills", false),
     // 53..54 - master.
     linear("Master gain", "dB", -60.0, 12.0, 0.0),
-    linear("Limiter ceiling", "dBFS", -12.0, 0.0, -0.3),
+    linear("Limiter ceiling", "dBFS", -12.0, 0.0, -1.0),
     // 55 — tempo.
     linear("Tempo", "BPM", 40.0, 240.0, 140.0),
     // 56..58 - deck/transport.
@@ -688,10 +689,15 @@ const SPECS: [ParamSpec; ParamId::COUNT] = [
     linear("Filter mix", "gain", 0.0, 1.0, 1.0),
     boolean("Filter LFO sync", false),
     choice("Filter LFO wave", FILTER_LFO_WAVES, 0.0),
+    // 246 — v0.2.4 echo time changes: tape pitch glide or clean crossfade. Append-only.
+    choice("Echo time mode", ECHO_TIME_MODES, 0.0),
+    // 247..248 — v0.2.4 Mic voice FX. Append-only; the defaults leave the Mic untouched.
+    linear("Mic pitch", "st", -12.0, 12.0, 0.0),
+    linear("Mic voice filter", "gain", 0.0, 1.0, 0.0),
 ];
 
 impl ParamId {
-    pub const COUNT: usize = 246;
+    pub const COUNT: usize = 249;
 
     /// Channel faders: after the isolator and the headphone cue, next to the crossfader.
     pub const DECK_A_FADER: Self = Self(234);
@@ -711,6 +717,14 @@ impl ParamId {
     pub const FILTER_MIX: Self = Self(243);
     pub const FILTER_LFO_SYNC: Self = Self(244);
     pub const FILTER_LFO_WAVE: Self = Self(245);
+
+    /// Echo time changes: `0` = TAPE (pitch glide), `1` = CLEAN (crossfade).
+    pub const ECHO_TIME_MODE: Self = Self(246);
+
+    /// Mic pitch shift in semitones; `0` is an exact dry bypass.
+    pub const MIC_PITCH_ST: Self = Self(247);
+    /// Mic megaphone voice filter amount: `0` = dry, `1` = fully filtered.
+    pub const MIC_VOICE_FILTER: Self = Self(248);
 
     pub const DECK_FILTERS: [Self; 2] = [Self(212), Self(213)];
     pub const DECK_RESONANCES: [Self; 2] = [Self(214), Self(215)];
@@ -1391,7 +1405,20 @@ mod tests {
             assert_eq!(ParamId::FILTER_DRIVE.index(), 240);
             assert_eq!(ParamId::FILTER_LFO_WAVE.index(), 245);
             assert_eq!(ParamId::FILTER_LFO_RATE_HZ.key(), "filter_lfo_rate");
-            assert_eq!(ParamId::COUNT, 246);
+            assert_eq!(ParamId::COUNT, 249);
+            assert_eq!(ParamId::MIC_PITCH_ST.index(), 247);
+            assert_eq!(ParamId::MIC_VOICE_FILTER.index(), 248);
+            assert_eq!(ParamId::MIC_PITCH_ST.key(), "mic_pitch");
+            assert_eq!(ParamId::MIC_VOICE_FILTER.key(), "mic_voice_filter");
+            assert_eq!(ParamId::ECHO_TIME_MODE.index(), 246);
+            assert_eq!(ParamId::ECHO_TIME_MODE.key(), "echo_time_mode");
+            let mode = ParamId::ECHO_TIME_MODE.spec();
+            assert_eq!(mode.default, 0.0);
+            assert_eq!(mode.format(0.0), "TAPE");
+            assert_eq!(mode.format(1.0), "CLEAN");
+            assert_eq!(mode.clamp(-3.0), 0.0);
+            assert_eq!(mode.clamp(7.0), 1.0);
+            assert_eq!(mode.clamp(f32::NAN), 0.0);
             assert_eq!(ParamId::SAMPLE_PLAY_MODE[0].key(), "pad_1_play_mode");
             assert_eq!(ParamId::SAMPLE_PLAY_MODE[15].key(), "pad_16_play_mode");
             assert_eq!(ParamId::SAMPLE_START[0].key(), "pad_1_start");

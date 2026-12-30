@@ -18,6 +18,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const ORDER: Ordering = Ordering::Relaxed;
 
+/// Booth samples are untouched up to the knee (-0.45 dBFS) and never exceed the ceiling
+/// (-0.1 dBFS). Booth trim can add gain after the master limiter.
+const BOOTH_KNEE: f32 = 0.95;
+const BOOTH_CEILING: f32 = 0.988_553;
+
 /// Channels in an interleaved mixer bus block: master L/R, then cue L/R.
 pub const BUS_CHANNELS: usize = 4;
 
@@ -66,6 +71,19 @@ fn finite(sample: f32) -> f32 {
     if sample.is_finite() { sample } else { 0.0 }
 }
 
+/// The booth feed for one master sample: trim, then the soft ceiling.
+#[inline]
+fn booth_sample(sample: f32, gain: f32) -> f32 {
+    let driven = sample * gain;
+    let level = driven.abs();
+    if level <= BOOTH_KNEE {
+        return driven;
+    }
+    let range = BOOTH_CEILING - BOOTH_KNEE;
+    let over = (level - BOOTH_KNEE) / range;
+    (BOOTH_KNEE + range * (1.0 - 1.0 / (1.0 + over))).copysign(driven)
+}
+
 /// Writes both channels of `pair`, or neither when the frame does not have them.
 #[inline]
 fn write_pair(out: &mut [f32], pair: ChannelPair, samples: [f32; 2]) {
@@ -89,7 +107,11 @@ pub fn write_frame(plan: &OutputPlan, out: &mut [f32], bus: BusFrame, booth_gain
     }
     out.fill(0.0);
     if let Some(pair) = plan.booth {
-        write_pair(out, pair, bus.master.map(|sample| sample * booth_gain));
+        write_pair(
+            out,
+            pair,
+            bus.master.map(|sample| booth_sample(sample, booth_gain)),
+        );
     }
     if let Some(pair) = plan.cue {
         write_pair(out, pair, bus.cue);
@@ -272,7 +294,7 @@ impl OutputMatrix {
             push_pair(&mut self.cue_ring, bus.cue);
         }
         if self.active.has_booth() {
-            let booth = bus.master.map(|sample| sample * booth_gain);
+            let booth = bus.master.map(|sample| booth_sample(sample, booth_gain));
             raise(&mut self.peaks.booth, booth);
             if self.active.booth_ring {
                 push_pair(&mut self.booth_ring, booth);
@@ -425,6 +447,31 @@ mod tests {
             control.collect_retired();
             assert!(consumer.is_abandoned());
         }
+    }
+
+    #[test]
+    fn booth_boost_never_clips() {
+        let plus_6_db = 10f32.powf(6.0 / 20.0);
+        let (_control, mut matrix) = output_matrix(plan(8, true, true, false), plus_6_db);
+        let (mut out, mut previous) = ([0.0; 8], -1.0);
+        matrix.begin_block(8, false);
+        for step in -100i8..=100 {
+            let level = f32::from(step) / 100.0;
+            let bus = BusFrame {
+                master: [level, level],
+                cue: [0.0; 2],
+            };
+            matrix.write_frame(&mut out, bus);
+            let booth = out[4];
+            assert!(booth.abs() <= BOOTH_CEILING, "{level}: {booth}");
+            assert!(booth >= previous, "{level}: the curve must not fold back");
+            previous = booth;
+            if (level * plus_6_db).abs() <= BOOTH_KNEE {
+                assert_eq!(booth, level * plus_6_db, "below the knee");
+            }
+        }
+        assert!(matrix.take_peaks().booth[0] <= BOOTH_CEILING);
+        assert!(booth_sample(f32::MAX, 2.0) <= BOOTH_CEILING);
     }
 
     #[test]
