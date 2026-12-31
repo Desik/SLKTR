@@ -284,4 +284,5 @@ fn warn_left_out(track: &ExchangeTrack, warnings: &mut Warnings) {
             warnings.add(WarningKind::NotInFormat, name);
         }
     }
+    track.warn_slktr_only(warnings);
 }

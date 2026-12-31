@@ -323,10 +323,13 @@ pub fn export(db: &Path, args: &ExportArgs, session: Session) -> OpResult<Export
     let (mut db, config) = open(db)?;
     let selection = selection(&db, &args.crates)?;
     let exchange = export_library(&db, "SLKTR", &selection, session.cancelled)?;
-    let plan = plan_export(&exchange, &target)?;
+    let mut plan = plan_export(&exchange, &target)?;
     let marks = args
         .write_cues
         .then(|| plan_marks(&exchange, &plan.crate_tracks, &[]));
+    if let Some(marks) = &marks {
+        plan = plan.with_marks(marks);
+    }
     let mut report = ExportReport {
         applied: false,
         format: format.id(),

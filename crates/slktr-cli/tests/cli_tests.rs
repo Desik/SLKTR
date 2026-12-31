@@ -1708,7 +1708,14 @@ fn import_restore_and_export_change_nothing_without_the_matching_confirmation() 
 
     // Export: an existing crate is only replaced when asked, after a copy.
     let export = ["library", "export", "serato", "_Serato_"];
+    let song = sandbox.load().library.entries[0].path.clone();
+    sandbox
+        .db()
+        .set_track_tags(&song, None, Some("Stalag"), &["heavy".to_owned()])
+        .unwrap();
     let dry = run(&[&export[..], &["--dry-run"]].concat()).json();
+    let left_out = dry["left_out"].to_string();
+    assert!(left_out.contains("tags, riddim"), "{left_out}");
     assert_eq!((&dry["tracks"], &dry["replaces"]), (&json!(3), &json!([])));
     assert!(!sandbox.path("_Serato_").exists());
     run(&export).json();

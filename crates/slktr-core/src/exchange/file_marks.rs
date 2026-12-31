@@ -1,7 +1,7 @@
 //! Hot cues and loops for the music files of an export to Serato. This changes the user's music
 //! files, so it only runs after a question that states how many.
 
-use super::model::{ExchangeCue, LibraryExchange, SavedLoop};
+use super::model::{ExchangeCue, ExchangeTrack, LibraryExchange, SavedLoop};
 use crate::serato_tags::{WriteMode, WriteOptions, write_marks};
 use crate::track_meta::{FileFingerprint, path_cache_key};
 use std::collections::{BTreeMap, HashSet};
@@ -44,19 +44,22 @@ pub struct MarkOutcome {
     pub result: MarkResult,
 }
 
+/// Memory cues have no place in Serato.
+fn hot_cues(track: &ExchangeTrack) -> impl Iterator<Item = &ExchangeCue> {
+    track.cues.iter().filter(|cue| cue.hot_cue().is_some())
+}
+
+pub(super) fn has_marks(track: &ExchangeTrack) -> bool {
+    hot_cues(track).next().is_some() || !track.loops.is_empty()
+}
+
 /// Which files of `tracks` can get cues. Opens none of them.
 pub fn plan_marks(exchange: &LibraryExchange, tracks: &[usize], in_use: &[PathBuf]) -> MarkPlan {
     let in_use: HashSet<String> = in_use.iter().map(|path| path_cache_key(path)).collect();
     let mut plan = MarkPlan::default();
     let mut seen = HashSet::new();
     for track in tracks.iter().filter_map(|&at| exchange.tracks.get(at)) {
-        // Memory cues have no place in Serato.
-        let cues: Vec<_> = track
-            .cues
-            .iter()
-            .filter(|cue| cue.hot_cue().is_some())
-            .cloned()
-            .collect();
+        let cues: Vec<_> = hot_cues(track).cloned().collect();
         let key = path_cache_key(&track.path);
         if (cues.is_empty() && track.loops.is_empty()) || !seen.insert(key.clone()) {
             continue;

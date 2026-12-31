@@ -1,6 +1,7 @@
 //! The plan of an export, the agreement to replace files, and recognizing a chosen file.
 
 use super::super::*;
+use super::import::Lab;
 use super::{TempDir, contents};
 use std::path::PathBuf;
 
@@ -184,4 +185,81 @@ fn a_chosen_file_or_folder_is_recognized() {
     ] {
         assert_eq!(ok(temp.0.join(other)), None, "{other}");
     }
+}
+
+/// A library with one track that has a value in every field, and one that is in no playlist.
+#[test]
+fn an_export_names_everything_that_it_leaves_out() {
+    let mut lab = Lab::new();
+    let mut source = lab.songs("a.xml", &["one.mp3", "two.mp3"]);
+    source.playlists[0].tracks = vec![0];
+    lab.merge(&source);
+    let left_out = |lab: &Lab, format| {
+        let everything = ExportSelection::Everything;
+        let exchange = export_library(&lab.db, "SLKTR", &everything, &|| false).unwrap();
+        let target = target(format, lab.dir.0.join("out"));
+        let plan = plan_export(&exchange, &target).unwrap();
+        (exchange, plan)
+    };
+    let names = |plan: &ExportPlan| -> String {
+        let warnings = plan.report.warnings.iter();
+        let mut found = warnings.filter(|warning| warning.kind == WarningKind::NotInFormat);
+        found
+            .next()
+            .map_or(String::new(), |w| w.examples.join(", "))
+    };
+    let (_, plan) = left_out(&lab, ExchangeFormat::Rekordbox);
+    assert_eq!(names(&plan), "", "nothing is named that is not there");
+
+    lab.run(
+        "UPDATE tracks SET riddim = 'Stalag', play_count = 3;
+         INSERT INTO track_tags (path_key, tag, position) SELECT path_key, 'heavy', 0 FROM tracks;",
+    );
+    for (format, expected) in [
+        (ExchangeFormat::Rekordbox, "tags, riddim, play history"),
+        (
+            ExchangeFormat::Traktor,
+            "tags, riddim, play history, exact track color",
+        ),
+        (
+            ExchangeFormat::M3u8,
+            "cues, loops, beat grid, BPM, key, rating, color, tags, riddim, play history, \
+             comments, genre, album",
+        ),
+        (
+            ExchangeFormat::Serato,
+            "memory cues, beat grid, BPM, key, rating, color, tags, riddim, play history, \
+             comments, genre, album, title, artist",
+        ),
+    ] {
+        let (_, plan) = left_out(&lab, format);
+        assert_eq!(names(&plan), expected, "{format:?}");
+        let lists = matches!(format, ExchangeFormat::M3u8 | ExchangeFormat::Serato);
+        let unlisted = plan.report.warnings.count(WarningKind::UnlistedTrack);
+        assert_eq!(unlisted, usize::from(lists), "{format:?}");
+        let text = plan.report.warnings.iter().map(Warning::text);
+        assert!(text.collect::<String>().contains(expected), "{format:?}");
+    }
+
+    // Without cues in the music files, the crates lose them. With them, only refused files count.
+    let (exchange, plan) = left_out(&lab, ExchangeFormat::Serato);
+    let count = |plan: &ExportPlan, kind| plan.report.warnings.count(kind);
+    assert_eq!(count(&plan, WarningKind::MarksNotWritten), 1);
+    let marks = plan_marks(&exchange, &plan.crate_tracks, &[]);
+    let written = plan.clone().with_marks(&marks);
+    assert_eq!(count(&written, WarningKind::MarksNotWritten), 0);
+    assert_eq!(count(&written, WarningKind::MarksRefused), 0);
+    let marks = MarkPlan {
+        unsupported: [("M4A".to_owned(), 9), ("WAV".to_owned(), 20)].into(),
+        on_deck: 2,
+        missing: 1,
+        ..marks
+    };
+    let refused = plan.with_marks(&marks);
+    assert_eq!(count(&refused, WarningKind::MarksRefused), 32);
+    let text = refused.report.warnings.iter().map(Warning::text);
+    assert!(
+        text.collect::<String>()
+            .contains("32 music file(s): 9 M4A, 20 WAV, 2 on a deck, 1 not found.")
+    );
 }

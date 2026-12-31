@@ -2,6 +2,28 @@
 
 /// How many examples a warning keeps.
 const EXAMPLES: usize = 5;
+/// Names of fields are not examples, so all of them are kept. This only stops a hostile file.
+const NAMES: usize = 60;
+
+/// What an export can leave out, the most important first.
+const FIELDS: [&str; 16] = [
+    "cues",
+    "loops",
+    "memory cues",
+    "beat grid",
+    "BPM",
+    "key",
+    "rating",
+    "color",
+    "tags",
+    "riddim",
+    "play history",
+    "comments",
+    "genre",
+    "album",
+    "title",
+    "artist",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WarningKind {
@@ -75,13 +97,31 @@ pub enum WarningKind {
     OtherDrive,
     /// A name that the format or the drive does not allow was changed.
     RenamedPlaylist,
+    /// The format has playlists only, and these tracks are in none.
+    UnlistedTrack,
+    /// Tracks whose hot cues and loops would have to go into the music files.
+    MarksNotWritten,
+    /// Music files that do not get their cues and loops. The examples are numbers with a reason:
+    /// `9 M4A`, `2 on a deck`.
+    MarksRefused,
+}
+
+impl WarningKind {
+    /// How many different examples are kept.
+    fn limit(self) -> usize {
+        match self {
+            Self::NotInFormat | Self::UnsupportedField | Self::MarksRefused => NAMES,
+            _ => EXAMPLES,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Warning {
     pub kind: WarningKind,
     pub count: usize,
-    /// The first few names or values.
+    /// The first few names or values. All of them for [`WarningKind::NotInFormat`],
+    /// [`WarningKind::UnsupportedField`] and [`WarningKind::MarksRefused`].
     pub examples: Vec<String>,
 }
 
@@ -130,7 +170,7 @@ impl Warning {
             RepeatedCueSlot => format!("{n} hot cue(s) share a slot with another one."),
             UnsupportedAudio => format!("Skipped {n} file(s) that SLKTR cannot play."),
             UntrustedNetwork => format!("Did not open {n} track(s) on the network: {examples}."),
-            NotInFormat => format!("This format cannot hold {n} value(s): {examples}."),
+            NotInFormat => format!("This format cannot hold: {examples}."),
             UnwritablePath => format!("Left out {n} track(s) whose path cannot be written."),
             RemovedCharacters => format!("Removed unsupported characters from {n} text(s)."),
             AbsolutePath => format!("Wrote {n} full path(s), because they are on another drive."),
@@ -141,6 +181,14 @@ impl Warning {
             UnreadableLoops => format!("Left out the saved loops of {n} track(s)."),
             OtherDrive => format!("Left out {n} entry(ies) on another drive: {examples}."),
             RenamedPlaylist => format!("Changed {n} playlist name(s): {examples}."),
+            UnlistedTrack => format!("Left out {n} track(s) that are in no crate or playlist."),
+            MarksNotWritten => format!(
+                "Left out the hot cues and loops of {n} track(s), because they go into the music \
+                 files."
+            ),
+            MarksRefused => {
+                format!("Left out the hot cues and loops of {n} music file(s): {examples}.")
+            }
         }
     }
 }
@@ -172,13 +220,23 @@ impl Warnings {
             });
         let warning = &mut self.0[index];
         warning.count += count;
-        if warning.examples.len() < EXAMPLES {
+        if warning.examples.len() < kind.limit() {
             // A hostile file can put megabytes into one name.
             let example: String = example.into().chars().take(120).collect();
             if !example.is_empty() && !warning.examples.contains(&example) {
                 warning.examples.push(example);
+                if kind == WarningKind::NotInFormat {
+                    let rank = |name: &String| FIELDS.iter().position(|field| field == name);
+                    warning
+                        .examples
+                        .sort_by_key(|name| rank(name).unwrap_or(FIELDS.len()));
+                }
             }
         }
+    }
+
+    pub(super) fn remove(&mut self, kind: WarningKind) {
+        self.0.retain(|warning| warning.kind != kind);
     }
 
     pub fn extend(&mut self, other: &Self) {

@@ -585,10 +585,7 @@ fn notes(look: Look, warnings: &Warnings) -> Option<El> {
         return None;
     }
     let p = look.p;
-    let all: Vec<String> = warnings
-        .iter()
-        .map(|warning| words::warning(look.locale, warning))
-        .collect();
+    let all: Vec<_> = warnings.iter().collect();
     let mut list = col()
         .w_full()
         .shrink_by(0.0)
@@ -619,17 +616,22 @@ fn notes(look: Look, warnings: &Warnings) -> Option<El> {
     Some(list)
 }
 
-fn note_line(look: Look, note: &str) -> El {
+fn note_line(look: Look, warning: &slktr_core::exchange::Warning) -> El {
     row()
         .w_full()
         .h(NOTE_H)
         .shrink_by(0.0)
         .items_center()
         .child(
-            label(note, TYPE_BUTTON_SMALL, 500.0, look.p.amber)
-                .truncate()
-                .min_w(0.0)
-                .dynamic_tooltip(note.to_owned(), None),
+            label(
+                &words::warning(look.locale, warning),
+                TYPE_BUTTON_SMALL,
+                500.0,
+                look.p.amber,
+            )
+            .truncate()
+            .min_w(0.0)
+            .dynamic_tooltip(words::whole_warning(look.locale, warning), None),
         )
 }
 
@@ -1013,7 +1015,7 @@ fn notes_page(look: Look, warnings: &Warnings) -> El {
     col().w_full().shrink_by(0.0).pt(9.0).gap(7.0).children(
         warnings
             .iter()
-            .map(|warning| look.text(&words::warning(look.locale, warning), look.p.amber)),
+            .map(|warning| look.text(&words::whole_warning(look.locale, warning), look.p.amber)),
     )
 }
 
@@ -1297,7 +1299,7 @@ fn imported_page(look: Look, done: &Imported) -> El {
     let warnings: Vec<_> = done.warnings.iter().collect();
     let mut notes = col().w_full().shrink_by(0.0).pt(8.0);
     for warning in warnings.iter().take(NOTES_SHOWN + 1) {
-        notes = notes.child(note_line(look, &words::warning(look.locale, warning)));
+        notes = notes.child(note_line(look, warning));
     }
     page.children((!warnings.is_empty()).then_some(notes))
 }
@@ -1829,7 +1831,7 @@ fn export_page(state: &State, look: Look) -> El {
                         label(&text, TYPE_BUTTON_SMALL, 500.0, p.muted)
                             .truncate()
                             .min_w(0.0)
-                            .dynamic_tooltip(text.clone(), None),
+                            .dynamic_tooltip(words::whole_warning(look.locale, warning), None),
                     ),
             );
         }

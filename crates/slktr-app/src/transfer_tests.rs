@@ -1,11 +1,12 @@
 //! The IMPORT AND EXPORT window, with made-up places. Nothing here looks at the real computer.
 
+use super::transfer::words::{self, pick};
 use super::transfer::{ListKind, Notice, Tab, View};
 use super::*;
 use crate::deck_load_tests::TempDir;
 use crate::ui::settings::SettingsTab;
 use slktr_core::exchange::detect::{Places, System};
-use slktr_core::exchange::{ExchangeFormat, ImportMode, MarkResult, SourceStatus};
+use slktr_core::exchange::{ExchangeFormat, ImportMode, MarkResult, SourceStatus, WarningKind};
 use std::fs;
 
 fn places(root: &Path) -> Places {
@@ -338,6 +339,57 @@ fn an_export_asks_before_it_replaces_or_changes_music_files() {
     state.close_editor();
     state.open_transfer(Tab::Export);
     assert!(!state.transfer.export.cues);
+}
+
+/// A line of LEFT OUT fits, and says how many names it does not show. The tooltip has them all.
+#[test]
+fn a_line_of_left_out_loses_no_name() {
+    let mut state = State::with_library(None);
+    for (stage, shown) in [
+        ("rekordbox", "Tags, riddim, play history."),
+        (
+            "crates",
+            "Cues, loops, beat grid, BPM, key, rating, color, tags, ",
+        ),
+        (
+            "serato",
+            "Beat grid, BPM, key, rating, color, tags, riddim, ",
+        ),
+        (
+            "cues",
+            "Cues and loops of 33 music files: 9 M4A, 2 OPUS, 20 WAV, 2 on a deck.",
+        ),
+    ] {
+        state.stage_transfer(stage);
+        let planned = state.transfer.export.planned().unwrap();
+        let warnings = &planned.report.warnings;
+        let line = |warning| words::warning(Locale::En, warning);
+        assert!(
+            warnings.iter().any(|w| line(w).starts_with(shown)),
+            "{stage}"
+        );
+        let off = warnings
+            .iter()
+            .any(|w| line(w) == "Cues and loops of 445 tracks.");
+        assert_eq!(off, stage == "serato", "{stage}");
+        for locale in [Locale::En, Locale::Es] {
+            for warning in warnings.iter() {
+                let line = words::warning(locale, warning);
+                let whole = words::whole_warning(locale, warning);
+                assert!(line.chars().count() <= words::LINE, "{line}");
+                let more = pick(locale, " more.", " más.");
+                assert!(line == whole || line.ends_with(more), "{line}");
+                let count = |text: &str| text.matches(", ").count() + 1;
+                if warning.kind == WarningKind::NotInFormat {
+                    assert_eq!(count(&whole), warning.examples.len(), "{whole}");
+                }
+                if line != whole {
+                    let hidden = line.rsplit(' ').nth(1).unwrap().parse::<usize>().unwrap();
+                    assert_eq!(count(&line) + hidden, warning.examples.len(), "{line}");
+                }
+            }
+        }
+    }
 }
 
 /// A library that SLKTR cannot read is listed with the reason and without a button.

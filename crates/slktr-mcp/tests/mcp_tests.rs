@@ -1679,8 +1679,15 @@ fn transfer_tools_only_tell_until_they_are_told_to_apply() {
     assert_eq!(tracks(), 2);
 
     let lists = sandbox.path("lists");
+    let song = sandbox.load().library.entries[0].path.clone();
+    sandbox
+        .db()
+        .set_track_tags(&song, None, Some("Stalag"), &["heavy".to_owned()])
+        .unwrap();
     let mut args = json!({"format": "m3u8", "path": lists});
     let told = mcp.ok("slktr_library_export", args.clone());
+    let left_out = told["left_out"].to_string();
+    assert!(left_out.contains("tags, riddim"), "{left_out}");
     assert_eq!(told["playlists"], 1);
     assert!(!lists.exists());
     args["apply"] = json!(true);

@@ -9,6 +9,7 @@
 //! other file of Serato stay as they are.
 
 use super::file::{read_limited, replace_checked};
+use super::file_marks::has_marks;
 use super::location::{LocationError, is_stream, parse_location};
 use super::model::{ExchangeFormat, ExchangePlaylist, ExchangeTrack, LibraryExchange, file_title};
 use super::warning::{WarningKind, Warnings};
@@ -728,22 +729,29 @@ impl Plan<'_> {
             if !self.written.contains(&index) {
                 continue;
             }
-            for (field, count) in [
-                ("title", usize::from(track.title.is_some())),
-                ("artist", usize::from(track.artist.is_some())),
-                ("album", usize::from(track.album.is_some())),
-                ("genre", usize::from(track.genre.is_some())),
-                ("comments", usize::from(track.comments.is_some())),
-                ("BPM", usize::from(track.bpm.is_some())),
-                ("beat grid", usize::from(!track.tempo.is_empty())),
-                ("key", usize::from(track.key.is_some())),
-                ("rating", usize::from(track.rating.is_some())),
-                ("color", usize::from(track.color.is_some())),
-                ("cue", track.cues.len()),
-                ("loop", track.loops.len()),
+            for (field, present) in [
+                (
+                    "memory cues",
+                    track.cues.iter().any(|cue| cue.hot_cue().is_none()),
+                ),
+                ("beat grid", !track.tempo.is_empty()),
+                ("BPM", track.bpm.is_some()),
+                ("key", track.key.is_some()),
+                ("rating", track.rating.is_some()),
+                ("color", track.color.is_some()),
+                ("comments", track.comments.is_some()),
+                ("genre", track.genre.is_some()),
+                ("album", track.album.is_some()),
+                ("title", track.title.is_some()),
+                ("artist", track.artist.is_some()),
             ] {
-                self.warnings
-                    .add_many(WarningKind::NotInFormat, count, field);
+                if present {
+                    self.warnings.add(WarningKind::NotInFormat, field);
+                }
+            }
+            track.warn_slktr_only(&mut self.warnings);
+            if has_marks(track) {
+                self.warnings.add(WarningKind::MarksNotWritten, "");
             }
         }
         let listed: HashSet<usize> = self
@@ -753,11 +761,8 @@ impl Plan<'_> {
             .flat_map(|(_, playlist)| playlist.tracks.iter().copied())
             .collect();
         let unlisted = self.exchange.tracks.len().saturating_sub(listed.len());
-        self.warnings.add_many(
-            WarningKind::NotInFormat,
-            unlisted,
-            "track outside every playlist",
-        );
+        self.warnings
+            .add_many(WarningKind::UnlistedTrack, unlisted, "");
     }
 }
 

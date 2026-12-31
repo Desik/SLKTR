@@ -193,6 +193,13 @@ impl Export<'_> {
     fn tree_track(&mut self, track: &crate::track_meta::ImportedTrack) -> usize {
         let analysis = &track.analysis;
         let markers = analysis.beat_grid.as_ref().map(markers_from_grid);
+        let mut slktr_only = Vec::new();
+        if !analysis.tags.is_empty() {
+            slktr_only.push("tags");
+        }
+        if analysis.riddim.is_some() {
+            slktr_only.push("riddim");
+        }
         self.exchange.tracks.push(ExchangeTrack {
             path: track.path.clone(),
             title: Some(track.title.clone()),
@@ -206,6 +213,7 @@ impl Export<'_> {
                 .iter()
                 .map(ExchangeCue::from_hot_cue)
                 .collect(),
+            slktr_only,
             ..ExchangeTrack::default()
         });
         let index = self.exchange.tracks.len() - 1;
@@ -296,6 +304,7 @@ fn exchange_track(
         marks_unread: false,
         grid_unread: false,
         details_unread: false,
+        slktr_only: stored.slktr_only,
     }
 }
 

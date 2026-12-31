@@ -1,6 +1,7 @@
 //! One way to export for the window, the command line and MCP: first a plan, then the files.
 
 use super::file::read_limited;
+use super::file_marks::MarkPlan;
 use super::m3u8::{self, PathMode, Rendered};
 use super::model::{ExchangeFormat, ExchangePlaylist, LibraryExchange};
 use super::warning::WarningKind;
@@ -40,6 +41,23 @@ pub struct ExportPlan {
     /// Serato only: the positions of the tracks that are in a crate. Their files are the ones that
     /// can get cues, see [`super::plan_marks`].
     pub crate_tracks: Vec<usize>,
+}
+
+impl ExportPlan {
+    /// Serato only: the music files get cues too, so the report names only the refused ones.
+    pub fn with_marks(mut self, marks: &MarkPlan) -> Self {
+        let warnings = &mut self.report.warnings;
+        warnings.remove(WarningKind::MarksNotWritten);
+        for (extension, count) in &marks.unsupported {
+            let example = format!("{count} {extension}");
+            warnings.add_many(WarningKind::MarksRefused, *count, example);
+        }
+        for (count, reason) in [(marks.on_deck, "on a deck"), (marks.missing, "not found")] {
+            let example = format!("{count} {reason}");
+            warnings.add_many(WarningKind::MarksRefused, count, example);
+        }
+        self
+    }
 }
 
 /// Works out an export. Writes nothing.
@@ -218,9 +236,9 @@ fn playlists(
         files.push(PlaylistFile { path, list, state });
     }
     warnings.add_many(
-        WarningKind::NotInFormat,
+        WarningKind::UnlistedTrack,
         exchange.tracks.len().saturating_sub(listed.len()),
-        "track outside every playlist",
+        "",
     );
     let report = ExportReport {
         path: target.path.clone(),

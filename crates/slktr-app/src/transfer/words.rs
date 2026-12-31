@@ -255,11 +255,82 @@ pub(crate) fn not_changed(locale: Locale, reason: &str) -> String {
     )
 }
 
-/// One short sentence for each thing that is lost or needs attention.
+/// As many letters as one line of the window holds.
+pub(crate) const LINE: usize = 84;
+
+/// One short sentence for each thing that is lost or needs attention. It fits in one line, and says
+/// how many names it left out.
 pub(crate) fn warning(locale: Locale, warning: &Warning) -> String {
+    let all = whole_warning(locale, warning);
+    let fields = matches!(
+        warning.kind,
+        WarningKind::NotInFormat | WarningKind::UnsupportedField | WarningKind::MarksRefused
+    );
+    let total = warning.examples.len();
+    if !fields || all.chars().count() <= LINE {
+        return all;
+    }
+    (1..total)
+        .rev()
+        .map(|shown| sentence(locale, warning, shown))
+        .find(|text| text.chars().count() <= LINE)
+        .unwrap_or(all)
+}
+
+/// The same with every name, for a tooltip.
+pub(crate) fn whole_warning(locale: Locale, warning: &Warning) -> String {
+    sentence(locale, warning, warning.examples.len())
+}
+
+/// A name that the engine gives to something it leaves out.
+fn left_name(locale: Locale, name: &str) -> String {
+    if locale == Locale::En {
+        return name.to_owned();
+    }
+    for (en, es) in [
+        (" on a deck", " en un deck"),
+        (" not found", " sin encontrar"),
+    ] {
+        if let Some(count) = name.strip_suffix(en) {
+            return format!("{count}{es}");
+        }
+    }
+    match name {
+        "key" => "tono",
+        "rating" => "nota",
+        "tags" => "etiquetas",
+        "play history" => "historial",
+        "comments" => "comentarios",
+        "genre" => "género",
+        "album" => "álbum",
+        "title" => "título",
+        "artist" => "artista",
+        "time signature" => "compás",
+        "position of the first beat" => "posición del primer beat",
+        "exact track color" => "color exacto",
+        "second entry of one file" => "archivos repetidos",
+        "folders" => "carpetas",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn sentence(locale: Locale, warning: &Warning, shown: usize) -> String {
     let n = number(locale, warning.count);
     let one = warning.count == 1;
-    let names = warning.examples.join(", ");
+    let mut names = warning.examples[..shown]
+        .iter()
+        .map(|name| left_name(locale, name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = warning.examples.len() - shown;
+    if more > 0 {
+        names += &pick(
+            locale,
+            format!(" and {more} more"),
+            format!(" y {more} más"),
+        );
+    }
     // The English and Spanish noun for this number.
     let c = |single: (&'static str, &'static str), many: (&'static str, &'static str)| {
         count(locale, warning.count, single, many)
@@ -415,10 +486,31 @@ pub(crate) fn warning(locale: Locale, warning: &Warning) -> String {
             format!("{} on the network not opened.", track()),
             format!("{} en la red sin abrir.", track()),
         ),
-        NotInFormat => en_es(
-            format!("No place in this format: {names}."),
-            format!("Sin lugar en este formato: {names}."),
+        NotInFormat => {
+            let mut letters = names.chars();
+            let first = letters.next().map(|letter| letter.to_uppercase());
+            first
+                .into_iter()
+                .flatten()
+                .chain(letters)
+                .collect::<String>()
+                + "."
+        }
+        UnlistedTrack => en_es(
+            format!("{} in no crate or playlist.", track()),
+            format!("{} sin crate ni lista.", track()),
         ),
+        MarksNotWritten => en_es(
+            format!("Cues and loops of {}.", track()),
+            format!("Cues y loops de {}.", track()),
+        ),
+        MarksRefused => {
+            let what = music_files(locale, warning.count);
+            en_es(
+                format!("Cues and loops of {what}: {names}."),
+                format!("Cues y loops de {what}: {names}."),
+            )
+        }
         UnwritablePath => en_es(
             format!("{}: the path cannot be written.", track()),
             format!("{}: la ruta no se puede escribir.", track()),

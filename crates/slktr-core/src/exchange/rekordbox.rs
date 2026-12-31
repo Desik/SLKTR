@@ -664,6 +664,7 @@ impl Out {
                 .map(|color| format!("0x{:06X}", color & 0xFF_FFFF)),
         );
 
+        track.warn_slktr_only(&mut self.warnings);
         let rounded = |bpm: f64| ((bpm * 100.0).round() / 100.0 - bpm).abs() > 0.0005;
         if track.bpm.is_some_and(rounded) || track.tempo.iter().any(|marker| rounded(marker.bpm)) {
             self.warnings.add(WarningKind::RoundedTempo, label(track));

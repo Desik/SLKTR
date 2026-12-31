@@ -42,7 +42,7 @@ impl Lab {
         exchange
     }
 
-    fn songs(&self, file: &str, names: &[&str]) -> LibraryExchange {
+    pub(super) fn songs(&self, file: &str, names: &[&str]) -> LibraryExchange {
         let tracks = names
             .iter()
             .map(|name| full(self.song(name), name))
@@ -96,7 +96,7 @@ impl Lab {
         self.db.conn.query_row(sql, [], |row| row.get(0)).unwrap()
     }
 
-    fn run(&self, sql: &str) {
+    pub(super) fn run(&self, sql: &str) {
         self.db.conn.execute_batch(sql).unwrap();
     }
 
@@ -128,7 +128,7 @@ impl Lab {
 }
 
 /// A track with a value for everything.
-fn full(path: PathBuf, title: &str) -> ExchangeTrack {
+pub(super) fn full(path: PathBuf, title: &str) -> ExchangeTrack {
     ExchangeTrack {
         external_id: Some(title.to_owned()),
         path,
@@ -166,6 +166,7 @@ fn full(path: PathBuf, title: &str) -> ExchangeTrack {
         marks_unread: false,
         grid_unread: false,
         details_unread: false,
+        slktr_only: Vec::new(),
     }
 }
 

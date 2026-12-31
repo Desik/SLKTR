@@ -1572,8 +1572,11 @@ fn plan(
     in_use: Option<Vec<PathBuf>>,
 ) -> Result<Worked, String> {
     let exchange = export_library(db, "SLKTR", selection, &|| false)?;
-    let plan = plan_export(&exchange, target)?;
+    let mut plan = plan_export(&exchange, target)?;
     let marks = in_use.map(|in_use| plan_marks(&exchange, &plan.crate_tracks, &in_use));
+    if let Some(marks) = &marks {
+        plan = plan.with_marks(marks);
+    }
     let planned = Planned {
         report: plan.report,
         replaces: plan.replaces,

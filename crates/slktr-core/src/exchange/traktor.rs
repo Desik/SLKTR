@@ -968,6 +968,7 @@ impl Out {
             let value = key.tonic() + if key.is_minor() { 12 } else { 0 };
             self.empty(xml, "MUSICAL_KEY", vec![("VALUE", value.to_string())])?;
         }
+        track.warn_slktr_only(&mut self.warnings);
         self.grid(xml, track)?;
         self.marks(xml, track)?;
         close(xml, "ENTRY")
@@ -988,10 +989,8 @@ impl Out {
             .min_by_key(|&index| distance(COLORS[index]))
             .unwrap_or_default();
         if COLORS[index] != color & 0xFF_FFFF {
-            self.warnings.add(
-                WarningKind::NotInFormat,
-                format!("exact track color #{:06X}", color & 0xFF_FFFF),
-            );
+            self.warnings
+                .add(WarningKind::NotInFormat, "exact track color");
         }
         index + 1
     }

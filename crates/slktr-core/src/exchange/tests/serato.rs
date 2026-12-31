@@ -417,7 +417,7 @@ fn names_and_drives_that_serato_cannot_hold_are_counted() {
     assert_eq!(report.tracks, 1);
     assert_eq!(report.warnings.count(WarningKind::OtherDrive), 1);
     assert_eq!(report.warnings.count(WarningKind::RenamedPlaylist), 9);
-    assert_eq!(report.warnings.count(WarningKind::NotInFormat), 1);
+    assert_eq!(report.warnings.count(WarningKind::UnlistedTrack), 1);
     let mut expected = vec![
         "a-b-c-.crate".to_owned(),
         "In%side.crate".to_owned(),

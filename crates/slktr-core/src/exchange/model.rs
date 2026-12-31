@@ -266,9 +266,19 @@ pub struct ExchangeTrack {
     /// The source only names this file here, and says nothing about it.
     #[serde(skip)]
     pub details_unread: bool,
+    /// For an export: what SLKTR knows about the track and no other program has a place for.
+    #[serde(skip)]
+    pub slktr_only: Vec<&'static str>,
 }
 
 impl ExchangeTrack {
+    /// Reports what no export can hold. Every format calls this for each track that it writes.
+    pub(super) fn warn_slktr_only(&self, warnings: &mut Warnings) {
+        for name in &self.slktr_only {
+            warnings.add(WarningKind::NotInFormat, *name);
+        }
+    }
+
     /// Counts a cue, loop or tempo marker that is in the source but cannot be used. The DJ did not
     /// remove it, so the last known ones stand.
     pub(super) fn drop_mark(&mut self, kind: WarningKind, warnings: &mut Warnings) {

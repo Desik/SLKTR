@@ -89,6 +89,28 @@ fn review(mode: ImportMode, removed: [usize; 3]) -> Review {
     }
 }
 
+/// What a playlist or crate cannot hold of a track that has everything, and `also`.
+fn fields(also: &[&str]) -> Warnings {
+    let mut list = Warnings::default();
+    let always = [
+        "beat grid",
+        "BPM",
+        "key",
+        "rating",
+        "color",
+        "tags",
+        "riddim",
+        "play history",
+        "comments",
+        "genre",
+        "album",
+    ];
+    for name in also.iter().chain(&always) {
+        list.add(WarningKind::NotInFormat, *name);
+    }
+    list
+}
+
 impl State {
     pub(crate) fn stage_transfer(&mut self, stage: &str) {
         recording::local_time::stage(0);
@@ -319,38 +341,46 @@ impl State {
                 ExchangeFormat::Rekordbox,
                 r"D:\Exports\SLKTR.xml",
                 warnings(&[
-                    (WarningKind::NotInFormat, 4, "loops after slot 8"),
                     (WarningKind::SmartCrate, 2, ""),
+                    (WarningKind::NotInFormat, 1, "tags"),
+                    (WarningKind::NotInFormat, 1, "riddim"),
+                    (WarningKind::NotInFormat, 1, "play history"),
+                    (WarningKind::MovedToMemory, 4, ""),
                 ]),
             ),
             "traktor" => (
                 ExchangeFormat::Traktor,
                 r"D:\Exports\SLKTR.nml",
                 warnings(&[
-                    (WarningKind::NotInFormat, 1, "time signature"),
                     (WarningKind::SmartCrate, 2, ""),
+                    (WarningKind::NotInFormat, 1, "tags"),
+                    (WarningKind::NotInFormat, 1, "riddim"),
+                    (WarningKind::NotInFormat, 1, "play history"),
+                    (WarningKind::NotInFormat, 1, "exact track color"),
+                    (WarningKind::NotInFormat, 1, "time signature"),
                 ]),
             ),
             "crates" => (
                 ExchangeFormat::M3u8,
                 r"D:\Exports",
-                warnings(&[
-                    (WarningKind::NotInFormat, 1, "BPM"),
-                    (WarningKind::NotInFormat, 1, "key"),
-                    (WarningKind::NotInFormat, 1, "cues"),
-                ]),
+                fields(&["cues", "loops"]),
             ),
-            _ => (
-                ExchangeFormat::Serato,
-                r"D:\Music\_Serato_",
-                warnings(&[
-                    (WarningKind::NotInFormat, 1, "BPM"),
-                    (WarningKind::NotInFormat, 1, "key"),
-                    (WarningKind::NotInFormat, 1, "rating"),
-                    (WarningKind::OtherDrive, 9, "E:"),
+            _ => (ExchangeFormat::Serato, r"D:\Music\_Serato_", {
+                let mut list = warnings(&[
                     (WarningKind::SmartCrate, 2, ""),
-                ]),
-            ),
+                    (WarningKind::OtherDrive, 9, "E:"),
+                ]);
+                if matches!(stage, "serato" | "replace") {
+                    list.add_many(WarningKind::MarksNotWritten, 445, "");
+                } else {
+                    for (count, what) in [(9, "M4A"), (2, "OPUS"), (20, "WAV"), (2, "on a deck")] {
+                        let example = format!("{count} {what}");
+                        list.add_many(WarningKind::MarksRefused, count, example);
+                    }
+                }
+                list.extend(&fields(&["title", "artist"]));
+                list
+            }),
         };
         export.format = format;
         export.set_path(format, path.into());

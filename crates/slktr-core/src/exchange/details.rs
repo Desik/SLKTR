@@ -296,6 +296,8 @@ pub(super) struct StoredTrack {
     pub foreign_loops: bool,
     /// Tags, a riddim, a hand-moved grid or play history, which no source gives.
     pub personal: bool,
+    /// Which of them no export can hold.
+    pub slktr_only: Vec<&'static str>,
 }
 
 impl StoredTrack {
@@ -305,8 +307,9 @@ impl StoredTrack {
             .prepare_cached(
                 "SELECT path, in_library, title, artist, album, genre, comments, duration_secs,
                         rating, track_color, saved_loops_json,
-                        riddim IS NOT NULL OR play_count != 0 OR last_played_at IS NOT NULL
-                            OR EXISTS (SELECT 1 FROM track_tags t WHERE t.path_key = tracks.path_key)
+                        EXISTS (SELECT 1 FROM track_tags t WHERE t.path_key = tracks.path_key),
+                        riddim IS NOT NULL,
+                        play_count != 0 OR last_played_at IS NOT NULL
                  FROM tracks WHERE path_key = ?1",
             )
             .and_then(|mut statement| {
@@ -314,13 +317,20 @@ impl StoredTrack {
                     .query_row([key], |row| {
                         let loops: Option<String> = row.get(10)?;
                         let parsed = loops.as_deref().map(SavedLoops::parse);
+                        let mut slktr_only = Vec::new();
+                        for (column, name) in [(11, "tags"), (12, "riddim"), (13, "play history")] {
+                            if row.get(column)? {
+                                slktr_only.push(name);
+                            }
+                        }
                         Ok(Self {
                             path: std::path::PathBuf::from(row.get::<_, String>(0)?),
                             in_library: row.get(1)?,
                             duration: row.get(7)?,
                             multiplier: BpmMultiplier::Normal,
                             foreign_loops: matches!(parsed, Some(None)),
-                            personal: row.get(11)?,
+                            personal: !slktr_only.is_empty(),
+                            slktr_only,
                             details: Details {
                                 title: text(&row.get(2)?),
                                 artist: text(&row.get(3)?),
