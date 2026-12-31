@@ -86,10 +86,10 @@ impl Warning {
         let examples = self.examples.join(", ");
         use WarningKind::*;
         match self.kind {
-            UnsupportedLocation => format!("Skipped {n} track(s) with an unsupported Location."),
+            UnsupportedLocation => format!("Skipped {n} track(s) whose location cannot be used."),
             Stream => format!("Skipped {n} internet stream(s)."),
-            MissingTrackId => format!("Skipped {n} track(s) without a TrackID."),
-            RepeatedTrackId => format!("{n} track(s) repeat the TrackID of another track."),
+            MissingTrackId => format!("Skipped {n} track(s) without an ID."),
+            RepeatedTrackId => format!("{n} track(s) are in the source more than once."),
             UnknownPlaylistTrack => {
                 format!("Skipped {n} playlist entry(ies) with unknown track IDs.")
             }

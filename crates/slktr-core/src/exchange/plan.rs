@@ -242,16 +242,12 @@ pub fn preview_import(
         .map_err(|error| format!("library.db: {error}"))?;
     let source_id = find_source(&conn, &exchange)?;
     let prior = read_prior(&conn, source_id)?;
-    for track in exchange
-        .tracks
-        .iter_mut()
-        .filter(|track| track.marks_unread)
-    {
-        // Nobody looked, so the last known cues and loops still stand.
+    let complete = exchange.complete;
+    for track in &mut exchange.tracks {
+        // Where nobody looked, the last known details still stand.
         let prior = prior.get(&path_cache_key(&track.path));
         if let Some(last) = prior.and_then(|prior| prior.last.as_ref()) {
-            track.cues.clone_from(&last.cues);
-            track.loops.clone_from(&last.loops);
+            track.fill_unread(last, complete);
         }
     }
     let mut plan = Planner::new(&conn, &exchange, options, source_id, prior)?;

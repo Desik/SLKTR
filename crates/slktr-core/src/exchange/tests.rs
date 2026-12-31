@@ -2,6 +2,9 @@
 
 mod formats;
 mod import;
+mod serato;
+mod serato_sqlite;
+mod traktor;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

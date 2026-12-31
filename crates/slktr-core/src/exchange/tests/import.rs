@@ -164,6 +164,7 @@ fn full(path: PathBuf, title: &str) -> ExchangeTrack {
             color: None,
         }],
         marks_unread: false,
+        details_unread: false,
     }
 }
 
@@ -823,6 +824,32 @@ fn cues_that_nobody_read_are_not_cues_that_were_removed() {
     source.tracks[0].marks_unread = false;
     let preview = lab.preview(&source, ImportMode::Merge);
     assert_eq!(preview.changes()[0].changed, [Field::Loops, Field::Cues]);
+}
+
+#[test]
+fn a_partial_read_does_not_clear_what_the_last_one_knew() {
+    let mut lab = Lab::new();
+    let full = lab.songs("a.xml", &["one.mp3"]);
+    lab.merge(&full);
+    let mut bare = full.clone();
+    bare.tracks[0] = ExchangeTrack {
+        path: full.tracks[0].path.clone(),
+        ..ExchangeTrack::default()
+    };
+    // Damaged parts were left out, or a crate only names the file.
+    for (complete, unread) in [(false, false), (true, true)] {
+        bare.complete = complete;
+        bare.tracks[0].details_unread = unread;
+        bare.tracks[0].marks_unread = unread;
+        let preview = lab.preview(&bare, ImportMode::Merge);
+        assert!(preview.changes()[0].changed.is_empty(), "{complete}");
+    }
+    // A complete read that says nothing means that the DJ removed it.
+    bare.tracks[0].details_unread = false;
+    bare.tracks[0].marks_unread = false;
+    let preview = lab.preview(&bare, ImportMode::Merge);
+    assert!(preview.changes()[0].changed.contains(&Field::Cues));
+    assert!(preview.changes()[0].changed.len() > 2);
 }
 
 /// Changes the saved analysis of one track, as the deck and the tag editor do.

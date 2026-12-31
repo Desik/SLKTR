@@ -11,10 +11,11 @@ use super::model::{
     SavedLoop, TempoMarker, file_title,
 };
 use super::warning::{WarningKind, Warnings};
+use super::xml::{Attributes, Pairs, element, label, same_playlists, shared_slots};
 use super::{ExportReport, source_info};
 use crate::track_meta::{MusicalKey, is_valid_bpm, path_cache_key};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
-use quick_xml::{Reader, Writer, XmlVersion};
+use quick_xml::{Reader, Writer};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -26,8 +27,10 @@ const MAX_FILE: u64 = 2_000_000_000;
 const MAX_ELEMENT: usize = 8 * 1024 * 1024;
 const MAX_TRACKS: usize = 1_000_000;
 const MAX_ENTRIES: usize = 10_000_000;
-/// Per track, for cues and loops together, and for tempo markers.
+/// Per track, for cues and loops together.
 const MAX_MARKS: usize = 10_000;
+/// Per track. A mix of some hours can have a marker on every beat.
+const MAX_GRID: usize = 100_000;
 const MAX_FOLDER_DEPTH: usize = 64;
 /// Hot cue pads A to H.
 const REKORDBOX_SLOTS: u8 = 8;
@@ -45,56 +48,6 @@ const NO_FIELD: [&str; 9] = [
     "TrackNumber",
     "PlayCount",
 ];
-
-struct Attributes(Vec<(String, String)>);
-
-impl Attributes {
-    fn read(element: &BytesStart<'_>, warnings: &mut Warnings) -> Self {
-        let mut found: Vec<(String, String)> = Vec::new();
-        for attribute in element.attributes().with_checks(false) {
-            let decoded = attribute.ok().and_then(|attribute| {
-                let value = attribute.normalized_value(XmlVersion::Implicit1_0).ok()?;
-                let name: &str = attribute.key.as_ref();
-                Some((name.to_owned(), value.into_owned()))
-            });
-            match decoded {
-                Some(pair) => found.push(pair),
-                None => warnings.add(WarningKind::DamagedText, ""),
-            }
-        }
-        Self(found)
-    }
-
-    /// The trimmed value, unless it is empty.
-    fn text(&self, name: &str) -> Option<&str> {
-        self.0
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.trim())
-            .filter(|value| !value.is_empty())
-    }
-
-    fn owned(&self, name: &str) -> Option<String> {
-        self.text(name).map(str::to_owned)
-    }
-
-    fn number(&self, name: &str) -> Option<f64> {
-        self.text(name)?
-            .parse()
-            .ok()
-            .filter(|n: &f64| n.is_finite())
-    }
-
-    /// Seconds from the start of the track.
-    fn time(&self, name: &str) -> Option<f64> {
-        self.number(name).filter(|seconds| *seconds >= 0.0)
-    }
-
-    fn color(&self) -> Option<u32> {
-        let part = |name| self.text(name)?.parse::<u8>().ok().map(u32::from);
-        Some(part("Red")? << 16 | part("Green")? << 8 | part("Blue")?)
-    }
-}
 
 /// A playlist element that is still open.
 struct OpenNode {
@@ -374,13 +327,6 @@ impl State {
     }
 }
 
-fn label(track: &ExchangeTrack) -> String {
-    track
-        .title
-        .clone()
-        .unwrap_or_else(|| file_title(&track.path, "Track"))
-}
-
 /// `streams` collects the IDs of internet tracks, so that playlists can skip them knowingly.
 fn read_track(
     attributes: &Attributes,
@@ -468,7 +414,7 @@ fn read_tempo(attributes: &Attributes, track: &mut ExchangeTrack, warnings: &mut
         warnings.add(WarningKind::InvalidTempo, label(track));
         return;
     };
-    if track.tempo.len() >= MAX_MARKS {
+    if track.tempo.len() >= MAX_GRID {
         warnings.add(WarningKind::InvalidTempo, label(track));
         return;
     }
@@ -505,7 +451,7 @@ fn read_mark(attributes: &Attributes, track: &mut ExchangeTrack, warnings: &mut 
         return;
     };
     let name = attributes.owned("Name");
-    let color = attributes.color();
+    let color = read_color(attributes);
     let mut slot = match attributes.number("Num") {
         // A file from another program can leave this out. Every mark was a hot cue then.
         None => (0..=u8::MAX).find(|slot| !slot_used(track, *slot)),
@@ -547,6 +493,11 @@ fn read_mark(attributes: &Attributes, track: &mut ExchangeTrack, warnings: &mut 
         color,
         kind,
     });
+}
+
+fn read_color(attributes: &Attributes) -> Option<u32> {
+    let part = |name| attributes.text(name)?.parse::<u8>().ok().map(u32::from);
+    Some(part("Red")? << 16 | part("Green")? << 8 | part("Blue")?)
 }
 
 fn slot_used(track: &ExchangeTrack, slot: u8) -> bool {
@@ -613,23 +564,7 @@ fn check(
             return Err(format!("{} reads back differently", track.path.display()));
         }
     }
-    let list = |playlists: Vec<(usize, &ExchangePlaylist)>, positions: Option<&[Option<usize>]>| {
-        playlists
-            .into_iter()
-            .map(|(depth, playlist)| {
-                let tracks: Vec<usize> = match positions {
-                    Some(positions) => playlist
-                        .tracks
-                        .iter()
-                        .filter_map(|&index| positions[index])
-                        .collect(),
-                    None => playlist.tracks.clone(),
-                };
-                (depth, tracks)
-            })
-            .collect::<Vec<_>>()
-    };
-    if list(back.walk_playlists(), None) == list(exchange.walk_playlists(), Some(&positions)) {
+    if same_playlists(&back, exchange, &positions) {
         Ok(())
     } else {
         Err("the playlists read back differently".into())
@@ -642,24 +577,9 @@ struct Out {
     ids: Vec<Option<usize>>,
 }
 
-type Pairs = Vec<(&'static str, String)>;
-
 impl Out {
     fn element(&mut self, name: &'static str, pairs: Pairs) -> BytesStart<'static> {
-        let mut element = BytesStart::new(name);
-        for (key, value) in pairs {
-            let allowed = |c: char| {
-                matches!(c, '\t' | '\n' | '\r')
-                    || (c >= ' ' && !matches!(c, '\u{FFFE}' | '\u{FFFF}'))
-            };
-            let clean: String = value.chars().filter(|c| allowed(*c)).collect();
-            if clean != value {
-                self.warnings
-                    .add(WarningKind::RemovedCharacters, clean.clone());
-            }
-            element.push_attribute((key, clean.as_str()));
-        }
-        element
+        element(name, pairs, &mut self.warnings)
     }
 
     fn library<W: Write>(
@@ -757,7 +677,6 @@ impl Out {
 
     /// Rekordbox keeps hot cues and hot loops in the same eight slots.
     fn marks(&mut self, track: &ExchangeTrack) -> Vec<Pairs> {
-        let mut used: HashSet<u8> = HashSet::new();
         let mut marks = Vec::new();
         let mark = |kind: u8,
                     start: f64,
@@ -782,13 +701,8 @@ impl Out {
             }
             pairs
         };
-        for cue in &track.cues {
-            let slot = cue
-                .slot
-                .filter(|slot| *slot < REKORDBOX_SLOTS && used.insert(*slot));
-            if slot != cue.slot {
-                self.warnings.add(WarningKind::MovedToMemory, label(track));
-            }
+        let (cue_slots, loop_slots) = shared_slots(track, REKORDBOX_SLOTS, &mut self.warnings);
+        for (cue, slot) in track.cues.iter().zip(cue_slots) {
             let kind = match cue.kind {
                 CueKind::Cue => 0,
                 CueKind::FadeIn => 1,
@@ -797,33 +711,14 @@ impl Out {
             };
             marks.push(mark(kind, cue.position, None, slot, &cue.label, cue.color));
         }
-        // Loops that can stay come first, so that a moved one does not take their slot.
-        let mut slots: Vec<Option<u8>> = track
-            .loops
-            .iter()
-            .map(|saved| {
-                saved
-                    .slot
-                    .filter(|slot| *slot < REKORDBOX_SLOTS && used.insert(*slot))
-            })
-            .collect();
-        for (saved, slot) in track.loops.iter().zip(&mut slots) {
-            if saved.slot.is_some() && slot.is_none() {
-                *slot = (0..REKORDBOX_SLOTS).find(|free| used.insert(*free));
-                let kind = if slot.is_some() {
-                    WarningKind::MovedSlot
-                } else {
-                    WarningKind::MovedToMemory
-                };
-                self.warnings.add(kind, label(track));
-            }
+        for (saved, slot) in track.loops.iter().zip(loop_slots) {
             // Rounding must not close a very short loop.
             let end = saved.end.max(saved.start + 0.001);
             marks.push(mark(
                 4,
                 saved.start,
                 Some(end),
-                *slot,
+                slot,
                 &saved.label,
                 saved.color,
             ));

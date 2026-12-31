@@ -4,10 +4,13 @@
 //! with each other or with the database. What SLKTR or a format cannot hold becomes a
 //! [`Warning`], never a silent loss.
 //!
-//! An import has three steps. [`m3u8::read`] or [`rekordbox::read`] reads the file,
+//! An import has three steps. The `read` function of a format reads the source,
 //! [`preview_import`] tells what would happen, and [`import_with_backup`] does it. Nothing is
 //! written before the third step, and a failure there changes nothing. An export goes from
-//! [`export_library`] to [`m3u8::write`] or [`rekordbox::write`].
+//! [`export_library`] to the `write` function of a format. [`serato_sqlite`] has none.
+//!
+//! Serato keeps cues and loops in the audio files. [`crate::serato_tags::add_file_marks`] adds
+//! them to an exchange before the preview.
 //!
 //! All of this reads drives. Call it from a worker, never while drawing or on the audio thread.
 
@@ -21,14 +24,18 @@ pub mod m3u8;
 mod model;
 mod plan;
 pub mod rekordbox;
+pub mod serato;
+pub mod serato_sqlite;
 #[cfg(test)]
 mod tests;
+pub mod traktor;
 mod warning;
+mod xml;
 
 pub use apply::{apply_import, import_with_backup};
 pub use details::Field;
-pub(crate) use legacy::imported_crate;
 pub(crate) use file::replace_checked;
+pub(crate) use legacy::imported_crate;
 pub use library::{ExportSelection, export_library};
 pub(crate) use location::network_host;
 pub use location::{LocationError, parse_location};

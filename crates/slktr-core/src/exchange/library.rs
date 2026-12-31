@@ -294,6 +294,7 @@ fn exchange_track(
         cues,
         loops: details.loops,
         marks_unread: false,
+        details_unread: false,
     }
 }
 

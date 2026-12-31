@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<NML VERSION="20">
+  <HEAD COMPANY="www.native-instruments.com" PROGRAM="SLKTR"/>
+  <COLLECTION ENTRIES="5">
+    <ENTRY TITLE="Río &quot;Dub&quot; &lt;1&gt; &amp; more" ARTIST="Ñandú Hi-Fi">
+      <LOCATION DIR="/:Music/:Roots &amp; Culture/:" FILE=" Río #1 &lt;dub&gt;.mp3" VOLUME="C:"/>
+      <ALBUM TITLE="Plates &apos;26"/>
+      <INFO GENRE="Dub" COMMENT="first line&#10;second line" KEY="Am" PLAYTIME="245" PLAYTIME_FLOAT="245.000000" RANKING="255" COLOR="2"/>
+      <TEMPO BPM="140.000000" BPM_QUALITY="100"/>
+      <MUSICAL_KEY VALUE="21"/>
+      <CUE_V2 NAME="AutoGrid" DISPL_ORDER="0" TYPE="4" START="250.000000" LEN="0.000000" REPEATS="-1" HOTCUE="-1">
+        <GRID BPM="140.000000"/>
+      </CUE_V2>
+      <CUE_V2 NAME="Intro" DISPL_ORDER="0" TYPE="0" START="250.000000" LEN="0.000000" REPEATS="-1" HOTCUE="0" COLOR="#28E214"/>
+      <CUE_V2 NAME="n.n." DISPL_ORDER="0" TYPE="0" START="200125.000000" LEN="0.000000" REPEATS="-1" HOTCUE="7"/>
+      <CUE_V2 NAME="memory" DISPL_ORDER="0" TYPE="0" START="30000.000000" LEN="0.000000" REPEATS="-1" HOTCUE="-1"/>
+      <CUE_V2 NAME="n.n." DISPL_ORDER="0" TYPE="2" START="240000.000000" LEN="0.000000" REPEATS="-1" HOTCUE="-1"/>
+      <CUE_V2 NAME="Skank" DISPL_ORDER="0" TYPE="5" START="10000.000000" LEN="4000.000000" REPEATS="-1" HOTCUE="4"/>
+      <CUE_V2 NAME="n.n." DISPL_ORDER="0" TYPE="5" START="100000.000000" LEN="3500.000000" REPEATS="-1" HOTCUE="-1"/>
+    </ENTRY>
+    <ENTRY>
+      <LOCATION DIR="/:music/:King&apos;s Set/:" FILE="one drop.wav" VOLUME="\\nas"/>
+      <INFO KEY="F#" RANKING="51"/>
+      <TEMPO BPM="70.500000" BPM_QUALITY="100"/>
+      <MUSICAL_KEY VALUE="6"/>
+      <CUE_V2 NAME="AutoGrid" DISPL_ORDER="0" TYPE="4" START="0.000000" LEN="0.000000" REPEATS="-1" HOTCUE="-1">
+        <GRID BPM="70.500000"/>
+      </CUE_V2>
+      <CUE_V2 NAME="AutoGrid" DISPL_ORDER="0" TYPE="4" START="10000.000000" LEN="0.000000" REPEATS="-1" HOTCUE="-1">
+        <GRID BPM="75.250000"/>
+      </CUE_V2>
+    </ENTRY>
+    <ENTRY>
+      <LOCATION DIR="/:Contents/:" FILE="日本 mix.aiff" VOLUME="USB STICK"/>
+    </ENTRY>
+    <ENTRY>
+      <LOCATION DIR="/:Users/:dj/:Music/:" FILE="a.mp3" VOLUME="Macintosh HD"/>
+    </ENTRY>
+    <ENTRY>
+      <LOCATION DIR="/:home/:dj/:Música/:" FILE="steppers+vip.flac " VOLUME="Macintosh HD"/>
+    </ENTRY>
+  </COLLECTION>
+  <PLAYLISTS>
+    <NODE TYPE="FOLDER" NAME="$ROOT">
+      <SUBNODES COUNT="3">
+        <NODE TYPE="FOLDER" NAME="Sets &amp; more">
+          <SUBNODES COUNT="2">
+            <NODE TYPE="PLAYLIST" NAME="Warm up">
+              <PLAYLIST ENTRIES="4" TYPE="LIST" UUID="6b6ea94a77cb0bee47f3b129809ef0f7">
+                <ENTRY>
+                  <PRIMARYKEY TYPE="TRACK" KEY="C:/:Music/:Roots &amp; Culture/: Río #1 &lt;dub&gt;.mp3"/>
+                </ENTRY>
+                <ENTRY>
+                  <PRIMARYKEY TYPE="TRACK" KEY="Macintosh HD/:Users/:dj/:Music/:a.mp3"/>
+                </ENTRY>
+                <ENTRY>
+                  <PRIMARYKEY TYPE="TRACK" KEY="C:/:Music/:Roots &amp; Culture/: Río #1 &lt;dub&gt;.mp3"/>
+                </ENTRY>
+                <ENTRY>
+                  <PRIMARYKEY TYPE="TRACK" KEY="\\nas/:music/:King&apos;s Set/:one drop.wav"/>
+                </ENTRY>
+              </PLAYLIST>
+            </NODE>
+            <NODE TYPE="FOLDER" NAME="Later">
+              <SUBNODES COUNT="1">
+                <NODE TYPE="PLAYLIST" NAME="Empty">
+                  <PLAYLIST ENTRIES="0" TYPE="LIST" UUID="7777c8a46ff313f7b58b4e6de7507c22">
+                  </PLAYLIST>
+                </NODE>
+              </SUBNODES>
+            </NODE>
+          </SUBNODES>
+        </NODE>
+        <NODE TYPE="PLAYLIST" NAME="Warm up">
+          <PLAYLIST ENTRIES="2" TYPE="LIST" UUID="b57b55f886361427bca50a86dd82922b">
+            <ENTRY>
+              <PRIMARYKEY TYPE="TRACK" KEY="USB STICK/:Contents/:日本 mix.aiff"/>
+            </ENTRY>
+            <ENTRY>
+              <PRIMARYKEY TYPE="TRACK" KEY="Macintosh HD/:home/:dj/:Música/:steppers+vip.flac "/>
+            </ENTRY>
+          </PLAYLIST>
+        </NODE>
+        <NODE TYPE="PLAYLIST" NAME="_LOOPS">
+          <PLAYLIST ENTRIES="0" TYPE="LIST" UUID="a8cf8aba4b043c257149589513f9b3a4">
+          </PLAYLIST>
+        </NODE>
+      </SUBNODES>
+    </NODE>
+  </PLAYLISTS>
+</NML>

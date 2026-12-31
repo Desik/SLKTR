@@ -143,6 +143,42 @@ pub struct ExchangeTrack {
     /// here does not mean that the DJ removed them.
     #[serde(skip)]
     pub marks_unread: bool,
+    /// The source only names this file here, and says nothing about it.
+    #[serde(skip)]
+    pub details_unread: bool,
+}
+
+impl ExchangeTrack {
+    /// Puts what `last` knew in the places that this read could not fill. An empty place is news
+    /// only if the read was `complete` and looked there.
+    pub(super) fn fill_unread(&mut self, last: &Self, complete: bool) {
+        if self.details_unread || !complete {
+            fn fill<T: Clone>(value: &mut Option<T>, last: &Option<T>) {
+                if value.is_none() {
+                    value.clone_from(last);
+                }
+            }
+            fill(&mut self.title, &last.title);
+            fill(&mut self.artist, &last.artist);
+            fill(&mut self.album, &last.album);
+            fill(&mut self.genre, &last.genre);
+            fill(&mut self.comments, &last.comments);
+            fill(&mut self.duration, &last.duration);
+            fill(&mut self.key, &last.key);
+            fill(&mut self.rating, &last.rating);
+            fill(&mut self.color, &last.color);
+            if self.bpm.is_none() && self.tempo.is_empty() {
+                self.bpm = last.bpm;
+                self.tempo.clone_from(&last.tempo);
+            }
+        }
+        if self.marks_unread || (!complete && self.cues.is_empty()) {
+            self.cues.clone_from(&last.cues);
+        }
+        if self.marks_unread || (!complete && self.loops.is_empty()) {
+            self.loops.clone_from(&last.loops);
+        }
+    }
 }
 
 /// From `start` on, beats follow each other at `bpm`.
