@@ -215,6 +215,7 @@ fn reads_a_traktor_3_collection() {
     assert_eq!(count(WarningKind::RepeatedCueSlot), 1);
     assert_eq!(count(WarningKind::InvalidLoop), 1);
     assert_eq!(count(WarningKind::InvalidCue), 1);
+    assert!(track.marks_unread, "a dropped mark is not a removed one");
     assert_eq!(count(WarningKind::UnsupportedField), 2, "label, remix set");
 }
 

@@ -17,7 +17,8 @@ pub use marks::Marks;
 
 use crate::audio::packets::read_packets;
 use crate::exchange::{
-    ExchangeCue, LibraryExchange, SavedLoop, WarningKind, Warnings, network_host, replace_checked,
+    ExchangeCue, ExchangeFormat, LibraryExchange, SavedLoop, WarningKind, Warnings, network_host,
+    replace_checked,
 };
 use crate::track_meta::{FileFingerprint, HotCue, path_cache_key};
 use container::{Kind, Layout};
@@ -169,6 +170,13 @@ pub fn add_file_marks(
     trusted_hosts: &[String],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    // Other sources keep their cues in a library. A file without any would look like removed cues.
+    if !matches!(
+        exchange.format,
+        ExchangeFormat::Serato | ExchangeFormat::SeratoSqlite
+    ) {
+        return Ok(());
+    }
     for track in exchange.tracks.iter_mut().filter(|t| t.marks_unread) {
         if cancelled() {
             return Err("stopped".to_owned());

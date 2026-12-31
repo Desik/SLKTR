@@ -183,8 +183,9 @@ fn list_level(
         };
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        // macOS leaves a `._name` file of its own beside each file on some drives.
-        if name.starts_with('.') {
+        // macOS leaves a `._name` file of its own beside each file on some drives. Any other name
+        // with a dot can be a list.
+        if name.starts_with("._") || name == ".DS_Store" {
             continue;
         }
         // It can stand for a folder of lists, and nobody looks where it leads.
@@ -498,7 +499,7 @@ impl Library<'_> {
             }
         };
         self.entries += order.len();
-        if self.entries > MAX_ENTRIES || self.exchange.tracks.len() > MAX_TRACKS {
+        if self.entries > MAX_ENTRIES || self.exchange.tracks.len() + tracks.len() > MAX_TRACKS {
             return Err("The VirtualDJ lists have too many entries.".into());
         }
         let mut places = Vec::with_capacity(tracks.len());

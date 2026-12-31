@@ -16,6 +16,8 @@ use std::path::Path;
 
 /// About half a million tracks.
 const MAX_FILE: u64 = 64_000_000;
+/// Short lines would otherwise take many times the size of the file in memory.
+const MAX_ENTRIES: usize = 1_000_000;
 
 /// How a playlist names its files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,6 +80,9 @@ pub fn read(path: &Path) -> Result<LibraryExchange, String> {
             exchange.tracks.len() - 1
         });
         playlist.tracks.push(index);
+        if playlist.tracks.len() > MAX_ENTRIES {
+            return Err("The playlist has too many entries.".into());
+        }
     }
     exchange.playlists.push(playlist);
     Ok(exchange)

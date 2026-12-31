@@ -697,4 +697,10 @@ fn an_exchange_gets_its_cues_from_the_files() {
     assert_eq!(exchange.tracks[0].cues.len(), 1);
     assert_eq!(exchange.tracks[0].loops.len(), 1);
     assert_eq!(exchange.warnings.count(WarningKind::UnreadableMarks), 2);
+
+    // The cues of other programs are not in the file, so it says nothing about them.
+    exchange.format = crate::exchange::ExchangeFormat::EngineDj;
+    exchange.tracks[0].marks_unread = true;
+    add_file_marks(&mut exchange, &[], &|| false).unwrap();
+    assert!(exchange.tracks[0].marks_unread);
 }

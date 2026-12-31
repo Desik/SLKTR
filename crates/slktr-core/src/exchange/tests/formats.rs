@@ -240,6 +240,9 @@ fn hostile_playlists_are_harmless() {
     );
     let found = m3u8::read(&dir.write("long.m3u", "a".repeat(2_000_000))).unwrap();
     assert!(found.tracks.is_empty());
+    // Two bytes for each entry, and a hundred times that in memory.
+    let many = dir.write("many.m3u", "a\n".repeat(1_000_001));
+    assert!(m3u8::read(&many).is_err());
     let huge = std::fs::File::create(dir.0.join("huge.m3u")).unwrap();
     huge.set_len(5_000_000_000).unwrap();
     assert!(m3u8::read(&dir.0.join("huge.m3u")).is_err());
@@ -302,6 +305,7 @@ fn rekordbox_reads_what_rekordbox_writes() {
     assert_eq!(count(WarningKind::RepeatedCueSlot), 1);
     assert_eq!(count(WarningKind::InvalidCue), 1);
     assert_eq!(count(WarningKind::InvalidLoop), 1);
+    assert!(track.marks_unread, "a dropped mark is not a removed one");
     assert_eq!(
         count(WarningKind::UnsupportedField),
         2,

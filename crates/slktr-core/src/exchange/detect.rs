@@ -446,8 +446,10 @@ pub(super) fn run<T: Send + 'static>(
 // ── This computer ─────────────────────────────────────────────────────────────────────────
 
 /// Asks Windows for its folders and the kind of each drive. None of this touches a drive:
-/// `DoNotVerify` keeps it from looking whether a folder is there.
+/// `DoNotVerify` keeps it from looking whether a folder is there. A restricted PowerShell can refuse
+/// to list the drives. It then has to stop before `end`, or network drives would pass for local.
 const ASK_WINDOWS: &str = "[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
 foreach ($name in 'MyDocuments', 'MyMusic', 'LocalApplicationData') {
     'folder|' + $name + '|' + [Environment]::GetFolderPath($name, 'DoNotVerify')
 }

@@ -148,6 +148,9 @@ fn lists_and_folders_come_from_the_drive() {
     write("MyLists/Sets.vdjfolder", &list(&[]));
     write("MyLists/Party.vdjfolder", &list(&[("E:/Other/new.mp3", 0)]));
     write("MyLists/._Party.vdjfolder", "junk");
+    write("MyLists/.DS_Store", "junk");
+    // A name of the DJ, not one of the system.
+    write("MyLists/.Later.vdjfolder", &list(&[]));
     write("MyLists/order", "junk");
     write("Folders/Old/Best.vdjfolder", &list(&[("netsearch://x", 0)]));
     write(
@@ -163,6 +166,7 @@ fn lists_and_folders_come_from_the_drive() {
     assert_eq!(
         names(&exchange),
         [
+            (0, ".Later", false, vec![]),
             (0, "Party", false, vec![3]),
             (0, "Sets", false, vec![]),
             (1, "Warm up", false, vec![0, 2, 2]),
