@@ -528,6 +528,22 @@ pub(crate) fn apply_export_stage_env(state: &mut State) {
     recording::export::stage(state, stage.trim(), multitrack, rate);
 }
 
+/// Snapshot / verification hook for the import and export window. The stages are in
+/// `transfer/staging.rs`, and `merge@es` shows one in Spanish. Headless only, and never on real
+/// folders.
+pub(crate) fn apply_transfer_stage_env(state: &mut State) {
+    if rune::is_headless()
+        && let Ok(stage) = std::env::var("SLKTR_STAGE_TRANSFER")
+    {
+        let stage = stage.trim();
+        let spanish = stage.strip_suffix("@es");
+        if spanish.is_some() {
+            state.settings.locale = slktr_core::tooltips::Locale::Es;
+        }
+        state.stage_transfer(spanish.unwrap_or(stage));
+    }
+}
+
 fn live_preview_waveform() -> [f32; INPUT_WAVEFORM_BINS] {
     std::array::from_fn(|index| {
         let t = index as f32 / (INPUT_WAVEFORM_BINS - 1) as f32;

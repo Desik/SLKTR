@@ -622,6 +622,57 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Exportación",
             "Mira cuánto falta o cancela. Puedes seguir mezclando.",
         )),
+        Id::TransferOpen => Some(tip(
+            "Importar y exportar",
+            "Trae o entrega una biblioteca de otro programa de DJ.",
+        )),
+        Id::TransferClose => Some(tip("Cerrar", "Una importación o exportación continúa.")),
+        Id::TransferSearch => Some(tip(
+            "Buscar de nuevo",
+            "Mira donde los programas de DJ guardan sus bibliotecas. Nunca en la red.",
+        )),
+        Id::TransferFile => Some(tip(
+            "Elegir un archivo",
+            "XML, NML, M3U8, un crate de Serato o una base de datos.",
+        )),
+        Id::TransferFolder => Some(tip(
+            "Elegir una carpeta",
+            "Una carpeta _Serato_, Engine o Traktor, o una unidad USB.",
+        )),
+        Id::TransferReview => Some(tip("Revisar", "Mira qué cambia antes de importar.")),
+        Id::TransferReimport => Some(tip(
+            "Importar otra vez",
+            "Añade y actualiza. No quita nada.",
+        )),
+        Id::TransferMerge => Some(tip("Merge", "Añade y actualiza. No quita nada.")),
+        Id::TransferMirror => Some(tip(
+            "Mirror",
+            "También quita lo que esta fuente trajo y ya no tiene.",
+        )),
+        Id::TransferNetwork => Some(tip(
+            "Archivos de la red",
+            "SLKTR solo abre archivos de otro equipo si aceptas.",
+        )),
+        Id::TransferImport => Some(tip(
+            "Importar",
+            "Guarda antes una copia. Tus archivos de música no cambian.",
+        )),
+        Id::TransferCancel => Some(tip("Cancelar", "No cambia nada más.")),
+        Id::TransferHide => Some(tip("Ocultar", "La línea inferior avisa cuando termina.")),
+        Id::TransferWhat => Some(tip(
+            "Qué exportar",
+            "Toda la biblioteca, o algunos crates con sus pistas.",
+        )),
+        Id::TransferFormat => Some(tip("Formato", "El programa de DJ que lee la exportación.")),
+        Id::TransferPaths => Some(tip("Rutas", "Cómo una lista apunta a la música.")),
+        Id::TransferCues => Some(tip(
+            "Cues en los archivos",
+            "Serato lee los cues de los archivos. No se puede deshacer.",
+        )),
+        Id::TransferExport => Some(tip(
+            "Exportar",
+            "Escribe archivos para otro programa de DJ y los comprueba.",
+        )),
         Id::ExportClose => Some(tip(
             "Cerrar",
             "La grabación se conserva. Una exportación en curso continúa.",

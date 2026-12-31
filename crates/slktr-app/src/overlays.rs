@@ -11,6 +11,8 @@ pub(crate) enum Editor {
     LibraryCare,
     /// The export of the waiting take. It lives in `State::take_export`.
     Export,
+    /// IMPORT AND EXPORT. Its state lives in `State::transfer`.
+    Transfer,
     SmartCrate(Box<SmartCrateModal>),
     TrackTags(Box<TrackTagModal>),
 }
@@ -104,6 +106,9 @@ impl State {
         self.care.clear_review();
         if self.export_window_open() {
             self.export_window_closed();
+        }
+        if self.transfer_open() {
+            self.transfer_window_closed();
         }
         match &mut self.modal {
             Some(Modal::Confirm { over, .. }) => *over = None,

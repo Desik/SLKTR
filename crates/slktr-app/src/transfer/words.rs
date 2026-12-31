@@ -1,0 +1,481 @@
+//! What the IMPORT AND EXPORT window says, in English and Spanish. Merge, Mirror and the names of
+//! programs and formats are the same in both.
+
+use super::{ListKind, Notice};
+use slktr_core::exchange::{
+    Blocked, ExchangeFormat, Field, ImportSummary, KeepReason, TrackAction, TrackChange, Warning,
+    WarningKind,
+};
+use slktr_core::tooltips::Locale;
+
+pub(crate) fn pick<T>(locale: Locale, en: T, es: T) -> T {
+    match locale {
+        Locale::En => en,
+        Locale::Es => es,
+    }
+}
+
+/// `1,120`, and `1120` in Spanish, which groups from five digits on.
+pub(crate) fn number(locale: Locale, count: usize) -> String {
+    let digits = count.to_string();
+    if locale == Locale::Es && digits.len() < 5 {
+        return digits;
+    }
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(pick(locale, ',', '.'));
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// `1 track` or `212 tracks`.
+pub(crate) fn count(locale: Locale, n: usize, one: (&str, &str), many: (&str, &str)) -> String {
+    let (en, es) = if n == 1 { one } else { many };
+    format!("{} {}", number(locale, n), pick(locale, en, es))
+}
+
+pub(crate) fn tracks(locale: Locale, n: usize) -> String {
+    count(locale, n, ("track", "pista"), ("tracks", "pistas"))
+}
+
+pub(crate) fn playlists(locale: Locale, n: usize) -> String {
+    count(locale, n, ("playlist", "lista"), ("playlists", "listas"))
+}
+
+pub(crate) fn entries(locale: Locale, n: usize) -> String {
+    count(
+        locale,
+        n,
+        ("playlist entry", "entrada de lista"),
+        ("playlist entries", "entradas de listas"),
+    )
+}
+
+pub(crate) fn crates(locale: Locale, n: usize) -> String {
+    count(locale, n, ("crate", "crate"), ("crates", "crates"))
+}
+
+pub(crate) fn music_files(locale: Locale, n: usize) -> String {
+    count(
+        locale,
+        n,
+        ("music file", "archivo de música"),
+        ("music files", "archivos de música"),
+    )
+}
+
+pub(crate) fn program(locale: Locale, format: ExchangeFormat) -> &'static str {
+    match format {
+        ExchangeFormat::M3u8 => pick(locale, "Playlist (M3U8)", "Lista (M3U8)"),
+        _ => format.program(),
+    }
+}
+
+/// Why a library that was found has no REVIEW button.
+pub(crate) fn blocked(locale: Locale, reason: Blocked) -> &'static str {
+    match reason {
+        Blocked::UnknownVersion => pick(
+            locale,
+            reason.message(),
+            "SLKTR no puede leer esta versión.",
+        ),
+    }
+}
+
+/// The program in a sentence. A playlist file is not a program.
+pub(crate) fn source(locale: Locale, format: ExchangeFormat) -> &'static str {
+    match format {
+        ExchangeFormat::M3u8 => pick(locale, "the playlist", "la lista"),
+        _ => program(locale, format),
+    }
+}
+
+pub(crate) fn notice(locale: Locale, notice: &Notice) -> String {
+    match notice {
+        Notice::LibraryChanged => pick(
+            locale,
+            "Something changed. Check the numbers again.",
+            "Algo ha cambiado. Revisa los números otra vez.",
+        )
+        .into(),
+        Notice::ExportChanged => pick(
+            locale,
+            "Something changed. Check it again.",
+            "Algo ha cambiado. Revísalo otra vez.",
+        )
+        .into(),
+        Notice::Text(text) => text.clone(),
+    }
+}
+
+pub(crate) fn list_title(locale: Locale, kind: ListKind, format: ExchangeFormat) -> String {
+    let (en, es) = match kind {
+        ListKind::New => ("NEW TRACKS", "PISTAS NUEVAS"),
+        ListKind::Updated => ("UPDATED TRACKS", "PISTAS ACTUALIZADAS"),
+        ListKind::Unchanged => ("UNCHANGED TRACKS", "PISTAS SIN CAMBIOS"),
+        ListKind::Duplicates => ("DUPLICATES", "PISTAS DUPLICADAS"),
+        ListKind::Missing => ("MISSING FILES", "PISTAS SIN ARCHIVO"),
+        ListKind::Unsupported => ("NOT SUPPORTED", "PISTAS NO COMPATIBLES"),
+        ListKind::OwnEdits => ("YOUR OWN EDITS", "TUS CAMBIOS"),
+        ListKind::Gone => {
+            let name = source(locale, format).to_uppercase();
+            return pick(
+                locale,
+                format!("NO LONGER IN {name}"),
+                format!("YA NO ESTÁ EN {name}"),
+            );
+        }
+    };
+    pick(locale, en, es).to_owned()
+}
+
+/// One line below the title of a list.
+pub(crate) fn list_note(
+    locale: Locale,
+    kind: ListKind,
+    rows: usize,
+    summary: &ImportSummary,
+) -> String {
+    let (en, es) = match kind {
+        ListKind::Gone => {
+            let (gone, stay) = (summary.removed, rows - summary.removed.min(rows));
+            return pick(
+                locale,
+                format!(
+                    "{} {} removed. {} {}.",
+                    tracks(locale, gone),
+                    if gone == 1 { "is" } else { "are" },
+                    number(locale, stay),
+                    if stay == 1 { "stays" } else { "stay" }
+                ),
+                format!(
+                    "Se {} {}. Se {} {}.",
+                    if gone == 1 { "quita" } else { "quitan" },
+                    tracks(locale, gone),
+                    if stay == 1 { "queda" } else { "quedan" },
+                    number(locale, stay)
+                ),
+            );
+        }
+        ListKind::Missing => (
+            "SLKTR keeps their details until you find the files.",
+            "SLKTR guarda sus datos hasta que encuentres los archivos.",
+        ),
+        ListKind::OwnEdits => (
+            "SLKTR keeps what you changed.",
+            "SLKTR conserva lo que cambiaste.",
+        ),
+        ListKind::Duplicates => (
+            "The same file again. It is imported once.",
+            "El mismo archivo otra vez. Se importa una vez.",
+        ),
+        ListKind::Unsupported => ("SLKTR cannot play them.", "SLKTR no puede reproducirlas."),
+        _ => return tracks(locale, rows),
+    };
+    pick(locale, en, es).to_owned()
+}
+
+fn field(locale: Locale, field: Field) -> &'static str {
+    let (en, es) = match field {
+        Field::Title => ("title", "título"),
+        Field::Artist => ("artist", "artista"),
+        Field::Album => ("album", "álbum"),
+        Field::Genre => ("genre", "género"),
+        Field::Comments => ("comments", "comentarios"),
+        Field::Tempo => ("BPM and beat grid", "BPM y beat grid"),
+        Field::Key => ("key", "tono"),
+        Field::Rating => ("rating", "nota"),
+        Field::Color => ("color", "color"),
+        Field::Cues => ("hot cues", "hot cues"),
+        Field::Loops => ("loops", "loops"),
+    };
+    pick(locale, en, es)
+}
+
+fn fields(locale: Locale, list: &[Field]) -> String {
+    let names: Vec<_> = list.iter().map(|name| field(locale, *name)).collect();
+    let text = names.join(", ");
+    let mut letters = text.chars();
+    letters
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .chain(letters)
+        .collect()
+}
+
+/// What happens to one track of a list.
+pub(crate) fn outcome(locale: Locale, kind: ListKind, change: &TrackChange) -> String {
+    let t = |en: &str, es: &str| pick(locale, en, es).to_owned();
+    match (kind, change.action) {
+        (ListKind::OwnEdits, _) => fields(locale, &change.kept),
+        (ListKind::Missing, _) => t("File not found", "Archivo no encontrado"),
+        (_, TrackAction::Update) if !change.changed.is_empty() => fields(locale, &change.changed),
+        (_, TrackAction::Add) if change.missing => t("New, file not found", "Nueva, sin archivo"),
+        (_, TrackAction::Add) => t("New", "Nueva"),
+        (_, TrackAction::Update) => t("Updated", "Actualizada"),
+        (_, TrackAction::Unchanged) => t("Unchanged", "Sin cambios"),
+        (_, TrackAction::Duplicate) => t("Duplicate", "Duplicada"),
+        (_, TrackAction::Unsupported) => t("Not supported", "No compatible"),
+        (_, TrackAction::NotOpened) => t("Left out", "No incluida"),
+        (_, TrackAction::Remove) => t("Remove", "Quitar"),
+        (_, TrackAction::Keep(reason)) => {
+            let (en, es) = match reason {
+                KeepReason::NotFromSource => ("you had it before", "ya la tenías"),
+                KeepReason::OtherSource => ("another import has it", "está en otra importación"),
+                KeepReason::LibraryFolder => ("in a library folder", "en una carpeta tuya"),
+                KeepReason::InUse => ("in a crate or on a deck", "en un crate o deck"),
+                KeepReason::Edited => ("edited or played", "editada o tocada"),
+            };
+            pick(locale, format!("Keep: {en}"), format!("Queda: {es}"))
+        }
+    }
+}
+
+/// Why a music file did not get its cues, without the path in front.
+pub(crate) fn not_changed(locale: Locale, reason: &str) -> String {
+    let reason = reason
+        .rsplit_once("was not changed: ")
+        .map_or(reason, |(_, reason)| reason);
+    let (en, es) = match reason {
+        "it is on a deck" => ("on a deck", "en un deck"),
+        "it is read-only or not a file" => ("read-only", "solo lectura"),
+        "another program changed the file" => ("another program uses it", "otro programa lo usa"),
+        "SLKTR cannot write cues into this kind of file" => ("not supported", "no compatible"),
+        _ if locale == Locale::Es => ("", "etiquetas poco comunes o dañadas"),
+        _ => (reason, ""),
+    };
+    pick(
+        locale,
+        format!("Not changed: {en}"),
+        format!("Sin cambios: {es}"),
+    )
+}
+
+/// One short sentence for each thing that is lost or needs attention.
+pub(crate) fn warning(locale: Locale, warning: &Warning) -> String {
+    let n = number(locale, warning.count);
+    let one = warning.count == 1;
+    let names = warning.examples.join(", ");
+    // The English and Spanish noun for this number.
+    let c = |single: (&'static str, &'static str), many: (&'static str, &'static str)| {
+        count(locale, warning.count, single, many)
+    };
+    let track = || tracks(locale, warning.count);
+    let value = || c(("value", "valor"), ("values", "valores"));
+    let en_es = |en: String, es: String| pick(locale, en, es);
+    let are = pick(
+        locale,
+        if one { "is" } else { "are" },
+        if one { "se muestra" } else { "se muestran" },
+    );
+    use WarningKind::*;
+    match warning.kind {
+        UnsupportedLocation => en_es(
+            format!("{} left out: the location cannot be used.", track()),
+            format!("{} sin incluir: la ubicación no sirve.", track()),
+        ),
+        Stream => {
+            let what = c(
+                ("internet stream", "pista de internet"),
+                ("internet streams", "pistas de internet"),
+            );
+            en_es(format!("{what} left out."), format!("{what} sin incluir."))
+        }
+        MissingTrackId => en_es(
+            format!("{} left out: no ID.", track()),
+            format!("{} sin incluir: no tienen ID.", track()),
+        ),
+        RepeatedTrackId => en_es(
+            format!("{} with the ID of another one.", track()),
+            format!("{} con el ID de otra.", track()),
+        ),
+        UnknownPlaylistTrack => {
+            let what = entries(locale, warning.count);
+            en_es(
+                format!("{what} left out: the track is not there."),
+                format!("{what} sin incluir: la pista no está."),
+            )
+        }
+        CountMismatch => {
+            let what = playlists(locale, warning.count);
+            en_es(
+                format!("{what} with more or fewer entries than stated."),
+                format!("{what} con más o menos entradas de las indicadas."),
+            )
+        }
+        InvalidCue | InvalidLoop | InvalidTempo | InvalidBpm | InvalidRating | InvalidColor => {
+            let what = match warning.kind {
+                InvalidCue => c(("hot cue", "hot cue"), ("hot cues", "hot cues")),
+                InvalidLoop => c(("loop", "loop"), ("loops", "loops")),
+                InvalidTempo => c(
+                    ("tempo marker", "marca de tempo"),
+                    ("tempo markers", "marcas de tempo"),
+                ),
+                InvalidBpm => c(
+                    ("BPM value", "valor de BPM"),
+                    ("BPM values", "valores de BPM"),
+                ),
+                InvalidRating => c(("rating", "nota"), ("ratings", "notas")),
+                _ => c(("color", "color"), ("colors", "colores")),
+            };
+            en_es(
+                format!("{what} left out: not valid."),
+                format!("{what} sin incluir: no es válido."),
+            )
+        }
+        UnknownKey => en_es(
+            format!("{n} unknown keys left out: {names}."),
+            format!("{n} tonos desconocidos sin incluir: {names}."),
+        ),
+        VariableTempo => en_es(
+            format!("{} with a changing tempo. Check the beat grid.", track()),
+            format!("{} con tempo variable. Revisa el beat grid.", track()),
+        ),
+        GuessedEncoding => en_es(
+            "Check names with accents. The file has an old text type.".into(),
+            "Revisa los nombres con acentos. El archivo usa un texto antiguo.".into(),
+        ),
+        DamagedText => en_es(
+            format!("{} damaged and left out.", value()),
+            format!("{} con daños, sin incluir.", value()),
+        ),
+        UnsupportedField => en_es(
+            format!("SLKTR has no place for {}: {names}.", value()),
+            format!("SLKTR no tiene lugar para {}: {names}.", value()),
+        ),
+        DamagedRecord => {
+            let what = c(
+                ("damaged entry", "entrada dañada"),
+                ("damaged entries", "entradas dañadas"),
+            );
+            en_es(
+                format!("{what} left out: {names}."),
+                format!("{what} sin incluir: {names}."),
+            )
+        }
+        UnreadableMarks => en_es(
+            format!("Cues of {} could not be read: {names}.", track()),
+            format!("No se pudieron leer los cues de {}: {names}.", track()),
+        ),
+        ProtectedFile => {
+            let what = c(
+                ("protected file", "archivo protegido"),
+                ("protected files", "archivos protegidos"),
+            );
+            en_es(format!("{what} left out."), format!("{what} sin incluir."))
+        }
+        UnknownVersion => en_es(
+            format!("SLKTR does not know version {names} of this library."),
+            format!("SLKTR no conoce la versión {names} de esta biblioteca."),
+        ),
+        MissingPart => en_es(
+            format!("Parts of the library were not found: {names}."),
+            format!("No se encontraron partes de la biblioteca: {names}."),
+        ),
+        MemoryCue => {
+            let what = c(("memory cue", "memory cue"), ("memory cues", "memory cues"));
+            en_es(
+                format!("{what} {are} not shown. SLKTR has hot cues only."),
+                format!("{what} no {are}. SLKTR solo tiene hot cues."),
+            )
+        }
+        CueType => {
+            let what = c(
+                ("fade or load marker", "marca de fundido o carga"),
+                ("fade or load markers", "marcas de fundido o carga"),
+            );
+            en_es(
+                format!("{what} {are} not shown."),
+                format!("{what} no {are}."),
+            )
+        }
+        CueBeyondPads => {
+            let what = c(("hot cue", "hot cue"), ("hot cues", "hot cues"));
+            en_es(
+                format!("{what} {are} kept, but the deck shows four."),
+                format!("{what} en reserva: el deck muestra cuatro."),
+            )
+        }
+        RepeatedCueSlot => {
+            let what = c(("hot cue", "hot cue"), ("hot cues", "hot cues"));
+            en_es(
+                format!("{what} in the slot of another one."),
+                format!("{what} en el lugar de otro."),
+            )
+        }
+        UnsupportedAudio => en_es(
+            format!("{} left out: SLKTR cannot play the file.", track()),
+            format!("{} sin incluir: SLKTR no lee el archivo.", track()),
+        ),
+        UntrustedNetwork => en_es(
+            format!("{} on the network not opened.", track()),
+            format!("{} en la red sin abrir.", track()),
+        ),
+        NotInFormat => en_es(
+            format!("No place in this format: {names}."),
+            format!("Sin lugar en este formato: {names}."),
+        ),
+        UnwritablePath => en_es(
+            format!("{}: the path cannot be written.", track()),
+            format!("{}: la ruta no se puede escribir.", track()),
+        ),
+        RemovedCharacters => {
+            let what = c(("name", "nombre"), ("names", "nombres"));
+            en_es(
+                format!("{what} without characters that are not allowed."),
+                format!("{what} sin caracteres no permitidos."),
+            )
+        }
+        AbsolutePath => en_es(
+            format!("{} on another drive, with a full path.", track()),
+            format!("{} en otra unidad, con ruta completa.", track()),
+        ),
+        MovedToMemory => {
+            let what = c(
+                ("cue or loop", "cue o loop"),
+                ("cues or loops", "cues o loops"),
+            );
+            en_es(
+                format!("{what} without a free slot."),
+                format!("{what} sin lugar libre."),
+            )
+        }
+        MovedSlot => {
+            let what = c(("loop", "loop"), ("loops", "loops"));
+            en_es(
+                format!("{what} moved to another slot."),
+                format!("{what} en otro lugar."),
+            )
+        }
+        RoundedTempo => en_es(
+            "Tempos have two decimals.".into(),
+            "Los tempos tienen dos decimales.".into(),
+        ),
+        SmartCrate => c(
+            ("Smart Crate.", "Smart Crate."),
+            ("Smart Crates.", "Smart Crates."),
+        ),
+        UnreadableLoops => en_es(
+            format!("Loops of {}.", track()),
+            format!("Loops de {}.", track()),
+        ),
+        OtherDrive => {
+            let what = tracks(locale, warning.count);
+            en_es(
+                format!("{what} on another drive."),
+                format!("{what} en otra unidad."),
+            )
+        }
+        RenamedPlaylist => {
+            let what = playlists(locale, warning.count);
+            en_es(
+                format!("{what} with a changed name: {names}."),
+                format!("{what} con otro nombre: {names}."),
+            )
+        }
+    }
+}

@@ -119,6 +119,10 @@ tooltip_ids! {
     ExportClose, ExportStems, ExportMain, ExportMp3, ExportTrim, ExportLevel, ExportLists,
     ExportStart, ExportHide, ExportCancel, ExportKeep, ExportMore, ExportDeleteOriginal,
     ExportListEdit, ExportListRemove,
+    TransferOpen, TransferClose, TransferSearch, TransferFile, TransferFolder, TransferReview,
+    TransferReimport, TransferMerge, TransferMirror, TransferNetwork, TransferImport,
+    TransferCancel, TransferHide, TransferWhat, TransferFormat, TransferPaths, TransferCues,
+    TransferExport,
     RecordMultitrack, RecordQuickSave, RecordTrackSeconds,
 }
 
@@ -648,6 +652,54 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         Id::FooterExportProgress => tip(
             "Export",
             "See how far the export is, or cancel it. You can keep mixing.",
+        ),
+        Id::TransferOpen => tip(
+            "Import and export",
+            "Bring in or hand over a library of another DJ program.",
+        ),
+        Id::TransferClose => tip("Close", "An import or export goes on."),
+        Id::TransferSearch => tip(
+            "Search again",
+            "Looks where DJ programs keep their libraries. Never on the network.",
+        ),
+        Id::TransferFile => tip(
+            "Choose a file",
+            "XML, NML, M3U8, a Serato crate or a database.",
+        ),
+        Id::TransferFolder => tip(
+            "Choose a folder",
+            "A _Serato_, Engine or Traktor folder, or a USB drive.",
+        ),
+        Id::TransferReview => tip("Review", "See what changes before you import."),
+        Id::TransferReimport => tip("Import again", "Adds and updates. Removes nothing."),
+        Id::TransferMerge => tip("Merge", "Adds and updates. Removes nothing."),
+        Id::TransferMirror => tip(
+            "Mirror",
+            "Also removes what this source brought in and no longer has.",
+        ),
+        Id::TransferNetwork => tip(
+            "Network files",
+            "SLKTR opens files on another computer only if you agree.",
+        ),
+        Id::TransferImport => tip(
+            "Import",
+            "Saves a backup first. Your music files stay as they are.",
+        ),
+        Id::TransferCancel => tip("Cancel", "Changes nothing more."),
+        Id::TransferHide => tip("Hide", "The bottom line tells when it is ready."),
+        Id::TransferWhat => tip(
+            "What to export",
+            "The whole library, or some crates with their tracks.",
+        ),
+        Id::TransferFormat => tip("Format", "The DJ program that reads the export."),
+        Id::TransferPaths => tip("Paths", "How a playlist file points to the music."),
+        Id::TransferCues => tip(
+            "Cues in music files",
+            "Serato reads cues from the music files. There is no undo.",
+        ),
+        Id::TransferExport => tip(
+            "Export",
+            "Writes files for another DJ program and checks them.",
         ),
         Id::ExportClose => tip("Close", "The recording stays. A running export goes on."),
         Id::ExportStems => tip(

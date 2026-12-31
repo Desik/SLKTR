@@ -3,7 +3,7 @@
 //! actions for loading decks, toggling Queue and relinking missing tracks. Also renders the
 //! right-click context menu overlay shared by the sidebar and track table.
 
-use super::actions::{choose_crate_folder, import_crate};
+use super::actions::choose_crate_folder;
 use super::learn::KeyModeControl;
 use super::library_sidebar::CRATE_EDIT_INPUT_KEY;
 use super::theme::{
@@ -15,6 +15,7 @@ use crate::track_meta::{
     BpmMultiplier, HarmonicMatch, LibrarySidebarSelection, LibrarySortColumn, LibraryTrackStatus,
     SortDirection,
 };
+use crate::transfer::Tab;
 use crate::{AnalysisScope, LibraryAction, LibraryMenu, PendingModal, State};
 use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
 use slktr_core::actions::ActionId;
@@ -1133,9 +1134,9 @@ fn first_run_empty_state(state: &State, p: &Palette) -> El {
             "Import crates into library",
             p.deck_b,
             compact,
-            |_, tx| import_crate(tx),
+            |state, _| state.open_transfer(Tab::Import),
         )
-        .dynamic_tooltip("Import crates into library", None)
+        .tooltip(TooltipId::TransferOpen)
         .key_mode_press(state, ActionId::LibraryImportCrate)
     };
     if compact {

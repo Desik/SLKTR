@@ -118,8 +118,6 @@ fn picking_a_track_loads_it_paused_on_the_right_deck() {
     {
         let dir = TempDir::new("enter-target");
         let tracks = [1, 2, 3, 4].map(|n| dir.wav(&format!("{n}.wav"), 2));
-        let playlist = dir.0.join("set.m3u");
-        std::fs::write(&playlist, "1.wav\n2.wav\n").unwrap();
         for wanted in 0..2 {
             let mut state = state_with(&tracks.each_ref());
             state.select_crate_deck(wanted);
@@ -141,10 +139,6 @@ fn picking_a_track_loads_it_paused_on_the_right_deck() {
             state.load_track(1 - wanted, tracks[1].clone());
             state.wait_for_deck_loads();
             enter(&mut state, "a load on the other deck", &tracks[2]);
-            state.import_crate_file(playlist.clone());
-            poll_until(&mut state, "import", |state| !state.crate_import_busy());
-            state.library_select_sidebar(track_meta::LibrarySidebarSelection::AllTracks);
-            enter(&mut state, "an import", &tracks[3]);
             state.add_crate_folder(dir.0.clone());
             poll_until(&mut state, "scan", |state| {
                 !state.crate_scanning.contains(&true)

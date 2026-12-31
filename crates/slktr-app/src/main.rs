@@ -38,6 +38,9 @@ mod recording;
 mod sample_loads;
 #[cfg(debug_assertions)]
 mod staging;
+mod transfer;
+#[cfg(test)]
+mod transfer_tests;
 mod ui;
 mod view;
 
@@ -62,8 +65,7 @@ use crate::drop_files::{
 use crate::track_meta::BeatGrid;
 use crate::track_meta::{
     ArtResolver, BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue,
-    ImportedCrate, ImportedPlaylist, KeyNotation, TrackAnalysis, TrackAnalysisCache,
-    path_cache_key,
+    ImportedCrate, KeyNotation, TrackAnalysis, TrackAnalysisCache, path_cache_key,
 };
 use audio::capture::CaptureState;
 use audio::clock::{ClockFrame, MASTER_NONE};
@@ -733,23 +735,6 @@ pub(crate) struct BulkAnalysisJob {
 /// on the UI or real-time audio threads.
 const ART_WORKER_QUEUE_CAPACITY: usize = 16;
 
-// Import metadata often lacks fingerprints. Resolve them alongside relinking,
-// before the worker hands the tree back to the event loop.
-fn fingerprint_import(playlists: &mut [ImportedPlaylist]) {
-    for list in playlists {
-        for track in &mut list.tracks {
-            if !track.missing
-                && track.analysis.fingerprint.is_empty()
-                && crate_list::is_supported_audio(&track.path)
-                && let Some(fingerprint) = FileFingerprint::from_path(&track.path)
-            {
-                track.analysis.fingerprint = fingerprint;
-            }
-        }
-        fingerprint_import(&mut list.children);
-    }
-}
-
 struct ArtRequest {
     path: PathBuf,
     thumb_hash: Option<String>,
@@ -959,6 +944,10 @@ pub enum PendingModal {
     RemoveFolder(PathBuf),
     /// × beside SAVE, with the take's ID.
     DiscardRecording(u64),
+    /// A Mirror import that takes out much of the library.
+    LargeRemoval,
+    /// An export that writes cues into music files.
+    ChangeMusicFiles,
 }
 
 /// The header's settings popovers.
@@ -1097,9 +1086,6 @@ pub struct State {
     analysis_backlog: VecDeque<AnalysisRequest>,
     /// Per-path manual beat-grid/downbeat/hot-cue edits that must survive worker merges.
     manual_analysis_edits: HashMap<String, ManualAnalysisEdits>,
-    import_busy: bool,
-    import_rx: Option<Receiver<Result<ImportedCrate, String>>>,
-    pending_import_deck: usize,
     relink_job: Option<RelinkJob>,
     /// Looks for tracks whose file is gone, on its own thread.
     file_check: Option<Receiver<Vec<PathBuf>>>,
@@ -1241,6 +1227,7 @@ pub struct State {
     recording: RecordingUi,
     recording_view: recording::RecordingView,
     pub(crate) take_export: Option<Box<recording::export::TakeExport>>,
+    pub(crate) transfer: transfer::Transfer,
     /// A take from an earlier run was offered, so the next one follows its result.
     recovered_offered: bool,
     pub sample_names: [String; PAD_COUNT],
@@ -1849,9 +1836,6 @@ impl State {
             analysis_seen: HashMap::new(),
             analysis_backlog: VecDeque::new(),
             manual_analysis_edits: HashMap::new(),
-            import_busy: false,
-            import_rx: None,
-            pending_import_deck: 0,
             relink_job: None,
             file_check: None,
             file_check_again: false,
@@ -1936,6 +1920,7 @@ impl State {
             recording: RecordingUi::Idle,
             recording_view: Default::default(),
             take_export: None,
+            transfer: transfer::Transfer::new(),
             recovered_offered: false,
             sample_names,
             sample_paths: std::array::from_fn(|_| None),
@@ -2078,6 +2063,7 @@ impl State {
             staging::apply_smart_crate_stage_env(&mut state);
             staging::apply_footer_stage_env(&mut state);
             staging::apply_export_stage_env(&mut state);
+            staging::apply_transfer_stage_env(&mut state);
             #[cfg(debug_assertions)]
             state.apply_key_mode_stage_env();
             staging::apply_settings_stage_env(&mut state);
@@ -3870,8 +3856,6 @@ impl State {
             self.crate_scanning[deck] = false;
             self.scanning_root[deck] = None;
         }
-        self.import_rx = None;
-        self.import_busy = false;
         self.relink_job = None;
     }
 
@@ -6983,19 +6967,14 @@ impl State {
         changed
     }
 
-    /// Drawer status line: import first, then bulk-analysis progress and queue/worker state.
+    /// Drawer status line: bulk-analysis progress and queue/worker state.
     pub fn analysis_status_text(&self) -> String {
         format_analysis_status(
-            self.import_busy,
             self.bulk_analysis.as_ref(),
             self.analysis_seen.len(),
             self.analysis_worker.pending(),
             self.analysis_worker.busy(),
         )
-    }
-
-    pub fn crate_import_busy(&self) -> bool {
-        self.import_busy
     }
 
     pub fn relink_busy(&self) -> bool {
@@ -7330,88 +7309,6 @@ impl State {
         false
     }
 
-    /// Imports a Rekordbox XML, Serato crate or M3U on a worker thread. The file dialog and
-    /// parser stay outside the hot-reloaded UI; only the result is applied on the UI thread.
-    pub fn import_crate_file(&mut self, path: PathBuf) {
-        if self.library_job_busy() {
-            self.status = "Wait for the library job to finish.".into();
-            return;
-        }
-        if self.import_busy {
-            self.status = "Wait for the current crate import to finish.".into();
-            return;
-        }
-        let deck = self.active_crate_deck();
-        let display = path.display().to_string();
-        let (sender, receiver) = mpsc::channel();
-        self.import_rx = Some(receiver);
-        self.import_busy = true;
-        self.pending_import_deck = deck;
-        self.library_visible = true;
-        self.crate_deck = deck;
-        self.status = format!("Importing {display}…");
-        let spawned = std::thread::Builder::new()
-            .name("slktr-import".to_owned())
-            .spawn(move || {
-                let result = importers::import_file(&path).map(|mut imported| {
-                    let relinked = importers::relink_missing_tracks(&mut imported, None);
-                    if relinked > 0 {
-                        imported
-                            .warnings
-                            .push(format!("Relinked {relinked} missing track(s)."));
-                    }
-                    fingerprint_import(&mut imported.playlists);
-                    imported
-                });
-                let _ = sender.send(result);
-            });
-        if spawned.is_err() {
-            self.import_rx = None;
-            self.import_busy = false;
-            self.status = "Could not start the crate import worker.".into();
-        }
-    }
-
-    /// Seeds the shared cache from imported metadata and queues audio analysis only for tracks
-    /// still missing BPM, key or a beat grid. Runs on the UI thread but only at the import
-    /// boundary.
-    fn prepare_imported_analysis(&mut self, imported: &ImportedCrate) {
-        for track in imported.all_tracks() {
-            if track.missing || !crate_list::is_supported_audio(&track.path) {
-                continue;
-            }
-            let fingerprint = track.analysis.fingerprint;
-            if fingerprint.is_empty() {
-                continue;
-            }
-            if self.analysis_cache.is_current(&track.path, fingerprint) {
-                if let Some(existing) = self.analysis_cache.get_mut(&track.path) {
-                    existing.fill_missing_from(&track.analysis);
-                }
-            } else {
-                self.manual_analysis_edits
-                    .remove(&path_cache_key(&track.path));
-                // Keep the user's riddim and tags when a changed file replaces its entry.
-                self.analysis_cache.invalidate(&track.path);
-                self.analysis_cache.merge_analysis(
-                    track.path.clone(),
-                    fingerprint,
-                    track.analysis.clone(),
-                );
-            }
-            self.republish_analysis_for_path(&track.path);
-            if self
-                .analysis_cache
-                .get(&track.path)
-                .is_some_and(TrackAnalysis::needs_analysis)
-            {
-                self.queue_analysis(track.path.clone(), fingerprint, None);
-            }
-        }
-        // Cached analysis fields (BPM/key/artist) feed library filters, sorting and search.
-        self.library.invalidate_indexes();
-    }
-
     /// Queues one path for background analysis. Returns true when this call added a new
     /// outstanding request; duplicates and already-complete cache entries return false.
     fn queue_analysis(
@@ -7617,88 +7514,6 @@ impl State {
             self.schedule_library_save();
         }
         changed
-    }
-
-    fn poll_import(&mut self) -> bool {
-        if self.library_job_busy() {
-            return false;
-        }
-        let event = self
-            .import_rx
-            .as_ref()
-            .and_then(|receiver| match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err("crate import worker stopped unexpectedly".to_owned()))
-                }
-            });
-        let Some(result) = event else {
-            return false;
-        };
-        self.import_rx = None;
-        let deck = self.pending_import_deck.min(1);
-        match result {
-            Ok(imported) => {
-                let started = self.snapshot_before_library_change(
-                    "Backing up before crate import",
-                    move |state, backed_up| {
-                        state.import_busy = false;
-                        match backed_up {
-                            Ok(()) => state.apply_imported_crate(deck, imported),
-                            Err(error) => state.status = format!("Crate import cancelled: {error}"),
-                        }
-                    },
-                );
-                if let Err(error) = started {
-                    self.import_busy = false;
-                    self.status = format!("Crate import cancelled: {error}");
-                }
-            }
-            Err(error) => {
-                self.import_busy = false;
-                self.status = format!("Crate import failed: {error}");
-            }
-        }
-        true
-    }
-
-    fn apply_imported_crate(&mut self, deck: usize, imported: ImportedCrate) {
-        let warning_count = imported.warnings.len();
-        let first_warning = imported.warnings.first().cloned();
-        self.prepare_imported_analysis(&imported);
-        let summary = self.crate_for_mut(deck).add_imported_crate(imported);
-        self.library_visible = true;
-        self.crate_deck = deck;
-        self.save_crate();
-        let mut status = if summary.tracks == 0 {
-            format!("Imported {}: no supported tracks.", summary.name)
-        } else {
-            format!(
-                "Imported {}: {} track(s), {} playlist(s).",
-                summary.name, summary.tracks, summary.playlists
-            )
-        };
-        if summary.missing > 0 {
-            status.push_str(&format!(
-                " {} missing file(s); use RELINK in the library to restore them.",
-                summary.missing
-            ));
-        }
-        if summary.skipped > 0 {
-            status.push_str(&format!(" Skipped {} unsupported.", summary.skipped));
-        }
-        if summary.replaced {
-            status.push_str(" Replaced the previous import.");
-        }
-        if warning_count > 0 {
-            status.push_str(&format!(" {warning_count} warning(s)."));
-            if let Some(warning) = first_warning {
-                status.push(' ');
-                status.push_str(&warning);
-            }
-        }
-        self.status = status;
     }
 
     /// Explicit fingerprint validation for cached tracks inside a scanned folder. Only cached
@@ -8573,7 +8388,7 @@ impl State {
     }
 
     fn poll_folder_import(&mut self) -> bool {
-        if self.library_job_busy() {
+        if self.library_worker_busy() {
             return false;
         }
         for deck in 0..2 {
@@ -9101,7 +8916,7 @@ impl State {
             }
         };
         tx.wake_after(CONTROL_STEP);
-        let library_changed = self.poll_library_io();
+        let library_changed = self.poll_library_io() | self.poll_transfer();
         if self.library_writes_paused() {
             // The audio engine keeps running while the worker owns the on-disk library.
             return library_changed || std::mem::take(&mut self.view_dirty);
@@ -9183,7 +8998,6 @@ impl State {
             changed |= self.poll_recording_space();
         }
 
-        changed |= self.poll_import();
         changed |= self.poll_update_checker();
         let analysis_now = Instant::now();
         // Backups and scans only read, so new tracks are still analyzed while one runs.
@@ -9201,7 +9015,7 @@ impl State {
         // poll() re-arms its 33 ms wake each time, so a pending recount runs once due.
         changed |= self.poll_smart_crate_counts(analysis_now);
         if library_idle {
-            changed |= !self.library_job_busy() && self.poll_relink();
+            changed |= !self.library_worker_busy() && self.poll_relink();
             changed |= self.poll_file_check();
             changed |= self.poll_art();
         }
@@ -9822,15 +9636,11 @@ fn deck_pulse_opacity(available: bool, beat_phase: f32, bar_phase: f32) -> f32 {
 }
 
 fn format_analysis_status(
-    import_busy: bool,
     bulk: Option<&BulkAnalysisJob>,
     pending: usize,
     worker_pending: usize,
     worker_busy: bool,
 ) -> String {
-    if import_busy {
-        return "IMPORTING…".to_owned();
-    }
     if let Some(job) = bulk {
         if !job.collector_done {
             return format!("QUEUED {}", job.total_hint);
@@ -10504,6 +10314,9 @@ fn escape_overlay(state: &mut State, tx: &mut Tx) {
     if state.close_top_popover() {
         return;
     }
+    if state.transfer_back() {
+        return;
+    }
     if state.modal.is_some() {
         state.close_editor();
         tx.blur();
@@ -10679,7 +10492,7 @@ fn run_action(state: &mut State, id: ActionId, event: &KeyEvent, tx: &mut Tx) ->
         Id::LibraryNext => state.crate_step(1, tx),
         Id::LibraryLoadSelected => state.load_crate_selected(),
         Id::LibraryAddFolder => ui::actions::choose_crate_folder(tx),
-        Id::LibraryImportCrate => ui::actions::import_crate(tx),
+        Id::LibraryImportCrate => state.open_transfer(transfer::Tab::Import),
         Id::LibraryToggleAnalysis => state.toggle_analysis(),
         Id::LibraryToggleQueue => state.toggle_queue_panel(),
         Id::AutoDjNext => state.trigger_autodj_next(),
@@ -10766,6 +10579,13 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if state.library_writes_paused() && !state.show_exit_confirm() {
+        // HIDE still works while an import is written.
+        let hide = state.transfer_open() && state.transfer.running();
+        match event.key {
+            Key::Escape if hide => state.close_editor(),
+            Key::Tab | Key::Enter if hide => return false,
+            _ => {}
+        }
         return true;
     }
     if let Some(modal) = state.confirmation().cloned() {
@@ -10784,6 +10604,8 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                     PendingModal::ResetLibrary => state.resolve_library_reset(false),
                     PendingModal::RemoveFolder(_) => state.resolve_remove_folder(false),
                     PendingModal::DiscardRecording(_) => state.resolve_discard_take(false),
+                    PendingModal::LargeRemoval => state.resolve_large_removal(false),
+                    PendingModal::ChangeMusicFiles => state.resolve_change_music_files(false),
                 }
                 return true;
             }
@@ -11406,27 +11228,17 @@ mod tests {
                 completed: 0,
                 collector_done: false,
             };
-            assert_eq!(
-                format_analysis_status(false, Some(&job), 0, 0, false),
-                "QUEUED 7"
-            );
+            assert_eq!(format_analysis_status(Some(&job), 0, 0, false), "QUEUED 7");
             job.collector_done = true;
             job.total = 5;
             job.completed = 2;
             assert_eq!(
-                format_analysis_status(false, Some(&job), 3, 1, true),
+                format_analysis_status(Some(&job), 3, 1, true),
                 "ANALYZING 2/5"
             );
-            assert_eq!(
-                format_analysis_status(true, Some(&job), 3, 1, true),
-                "IMPORTING…"
-            );
-            assert_eq!(
-                format_analysis_status(false, None, 3, 1, true),
-                "ANALYZING 1/3"
-            );
-            assert_eq!(format_analysis_status(false, None, 3, 0, false), "QUEUED 3");
-            assert_eq!(format_analysis_status(false, None, 0, 0, false), "");
+            assert_eq!(format_analysis_status(None, 3, 1, true), "ANALYZING 1/3");
+            assert_eq!(format_analysis_status(None, 3, 0, false), "QUEUED 3");
+            assert_eq!(format_analysis_status(None, 0, 0, false), "");
 
             let fingerprint = FileFingerprint {
                 size: 12,
@@ -13669,6 +13481,8 @@ mod tests {
                 PendingModal::ResetLibrary,
                 PendingModal::RemoveFolder(PathBuf::from("Music")),
                 PendingModal::DiscardRecording(1),
+                PendingModal::LargeRemoval,
+                PendingModal::ChangeMusicFiles,
                 PendingModal::DeckDrop(PendingDeckDrop {
                     deck: 0,
                     path: PathBuf::from("replacement.wav"),

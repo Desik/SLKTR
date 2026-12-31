@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::{SettingsTab, hairline, pane, section_title, setting_line};
 use crate::library_care::{ListKind, day_and_time};
+use crate::transfer::Tab;
 use crate::ui::actions::choose_crate_folder;
 use crate::ui::controls::{tiny_button, tiny_button_tx};
 use crate::ui::theme::{Palette, TYPE_BUTTON_SMALL, TYPE_META, label};
@@ -21,11 +22,14 @@ const FOLDER_WORDS: &str = "folders add folder remove analysis analyze";
 const LOADING_WORDS: &str = "loading double-click track deck";
 const HEALTH_WORDS: &str = "library health run scan last scan missing files empty unreadable \
     duplicate groups orphaned records stale artwork entries smart relink merge duplicates deep audio audit bandwidth";
+const TRANSFER_WORDS: &str = "other dj programs import export rekordbox serato traktor engine dj \
+    virtualdj apple music itunes m3u8 crates mirror merge";
 const PLAYED_WORDS: &str = "clear played tracks library maintenance";
 const RESET_WORDS: &str = "reset library maintenance";
 pub(super) const KEYWORDS: &[&str] = &[
     FOLDER_WORDS,
     HEALTH_WORDS,
+    TRANSFER_WORDS,
     LOADING_WORDS,
     PLAYED_WORDS,
     RESET_WORDS,
@@ -435,6 +439,40 @@ fn health_section(state: &State, p: &Palette, busy: bool) -> El {
         .child(audit_line(state, p).mt(3.0))
 }
 
+fn transfer_section(p: &Palette) -> El {
+    let open = |key, caption, tab, tooltip| {
+        compact_button(tiny_button(p, key, caption, false, p.green, move |state| {
+            state.open_transfer(tab);
+        }))
+        .tooltip(tooltip)
+    };
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .child(heading(p, "OTHER DJ PROGRAMS"))
+        .child(
+            setting_line(
+                p,
+                "Bring in or hand over a library",
+                row()
+                    .gap(6.0)
+                    .child(open(
+                        "settings-import",
+                        "IMPORT...",
+                        Tab::Import,
+                        TooltipId::TransferOpen,
+                    ))
+                    .child(open(
+                        "settings-export",
+                        "EXPORT...",
+                        Tab::Export,
+                        TooltipId::TransferExport,
+                    )),
+            )
+            .min_h(30.0),
+        )
+}
+
 fn loading_section(p: &Palette) -> El {
     col()
         .w_full()
@@ -531,6 +569,9 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
     }
     if health {
         body = body.children(care_status(state, p));
+    }
+    if shows(TRANSFER_WORDS) {
+        body = body.child(transfer_section(p));
     }
     if shows(LOADING_WORDS) {
         body = body.child(loading_section(p));

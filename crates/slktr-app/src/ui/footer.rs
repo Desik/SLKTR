@@ -304,6 +304,7 @@ pub(crate) fn footer(state: &State) -> El {
                 ),
         );
     }
+    bar = bar.children(super::transfer_modal::footer_chip(state));
     let status_text = if duplicate_status {
         ""
     } else {

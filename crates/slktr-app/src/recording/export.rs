@@ -441,6 +441,18 @@ pub(crate) fn report_notes(report: &ExportReport, sample_rate: u32) -> Vec<Strin
     notes
 }
 
+/// Opens a folder in the file manager.
+pub(crate) fn show_folder(folder: &Path) -> std::io::Result<()> {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    Command::new(program).arg(folder).spawn().map(drop)
+}
+
 impl State {
     pub(crate) fn take_export_mut(&mut self) -> Option<&mut TakeExport> {
         self.take_export.as_deref_mut()
@@ -790,14 +802,7 @@ impl State {
         let Some(take) = self.take_export.as_ref() else {
             return;
         };
-        let program = if cfg!(windows) {
-            "explorer"
-        } else if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        if let Err(error) = Command::new(program).arg(&take.folder).spawn() {
+        if let Err(error) = show_folder(&take.folder) {
             self.status = format!("Could not open the folder: {error}");
         }
     }

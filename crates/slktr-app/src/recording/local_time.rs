@@ -11,7 +11,7 @@ static OFFSET: AtomicI32 = AtomicI32::new(UNKNOWN);
 
 /// Asks the system on another thread. Summer time can start while SLKTR runs, so ask again for
 /// each take.
-pub(super) fn refresh() {
+pub(crate) fn refresh() {
     if cfg!(test) || rune::is_headless() {
         return;
     }
@@ -107,6 +107,14 @@ pub(super) fn file_stamp(unix: u64) -> Option<String> {
     let (year, month, day) = date(days);
     let (hour, minute) = (minutes / 60, minutes % 60);
     Some(format!("{year}-{month:02}-{day:02} {hour:02}-{minute:02}"))
+}
+
+/// `2026-12-31 22:10`
+pub(crate) fn stamp(unix: u64) -> Option<String> {
+    let (days, minutes) = local(unix)?;
+    let (year, month, day) = date(days);
+    let (hour, minute) = (minutes / 60, minutes % 60);
+    Some(format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}"))
 }
 
 /// `today, 22:10`

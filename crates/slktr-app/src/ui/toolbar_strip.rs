@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::actions::{choose_crate_folder, import_crate};
+use super::actions::choose_crate_folder;
 use super::controls::crossfader_widget;
 use super::dj_master::PANEL_WIDTH;
 use super::learn::KeyModeControl;
@@ -14,6 +14,7 @@ use super::theme::{
 use super::tooltip::{TooltipExt, tr};
 use crate::State;
 use crate::preset::LayoutMode;
+use crate::transfer::Tab;
 use rune::{Color, Cursor, El, el, row, text_input};
 use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
@@ -294,13 +295,13 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
             action("library-import", "IMPORT", &super::icons::IMPORT, 54.)
                 .keyed_tooltip(
                     ActionId::LibraryImportCrate,
-                    tr("Import crate", "Importar crate"),
+                    tr("Import and export", "Importar y exportar"),
                     tr(
-                        "Bring crates from other DJ software into the library.",
-                        "Trae crates de otros programas de DJ a la biblioteca.",
+                        "Bring in or hand over a library of another DJ program.",
+                        "Trae o entrega una biblioteca de otro programa de DJ.",
                     ),
                 )
-                .on_press(|_: &mut State, tx: &mut rune::Tx| import_crate(tx))
+                .on_press(|state: &mut State| state.open_transfer(Tab::Import))
                 .key_mode_press(state, ActionId::LibraryImportCrate),
         )
         .child(

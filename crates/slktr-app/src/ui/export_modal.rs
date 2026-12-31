@@ -21,26 +21,26 @@ use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use slktr_ui::scrollbar::with_scroll_bar_keyed;
 use std::path::Path;
 
-const WIDTH: f32 = 620.0;
-const PAD: f32 = 14.0;
+pub(super) const WIDTH: f32 = 620.0;
+pub(super) const PAD: f32 = 14.0;
 const LINE_H: f32 = 32.0;
-const NAME_W: f32 = 150.0;
+pub(super) const NAME_W: f32 = 150.0;
 const LIST_ROW_H: f32 = 29.0;
 const LIST_H: f32 = LIST_ROW_H * 10.0;
 
-fn rule(p: &Palette) -> El {
+pub(super) fn rule(p: &Palette) -> El {
     el().w_full().h(1.0).shrink_by(0.0).fill(p.line)
 }
 
 #[derive(Clone, Copy)]
-enum Tone {
+pub(super) enum Tone {
     Plain,
     Primary,
     Warning,
     Danger,
 }
 
-fn button(p: &Palette, key: &'static str, caption: &str, tone: Tone) -> El {
+pub(super) fn button(p: &Palette, key: &'static str, caption: &str, tone: Tone) -> El {
     let accent = match tone {
         Tone::Plain => None,
         Tone::Primary => Some(p.green),
@@ -126,7 +126,7 @@ fn choice(
     })
 }
 
-fn line(p: &Palette, name: &str, control: El, note: Option<(&str, Color)>) -> El {
+pub(super) fn line(p: &Palette, name: &str, control: El, note: Option<(&str, Color)>) -> El {
     row()
         .w_full()
         .h(LINE_H)
@@ -586,7 +586,14 @@ fn tab(p: &Palette, key: &'static str, caption: String, on: bool, page: ExportPa
         ))
 }
 
-fn file_row(p: &Palette, name: &str, mark: &str, color: Color, strong: bool, note: &str) -> El {
+pub(super) fn file_row(
+    p: &Palette,
+    name: &str,
+    mark: &str,
+    color: Color,
+    strong: bool,
+    note: &str,
+) -> El {
     col()
         .w_full()
         .shrink_by(0.0)
@@ -766,11 +773,11 @@ fn done_body(p: &Palette, take: &TakeExport, report: &ExportReport) -> El {
     body
 }
 
-fn spacer() -> El {
+pub(super) fn spacer() -> El {
     el().grow(1.0).min_w(0.0)
 }
 
-fn footer_note(text: &str, color: Color) -> El {
+pub(super) fn footer_note(text: &str, color: Color) -> El {
     label(text, TYPE_META, 500.0, color)
         .key("export-footer-note")
         .wrap()

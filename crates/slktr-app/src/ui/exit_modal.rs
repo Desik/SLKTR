@@ -4,7 +4,9 @@
 
 use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE, label};
 use super::tooltip::{TooltipExt, tr};
+use super::transfer_modal;
 use crate::recording::clock;
+use crate::transfer::words;
 use crate::{EXIT_CONFIRM_ACTIVE, EXIT_CONFIRM_TITLE, PendingModal, State};
 use rune::{Color, El, col, el, row};
 use slktr_core::tooltips::TooltipId;
@@ -24,6 +26,8 @@ enum ConfirmKind {
     ResetLibrary,
     RemoveFolder,
     DiscardRecording,
+    LargeRemoval,
+    ChangeMusicFiles,
 }
 
 impl ConfirmKind {
@@ -36,20 +40,18 @@ impl ConfirmKind {
             PendingModal::ResetLibrary => Some(Self::ResetLibrary),
             PendingModal::RemoveFolder(_) => Some(Self::RemoveFolder),
             PendingModal::DiscardRecording(_) => Some(Self::DiscardRecording),
+            PendingModal::LargeRemoval => Some(Self::LargeRemoval),
+            PendingModal::ChangeMusicFiles => Some(Self::ChangeMusicFiles),
             _ => None,
         }
     }
 }
 
-fn modal_button(
-    p: &Palette,
-    key: &'static str,
-    caption: &'static str,
-    accent: Option<Color>,
-) -> El {
+fn modal_button(p: &Palette, key: &'static str, caption: &str, accent: Option<Color>) -> El {
     text_button(
         TextButton {
-            width: Some(EXIT_BUTTON_W),
+            min_width: Some(EXIT_BUTTON_W),
+            pad_x: 12.0,
             height: Some(EXIT_BUTTON_H),
             min_height: Some(EXIT_BUTTON_H),
             font: TYPE_BUTTON,
@@ -69,11 +71,26 @@ fn modal_button(
     )
 }
 
+fn cancel_caption(state: &State) -> &'static str {
+    words::pick(state.settings.locale, "CANCEL", "CANCELAR")
+}
+
 pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
     let kind = ConfirmKind::from_state(state)?;
     let p = &state.active_palette;
     let mut reasons: Vec<&'static str> = Vec::new();
+    let asked;
+    let mut confirm_caption = String::new();
     let (title, detail) = match kind {
+        ConfirmKind::LargeRemoval | ConfirmKind::ChangeMusicFiles => {
+            let (title, detail, caption) = if matches!(kind, ConfirmKind::LargeRemoval) {
+                transfer_modal::removal_question(state)
+            } else {
+                transfer_modal::cues_question(state)
+            };
+            (asked, confirm_caption) = (title, caption);
+            (asked.as_str(), detail)
+        }
         ConfirmKind::Stop => {
             // Global Stop leaves the recorder and unsaved takes intact.
             let (playing, live, loops, _) = state.close_activity_snapshot();
@@ -193,6 +210,8 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         ConfirmKind::ResetLibrary => |state| state.resolve_library_reset(false),
         ConfirmKind::RemoveFolder => |state| state.resolve_remove_folder(false),
         ConfirmKind::DiscardRecording => |state| state.resolve_discard_take(false),
+        ConfirmKind::LargeRemoval => |state| state.resolve_large_removal(false),
+        ConfirmKind::ChangeMusicFiles => |state| state.resolve_change_music_files(false),
     };
     let (cancel, confirm) = match kind {
         ConfirmKind::Stop => (
@@ -253,6 +272,20 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 .tooltip(TooltipId::FooterRecordDiscard)
                 .on_press(|state: &mut State| state.resolve_discard_take(true)),
         ),
+        ConfirmKind::LargeRemoval => (
+            modal_button(p, "large-removal-cancel", cancel_caption(state), None)
+                .text_tooltip(tr("Remove nothing", "No quitar nada"), None),
+            modal_button(p, "large-removal-confirm", &confirm_caption, Some(p.red))
+                .tooltip(TooltipId::TransferImport)
+                .on_press(|state: &mut State| state.resolve_large_removal(true)),
+        ),
+        ConfirmKind::ChangeMusicFiles => (
+            modal_button(p, "change-files-cancel", cancel_caption(state), None)
+                .text_tooltip(tr("Change nothing", "No cambiar nada"), None),
+            modal_button(p, "change-files-confirm", &confirm_caption, Some(p.red))
+                .tooltip(TooltipId::TransferCues)
+                .on_press(|state: &mut State| state.resolve_change_music_files(true)),
+        ),
         ConfirmKind::RemoveFolder => (
             modal_button(p, "remove-folder-cancel", "CANCEL", None)
                 .label("Cancel removing the folder")
@@ -288,6 +321,8 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         ConfirmKind::ResetLibrary => ("reset-library-dialog", "reset-library-overlay"),
         ConfirmKind::RemoveFolder => ("remove-folder-dialog", "remove-folder-overlay"),
         ConfirmKind::DiscardRecording => ("discard-recording-dialog", "discard-recording-overlay"),
+        ConfirmKind::LargeRemoval => ("large-removal-dialog", "large-removal-overlay"),
+        ConfirmKind::ChangeMusicFiles => ("change-files-dialog", "change-files-overlay"),
     };
     let card = col()
         .key(card_key)

@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 
 mod maintenance;
 
+pub(crate) use maintenance::Checked;
 use maintenance::{Maintenance, MaintenanceJob, MaintenanceResult};
 
 /// Edits made close together share one save.
@@ -558,7 +559,7 @@ impl State {
         // Memory still has the old paths until the answer to a RELINK arrives.
         if self.persistence.save.is_due(Instant::now())
             && !self.relink_saving()
-            && !self.library_job_busy()
+            && !self.library_worker_busy()
         {
             changed |= !self.start_library_save();
         }
@@ -671,8 +672,9 @@ impl State {
         self.stop_ipc();
         // Long scans stop here, so closing never waits for a whole library.
         self.cancel_library_care();
+        self.stop_transfer();
         // A replacement result must be adopted before taking the final save snapshot.
-        while self.library_job_busy() {
+        while self.library_worker_busy() {
             match self.persistence.next_result(true) {
                 Some(Ok(result)) => {
                     self.apply_library_result(result);

@@ -29,10 +29,11 @@ pub(crate) mod smart_crate_modal;
 pub(crate) mod theme;
 mod toolbar_strip;
 pub(crate) mod tooltip;
+mod transfer_modal;
 mod update_badge;
 
 use crate::preset::{FullRowId, LayoutMode};
-use crate::{DropdownId, MIN_WINDOW_SIZE, PendingModal, State};
+use crate::{DropdownId, MIN_WINDOW_SIZE, State};
 use rune::{Color, Cx, El, col, el, row};
 use slktr_ui::layout::SlotClass;
 
@@ -452,6 +453,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .map(|(edge, x, y, w, h)| el().absolute(x, y).size(w, h).window_resize(edge)),
         );
     }
+    let paused = state.library_writes_paused();
+    let guard = || {
+        el().key("library-write-guard")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(Color::BLACK.alpha(0.18))
+            .modal(false, |_: &mut State| {})
+    };
+    // The window of an import has nothing but HIDE while it writes, so it stays in front.
+    let hides = state.transfer_open() && state.transfer.running();
     // Settings and editors draw above every popover, and Rune ignores input outside the front
     // modal. A dropdown used inside one must be its child. Confirmations are drawn above both.
     if let Some(popup) = settings::settings_overlay(state, cx, window_controls()) {
@@ -466,16 +476,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(modal) = export_modal::export_modal(state, window_controls()) {
         root = root.child(modal);
     }
+    if paused && hides {
+        root = root.child(guard());
+    }
+    if let Some(modal) = transfer_modal::transfer_modal(state, window_controls()) {
+        root = root.child(modal);
+    }
     if let Some(review) = care_review::overlay(state) {
         root = root.child(review);
     }
-    if state.library_writes_paused() {
-        root = root.child(
-            el().key("library-write-guard")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(Color::BLACK.alpha(0.18))
-                .modal(false, |_: &mut State| {}),
-        );
+    if paused && !hides {
+        root = root.child(guard());
     }
     if state.pending_source_switch().is_some()
         && let Some(modal) = dj_deck::pending_source_switch_modal(state)
@@ -487,19 +498,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     {
         root = root.child(modal);
     }
-    if matches!(
-        state.confirmation(),
-        Some(
-            PendingModal::Exit
-                | PendingModal::Stop
-                | PendingModal::ReplaceUserPreset
-                | PendingModal::ClearPlayed
-                | PendingModal::ResetLibrary
-                | PendingModal::RemoveFolder(_)
-                | PendingModal::DiscardRecording(_)
-        )
-    ) && let Some(modal) = exit_modal::exit_confirm_modal(state)
-    {
+    if let Some(modal) = exit_modal::exit_confirm_modal(state) {
         root = root.child(modal);
     }
     // Last, so the card draws above every popover and modal.

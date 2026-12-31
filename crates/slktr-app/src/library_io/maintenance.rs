@@ -53,8 +53,21 @@ impl MaintenanceJob {
     }
 }
 
+/// What a mutation with a check in front of it came to.
+pub(crate) enum Checked<T, N> {
+    /// The check found something to show first. Nothing was written.
+    NotNow(N),
+    Done(T),
+}
+
 impl State {
+    /// Whether a job that changes the library, or reads much of it, must wait.
     pub(crate) fn library_job_busy(&self) -> bool {
+        self.library_worker_busy() || self.transfer.running()
+    }
+
+    /// Whether the worker itself has a job. An import or export also has steps outside it.
+    pub(crate) fn library_worker_busy(&self) -> bool {
         self.persistence.maintenance.is_some()
     }
 
@@ -83,7 +96,7 @@ impl State {
         work: impl FnOnce(&mut LibraryStore) -> Result<T, String> + Send + 'static,
         done: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
     ) -> Result<(), String> {
-        if self.library_job_busy() {
+        if self.library_worker_busy() || (self.transfer.running() && !self.transfer.calling) {
             return Err("wait for the current library job to finish".into());
         }
         if !self.persistence.save.can_save() {
@@ -222,6 +235,47 @@ impl State {
                 let result = result.and_then(|(worked, reload)| {
                     state.adopt_maintenance_reload(reload)?;
                     worked
+                });
+                done(state, result);
+            },
+        )
+    }
+
+    /// Like [`Self::start_library_mutation`], with a check in front. A check that ends the job
+    /// leaves the library alone and makes no backup.
+    pub(crate) fn start_checked_library_mutation<
+        P: 'static,
+        T: Send + 'static,
+        N: Send + 'static,
+    >(
+        &mut self,
+        label: &'static str,
+        check: impl FnOnce(&LibraryDb) -> Result<Checked<P, N>, String> + Send + 'static,
+        work: impl FnOnce(&mut LibraryDb, P) -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut Self, Result<Checked<T, N>, String>) + Send + 'static,
+    ) -> Result<(), String> {
+        let file = self.library_file()?;
+        let keep = self.settings.automatic_backups;
+        self.start_maintenance(
+            label,
+            true,
+            move |store| {
+                let plan = match check(store.db()?)? {
+                    Checked::NotNow(shown) => return Ok(Checked::NotNow(shown)),
+                    Checked::Done(plan) => plan,
+                };
+                automatic_snapshot(config_dir(&file)?, keep)
+                    .map_err(|error| format!("the backup failed: {error}"))?;
+                let result = work(store.db()?, plan);
+                Ok(Checked::Done((result, reload_store(store))))
+            },
+            move |state, result| {
+                let result = result.and_then(|checked| match checked {
+                    Checked::NotNow(shown) => Ok(Checked::NotNow(shown)),
+                    Checked::Done((worked, reload)) => {
+                        state.adopt_maintenance_reload(reload)?;
+                        worked.map(Checked::Done)
+                    }
                 });
                 done(state, result);
             },

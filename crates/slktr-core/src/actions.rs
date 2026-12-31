@@ -746,7 +746,7 @@ const REGISTRY: &[ActionMeta] = {
         row(
             Id::LibraryImportCrate,
             "library_import_crate",
-            "Import a crate",
+            "Import and export",
             Library,
         )
         .key(plain(K::F9)),
