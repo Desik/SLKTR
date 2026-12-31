@@ -261,6 +261,31 @@ impl LibraryDb {
         Self::init(conn, Some(path))
     }
 
+    /// Whether another connection has this database open, in this program or another one.
+    pub fn is_open_elsewhere(path: &Path) -> Result<bool, String> {
+        let conn = Connection::open(path).ctx(&format!("open {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(250))
+            .ctx("busy_timeout")?;
+        check_version(user_version(&conn)?)?;
+        // SQLite only leaves WAL mode for the last connection.
+        let left = conn.query_row("PRAGMA journal_mode = DELETE", [], |row| {
+            row.get::<_, String>(0)
+        });
+        match left {
+            Ok(mode) if mode.eq_ignore_ascii_case("delete") => enable_wal(&conn).map(|_| false),
+            Ok(_) => Ok(true),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(
+                    error.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(format!("library.db: check for other users: {error}")),
+        }
+    }
+
     /// Private database that disappears on drop. Used by tests and headless runs.
     pub fn open_in_memory() -> Result<Self, String> {
         Self::init(Connection::open_in_memory().ctx("open in-memory")?, None)

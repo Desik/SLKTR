@@ -30,6 +30,14 @@ pub fn status(ctx: &Context) -> CliResult {
     ctx.out.emit(&call::<AppStatus>(ctx, &NoParams {})?)
 }
 
+/// Whether SLKTR runs. Also true when that cannot be found out.
+pub fn app_open(ctx: &Context) -> bool {
+    !matches!(
+        call::<AppPing>(ctx, &NoParams {}),
+        Err(CliError::Ipc(IpcError::NotRunning))
+    )
+}
+
 /// With `check`, waits for the app to finish; its download gives up after 4 seconds.
 pub fn update(ctx: &Context, check: bool) -> CliResult {
     let mut status = if check {

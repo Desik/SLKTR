@@ -1,7 +1,7 @@
 //! Tools that work directly on `library.db` through [`slktr_core::ops`].
 
 use super::live::{self, Reload};
-use super::{Effect, ToolError, args, object, rules, to_value, tool};
+use super::{Effect, ToolError, args, object, rules, to_value, tool, transfer};
 use crate::context::Context;
 use crate::protocol::ToolDefinition;
 use serde::{Deserialize, Serialize};
@@ -117,7 +117,11 @@ struct Saved {
     total: usize,
 }
 
-fn written(ctx: &Context, report: impl Serialize, changed: bool) -> Result<Value, ToolError> {
+pub(super) fn written(
+    ctx: &Context,
+    report: impl Serialize,
+    changed: bool,
+) -> Result<Value, ToolError> {
     let reload = if changed {
         live::reload(ctx)
     } else {
@@ -287,7 +291,7 @@ pub(super) fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value,
         }
         "slktr_smart_crates_eval" => eval(ctx, args::decode(arguments)?),
         "slktr_smart_crates_save" => save(ctx, args::decode(arguments)?),
-        _ => Err(ToolError::UnknownTool),
+        _ => transfer::call(ctx, name, arguments),
     }
 }
 
@@ -310,7 +314,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
         }),
         &["field"],
     );
-    vec![
+    let mut tools = vec![
         tool(
             "slktr_library_search",
             "Search the music library",
@@ -458,5 +462,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                 &["name", "rules"],
             ),
         ),
-    ]
+    ];
+    tools.extend(transfer::definitions());
+    tools
 }

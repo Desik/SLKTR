@@ -2,10 +2,12 @@
 
 use crate::error::{CliError, CliResult};
 use serde::Serialize;
+use slktr_core::ops::care::{BackupList, BackupReport, HealthReport, RestoreReport};
 use slktr_core::ops::report::{
     AnalyzeReport, CrateList, CrateReport, ScanReport, SearchReport, SmartCrateList,
     SmartCrateReport, TagReport, TrackInfo,
 };
+use slktr_core::ops::transfer::{ExportReport, ImportReport};
 use slktr_core::smart_crate::{MatchMode, SmartCrateRule, TextMatchOp};
 use slktr_core::track_meta::MusicalKey;
 use slktr_ipc::Redactor;
@@ -515,6 +517,212 @@ impl Render for AnalyzeReport {
         }
         writeln!(out)?;
         Ok(())
+    }
+}
+
+fn done(applied: bool) -> String {
+    if applied { "yes" } else { "no, dry run" }.into()
+}
+
+/// `label  value` lines without the ones that say zero.
+fn counts(out: &mut dyn Write, fields: &[(&str, usize)]) -> io::Result<()> {
+    let fields: Vec<_> = fields
+        .iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(label, count)| (*label, count.to_string()))
+        .collect();
+    record(out, "", &fields)
+}
+
+fn lines(out: &mut dyn Write, title: &str, lines: &[String]) -> io::Result<()> {
+    if !lines.is_empty() {
+        writeln!(out, "{title}")?;
+    }
+    for line in lines {
+        writeln!(out, "  {}", clean(line))?;
+    }
+    Ok(())
+}
+
+impl Render for HealthReport {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        let problems = [
+            ("missing files", &self.missing),
+            ("empty files", &self.empty),
+            ("unreadable files", &self.unreadable),
+        ];
+        let mut fields = vec![("checked", self.tracks_checked.to_string())];
+        fields.extend(problems.map(|(name, problem)| (name, problem.count.to_string())));
+        fields.extend([
+            ("broken entries", self.broken_references.to_string()),
+            ("damaged artwork", self.damaged_artwork.to_string()),
+            ("duplicate groups", self.duplicate_groups.to_string()),
+        ]);
+        record(out, "", &fields)?;
+        for (name, problem) in problems {
+            lines(out, name, &problem.paths)?;
+        }
+        Ok(())
+    }
+}
+
+impl Render for BackupReport {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        record(
+            out,
+            "",
+            &[
+                ("saved", done(self.applied)),
+                ("tracks", self.tracks.to_string()),
+                ("path", self.path.clone()),
+            ],
+        )
+    }
+}
+
+impl Render for BackupList {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        let rows = self
+            .backups
+            .iter()
+            .map(|b| {
+                let kind = if b.automatic { "automatic" } else { "yours" };
+                vec![b.made_at.clone(), kind.into(), b.path.clone()]
+            })
+            .collect();
+        table(out, &[whole("MADE"), whole("KIND"), whole("PATH")], rows)?;
+        writeln!(out, "{}", count(self.backups.len(), "backup"))
+    }
+}
+
+impl Render for RestoreReport {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        record(
+            out,
+            "",
+            &[
+                ("restored", done(self.applied)),
+                ("made", or_dash(self.made_at.as_deref())),
+                ("tracks", self.tracks.to_string()),
+                ("folders", self.folders.to_string()),
+                ("settings", if self.settings { "yes" } else { "no" }.into()),
+                ("replaces tracks", self.replaces_tracks.to_string()),
+                ("backup before", or_dash(self.backup.as_deref())),
+            ],
+        )
+    }
+}
+
+impl Render for ImportReport {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        record(
+            out,
+            "",
+            &[
+                ("imported", done(self.applied)),
+                ("source", self.source.clone()),
+                ("format", self.format.into()),
+                ("mode", self.mode.into()),
+                ("new", self.added.to_string()),
+                ("updated", self.updated.to_string()),
+                ("no changes", self.unchanged.to_string()),
+            ],
+        )?;
+        counts(
+            out,
+            &[
+                ("keep your own edits", self.kept_details),
+                ("duplicates", self.duplicates),
+                ("missing files", self.missing),
+                ("not supported", self.unsupported),
+                ("not opened", self.not_opened),
+                ("new playlists", self.playlists_added),
+                ("changed playlists", self.playlists_changed),
+            ],
+        )?;
+        if self.removals > 0 {
+            writeln!(
+                out,
+                "removes {}, {} playlist entries and {}; confirm with --accept-removals {}{}",
+                count(self.removed_tracks, "track"),
+                self.removed_entries,
+                count(self.removed_playlists, "playlist"),
+                self.removals,
+                if self.large_removal {
+                    " --accept-large-removal"
+                } else {
+                    ""
+                }
+            )?;
+            lines(out, "tracks to remove", &self.removes)?;
+        }
+        if let Some(reason) = self.nothing_removed_because {
+            writeln!(out, "Mirror is not available: {reason}")?;
+        }
+        lines(out, "network computers", &self.network)?;
+        lines(out, "notes", &self.notes)?;
+        if let Some(backup) = &self.backup {
+            record(out, "", &[("backup before", backup.clone())])?;
+        }
+        Ok(())
+    }
+}
+
+impl Render for ExportReport {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        record(
+            out,
+            "",
+            &[
+                ("exported", done(self.applied)),
+                ("format", self.format.into()),
+                ("path", self.path.clone()),
+                ("tracks", self.tracks.to_string()),
+                ("playlists", self.playlists.to_string()),
+            ],
+        )?;
+        let replaces = if self.applied {
+            "replaced"
+        } else {
+            "exist already; replace with --replace"
+        };
+        lines(out, replaces, &self.replaces)?;
+        if let Some(copies) = &self.copies {
+            record(out, "", &[("copies of old crates", copies.clone())])?;
+        }
+        if let Some(cues) = &self.cues {
+            if self.applied {
+                counts(
+                    out,
+                    &[
+                        ("files with new cues", cues.written),
+                        ("already up to date", cues.up_to_date),
+                        ("not reached", cues.remaining),
+                    ],
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "changes {}, no undo; confirm with --accept-file-changes {}",
+                    count(cues.files, "music file"),
+                    cues.files
+                )?;
+            }
+            let left: Vec<_> = cues
+                .unsupported
+                .iter()
+                .map(|(kind, files)| format!("{files} {kind}"))
+                .chain((cues.missing > 0).then(|| format!("{} missing", cues.missing)))
+                .collect();
+            lines(out, "left alone", &left)?;
+            let failed = cues
+                .not_changed
+                .iter()
+                .map(|file| vec![file.reason.clone(), file.path.clone()])
+                .collect();
+            table(out, &[whole("NOT CHANGED"), whole("PATH")], failed)?;
+        }
+        lines(out, "left out", &self.left_out)
     }
 }
 

@@ -19,6 +19,8 @@ fn samples(name: &str, schema: &Value) -> Vec<Value> {
     vec![match (name, schema["type"].as_str()) {
         ("key", _) => json!("8A"),
         ("paths", _) => json!([absolute]),
+        ("source" | "path" | "backup" | "folder", _) => json!(absolute),
+        ("folders", _) => json!([absolute]),
         ("rules", _) => json!([{ "field": "bpm", "min": 90 }]),
         ("hpf_hz", _) => json!(90.0),
         (_, Some("integer")) => {
@@ -193,6 +195,12 @@ fn bad_arguments_and_rules_are_refused_before_anything_happens() {
             ("slktr_library_search", json!({"harmonic": true})),
             ("slktr_library_scan", json!({"paths": ["music"]})),
             ("slktr_library_analyze", json!({"redo": true})),
+            ("slktr_library_import", json!({"source": "music"})),
+            ("slktr_library_restore", json!({"backup": "b.zip"})),
+            (
+                "slktr_library_export",
+                json!({"format": "serato", "path": "_Serato_"}),
+            ),
             ("slktr_smart_crates_save", json!({"name": "x", "rules": []})),
         ] {
             let result = call(&ctx, tool, arguments.clone());

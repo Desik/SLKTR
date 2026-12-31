@@ -7,6 +7,7 @@ pub mod live;
 mod rules;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
 use crate::context::Context;
 use crate::protocol::{ToolAnnotations, ToolDefinition};

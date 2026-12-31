@@ -123,6 +123,14 @@ pub fn status_for_resource(ctx: &Context) -> Result<Option<AppStatusResult>, Too
 }
 
 /// Tells the app that `library.db` changed. Never fails: the change is already saved.
+/// Whether SLKTR runs. Also true when that cannot be found out.
+pub fn app_open(ctx: &Context) -> bool {
+    let Ok(target) = &ctx.target else {
+        return true;
+    };
+    !matches!(IpcClient::connect_target(target), Err(IpcError::NotRunning))
+}
+
 pub fn reload(ctx: &Context) -> Reload {
     if ctx.no_reload {
         return Reload::default();

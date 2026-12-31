@@ -1027,6 +1027,100 @@ pub enum LibraryCommand {
     Search(SearchArgs),
     /// Edit genre, riddim and tags; an empty value clears a field
     Tag(TagArgs),
+    /// Look for missing, empty and unreadable files, broken entries and duplicates
+    ///
+    /// Changes nothing.
+    Health,
+    /// Save the library and the settings into a folder
+    Backup {
+        folder: PathBuf,
+        /// Make one ZIP file
+        #[arg(long)]
+        zip: bool,
+        /// Only check that it is possible
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List backups beside the library and in the given folders, newest first
+    Backups {
+        folders: Vec<PathBuf>,
+        #[arg(long, value_name = "N", default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
+    },
+    /// Replace the library with a backup; SLKTR must be closed
+    ///
+    /// Saves a backup of the present library first.
+    Restore {
+        backup: PathBuf,
+        /// Only show what is in the backup
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm that the whole library is replaced
+        #[arg(long)]
+        replace_library: bool,
+    },
+    /// Import the library of another DJ program
+    ///
+    /// Takes a Rekordbox, VirtualDJ or Apple Music XML file, a Traktor NML file, a `_Serato_`
+    /// folder or crate, Serato's master.sqlite, Engine DJ's m.db, or an M3U8 playlist. Saves a
+    /// backup first. Adds and updates, and removes nothing without --mirror.
+    Import(ImportArgs),
+    /// Export the library, or some crates, for another DJ program
+    Export(ExportArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ImportArgs {
+    pub source: PathBuf,
+    /// Only show what would change
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Also remove what this source brought earlier and no longer has; SLKTR must be closed
+    #[arg(long)]
+    pub mirror: bool,
+    /// Confirm how much --mirror removes: `removals` of the dry run
+    #[arg(long, value_name = "N", requires = "mirror")]
+    pub accept_removals: Option<usize>,
+    /// Confirm that --mirror removes a large part of the library
+    #[arg(long, requires = "mirror")]
+    pub accept_large_removal: bool,
+    /// Open music files on this network computer; can be repeated
+    #[arg(long, value_name = "COMPUTER")]
+    pub open_network: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ExportFormatArg {
+    Rekordbox,
+    Serato,
+    Traktor,
+    M3u8,
+}
+
+#[derive(Args, Debug)]
+pub struct ExportArgs {
+    #[arg(value_enum)]
+    pub format: ExportFormatArg,
+    /// The new XML or NML file, the `_Serato_` folder, or a folder for the M3U8 files
+    pub target: PathBuf,
+    /// Only this crate or imported library; can be repeated
+    #[arg(long = "crate", value_name = "NAME")]
+    pub crates: Vec<String>,
+    /// M3U8: write paths that start at the folder of the playlist
+    #[arg(long)]
+    pub relative: bool,
+    /// Only show what would be written
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Replace files or crates of the same name; crates are copied first
+    #[arg(long)]
+    pub replace: bool,
+    /// Serato: also write hot cues and loops into the music files; SLKTR must be closed
+    #[arg(long)]
+    pub write_cues: bool,
+    /// Confirm how many music files --write-cues changes: `files` of the dry run. No undo
+    #[arg(long, value_name = "N", requires = "write_cues")]
+    pub accept_file_changes: Option<usize>,
 }
 
 #[derive(Args, Debug)]

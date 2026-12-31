@@ -1626,3 +1626,120 @@ fn json_view_and_answer_move_one_scripted_step() {
         .json_error(1);
     assert_eq!(error["kind"], "failed", "{error}");
 }
+
+#[test]
+fn import_restore_and_export_change_nothing_without_the_matching_confirmation() {
+    let sandbox = Sandbox::new();
+    drop(sandbox.db());
+    let names = ["a.wav", "b.wav", "c.wav"];
+    for name in names {
+        sandbox.file(&format!("dj/{name}"), name.as_bytes());
+    }
+    let list = |names: &[&str]| sandbox.file("dj/Set.m3u8", names.join("\n").as_bytes());
+    let tracks = || sandbox.load().library.entries.len();
+    let run = |args: &[&str]| sandbox.run(&[args, &["--json"]].concat());
+
+    // Merge: a dry run, then the import with its backup.
+    list(&names);
+    let import = ["library", "import", "dj/Set.m3u8"];
+    let dry = run(&[&import[..], &["--dry-run"]].concat()).json();
+    assert_eq!(
+        (&dry["applied"], &dry["added"], &dry["removals"]),
+        (&json!(false), &json!(3), &json!(0))
+    );
+    assert_eq!(tracks(), 0);
+    let done = run(&import).json();
+    assert_eq!((&done["applied"], tracks()), (&json!(true), 3));
+    let before = done["backup"].as_str().unwrap().to_owned();
+    assert!(Path::new(&before).is_dir());
+
+    // Mirror: only with the number that the dry run gave, and only with SLKTR closed.
+    list(&names[..1]);
+    let mirror = [&import[..], &["--mirror"]].concat();
+    let dry = run(&[&mirror[..], &["--dry-run"]].concat()).json();
+    assert_eq!(dry["removed_tracks"], 2);
+    assert_eq!(dry["removes"].as_array().unwrap().len(), 2);
+    let number = dry["removals"].to_string();
+    let refused = |args: &[&str], part: &str| {
+        let error = run(args).json_error(1);
+        assert!(error["message"].as_str().unwrap().contains(part), "{error}");
+        assert_eq!(tracks(), 3, "{part}");
+    };
+    refused(&mirror, "removes 2 tracks");
+    refused(
+        &[&mirror[..], &["--accept-removals", "1"]].concat(),
+        "removes 2 tracks",
+    );
+    let agreed = [&mirror[..], &["--accept-removals", &number]].concat();
+    {
+        // An app that does not answer still has the library open.
+        let _app = sandbox.db();
+        refused(&agreed, "close SLKTR first");
+    }
+    let (_server, name, _) = serve(answer);
+    let open = [&agreed[..], &["--json"]].concat();
+    let error = sandbox
+        .run_env(&[("SLKTR_IPC_ENDPOINT", &name)], &open)
+        .json_error(1);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("close SLKTR first")
+    );
+    assert_eq!(tracks(), 3);
+    assert_eq!(run(&agreed).json()["removed_tracks"], 2);
+    assert_eq!(tracks(), 1);
+
+    // Restore.
+    let mirrored = &run(&["library", "backups"]).json()["backups"][0]["path"];
+    let mirrored = mirrored.as_str().unwrap().to_owned();
+    let restore = ["library", "restore", &mirrored];
+    let dry = run(&[&restore[..], &["--dry-run"]].concat()).json();
+    assert_eq!(
+        (&dry["applied"], &dry["tracks"], &dry["replaces_tracks"]),
+        (&json!(false), &json!(3), &json!(1))
+    );
+    run(&restore).json_error(1);
+    assert_eq!(tracks(), 1);
+    let done = run(&[&restore[..], &["--replace-library"]].concat()).json();
+    assert!(Path::new(done["backup"].as_str().unwrap()).is_dir());
+    assert_eq!(tracks(), 3);
+
+    // Export: an existing crate is only replaced when asked, after a copy.
+    let export = ["library", "export", "serato", "_Serato_"];
+    let dry = run(&[&export[..], &["--dry-run"]].concat()).json();
+    assert_eq!((&dry["tracks"], &dry["replaces"]), (&json!(3), &json!([])));
+    assert!(!sandbox.path("_Serato_").exists());
+    run(&export).json();
+    let crates = sandbox.path("_Serato_/Subcrates");
+    let file = std::fs::read_dir(&crates)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.metadata().unwrap().len() > 100)
+        .unwrap();
+    std::fs::write(&file, b"mine").unwrap();
+    let error = run(&export).json_error(1);
+    assert!(error["message"].as_str().unwrap().contains("exist already"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+    let done = run(&[&export[..], &["--replace"]].concat()).json();
+    let copies = Path::new(done["copies"].as_str().unwrap());
+    assert!(copies.starts_with(sandbox.path("backups")));
+    let copy = copies.join(file.file_name().unwrap());
+    assert_eq!(std::fs::read(copy).unwrap(), b"mine");
+    assert_ne!(std::fs::read(&file).unwrap(), b"mine");
+
+    let health = run(&["library", "health"]).json();
+    assert_eq!(health["tracks_checked"], 3);
+    let saved = run(&["library", "backup", "mine", "--zip"]).json();
+    assert!(Path::new(saved["path"].as_str().unwrap()).is_file());
+    // The text for a terminal.
+    for args in [
+        &["library", "health"][..],
+        &["library", "backups", "mine"],
+        &["library", "import", "dj/Set.m3u8", "--dry-run"],
+        &["library", "export", "m3u8", "lists", "--relative"],
+    ] {
+        assert!(!sandbox.run(args).ok().stdout.is_empty(), "{args:?}");
+    }
+}

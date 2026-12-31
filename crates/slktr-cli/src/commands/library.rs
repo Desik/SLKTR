@@ -3,12 +3,15 @@
 
 use super::{Context, live};
 use crate::cli::{
-    AnalyzeArgs, CratesCommand, LibraryCommand, SearchArgs, SmartCratesCommand, TagArgs,
+    AnalyzeArgs, CratesCommand, ExportArgs, ExportFormatArg, ImportArgs, LibraryCommand,
+    SearchArgs, SmartCratesCommand, TagArgs,
 };
 use crate::error::{CliError, CliResult};
 use crate::output::{Reload, Written};
+use slktr_core::art_cache::ArtCache;
 use slktr_core::db::LibraryDb;
-use slktr_core::ops::{self, crates, open_existing};
+use slktr_core::ops::transfer::{self, Session};
+use slktr_core::ops::{self, care, crates, open_existing};
 use std::path::PathBuf;
 
 pub fn library(ctx: &Context, command: &LibraryCommand) -> CliResult {
@@ -21,7 +24,92 @@ pub fn library(ctx: &Context, command: &LibraryCommand) -> CliResult {
         LibraryCommand::Analyze(args) => analyze(ctx, args),
         LibraryCommand::Search(args) => search(ctx, args),
         LibraryCommand::Tag(args) => tag(ctx, args),
+        LibraryCommand::Health => {
+            let art = ArtCache::new(false);
+            ctx.out
+                .emit(&care::health(&db_path(ctx), art.root(), &|| false)?)
+        }
+        LibraryCommand::Backup {
+            folder,
+            zip,
+            dry_run,
+        } => ctx
+            .out
+            .emit(&care::backup(&db_path(ctx), folder, *zip, !dry_run)?),
+        LibraryCommand::Backups { folders, limit } => {
+            ctx.out
+                .emit(&care::backups(&db_path(ctx), folders, *limit as usize)?)
+        }
+        LibraryCommand::Restore {
+            backup,
+            dry_run,
+            replace_library,
+        } => ctx.out.emit(&care::restore(
+            &db_path(ctx),
+            backup,
+            !dry_run,
+            *replace_library,
+            !dry_run && live::app_open(ctx),
+        )?),
+        LibraryCommand::Import(args) => import(ctx, args),
+        LibraryCommand::Export(args) => export(ctx, args),
     }
+}
+
+fn import(ctx: &Context, args: &ImportArgs) -> CliResult {
+    let session = Session {
+        cancelled: &|| false,
+        app_open: args.mirror && !args.dry_run && live::app_open(ctx),
+        note: &mut |line| ctx.out.note(line),
+    };
+    let args = transfer::ImportArgs {
+        source: args.source.clone(),
+        mirror: args.mirror,
+        open_network: args.open_network.clone(),
+        apply: !args.dry_run,
+        accept_removals: args.accept_removals,
+        accept_large_removal: args.accept_large_removal,
+    };
+    let report = transfer::import(&db_path(ctx), &args, session)?;
+    let reload = reload_if(ctx, report.applied);
+    ctx.out.emit(&Written { report, reload })
+}
+
+fn export(ctx: &Context, args: &ExportArgs) -> CliResult {
+    let session = Session {
+        cancelled: &|| false,
+        app_open: args.write_cues && !args.dry_run && live::app_open(ctx),
+        note: &mut |line| ctx.out.note(line),
+    };
+    let format = match args.format {
+        ExportFormatArg::Rekordbox => "rekordbox",
+        ExportFormatArg::Serato => "serato",
+        ExportFormatArg::Traktor => "traktor",
+        ExportFormatArg::M3u8 => "m3u8",
+    };
+    let args = transfer::ExportArgs {
+        format: format.to_owned(),
+        target: args.target.clone(),
+        crates: args.crates.clone(),
+        relative: args.relative,
+        apply: !args.dry_run,
+        replace: args.replace,
+        write_cues: args.write_cues,
+        accept_file_changes: args.accept_file_changes,
+    };
+    let report = transfer::export(&db_path(ctx), &args, session)?;
+    let failed = report
+        .cues
+        .as_ref()
+        .map_or(0, |cues| cues.not_changed.len());
+    let reload = reload_if(ctx, report.changed);
+    ctx.out.emit(&Written { report, reload })?;
+    if failed > 0 {
+        return Err(CliError::Failed(format!(
+            "{failed} music files did not get their cues"
+        )));
+    }
+    Ok(())
 }
 
 fn analyze(ctx: &Context, args: &AnalyzeArgs) -> CliResult {

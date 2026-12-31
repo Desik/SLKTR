@@ -687,6 +687,12 @@ fn handshake_and_catalog() {
             "slktr_fx_set",
             "slktr_fx_status",
             "slktr_library_analyze",
+            "slktr_library_backup",
+            "slktr_library_backups",
+            "slktr_library_export",
+            "slktr_library_health",
+            "slktr_library_import",
+            "slktr_library_restore",
             "slktr_library_scan",
             "slktr_library_search",
             "slktr_library_tag",
@@ -1625,4 +1631,60 @@ fn equipment_tools_use_the_sandbox_settings_folder() {
     let finished = mcp.ok("slktr_test_finish", json!({}));
     assert!(finished["report"]["text"].is_string(), "{finished}");
     mcp.finish();
+}
+
+#[test]
+fn transfer_tools_only_tell_until_they_are_told_to_apply() {
+    let sandbox = Sandbox::new();
+    drop(sandbox.db());
+    let tracks = || sandbox.load().library.entries.len();
+    for name in ["a.wav", "b.wav"] {
+        sandbox.file(&format!("dj/{name}"), name.as_bytes());
+    }
+    let source = sandbox.file("dj/Set.m3u8", b"a.wav\nb.wav\n");
+    let mut mcp = sandbox.session(&[], &[]);
+    let import = |more: Value| {
+        let mut args = json!({"source": source});
+        args.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        args
+    };
+    let told = mcp.ok("slktr_library_import", import(json!({})));
+    assert_eq!(
+        (&told["applied"], &told["added"]),
+        (&json!(false), &json!(2))
+    );
+    assert_eq!(tracks(), 0);
+    let done = mcp.ok("slktr_library_import", import(json!({"apply": true})));
+    assert_eq!((&done["applied"], tracks()), (&json!(true), 2));
+    let backup = done["backup"].as_str().unwrap().to_owned();
+
+    std::fs::write(&source, "a.wav\n").unwrap();
+    let mirror = json!({"mirror": true, "apply": true});
+    let error = mcp.fail("slktr_library_import", import(mirror));
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("removes 1 tracks")
+    );
+    assert_eq!(tracks(), 2);
+
+    let error = mcp.fail(
+        "slktr_library_restore",
+        json!({"backup": backup, "apply": true}),
+    );
+    assert!(error["message"].as_str().unwrap().contains("explicit"));
+    assert_eq!(tracks(), 2);
+
+    let lists = sandbox.path("lists");
+    let mut args = json!({"format": "m3u8", "path": lists});
+    let told = mcp.ok("slktr_library_export", args.clone());
+    assert_eq!(told["playlists"], 1);
+    assert!(!lists.exists());
+    args["apply"] = json!(true);
+    mcp.ok("slktr_library_export", args);
+    assert_eq!(std::fs::read_dir(&lists).unwrap().count(), 1);
+    assert_eq!(mcp.finish().1, "");
 }

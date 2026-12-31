@@ -4,7 +4,7 @@
 //! with each other or with the database. What SLKTR or a format cannot hold becomes a
 //! [`Warning`], never a silent loss.
 //!
-//! An import has three steps. The `read` function of a format reads the source,
+//! An import has three steps. [`read_for_import`] reads the source,
 //! [`preview_import`] tells what would happen, and [`import_with_backup`] does it. Nothing is
 //! written before the third step, and a failure there changes nothing. [`recognize`] tells the format
 //! of a file or folder that the user chose.
@@ -16,8 +16,7 @@
 //! [`detect`] looks where the libraries of other programs usually are, and
 //! [`recorded_sources`] tells which imported ones have changed since.
 //!
-//! Serato keeps cues and loops in the audio files. [`crate::serato_tags::add_file_marks`] adds
-//! them to an exchange before the preview.
+//! Serato keeps cues and loops in the audio files. [`read_for_import`] adds them to the exchange.
 //!
 //! All of this reads drives. Call it from a worker, never while drawing or on the audio thread.
 
@@ -63,7 +62,7 @@ pub use model::{
 };
 pub use plan::{
     ImportMode, ImportOptions, ImportPreview, ImportSummary, KeepReason, RemovalBlock, TrackAction,
-    TrackChange, preview_import,
+    TrackChange, library_hosts, preview_import,
 };
 pub use recognize::recognize;
 pub use state::{RecordedSource, SourceStatus, recorded_sources};
@@ -101,6 +100,22 @@ pub fn read_source(
         ExchangeFormat::VirtualDj => virtual_dj::read(path, cancelled),
         ExchangeFormat::AppleMusic => apple_music::read(path, cancelled),
     }
+}
+
+/// Reads a source with everything an import needs: for Serato also the cues in the music files.
+/// `trusted_hosts` has the network computers whose files may be opened, see [`library_hosts`].
+pub fn read_for_import(
+    format: ExchangeFormat,
+    path: &Path,
+    trusted_hosts: &[String],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<LibraryExchange, String> {
+    let mut exchange = read_source(format, path, cancelled)?;
+    let mut hosts = trusted_hosts.to_vec();
+    // The user chose the source itself.
+    hosts.extend(network_host(path));
+    crate::serato_tags::add_file_marks(&mut exchange, &hosts, cancelled)?;
+    Ok(exchange)
 }
 
 /// Call this before reading, so that a later change is never taken for one that was read.

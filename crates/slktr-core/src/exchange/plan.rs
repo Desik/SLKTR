@@ -337,6 +337,30 @@ fn read_prior(conn: &Connection, source_id: Option<i64>) -> Result<HashMap<Strin
     Ok(rows.into_iter().collect())
 }
 
+/// The network computers that the library uses already. They need no new permission.
+pub fn library_hosts(db: &LibraryDb) -> Result<Vec<String>, String> {
+    let mut hosts: Vec<String> = hosts_of(&db.conn)?.into_iter().collect();
+    hosts.sort_unstable();
+    Ok(hosts)
+}
+
+fn hosts_of(conn: &Connection) -> Result<HashSet<String>, String> {
+    let mut hosts = HashSet::new();
+    // Path keys of network files start with `//`, and `/0` is the first text after those.
+    for sql in [
+        "SELECT path FROM tracks WHERE path_key >= '//' AND path_key < '/0' AND in_library = 1",
+        "SELECT path FROM library_roots WHERE scope = 'library'",
+    ] {
+        let paths = query(conn, sql, |row| row.get::<_, String>(0))?;
+        hosts.extend(
+            paths
+                .iter()
+                .filter_map(|path| network_host(Path::new(path))),
+        );
+    }
+    Ok(hosts)
+}
+
 struct Planner<'a> {
     conn: &'a Connection,
     exchange: &'a LibraryExchange,
@@ -367,18 +391,7 @@ impl<'a> Planner<'a> {
             .map(|host| host.to_lowercase())
             .collect();
         trusted.extend(network_host(&exchange.source.path));
-        // Path keys of network files start with `//`, and `/0` is the first text after those.
-        for sql in [
-            "SELECT path FROM tracks WHERE path_key >= '//' AND path_key < '/0' AND in_library = 1",
-            "SELECT path FROM library_roots WHERE scope = 'library'",
-        ] {
-            let paths = query(conn, sql, |row| row.get::<_, String>(0))?;
-            trusted.extend(
-                paths
-                    .iter()
-                    .filter_map(|path| network_host(Path::new(path))),
-            );
-        }
+        trusted.extend(hosts_of(conn)?);
         Ok(Self {
             conn,
             exchange,
