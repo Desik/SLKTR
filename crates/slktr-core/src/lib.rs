@@ -10,6 +10,7 @@ pub mod backup;
 pub mod crate_list;
 pub mod db;
 pub mod drop_files;
+pub mod exchange;
 pub mod health;
 pub mod importers;
 pub mod library;

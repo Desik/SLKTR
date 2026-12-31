@@ -1,0 +1,389 @@
+//! What a DJ library holds, without the habits of any one program.
+
+use super::warning::Warnings;
+use crate::track_meta::{BeatGrid, HotCue, ImportSource, MusicalKey};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The programs and file types SLKTR exchanges libraries with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExchangeFormat {
+    /// SLKTR's own library, as the start of an export.
+    Slktr,
+    M3u8,
+    Rekordbox,
+}
+
+impl ExchangeFormat {
+    /// The stable name in `import_sources.format`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Slktr => "slktr",
+            Self::M3u8 => "m3u8",
+            Self::Rekordbox => "rekordbox_xml",
+        }
+    }
+
+    pub fn import_source(self) -> ImportSource {
+        match self {
+            Self::Slktr => ImportSource::Unknown,
+            Self::M3u8 => ImportSource::M3u,
+            Self::Rekordbox => ImportSource::Rekordbox,
+        }
+    }
+
+    /// Whether the format describes tracks, or only lists them. A bare list never changes the
+    /// details of a track that is already in the library.
+    pub(crate) fn describes_tracks(self) -> bool {
+        self != Self::M3u8
+    }
+}
+
+/// Where an exchange was read from. Times are Unix milliseconds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceInfo {
+    pub path: PathBuf,
+    pub modified_unix_ms: Option<u64>,
+    pub size: Option<u64>,
+    /// The program that wrote the source, when it says so, and that program's version.
+    pub vendor: Option<String>,
+    pub vendor_version: Option<String>,
+}
+
+/// One library or playlist, read from or on its way to another program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryExchange {
+    pub format: ExchangeFormat,
+    pub source: SourceInfo,
+    pub name: String,
+    pub tracks: Vec<ExchangeTrack>,
+    pub playlists: Vec<ExchangePlaylist>,
+    /// Everything that was skipped, changed or could not be understood.
+    pub warnings: Warnings,
+    /// False when a part of the source may be missing from this read. Nothing may be concluded
+    /// from what such an exchange does not contain.
+    pub complete: bool,
+}
+
+impl LibraryExchange {
+    pub fn new(format: ExchangeFormat, name: impl Into<String>) -> Self {
+        Self {
+            format,
+            source: SourceInfo::default(),
+            name: name.into(),
+            tracks: Vec::new(),
+            playlists: Vec::new(),
+            warnings: Warnings::default(),
+            complete: true,
+        }
+    }
+
+    /// All playlists and folders in reading order, each with its depth.
+    pub fn walk_playlists(&self) -> Vec<(usize, &ExchangePlaylist)> {
+        let mut found = Vec::new();
+        let mut stack: Vec<_> = self.playlists.iter().rev().map(|p| (0, p)).collect();
+        while let Some((depth, playlist)) = stack.pop() {
+            found.push((depth, playlist));
+            stack.extend(playlist.children.iter().rev().map(|p| (depth + 1, p)));
+        }
+        found
+    }
+}
+
+/// A track with everything the source says about it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExchangeTrack {
+    /// The source's own ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    /// Absolute path, decoded, in the style of the system it came from.
+    pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comments: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bpm: Option<f64>,
+    /// Beat grid as tempo changes, in time order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tempo: Vec<TempoMarker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<MusicalKey>,
+    /// Stars, 0 to 5. `None` is a track nobody rated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<u8>,
+    /// Packed `0xRRGGBB`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cues: Vec<ExchangeCue>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loops: Vec<SavedLoop>,
+}
+
+/// From `start` on, beats follow each other at `bpm`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TempoMarker {
+    pub start: f64,
+    pub bpm: f64,
+    pub beats_per_bar: u8,
+    /// Which beat of the bar `start` is, from 1.
+    pub beat_in_bar: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CueKind {
+    #[default]
+    Cue,
+    FadeIn,
+    FadeOut,
+    Load,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExchangeCue {
+    /// Hot cue slot from 0. `None` is a memory cue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    pub position: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Packed `0xRRGGBB`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    pub kind: CueKind,
+}
+
+impl ExchangeCue {
+    /// The hot cue SLKTR can store, or `None` when it has no place for this cue.
+    pub(crate) fn hot_cue(&self) -> Option<HotCue> {
+        (self.kind == CueKind::Cue).then_some(())?;
+        Some(HotCue {
+            index: self.slot?,
+            position_seconds: self.position,
+            label: self.label.clone(),
+            color: self.color,
+        })
+    }
+
+    pub(crate) fn from_hot_cue(cue: &HotCue) -> Self {
+        Self {
+            slot: Some(cue.index),
+            position: cue.position_seconds,
+            label: cue.label.clone(),
+            color: cue.color,
+            kind: CueKind::Cue,
+        }
+    }
+}
+
+/// One saved loop. Stored in `tracks.saved_loops_json` inside [`SavedLoops`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedLoop {
+    /// Seconds.
+    pub start: f64,
+    pub end: f64,
+    /// Slot from 0. `None` is a loop without a pad.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Packed `0xRRGGBB`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+}
+
+/// The versioned form of a track's loops in the database.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedLoops {
+    pub version: u32,
+    pub loops: Vec<SavedLoop>,
+}
+
+impl SavedLoops {
+    pub const VERSION: u32 = 1;
+
+    pub fn to_json(loops: &[SavedLoop]) -> Option<String> {
+        if loops.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&Self {
+            version: Self::VERSION,
+            loops: loops.to_vec(),
+        })
+        .ok()
+    }
+
+    /// `None` for data that this build does not understand. Leave such data alone.
+    pub fn parse(json: &str) -> Option<Vec<SavedLoop>> {
+        let stored: Self = serde_json::from_str(json).ok()?;
+        (stored.version == Self::VERSION).then_some(stored.loops)
+    }
+}
+
+/// A playlist, or a folder of playlists. `tracks` are positions in [`LibraryExchange::tracks`], in
+/// playing order. The same track can be there more than once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExchangePlaylist {
+    pub name: String,
+    pub is_folder: bool,
+    pub tracks: Vec<usize>,
+    pub children: Vec<ExchangePlaylist>,
+}
+
+impl ExchangePlaylist {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn folder(name: impl Into<String>, children: Vec<Self>) -> Self {
+        Self {
+            name: name.into(),
+            is_folder: true,
+            children,
+            ..Self::default()
+        }
+    }
+}
+
+/// The longest grid drawn from tempo markers. A damaged file must not fill the memory.
+const MAX_GRID_BEATS: usize = 100_000;
+
+/// Builds SLKTR's beat grid from tempo markers.
+///
+/// Markers that agree on the tempo make a constant grid, which SLKTR anchors on the first
+/// downbeat. Otherwise each marker sets the beats up to the next, and the last one up to the end
+/// of the track.
+pub fn grid_from_markers(markers: &[TempoMarker], duration: Option<f64>) -> Option<BeatGrid> {
+    let first = markers.first()?;
+    if markers.iter().all(|m| (m.bpm - first.bpm).abs() < 0.01) {
+        let bar = u32::from(first.beats_per_bar.max(1));
+        let phase = u32::from(first.beat_in_bar.max(1) - 1) % bar;
+        let downbeat = first.start + f64::from((bar - phase) % bar) * 60.0 / first.bpm;
+        return BeatGrid::constant(first.bpm, downbeat);
+    }
+    let end = duration
+        .filter(|seconds| seconds.is_finite() && *seconds > first.start)
+        .unwrap_or(first.start + 600.0);
+    let mut beats: Vec<f64> = Vec::new();
+    let mut downbeats = Vec::new();
+    for (index, marker) in markers.iter().enumerate() {
+        let stop = markers
+            .get(index + 1)
+            .map_or(end, |next| next.start.min(end));
+        let interval = 60.0 / marker.bpm;
+        let bar = usize::from(marker.beats_per_bar.max(1));
+        let phase = usize::from(marker.beat_in_bar.max(1) - 1);
+        let mut count = 0usize;
+        loop {
+            // Counting from the marker keeps rounding errors from adding up.
+            let time = marker.start + count as f64 * interval;
+            if time >= stop - 1.0e-6 || beats.len() >= MAX_GRID_BEATS {
+                break;
+            }
+            beats.push(time);
+            if (count + phase).is_multiple_of(bar) {
+                downbeats.push(time);
+            }
+            count += 1;
+        }
+    }
+    if beats.is_empty() {
+        return BeatGrid::constant(first.bpm, first.start);
+    }
+    let bars = downbeats.clone();
+    Some(BeatGrid::variable(
+        first.bpm,
+        first.start,
+        beats,
+        downbeats,
+        bars,
+    ))
+}
+
+/// The reverse of [`grid_from_markers`]: one marker wherever the distance between beats changes.
+pub fn markers_from_grid(grid: &BeatGrid) -> Vec<TempoMarker> {
+    let bar = (grid.beats_per_bar() as u8).clamp(1, 16);
+    let beat_in_bar = |time: f64| {
+        let after = grid
+            .downbeats
+            .partition_point(|beat| *beat <= time + 1.0e-6);
+        let Some(downbeat) = after.checked_sub(1).map(|index| grid.downbeats[index]) else {
+            // Before the first downbeat: count back from it.
+            let until = grid.beats.partition_point(|beat| {
+                grid.downbeats
+                    .first()
+                    .is_some_and(|first| *beat < first - 1.0e-6)
+            }) - grid.beats.partition_point(|beat| *beat < time - 1.0e-6);
+            return if until == 0 {
+                1
+            } else {
+                bar - ((until - 1) % usize::from(bar)) as u8
+            };
+        };
+        let passed = grid.beats.partition_point(|beat| *beat < time - 1.0e-6)
+            - grid.beats.partition_point(|beat| *beat < downbeat - 1.0e-6);
+        (passed % usize::from(bar)) as u8 + 1
+    };
+    if grid.is_constant() || grid.beats.len() < 2 {
+        if !crate::track_meta::is_valid_bpm(grid.bpm) || !grid.first_beat_seconds.is_finite() {
+            return Vec::new();
+        }
+        return vec![TempoMarker {
+            start: grid.first_beat_seconds,
+            bpm: grid.bpm,
+            beats_per_bar: bar,
+            beat_in_bar: 1,
+        }];
+    }
+    let mut markers: Vec<TempoMarker> = Vec::new();
+    let mut current = f64::NAN;
+    let steps: Vec<f64> = grid
+        .beats
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .collect();
+    for (index, &step) in steps.iter().enumerate() {
+        if step <= 0.0 || (step - current).abs() < 1.0e-4 {
+            continue;
+        }
+        // The last beat before a tempo change is cut short. The next marker already says that.
+        let cut_short = step < current && index + 1 < steps.len();
+        if cut_short && (steps[index + 1] - step).abs() >= 1.0e-4 {
+            current = f64::NAN;
+            continue;
+        }
+        current = step;
+        let start = grid.beats[index];
+        markers.push(TempoMarker {
+            start,
+            bpm: 60.0 / step,
+            beats_per_bar: bar,
+            beat_in_bar: beat_in_bar(start),
+        });
+    }
+    markers
+}
+
+/// The name of a source file without its extension.
+pub(super) fn file_title(path: &Path, fallback: &str) -> String {
+    let text = path.to_string_lossy();
+    let name = text.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem = if stem.is_empty() { name } else { stem };
+    if stem.is_empty() { fallback } else { stem }.to_owned()
+}

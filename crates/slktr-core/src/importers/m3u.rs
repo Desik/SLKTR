@@ -1,154 +1,22 @@
-//! M3U/M3U8 importer.
-//!
-//! Reads a UTF-8 (optionally BOM-prefixed, CRLF or LF) playlist line by line. Blank lines and
-//! directives are ignored except `#EXTINF:<seconds>,<title>`, which decorates the next path.
-//! Relative entries resolve against the playlist's directory; absolute POSIX, Windows drive/UNC
-//! and `file:` URI entries are accepted. `C:\...` is treated as a path, never as a URL.
-//!
-//! Parsing performs filesystem checks (`is_file`, fingerprints) and belongs on the import worker.
+//! M3U and M3U8 playlists for the import buttons. [`crate::exchange::m3u8`] does the reading.
 
-use crate::track_meta::{
-    AnalysisSource, FileFingerprint, ImportSource, ImportedCrate, ImportedPlaylist, ImportedTrack,
-};
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use crate::exchange::{imported_crate, m3u8};
+use crate::track_meta::ImportedCrate;
+use std::path::Path;
 
-/// Duration and display title carried by one `#EXTINF` line.
-struct ExtendedInfo {
-    duration: Option<f64>,
-    title: Option<String>,
-}
-
-/// Parses an M3U/M3U8 playlist into a single-playlist crate.
+/// Reads a playlist into a crate with one playlist, both named after the file.
 ///
-/// The crate and its root playlist are named after the file stem (or `Playlist`), the origin is
-/// the playlist path, and entry order is preserved. Files that do not exist stay in the playlist
-/// with `missing = true` so the relink helper can find them later.
+/// Files that do not exist stay in it with `missing = true`, so that RELINK can find them later.
+/// Looks up every file, so it belongs on the import worker.
 pub fn parse_m3u(path: &Path) -> Result<ImportedCrate, String> {
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("Could not read M3U playlist: {error}"))?;
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-    let text = String::from_utf8_lossy(bytes);
-
-    let base = path.parent().unwrap_or_else(|| Path::new(""));
-    let name = path
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .filter(|stem| !stem.is_empty())
-        .map_or_else(|| "Playlist".to_owned(), str::to_owned);
-
-    let mut playlist = ImportedPlaylist::new(name.clone());
-    let mut pending: Option<ExtendedInfo> = None;
-    let mut warnings: Vec<String> = Vec::new();
-    let mut skipped_uris = 0usize;
-
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = extinf_payload(line) {
-            pending = Some(parse_extinf(rest));
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-
-        let Some(resolved) = resolve_entry(line, base) else {
-            skipped_uris += 1;
-            pending = None;
-            continue;
-        };
-
-        let mut track = ImportedTrack::new(resolved.clone());
-        if let Some(info) = pending.take() {
-            if let Some(duration) = info.duration {
-                track.duration = Some(duration);
-            }
-            if let Some(title) = info.title {
-                track.title = title;
-            }
-        }
-        track.missing = !resolved.is_file();
-        if !track.missing {
-            track.analysis.fingerprint = FileFingerprint::from_path(&resolved).unwrap_or_default();
-        }
-        track.analysis.source = AnalysisSource::Import;
-        playlist.tracks.push(track);
-    }
-
-    if skipped_uris > 0 {
-        warnings.push(format!(
-            "Skipped {skipped_uris} unsupported file:// playlist entry(ies)."
-        ));
-    }
-
-    let mut imported = ImportedCrate::new(name, ImportSource::M3u);
-    imported.origin = Some(path.to_path_buf());
-    imported.playlists.push(playlist);
-    imported.warnings = warnings;
-    Ok(imported)
-}
-
-/// Returns the text after `#EXTINF:` (ASCII-case-insensitive), if this line is one.
-fn extinf_payload(line: &str) -> Option<&str> {
-    let prefix = line.get(..8)?;
-    if prefix.eq_ignore_ascii_case("#EXTINF:") {
-        Some(&line[8..])
-    } else {
-        None
-    }
-}
-
-fn parse_extinf(rest: &str) -> ExtendedInfo {
-    let (duration_text, title_text) = rest.split_once(',').unwrap_or((rest, ""));
-    let duration = duration_text
-        .split_whitespace()
-        .next()
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
-    let title = title_text.trim();
-    ExtendedInfo {
-        duration,
-        title: (!title.is_empty()).then(|| title.to_owned()),
-    }
-}
-
-fn resolve_entry(line: &str, base: &Path) -> Option<PathBuf> {
-    if line
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
-    {
-        let decoded = super::rekordbox::rekordbox_location_to_path(line)?;
-        return Some(if decoded.is_absolute() {
-            decoded
-        } else {
-            base.join(decoded)
-        });
-    }
-
-    let path = PathBuf::from(line);
-    if is_absolute_entry(line) {
-        Some(path)
-    } else {
-        Some(base.join(path))
-    }
-}
-
-fn is_absolute_entry(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let drive = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\');
-    let unc = text.starts_with("\\\\");
-    drive || unc || text.starts_with('/') || Path::new(text).is_absolute()
+    m3u8::read(path).map(|exchange| imported_crate(exchange, path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::track_meta::{AnalysisSource, ImportSource};
+    use std::path::PathBuf;
 
     fn file_uri(path: &Path) -> String {
         let text = path.to_string_lossy().replace('\\', "/");

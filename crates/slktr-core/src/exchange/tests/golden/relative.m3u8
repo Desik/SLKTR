@@ -1,0 +1,7 @@
+#EXTM3U
+#EXTINF:-1,T
+../Music/#1 dub.mp3
+#EXTINF:-1,T
+../Music/ space.mp3
+#EXTINF:-1,T
+../Music/Sub/ñ.flac
