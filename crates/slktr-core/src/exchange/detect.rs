@@ -9,7 +9,7 @@
 //! in time. Both wait, so call them from a worker, or use [`start`].
 
 use super::location::network_host;
-use super::model::ExchangeFormat;
+use super::model::{Blocked, ExchangeFormat};
 use super::state::{RecordedSource, SourceStatus};
 use crate::track_meta::{FileFingerprint, path_cache_key};
 use std::collections::HashSet;
@@ -63,6 +63,8 @@ pub struct Found {
     pub modified_unix_ms: Option<u64>,
     /// At the root of a drive, not in the user's own folders.
     pub on_drive: bool,
+    /// It is shown with this reason, but cannot be imported.
+    pub blocked: Option<Blocked>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -241,6 +243,7 @@ fn libraries(
                 path,
                 modified_unix_ms: main.modified_unix_ms,
                 on_drive,
+                blocked: None,
             })
         })
         .collect()

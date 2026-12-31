@@ -59,6 +59,78 @@ impl ExchangeFormat {
         }
     }
 
+    /// The name of the program, the same in every language.
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Slktr => "SLKTR",
+            Self::M3u8 => "M3U8",
+            Self::Rekordbox => "Rekordbox",
+            Self::Serato | Self::SeratoSqlite => "Serato",
+            Self::Traktor => "Traktor",
+            Self::EngineDj => "Engine DJ",
+            Self::VirtualDj => "VirtualDJ",
+            Self::AppleMusic => "Apple Music",
+        }
+    }
+
+    /// What to choose for an import, for a help text.
+    fn input(self) -> &'static str {
+        match self {
+            Self::Slktr => "",
+            Self::M3u8 => "M3U8 playlist",
+            Self::Rekordbox => "Rekordbox XML",
+            Self::Serato => "`_Serato_` folder or crate",
+            Self::SeratoSqlite => "Serato `master.sqlite`",
+            Self::Traktor => "Traktor NML",
+            Self::EngineDj => "Engine DJ `m.db`",
+            Self::VirtualDj => "VirtualDJ `database.xml`",
+            Self::AppleMusic => "Apple Music XML",
+        }
+    }
+
+    /// Everything [`super::recognize`] takes, in one sentence part.
+    pub fn accepted_inputs() -> String {
+        Self::SOURCES.map(Self::input).join(", ")
+    }
+
+    /// The file types of an import.
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Slktr => &[],
+            Self::M3u8 => &["m3u8", "m3u"],
+            Self::Serato => &["crate"],
+            Self::SeratoSqlite => &["sqlite"],
+            Self::Traktor => &["nml"],
+            Self::EngineDj => &["db"],
+            Self::Rekordbox | Self::VirtualDj | Self::AppleMusic => &["xml"],
+        }
+    }
+
+    /// The file types of all sources, for the window that chooses a file.
+    pub fn import_extensions() -> Vec<&'static str> {
+        let mut all = Vec::new();
+        for extension in Self::SOURCES.iter().flat_map(|format| format.extensions()) {
+            if !all.contains(extension) {
+                all.push(*extension);
+            }
+        }
+        all
+    }
+
+    /// The file type of an export, or `None` if it is a folder.
+    pub fn export_extension(self) -> Option<&'static str> {
+        match self {
+            Self::Rekordbox => Some("xml"),
+            Self::Traktor => Some("nml"),
+            _ => None,
+        }
+    }
+
+    /// Whether this source keeps its cues in the music files, which an import then opens.
+    pub fn cues_in_files(self) -> bool {
+        matches!(self, Self::Serato | Self::SeratoSqlite)
+    }
+
     pub fn import_source(self) -> ImportSource {
         match self {
             Self::Slktr => ImportSource::Unknown,
@@ -76,6 +148,21 @@ impl ExchangeFormat {
     /// details of a track that is already in the library.
     pub(crate) fn describes_tracks(self) -> bool {
         self != Self::M3u8
+    }
+}
+
+/// Why a library that was found cannot be imported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Blocked {
+    /// The program changed how it stores its library.
+    UnknownVersion,
+}
+
+impl Blocked {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::UnknownVersion => "SLKTR cannot read this version.",
+        }
     }
 }
 

@@ -105,7 +105,7 @@ pub fn import(db: &Path, args: &ImportArgs, session: Session) -> OpResult<Import
     (session.note)(&format!("reading {}", source.display()));
     let mut hosts = library_hosts(&db)?;
     hosts.extend(args.open_network.iter().cloned());
-    let exchange = read_for_import(format, &source, &hosts, session.cancelled)?;
+    let exchange = read_for_import(format, &source, &hosts, &|_| {}, session.cancelled)?;
     let options = ImportOptions {
         mode: if args.mirror {
             ImportMode::Mirror

@@ -10,6 +10,7 @@ use crate::protocol::ToolDefinition;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use slktr_core::art_cache::ArtCache;
+use slktr_core::exchange::ExchangeFormat;
 use slktr_core::ops::care;
 use slktr_core::ops::transfer::{self, EXPORT_FORMATS, Session};
 use std::path::{Path, PathBuf};
@@ -259,16 +260,18 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             "Import from another DJ program",
             Effect::Overwrite,
             false,
-            "Reads a Rekordbox, VirtualDJ or Apple Music XML, a Traktor NML, a `_Serato_` folder \
-             or crate, Serato's master.sqlite, Engine DJ's m.db or an M3U8, and adds and updates \
-             tracks and playlists. Saves a backup first. Call it without `apply` first and show \
+            "Reads the library of another DJ program, and adds and updates tracks and playlists. \
+             `source` lists what it takes. Saves a backup first. Call it without `apply` first and show \
              the user the counts and `notes`. `mirror` also removes what this source brought \
              earlier and no longer has; it needs SLKTR closed, and `accept_removals` with the \
              exact `removals` that the user agreed to. If `large_removal` is true, ask the user a \
              second time before you set `accept_large_removal`.",
             object(
                 json!({
-                    "source": text("Absolute path of the library file or folder."),
+                    "source": text(&format!(
+                        "Absolute path of the library file or folder. One of: {}.",
+                        ExchangeFormat::accepted_inputs()
+                    )),
                     "mirror": flag("Also remove what the source no longer has. Only when the user asks."),
                     "open_network": texts("Computers from `network` whose music files the user allows to open."),
                     "apply": apply(),

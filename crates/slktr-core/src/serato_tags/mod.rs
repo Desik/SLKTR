@@ -17,8 +17,7 @@ pub use marks::Marks;
 
 use crate::audio::packets::read_packets;
 use crate::exchange::{
-    ExchangeCue, ExchangeFormat, LibraryExchange, SavedLoop, WarningKind, Warnings, network_host,
-    replace_checked,
+    ExchangeCue, LibraryExchange, SavedLoop, WarningKind, Warnings, network_host, replace_checked,
 };
 use crate::track_meta::{FileFingerprint, HotCue, path_cache_key};
 use container::{Kind, Layout};
@@ -161,6 +160,15 @@ pub fn read_marks(path: &Path) -> Result<(Option<Marks>, Vec<String>), String> {
     Ok((marks, warnings))
 }
 
+/// How many music files [`add_file_marks`] opens. Other sources than Serato keep their cues in a
+/// library, and a file without any would look like removed cues.
+pub(crate) fn unread_files(exchange: &LibraryExchange) -> usize {
+    if !exchange.format.cues_in_files() {
+        return 0;
+    }
+    exchange.tracks.iter().filter(|t| t.marks_unread).count()
+}
+
 /// Fills in the cues and loops of the tracks whose source left them in the audio files.
 ///
 /// A file that cannot be read stays marked as unread, so that an import keeps the cues it
@@ -170,11 +178,7 @@ pub fn add_file_marks(
     trusted_hosts: &[String],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    // Other sources keep their cues in a library. A file without any would look like removed cues.
-    if !matches!(
-        exchange.format,
-        ExchangeFormat::Serato | ExchangeFormat::SeratoSqlite
-    ) {
+    if unread_files(exchange) == 0 {
         return Ok(());
     }
     for track in exchange.tracks.iter_mut().filter(|t| t.marks_unread) {
@@ -330,7 +334,11 @@ fn write_checked(
                 return Err("the cues do not read back".to_owned());
             }
             same_tags(path, new_path)?;
-            same_sound(path, new_path, options.cancelled)?;
+            let samples = match kind {
+                Kind::Aiff => container::aiff_samples(&file),
+                _ => None,
+            };
+            same_sound(path, new_path, samples, options.cancelled)?;
             // The comparison used the old file, so it must still be the one from the start.
             if !before.matches(path) {
                 return Err("another program changed the file".to_owned());
@@ -472,14 +480,24 @@ fn same_tags(old: &Path, new: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Decodes both files to the end and compares every sample.
-fn same_sound(old: &Path, new: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+/// Decodes both files to the end and compares every sample, or the first `limit`.
+///
+/// AIFF needs the limit: its decoder reads 8 bytes past the sound, into whatever comes next.
+fn same_sound(
+    old: &Path,
+    new: &Path,
+    limit: Option<u64>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let limit = limit.unwrap_or(u64::MAX);
     let heard = |path: &Path| {
         let mut hasher = DefaultHasher::new();
         let mut count = 0u64;
         read_packets(path, cancelled, |rate, channels, samples, _| {
             hasher.write_u32(rate);
             hasher.write_u16(channels);
+            let left = usize::try_from(limit - count).unwrap_or(usize::MAX);
+            let samples = &samples[..samples.len().min(left)];
             for sample in samples {
                 hasher.write_u32(sample.to_bits());
             }

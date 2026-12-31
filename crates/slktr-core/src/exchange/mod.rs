@@ -57,8 +57,9 @@ pub use library::{ExportSelection, export_library};
 pub(crate) use location::network_host;
 pub use location::{LocationError, parse_location};
 pub use model::{
-    CueKind, ExchangeCue, ExchangeFormat, ExchangePlaylist, ExchangeTrack, LibraryExchange,
-    SavedLoop, SavedLoops, SourceInfo, TempoMarker, grid_from_markers, markers_from_grid,
+    Blocked, CueKind, ExchangeCue, ExchangeFormat, ExchangePlaylist, ExchangeTrack,
+    LibraryExchange, SavedLoop, SavedLoops, SourceInfo, TempoMarker, grid_from_markers,
+    markers_from_grid,
 };
 pub use plan::{
     ImportMode, ImportOptions, ImportPreview, ImportSummary, KeepReason, RemovalBlock, TrackAction,
@@ -104,13 +105,17 @@ pub fn read_source(
 
 /// Reads a source with everything an import needs: for Serato also the cues in the music files.
 /// `trusted_hosts` has the network computers whose files may be opened, see [`library_hosts`].
+/// `files` hears how many music files are going to be read. From then on, `cancelled` is asked once
+/// for each of them.
 pub fn read_for_import(
     format: ExchangeFormat,
     path: &Path,
     trusted_hosts: &[String],
+    files: &dyn Fn(usize),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<LibraryExchange, String> {
     let mut exchange = read_source(format, path, cancelled)?;
+    files(crate::serato_tags::unread_files(&exchange));
     let mut hosts = trusted_hosts.to_vec();
     // The user chose the source itself.
     hosts.extend(network_host(path));

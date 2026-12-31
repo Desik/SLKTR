@@ -1,7 +1,7 @@
 //! Every file here is made by the test, except `fixtures/tone.ogg`, a made-up tone from ffmpeg.
 
 use super::*;
-use crate::exchange::CueKind;
+use crate::exchange::{CueKind, ExchangeFormat};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -464,7 +464,7 @@ fn an_ogg_header_that_needs_more_pages_renumbers_the_audio() {
     let new_layout = Layout::read(&new_file, Kind::OggVorbis).unwrap();
     assert!(container::same_rest((&file, &layout), (&new_file, &new_layout), &|| false).unwrap());
     same_tags(&path, &long).unwrap();
-    same_sound(&path, &long, &|| false).unwrap();
+    same_sound(&path, &long, None, &|| false).unwrap();
     // And back to one page.
     write_marks(&long, &[cue(0, 0.1, "A")], &[], &GO).unwrap();
     assert_eq!(read(&long).cues.len(), 1);
@@ -619,7 +619,31 @@ fn the_checks_notice_any_other_change() {
     let middle = loud.len() / 2;
     loud[middle] ^= 1;
     let (quiet, loud) = (dir.write("a.aiff", &quiet), dir.write("b.aiff", &loud));
-    assert!(same_sound(&quiet, &loud, &|| false).is_err());
+    assert!(same_sound(&quiet, &loud, None, &|| false).is_err());
+    let samples = container::aiff_samples(&File::open(&quiet).unwrap());
+    assert_eq!(samples, Some(tone().len() as u64));
+    assert!(same_sound(&quiet, &loud, samples, &|| false).is_err());
+}
+
+/// The decoder also reads what follows the sound, which is the new tag here.
+#[test]
+fn an_aiff_that_ends_with_its_sound_takes_cues() {
+    let dir = TempDir::new();
+    let last = chunk(b"APPL", b"last").len();
+    let mut plain = aiff(None, false);
+    plain.truncate(plain.len() - last);
+    let mut tagged = aiff(Some(rich_id3(3, 0)), false);
+    tagged.truncate(tagged.len() - last);
+    for (name, mut bytes) in [("plain.aiff", plain), ("tagged.aiff", tagged)] {
+        let size = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&size.to_be_bytes());
+        let path = dir.write(name, &bytes);
+        for slot in 0..2 {
+            let wanted = cue(slot, 0.25, "In");
+            let report = write_marks(&path, &[wanted], &[], &GO).unwrap();
+            assert!(report.changed, "{name}");
+        }
+    }
 }
 
 #[test]

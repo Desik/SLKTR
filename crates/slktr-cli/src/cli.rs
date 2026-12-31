@@ -1060,13 +1060,18 @@ pub enum LibraryCommand {
         replace_library: bool,
     },
     /// Import the library of another DJ program
-    ///
-    /// Takes a Rekordbox, VirtualDJ or Apple Music XML file, a Traktor NML file, a `_Serato_`
-    /// folder or crate, Serato's master.sqlite, Engine DJ's m.db, or an M3U8 playlist. Saves a
-    /// backup first. Adds and updates, and removes nothing without --mirror.
+    #[command(long_about = import_about())]
     Import(ImportArgs),
     /// Export the library, or some crates, for another DJ program
     Export(ExportArgs),
+}
+
+fn import_about() -> String {
+    format!(
+        "Import the library of another DJ program\n\nTakes one of: {}. Saves a backup first. Adds \
+         and updates, and removes nothing without --mirror.",
+        slktr_core::exchange::ExchangeFormat::accepted_inputs()
+    )
 }
 
 #[derive(Args, Debug)]

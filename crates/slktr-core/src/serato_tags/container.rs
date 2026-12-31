@@ -560,6 +560,24 @@ fn read_mp3(source: &Source) -> Result<Layout, String> {
     })
 }
 
+/// The number of samples that the header of an AIFF file promises, for all channels together.
+pub(super) fn aiff_samples(file: &File) -> Option<u64> {
+    let size = file.metadata().ok()?.len();
+    let source = Source { file, size };
+    let mut at = 12;
+    while at + 8 <= size {
+        let head = source.read(at..at + 8).ok()?;
+        let length = u64::from(be32(&head[4..]));
+        if head.starts_with(b"COMM") {
+            let common = source.read(at + 8..at + 14).ok()?;
+            let channels = u64::from(be32(&[0, 0, common[0], common[1]]));
+            return Some(channels * u64::from(be32(&common[2..])));
+        }
+        at += 8 + length + length % 2;
+    }
+    None
+}
+
 fn read_aiff(source: &Source) -> Result<Layout, String> {
     let size = source.size;
     let head = source.read(0..12)?;
