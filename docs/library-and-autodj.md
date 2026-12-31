@@ -14,9 +14,9 @@ Press `Tab` to open or close the library. SLKTR never moves, changes or deletes 
 - **Some files:** drop them on the library, a crate or the queue.
 - **Another DJ app:** click **IMPORT**. See [Bring your crates from another app](#bring-your-crates-from-another-app).
 
-You can also open Settings and choose **Library**. It lists your folders with their track counts, and has **+ ADD FOLDER**, **REMOVE**, **ANALYZE** and **CLEAR PLAYED**.
+You can also open Settings and choose **Library**. Under **FOLDERS AND ANALYSIS**, each folder shows its track count. Click **+ ADD FOLDER** to add a folder, or **REMOVE** beside one, then **REMOVE** again to confirm, to take it out of the library. Its tracks also leave your crates and the queue. Your music files, hot cues and analysis stay.
 
-You added new music to a folder? Right-click the folder in the list on the left and choose **Rescan Folder**. Tracks that are away at that moment keep their cues, beat grid and tempo. To take a folder out of the library, choose **Remove Folder**.
+You added new music to a folder? Right-click the folder in the list on the left and choose **Rescan Folder**. Tracks that are away at that moment keep their cues, beat grid and tempo. To take a folder out of the library, choose **Remove Folder**, then **REMOVE** to confirm.
 
 ## Bring your crates from another app
 
@@ -28,9 +28,35 @@ You added new music to a folder? Right-click the folder in the list on the left 
 
 Your imported lists appear under **IMPORTED**.
 
-If a track shows **MISSING**, the file has moved. Click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it finds, from your folders and from other apps. Each track keeps its cues, beat grid, BPM choice, tags, crates and place in the queue.
+If a track shows **MISSING**, check that its drive is connected. If the file moved, click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it can match, from your folders and from other apps. Each track keeps its cues, beat grid, BPM choice, tags, crates and place in the queue.
 
 SLKTR compares the size and length too, and skips a track when no file is a certain match. It also skips a file that is already in your library with its own cues, tags, crates, place in the queue or on a deck. The bottom line shows how many tracks it fixed and skipped. The new folder is not added to the sidebar. Add it to see its tracks there; they are not added twice.
+
+## Check your library
+
+Open Settings, choose **Library** and click **RUN SCAN** under **LIBRARY HEALTH**. The scan shows when it last ran and counts missing files, empty or unreadable files, groups of identical audio files, library records that point to missing entries, and unreadable copies of saved cover art. The scan changes nothing.
+
+Click a result to see the tracks behind it, with their folders and the reason. Results at zero do not open. **Drive is not connected** means that the whole drive is away, so connect it and scan again before you relink. The lists for missing files and duplicate groups also have a button that starts the fix.
+
+### Review matches for missing tracks
+
+1. Click **SMART RELINK** and choose the folder where your music is now.
+2. In **REVIEW SMART RELINK**, compare **CURRENT FILE** with **PROPOSED FILE**. SLKTR selects clear matches by file name and duration. Uncheck any match you want to skip. Use **CHANGE FOLDER...** to search a different folder.
+3. Click **RELINK 1 TRACK** or **RELINK** followed by the number of selected tracks. SLKTR updates those file paths and keeps their crates, tags and hot cues.
+
+Tracks without a clear match stay missing.
+
+### Merge duplicate entries
+
+1. Click **MERGE DUPLICATES**. SLKTR shows one group of identical files at a time.
+2. In **REVIEW DUPLICATE MERGE**, choose the entry to keep. **AFTER MERGE** shows what it will have. If both entries use the same hot cue number for different places, the second cue moves to a free number.
+3. Click **MERGE 1 DUPLICATE**. The kept entry gets the crates, tags and hot cues of the other. Both audio files stay on your disk.
+
+If the entries differ in something SLKTR cannot combine, such as the title or genre, it tells you what to make equal first.
+
+### Check for limited high frequencies
+
+Click **DEEP AUDIO AUDIT** under **LIBRARY HEALTH**. The audit reads the audio and reports how many tracks might have limited high frequencies. Click the result to see which ones. A large library takes a while. Click **STOP AUDIT** to stop, and SLKTR shows what it found so far. Treat this as a listening cue. A result can reflect the source recording and cannot tell you whether a file is damaged.
 
 ## Analyze your music
 
@@ -143,10 +169,12 @@ Click the arrow beside **AUTO**.
 
 1. **Type.** See the table below.
 2. **Trim silence.** Skips the silence at the start and end of tracks.
-3. **PLAYED.** How many tracks have played in this session. AutoDJ skips them. Click **CLEAR** to let it play them again.
+3. **PLAYED.** How many tracks have played in this session. AutoDJ skips them. Click **CLEAR**, then **CLEAR** again to confirm, to let it play them again.
 4. **Next.** The track that plays next, or the reason AutoDJ is waiting.
 
 A track counts as played when it starts to play, not when it loads. The track that is playing now stays marked after **CLEAR**.
+
+You can also clear the marks in Settings. Choose **Library**, click **CLEAR PLAYED** under **LIBRARY MAINTENANCE**, then **CLEAR** to confirm.
 
 | Type | What it does |
 | --- | --- |
@@ -168,6 +196,6 @@ The style and length come from the [mix settings](decks-and-mixing.md#choose-how
 
 ## Start again with an empty library
 
-Open Settings, choose **Library** and click **RESET LIBRARY**, then **CONFIRM**. This removes all tracks and crates from SLKTR. Your music files stay where they are.
+Open Settings, choose **Library** and click **RESET LIBRARY**, then **RESET** to confirm. This clears your library, including its folders, crates, cues, analysis and queue. Your music files stay where they are.
 
-You cannot undo this. To keep a copy first, see [Back up your settings and library](settings-and-files.md#back-up-your-settings-and-library).
+SLKTR makes a backup folder inside `backups` in [the settings folder](settings-and-files.md#where-slktr-keeps-its-files) before it clears the library. If the backup fails, the reset stops. To get the library back, [restore the backup folder](settings-and-files.md#restore-a-backup).

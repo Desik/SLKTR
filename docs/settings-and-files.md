@@ -32,7 +32,8 @@ If **Audio Routing** has changes that you have not applied, Settings does not cl
 | **Keybinds** | Your own keyboard shortcuts. See [Change a shortcut](keyboard-and-mouse.md#change-a-shortcut). |
 | **Appearance** | Skin, waveforms, tooltips, language and key names. |
 | **Layout** | Which panels show, and in what order. |
-| **Library** | Music folders, analysis and library cleanup. |
+| **Library** | Music folders, analysis, library health and cleanup. |
+| **Backup** | Save, find and restore copies of your library and settings, and choose how many automatic ones to keep. |
 | **Performance** | How often the screen redraws. See [Set how often the screen redraws](#set-how-often-the-screen-redraws). |
 | **Diagnostics** | Live status, log, equipment tests and your settings file. |
 | **About** | Version, manual and updates. |
@@ -232,7 +233,7 @@ On Windows, paste the folder name into the address bar of File Explorer.
 | `preset.json` | Your saved sound preset |
 | `mapping.json` and `midi` | Your controller setups |
 | `skins` | Your own skins |
-| `backups` | Copies made before you imported a settings file |
+| `backups` | Safety copies, including [automatic library backups](#back-up-your-settings-and-library) and those made before a settings import |
 | `update_check.json` | The result of the last update check |
 | `equipment-tests` | Test results, an unfinished test, settings to put back, and the last five safety copies |
 | `asio_starting.lock` | Present while SLKTR starts your saved ASIO driver (Windows) |
@@ -242,14 +243,38 @@ On Windows, you may also see the two ASIO lock files. If SLKTR closes while a sa
 
 ## Back up your settings and library
 
+1. Open Settings and choose **Backup**.
+2. Under **CREATE A BACKUP**, choose **ZIP ARCHIVE** or **FOLDER**.
+3. Click **CREATE BACKUP...** and choose where to save the copy.
+
+The backup contains your library, including crates, cues and analysis. It also includes your saved app settings and custom keybinds when available. Back up your music and recordings separately.
+
+SLKTR also makes a backup by itself before it changes many tracks at once, such as when you add a folder, import crates, merge duplicates or reset the library. These are folders named `SLKTR-auto-backup-<date and time>` inside `backups` in [the settings folder](#where-slktr-keeps-its-files).
+
+SLKTR keeps the newest 10. To change this, click **2**, **5**, **10**, **25** or **ALL** beside **Number to keep** on the same page. A lower number takes effect after the next automatic backup. SLKTR never deletes backups you made yourself.
+
+### Restore a backup
+
+**RECENT BACKUPS** lists your five newest backups. Each one shows when and where it was saved, whether SLKTR or you made it, its format and its size.
+
+1. Click **RESTORE** beside the backup you want. For any other backup, click **ZIP...** or **FOLDER...** beside **Restore another** and choose it.
+2. SLKTR checks the whole backup. A damaged backup cannot be restored, and your library stays as it is.
+3. In **REVIEW BACKUP RESTORE**, check the track and folder counts and whether the backup includes settings. Click **RESTORE BACKUP** to replace your current library. If the backup includes app settings and custom keybinds, SLKTR replaces those too.
+
+SLKTR remembers the folders where you saved backups. A backup on a drive that is not connected leaves the list. Connect the drive and open the page again to see it. A backup that you moved or renamed may not be listed, but you can still choose it with **ZIP...** or **FOLDER...**.
+
+### Copy the whole settings folder
+
+To include files such as your saved sound preset, controller presets and custom skins, copy the whole settings folder.
+
 1. Close SLKTR.
 2. Copy the whole folder to another drive.
 
-To restore it, close SLKTR and copy the folder back. This is not a copy of your music. Back up your music files too.
+To restore it, close SLKTR and copy the folder back.
 
 ## Start again
 
-- **Empty the library only:** open Settings, choose **Library** and click **RESET LIBRARY**.
+- To empty the library, follow [Start again with an empty library](library-and-autodj.md#start-again-with-an-empty-library).
 - **Reset everything:** close SLKTR and rename its folder. SLKTR makes a new one the next time you open it.
 
 ## Remove SLKTR

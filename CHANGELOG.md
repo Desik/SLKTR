@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Library
+
+- Run a library health scan to find missing or unreadable files, identical audio files, broken library references and stale artwork entries. Click a result to see the tracks behind it.
+- Use **SMART RELINK** to review proposed matches for missing tracks before updating their paths.
+- Use **MERGE DUPLICATES** to combine library entries for identical files. Crates, tags and hot cues are kept, and the audio files stay on your disk.
+- Run the optional **DEEP AUDIO AUDIT** to see which tracks may have limited high frequencies.
+- Use the new **Backup** page in Settings to save a backup as a ZIP archive or a folder. It lists your five newest backups, so you can restore one with a click. You review its contents before it replaces your library and any settings it includes.
+- **RESET LIBRARY** saves a backup before clearing the library.
+- Clearing **PLAYED** marks, resetting the library and removing a folder now ask you to confirm in a dialog.
+- SLKTR backs up the library before large changes, such as adding a folder or importing crates. It keeps the newest 10 backups. In Settings you can choose 2, 5, 10, 25 or all.
+
 ## 0.2.4 - 2026-12-30
 
 Cleaner and safer sound, a reworked tape echo and reverb, voice effects for the microphone, and presets for more kinds of DJ set.
