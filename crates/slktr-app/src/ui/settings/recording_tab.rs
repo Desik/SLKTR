@@ -3,32 +3,51 @@
 #![forbid(unsafe_code)]
 
 use super::{hairline, pane, placeholder, section_title, setting_line};
-use crate::audio::engine::RECORD_MAX_SECONDS;
+use crate::audio::engine::bytes_per_second;
+use crate::recording::{clock, file_size, space_left};
 use crate::ui::controls::{tiny_button, tiny_button_tx};
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
 use crate::{RecordingUi, State};
-use rune::{El, col, el, row};
+use rune::{El, col, row};
 
-/// Takes are stereo 32-bit float WAV: eight bytes a frame.
-const BYTES_PER_FRAME: f64 = 8.0;
-
-fn clock(seconds: usize) -> String {
-    format!("{}:{:02}", seconds / 60, seconds % 60)
+fn line(p: &Palette, name: &str, value: &str, color: rune::Color) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(label(name, TYPE_BUTTON_SMALL, 500.0, p.muted))
+        .child(mono(value.to_owned(), TYPE_BUTTON_SMALL, 500.0, color))
 }
 
 fn status_card(state: &State, p: &Palette) -> El {
-    let (status, color, captured) = match state.recording {
-        RecordingUi::Idle => ("Ready".to_owned(), p.muted, 0),
-        RecordingUi::Capturing(seconds) => {
-            (format!("Recording {}", clock(seconds)), p.red, seconds)
-        }
-        RecordingUi::Pending(_) => ("Take not saved".to_owned(), p.amber, 0),
-        RecordingUi::ChoosingPath(_) => ("Choosing a file".to_owned(), p.amber, 0),
-        RecordingUi::Writing(_) => ("Saving".to_owned(), p.green, 0),
+    let view = &state.recording_view;
+    // A running take keeps its own format, even if the setting changes.
+    let bytes_a_second = match (state.recording, view.progress.bytes_per_second) {
+        (RecordingUi::Capturing(_), running) if running > 0 => running,
+        _ => bytes_per_second(state.engine.sample_rate(), state.settings.record_multitrack),
     };
-    let fraction = (captured as f32 / RECORD_MAX_SECONDS as f32).clamp(0.0, 1.0);
-    let rate = f64::from(state.engine.sample_rate());
-    let megabytes_a_minute = rate * BYTES_PER_FRAME * 60.0 / 1_000_000.0;
+    let (status, color, bytes) = match state.recording {
+        RecordingUi::Idle => ("Ready".to_owned(), p.muted, None),
+        RecordingUi::Capturing(seconds) => (
+            format!("Recording {}", clock(seconds)),
+            p.red,
+            Some(seconds as u64 * view.progress.bytes_per_second),
+        ),
+        RecordingUi::Finishing => ("Finishing".to_owned(), p.amber, None),
+        RecordingUi::Pending(_) => (
+            format!("Not saved: {}", clock(view.waiting_seconds as usize)),
+            p.amber,
+            Some(view.waiting_bytes),
+        ),
+        RecordingUi::ChoosingPath(_) => ("Choosing a file".to_owned(), p.amber, None),
+        RecordingUi::Writing(_) => ("Saving".to_owned(), p.green, None),
+    };
+    let size = bytes.map_or_else(|| "-".to_owned(), file_size);
+    let space = view.progress.free_bytes.map(|free| {
+        let (text, low) = space_left(free, bytes_a_second);
+        (text, if low { p.amber } else { p.green })
+    });
+    let (space, space_color) = space.unwrap_or_else(|| ("Not known".to_owned(), p.muted));
     col()
         .w_full()
         .shrink_by(0.0)
@@ -44,40 +63,15 @@ fn status_card(state: &State, p: &Palette) -> El {
                 .child(label("Master recording", 12.5, 700.0, p.ink))
                 .child(label(&status, TYPE_META, 700.0, color)),
         )
-        .child(
-            // Time used of the longest take.
-            row()
-                .w_full()
-                .h(5.0)
-                .shrink_by(0.0)
-                .fill(p.well)
-                .child(el().w_frac(fraction).h_full().fill(color)),
-        )
-        .child(label(
-            &format!("{} of {} used", clock(captured), clock(RECORD_MAX_SECONDS)),
-            TYPE_META,
-            500.0,
+        .child(hairline(p))
+        .child(line(p, "File size", &size, p.muted))
+        .child(line(p, "Space left", &space, space_color))
+        .child(line(
+            p,
+            "Space used per minute",
+            &file_size(bytes_a_second * 60),
             p.muted,
         ))
-        .child(hairline(p))
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(label(
-                    "Master → WAV 32-bit float",
-                    TYPE_BUTTON_SMALL,
-                    500.0,
-                    p.muted,
-                ))
-                .child(mono(
-                    format!("{megabytes_a_minute:.0} MB / min"),
-                    TYPE_BUTTON_SMALL,
-                    500.0,
-                    p.green,
-                )),
-        )
 }
 
 fn fact(p: &Palette, name: &str, value: String) -> El {
@@ -154,7 +148,11 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
         .child(hairline(p))
         .child(fact(p, "Sample rate", format!("{khz} kHz")))
         .child(hairline(p))
-        .child(fact(p, "Longest take", clock(RECORD_MAX_SECONDS)))
+        .child(fact(
+            p,
+            "Longest take",
+            "Until the drive is full".to_owned(),
+        ))
         .child(hairline(p))
         .child(placeholder(
             p,

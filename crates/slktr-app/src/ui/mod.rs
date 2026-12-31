@@ -492,6 +492,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 | PendingModal::ClearPlayed
                 | PendingModal::ResetLibrary
                 | PendingModal::RemoveFolder(_)
+                | PendingModal::DiscardRecording(_)
         )
     ) && let Some(modal) = exit_modal::exit_confirm_modal(state)
     {

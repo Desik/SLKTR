@@ -1,9 +1,10 @@
-//! Shared confirmation dialog for Stop, Exit, preset replace, clear played, library reset and
-//! folder removal: dimmed full-window backdrop with a
+//! Shared confirmation dialog for Stop, Exit, preset replace, clear played, library reset, folder
+//! removal and deleting a recording: dimmed full-window backdrop with a
 //! centered dark flat hardware card matching SLKTR's panel, border and typography language.
 
 use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE, label};
 use super::tooltip::{TooltipExt, tr};
+use crate::recording::clock;
 use crate::{EXIT_CONFIRM_ACTIVE, EXIT_CONFIRM_TITLE, PendingModal, State};
 use rune::{Color, El, col, el, row};
 use slktr_core::tooltips::TooltipId;
@@ -22,6 +23,7 @@ enum ConfirmKind {
     ClearPlayed,
     ResetLibrary,
     RemoveFolder,
+    DiscardRecording,
 }
 
 impl ConfirmKind {
@@ -33,6 +35,7 @@ impl ConfirmKind {
             PendingModal::ClearPlayed => Some(Self::ClearPlayed),
             PendingModal::ResetLibrary => Some(Self::ResetLibrary),
             PendingModal::RemoveFolder(_) => Some(Self::RemoveFolder),
+            PendingModal::DiscardRecording(_) => Some(Self::DiscardRecording),
             _ => None,
         }
     }
@@ -109,6 +112,13 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             "Folders, crates, cues, analysis and the queue will be cleared. Your music files stay on your disk. SLKTR saves a backup first."
                 .to_owned(),
         ),
+        ConfirmKind::DiscardRecording => (
+            "DELETE RECORDING?",
+            format!(
+                "This recording is {} long. It will be deleted from your disk. You cannot undo this.",
+                clock(state.recording_view.waiting_seconds as usize)
+            ),
+        ),
         ConfirmKind::RemoveFolder => {
             let folder = match state.confirmation() {
                 Some(PendingModal::RemoveFolder(folder)) => folder.display().to_string(),
@@ -182,6 +192,7 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         ConfirmKind::ClearPlayed => |state| state.resolve_clear_played(false),
         ConfirmKind::ResetLibrary => |state| state.resolve_library_reset(false),
         ConfirmKind::RemoveFolder => |state| state.resolve_remove_folder(false),
+        ConfirmKind::DiscardRecording => |state| state.resolve_discard_take(false),
     };
     let (cancel, confirm) = match kind {
         ConfirmKind::Stop => (
@@ -233,6 +244,15 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 .tooltip(TooltipId::ResetLibrary)
                 .on_press(|state: &mut State| state.resolve_library_reset(true)),
         ),
+        ConfirmKind::DiscardRecording => (
+            modal_button(p, "discard-recording-cancel", "CANCEL", None)
+                .label("Cancel deleting the recording")
+                .text_tooltip(tr("Keep the recording", "Conservar la grabación"), None),
+            modal_button(p, "discard-recording-confirm", "DELETE", Some(p.red))
+                .label("Delete the recording")
+                .tooltip(TooltipId::FooterRecordDiscard)
+                .on_press(|state: &mut State| state.resolve_discard_take(true)),
+        ),
         ConfirmKind::RemoveFolder => (
             modal_button(p, "remove-folder-cancel", "CANCEL", None)
                 .label("Cancel removing the folder")
@@ -267,6 +287,7 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         ConfirmKind::ClearPlayed => ("clear-played-dialog", "clear-played-overlay"),
         ConfirmKind::ResetLibrary => ("reset-library-dialog", "reset-library-overlay"),
         ConfirmKind::RemoveFolder => ("remove-folder-dialog", "remove-folder-overlay"),
+        ConfirmKind::DiscardRecording => ("discard-recording-dialog", "discard-recording-overlay"),
     };
     let card = col()
         .key(card_key)

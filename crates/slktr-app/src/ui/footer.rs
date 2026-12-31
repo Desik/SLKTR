@@ -12,8 +12,8 @@ use super::theme::{
     FOOTER_H, HARDWARE_RADIUS, ICON_SM, Palette, TYPE_FOOTER, TYPE_META, label, mono,
 };
 use super::tooltip::TooltipExt;
-use crate::audio::engine::RECORD_MAX_SECONDS;
 use crate::midi::mapping::MidiAction;
+use crate::recording::{clock, space_is_low};
 use crate::{RecordingUi, State};
 use rune::{Cursor, El, el, icon, row, text};
 use slktr_core::actions::ActionId;
@@ -41,7 +41,7 @@ fn recording_controls(state: &State, p: &Palette) -> El {
                 .hover_fill(p.control_hover)
                 .hover_border(p.red)
                 .child(icon(&CLOSE, ICON_SM).color(p.muted))
-                .on_press(move |state: &mut State| state.discard_take(id));
+                .on_press(move |state: &mut State| state.ask_discard_take(id));
             return row()
                 .key("pending-recording")
                 .gap(2.0)
@@ -50,7 +50,7 @@ fn recording_controls(state: &State, p: &Palette) -> El {
                 .child(header_button(save, 44.0))
                 .child(header_button(discard, 22.0));
         }
-        RecordingUi::ChoosingPath(_) | RecordingUi::Writing(_) => {
+        RecordingUi::Finishing | RecordingUi::ChoosingPath(_) | RecordingUi::Writing(_) => {
             return label("Saving…", TYPE_META, 700.0, p.amber)
                 .key("saving-recording")
                 .shrink_by(0.0);
@@ -102,17 +102,18 @@ pub(crate) fn footer(state: &State) -> El {
         .items_center()
         .gap(10.0);
     if let RecordingUi::Capturing(seconds) = state.recording {
-        let remaining = RECORD_MAX_SECONDS.saturating_sub(seconds);
-        let colour = if remaining <= 15 { p.amber } else { p.red };
-        let mut progress = format!(
-            "REC   {:02}:{:02} / {:02}:{:02}",
-            seconds / 60,
-            seconds % 60,
-            RECORD_MAX_SECONDS / 60,
-            RECORD_MAX_SECONDS % 60
-        );
-        if remaining <= 15 {
-            progress.push_str(&format!("   ·   {remaining}s LEFT"));
+        let progress = &state.recording_view.progress;
+        let low = progress
+            .minutes_left()
+            .filter(|minutes| space_is_low(*minutes));
+        let colour = if low.is_some() || progress.gaps > 0 {
+            p.amber
+        } else {
+            p.red
+        };
+        let mut text = format!("REC   {}", clock(seconds));
+        if let Some(minutes) = low {
+            text.push_str(&format!("   ·   {minutes} MIN LEFT"));
         }
         // Ahead of the button, so REC and STOP AUDIO stay put when a take starts.
         recording = recording.child(
@@ -122,9 +123,7 @@ pub(crate) fn footer(state: &State) -> El {
                 .shrink_by(0.0)
                 .center()
                 .fill(colour.alpha(0.12))
-                .child(super::theme::reading_label(
-                    &progress, TYPE_META, 700.0, colour,
-                )),
+                .child(super::theme::reading_label(&text, TYPE_META, 700.0, colour)),
         );
     }
     recording = recording.child(recording_controls(state, p));

@@ -20,7 +20,9 @@ use crate::track_meta::{
     BeatGrid, FileFingerprint, HotCue, LibrarySidebarSelection, MusicalKey, TrackAnalysis,
 };
 use crate::ui::settings::{DiagnosticsPage, SettingsTab};
-use crate::{BulkAnalysisJob, LibraryMenu, MasterSideMode, RecordingUi, State};
+use crate::{
+    BulkAnalysisJob, LibraryMenu, MasterSideMode, PendingModal, RecordingUi, State, recording,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -436,8 +438,8 @@ fn stage_diagnostic_log(state: &State) {
 }
 
 /// Snapshot / verification hook for the bottom utility bar: `SLKTR_STAGE_FOOTER=recording`,
-/// `pending` or `crowded` (recording near its limit, blocked AutoDJ, a running analysis and a very
-/// long status at once). Headless only.
+/// `pending`, `recovered`, `discard`, `low`, `stopped` or `crowded` (recording with little space,
+/// blocked AutoDJ, a running analysis and a very long status at once). Headless only.
 pub(crate) fn apply_footer_stage_env(state: &mut State) {
     if !rune::is_headless() {
         return;
@@ -445,9 +447,39 @@ pub(crate) fn apply_footer_stage_env(state: &mut State) {
     let Ok(stage) = std::env::var("SLKTR_STAGE_FOOTER") else {
         return;
     };
+    let gigabyte = 1_000_000_000;
+    let view = &mut state.recording_view;
+    view.progress.bytes_per_second = 384_000;
+    view.progress.free_bytes = Some(212 * gigabyte);
+    view.waiting_seconds = 3_754.0;
+    view.waiting_bytes = 1_441_536_000;
     state.recording = match stage.trim() {
         "pending" => RecordingUi::Pending(1),
-        "recording" => RecordingUi::Capturing(754),
+        "recording" => RecordingUi::Capturing(3_754),
+        "recovered" => {
+            state.status = recording::waiting_message(3_754.0, 1);
+            RecordingUi::Pending(1)
+        }
+        "discard" => {
+            state.ask(PendingModal::DiscardRecording(1));
+            RecordingUi::Pending(1)
+        }
+        "low" => {
+            state.status = recording::space_message(4);
+            view.progress.free_bytes = Some(208_000_000);
+            RecordingUi::Capturing(3_754)
+        }
+        "stopped" => {
+            state.status = recording::stop_message(&crate::audio::engine::StoppedTake {
+                id: Some(1),
+                seconds: 3_754.0,
+                bytes: 0,
+                lost_seconds: 0.0,
+                reason: crate::audio::engine::StopReason::DiskFull,
+                error: None,
+            });
+            RecordingUi::Pending(1)
+        }
         "crowded" => {
             state.autodj.config.auto_enabled = true;
             state.params.set_bool(ParamId::DECK_LOOPS[0], true);
@@ -464,6 +496,7 @@ pub(crate) fn apply_footer_stage_env(state: &mut State) {
                 "capped. Skipped 12 unreadable entries. Next: Roots And Culture Selection Three"
             )
             .into();
+            state.recording_view.progress.free_bytes = Some(208_000_000);
             RecordingUi::Capturing(171)
         }
         _ => return,

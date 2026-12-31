@@ -34,6 +34,7 @@ mod library_io;
 mod library_io_tests;
 mod midi_host;
 mod overlays;
+mod recording;
 mod sample_loads;
 #[cfg(debug_assertions)]
 mod staging;
@@ -92,8 +93,7 @@ use preset::{
     Theme, factory_presets,
 };
 use rune::{
-    AppSpec, CloseResponse, FileDialogOptions, Key, KeyEvent, Live, LiveRev, LiveText,
-    QuitResponse, TextEdit, Tx,
+    AppSpec, CloseResponse, Key, KeyEvent, Live, LiveRev, LiveText, QuitResponse, TextEdit, Tx,
 };
 use sample_loads::SampleLoads;
 use slktr_core::actions::{ActionCategory, ActionId, KeyChord, KeyCode};
@@ -836,7 +836,10 @@ impl Drop for ArtWorker {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecordingUi {
     Idle,
+    /// Seconds recorded so far.
     Capturing(usize),
+    /// Stopped, but not all on disk yet.
+    Finishing,
     Pending(u64),
     ChoosingPath(u64),
     Writing(u64),
@@ -955,6 +958,8 @@ pub enum PendingModal {
     ClearPlayed,
     ResetLibrary,
     RemoveFolder(PathBuf),
+    /// × beside SAVE, with the take's ID.
+    DiscardRecording(u64),
 }
 
 /// The header's settings popovers.
@@ -1235,6 +1240,9 @@ pub struct State {
     /// Set after the user confirms EXIT so the close request may proceed.
     exit_confirmed: bool,
     recording: RecordingUi,
+    recording_view: recording::RecordingView,
+    /// A take from an earlier run was offered, so the next one follows its result.
+    recovered_offered: bool,
     pub sample_names: [String; PAD_COUNT],
     sample_paths: [Option<PathBuf>; PAD_COUNT],
     sample_kit: Option<usize>,
@@ -1924,6 +1932,8 @@ impl State {
             visible_single_deck: 0,
             held: HeldControls::default(),
             recording: RecordingUi::Idle,
+            recording_view: Default::default(),
+            recovered_offered: false,
             sample_names,
             sample_paths: std::array::from_fn(|_| None),
             sample_loads: SampleLoads::default(),
@@ -2080,6 +2090,10 @@ impl State {
             state.status = notice;
         }
         state.start_file_check();
+        // Tests share one settings folder, so they must not adopt each other's takes.
+        if !cfg!(test) {
+            state.engine.find_unsaved_recordings();
+        }
         state.sync_single_deck_audio();
         state.rebuild_library_cache();
         for deck in 0..2 {
@@ -8878,80 +8892,6 @@ impl State {
         handled
     }
 
-    pub fn toggle_recording(&mut self, tx: &mut Tx) {
-        match self.recording {
-            RecordingUi::Idle => match self.engine.start_recording() {
-                Ok(()) => {
-                    self.recording = RecordingUi::Capturing(0);
-                    self.status = "Recording the master bus to WAV…".into();
-                }
-                Err(error) => self.status = format!("Could not start recording: {error}"),
-            },
-            RecordingUi::Capturing(_) => self.finish_capture(),
-            RecordingUi::Pending(id) => self.save_take(id, tx),
-            RecordingUi::ChoosingPath(_) | RecordingUi::Writing(_) => {}
-        }
-    }
-
-    fn discard_take(&mut self, id: u64) {
-        if self.recording == RecordingUi::Pending(id) && self.engine.discard_recording(id) {
-            self.recording = RecordingUi::Idle;
-            self.status = "Recording discarded.".into();
-        }
-    }
-
-    fn finish_capture(&mut self) {
-        match self.engine.stop_recording() {
-            Some(take) => {
-                self.recording = RecordingUi::Pending(take.id);
-                let reason = if take.full {
-                    "Recording limit reached"
-                } else {
-                    "Recording stopped"
-                };
-                self.status = format!("{reason} ({:.1}s) — SAVE or × to discard.", take.seconds);
-            }
-            None => {
-                self.recording = RecordingUi::Idle;
-                self.status = "Recording stopped: no audio was captured.".into();
-            }
-        }
-    }
-
-    fn save_take(&mut self, id: u64, tx: &mut Tx) {
-        self.recording = RecordingUi::ChoosingPath(id);
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs());
-        let options = FileDialogOptions {
-            title: "Save dub recording".into(),
-            directory: self.settings.recording_folder.clone(),
-            file_name: Some(format!("slktr-{stamp}.wav")),
-            filters: vec![("WAV audio".into(), vec!["wav".into()])],
-            ..Default::default()
-        };
-        tx.save_file(options, move |state: &mut State, result, _| {
-            if state.recording != RecordingUi::ChoosingPath(id) {
-                return;
-            }
-            let outcome = match result {
-                Ok(Some(path)) => state.engine.write_recording(id, path),
-                Ok(None) => Err("Save cancelled".into()),
-                Err(error) => Err(format!("Save dialog error: {error}")),
-            };
-            match outcome {
-                Ok(()) => {
-                    state.recording = RecordingUi::Writing(id);
-                    state.status = "Saving recording…".into();
-                }
-                Err(error) => {
-                    state.recording = RecordingUi::Pending(id);
-                    state.status = format!("{error}. Recording retained; press SAVE to retry.");
-                }
-            }
-        });
-    }
-
     /// Gives each deck the identity of a track that landed on it and reports failed loads, which
     /// leave the deck as it was. Returns true when anything changed.
     pub(crate) fn adopt_deck_loads(&mut self) -> bool {
@@ -9310,30 +9250,9 @@ impl State {
             self.rebuild_library_cache();
             changed = true;
         }
-        if let RecordingUi::Capturing(previous) = self.recording {
-            let seconds = self.engine.recorded_seconds();
-            if seconds >= audio::engine::RECORD_MAX_SECONDS {
-                self.finish_capture();
-                changed = true;
-            } else if seconds != previous {
-                self.recording = RecordingUi::Capturing(seconds);
-                changed = true;
-            }
-        }
-        if let RecordingUi::Writing(id) = self.recording
-            && let Some(result) = self.engine.poll_recording_write()
-        {
-            self.status = match result {
-                Ok(path) => {
-                    self.recording = RecordingUi::Idle;
-                    format!("Saved {}", path.display())
-                }
-                Err(error) => {
-                    self.recording = RecordingUi::Pending(id);
-                    format!("Could not save recording: {error}. Press SAVE to retry.")
-                }
-            };
-            changed = true;
+        changed |= self.poll_recording();
+        if self.settings_ui.open && self.settings_ui.tab == ui::settings::SettingsTab::Recording {
+            changed |= self.poll_recording_space();
         }
 
         changed |= self.poll_import();
@@ -10285,6 +10204,11 @@ fn stop_latched_fx(params: &ParamStore) {
     params.set_bool(ParamId::REVERB_PUNCH, false);
 }
 
+const CLOSE_CAPTURING: &str =
+    "A recording is running. SLKTR stops it, keeps it and offers it at the next start.";
+const CLOSE_UNSAVED: &str =
+    "A recording is not saved. SLKTR keeps it and offers it at the next start.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CloseRecordingState {
     Idle,
@@ -10297,15 +10221,16 @@ impl CloseRecordingState {
         match recording {
             RecordingUi::Idle => Self::Idle,
             RecordingUi::Capturing(_) => Self::Capturing,
-            RecordingUi::Pending(_) | RecordingUi::ChoosingPath(_) | RecordingUi::Writing(_) => {
-                Self::Unsaved
-            }
+            RecordingUi::Finishing
+            | RecordingUi::Pending(_)
+            | RecordingUi::ChoosingPath(_)
+            | RecordingUi::Writing(_) => Self::Unsaved,
         }
     }
 }
 
 /// Lists what would be interrupted by closing. Recording wording is explicit: an active
-/// capture is stopped; a finished/pending/writing take is unsaved and would be lost.
+/// capture is stopped; a take that is not saved stays on disk for the next start.
 fn close_activity_reasons_for(
     playing: [bool; 2],
     live: [bool; 2],
@@ -10331,10 +10256,10 @@ fn close_activity_reasons_for(
     match recording {
         CloseRecordingState::Idle => {}
         CloseRecordingState::Capturing => {
-            reasons.push("A recording is actively capturing and will be stopped.");
+            reasons.push(CLOSE_CAPTURING);
         }
         CloseRecordingState::Unsaved => {
-            reasons.push("A recording is unsaved and will be lost.");
+            reasons.push(CLOSE_UNSAVED);
         }
     }
     reasons
@@ -10948,6 +10873,7 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                     PendingModal::ClearPlayed => state.resolve_clear_played(false),
                     PendingModal::ResetLibrary => state.resolve_library_reset(false),
                     PendingModal::RemoveFolder(_) => state.resolve_remove_folder(false),
+                    PendingModal::DiscardRecording(_) => state.resolve_discard_take(false),
                 }
                 return true;
             }
@@ -12000,20 +11926,14 @@ mod tests {
                 false,
                 CloseRecordingState::Capturing,
             );
-            assert_eq!(capturing.len(), 1);
-            assert!(capturing[0].contains("actively capturing"));
-            assert!(capturing[0].contains("will be stopped"));
-            assert!(!capturing[0].contains("unsaved"));
+            assert_eq!(capturing, [CLOSE_CAPTURING]);
             let unsaved = close_activity_reasons_for(
                 [false; 2],
                 [false; 2],
                 false,
                 CloseRecordingState::Unsaved,
             );
-            assert_eq!(unsaved.len(), 1);
-            assert!(unsaved[0].contains("unsaved"));
-            assert!(unsaved[0].contains("will be lost"));
-            assert!(!unsaved[0].contains("capturing"));
+            assert_eq!(unsaved, [CLOSE_UNSAVED]);
 
             // Every non-idle recording UI state maps to the right warning class.
             assert_eq!(
@@ -12025,6 +11945,7 @@ mod tests {
                 CloseRecordingState::Capturing
             );
             for ui in [
+                RecordingUi::Finishing,
                 RecordingUi::Pending(1),
                 RecordingUi::ChoosingPath(2),
                 RecordingUi::Writing(3),
@@ -12032,7 +11953,7 @@ mod tests {
                 let state = CloseRecordingState::from_ui(&ui);
                 assert_eq!(state, CloseRecordingState::Unsaved);
                 let reasons = close_activity_reasons_for([false; 2], [false; 2], false, state);
-                assert_eq!(reasons, vec!["A recording is unsaved and will be lost."]);
+                assert_eq!(reasons, vec![CLOSE_UNSAVED]);
             }
 
             // Combined: every active reason appears in one dialog body.
@@ -12049,7 +11970,7 @@ mod tests {
                 "Deck A live input is active.",
                 "Deck B live input is active.",
                 "Sampler loops are playing.",
-                "A recording is actively capturing and will be stopped.",
+                CLOSE_CAPTURING,
             ] {
                 assert!(
                     combined.contains(&expected),
@@ -12058,7 +11979,7 @@ mod tests {
             }
             let detail = exit_confirm_detail(&combined);
             assert_eq!(detail.lines().count(), 6);
-            assert!(detail.contains("actively capturing"));
+            assert!(detail.contains(CLOSE_CAPTURING));
         }
 
         // Close and quit requests defer to exit modal until confirmed.
@@ -13887,6 +13808,7 @@ mod tests {
                 PendingModal::ClearPlayed,
                 PendingModal::ResetLibrary,
                 PendingModal::RemoveFolder(PathBuf::from("Music")),
+                PendingModal::DiscardRecording(1),
                 PendingModal::DeckDrop(PendingDeckDrop {
                     deck: 0,
                     path: PathBuf::from("replacement.wav"),
