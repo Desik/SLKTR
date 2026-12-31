@@ -18,6 +18,7 @@ pub mod ops;
 pub mod params;
 pub mod portable;
 pub mod preset;
+pub mod recording;
 pub mod relink;
 mod reset;
 pub mod sample_kit;

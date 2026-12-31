@@ -874,6 +874,9 @@ pub struct AppSettings {
     /// Starting directory for the Save recording dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_folder: Option<PathBuf>,
+    /// Also records the music without the mic, and the mic alone. No visible control yet.
+    #[serde(default)]
+    pub record_multitrack: bool,
     /// MIDI ports, LED feedback and soft-takeover. Older files load with the defaults.
     #[serde(default)]
     pub midi: MidiSettings,
@@ -960,6 +963,7 @@ impl Default for AppSettings {
             dvs_enabled: false,
             check_for_updates: true,
             recording_folder: None,
+            record_multitrack: false,
             midi: MidiSettings::default(),
             key_notation: KeyNotation::Standard,
             library_sidebar_width: SIDEBAR_WIDTH_DEFAULT,
