@@ -1,6 +1,7 @@
 //! Made-up libraries only. No file here comes from a real collection.
 
 mod apple_music;
+mod detect;
 mod engine_dj;
 mod formats;
 mod import;

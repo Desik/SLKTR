@@ -10,7 +10,8 @@
 //! [`export_library`] to the `write` function of a format. [`serato_sqlite`],
 //! [`engine_dj`], [`virtual_dj`] and [`apple_music`] have none.
 //!
-//! [`recorded_sources`] tells where earlier imports came from.
+//! [`detect`] looks where the libraries of other programs usually are, and
+//! [`recorded_sources`] tells which imported ones have changed since.
 //!
 //! Serato keeps cues and loops in the audio files. [`crate::serato_tags::add_file_marks`] adds
 //! them to an exchange before the preview.
@@ -20,6 +21,7 @@
 pub mod apple_music;
 mod apply;
 mod details;
+pub mod detect;
 pub mod engine_dj;
 mod file;
 mod legacy;
