@@ -213,7 +213,8 @@ At the top right, **ROUTE** switches between **DIRECT** (the pads go straight to
 
 The bottom line shows messages on the left, your MIDI and audio status, and the recording and stop buttons on the right.
 
-- **REC.** Records your mix. Press `M` to start or stop.
+- **REC.** Records your mix. Press `M` to start or stop. See [Record your mix](mic-effects-and-sampler.md#record-your-mix).
+- **MARK.** Shows while you record. Adds a marker to the tracklist.
 - **STOP AUDIO.** Stops every sound at once. SLKTR asks you to confirm.
 
 When you turn on **MIDI** in the top bar, or press `F6`, the MIDI Learn row appears in this bottom line, left of **REC**. The panels above stay where they are. The row has a controller preset list, **PICKUP**, **LED**, **CLEAR**, the buttons **Default**, **Save**, **Load**, **Export** and **Import**, and **EXIT**. See [MIDI Controllers](midi-controllers.md).

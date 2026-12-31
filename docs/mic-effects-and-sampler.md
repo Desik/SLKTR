@@ -257,31 +257,82 @@ A kit remembers where your sound files are. If you move the files, SLKTR cannot 
 
 1. Press `M`, or click **REC** at the bottom.
 2. Press `M` again, or click **END**, to stop.
-3. Click **SAVE** and choose a place. To delete the recording, click **×** and confirm.
+3. Click **SAVE**, choose the files you want and click **EXPORT**. To delete the recording, click **×** and confirm.
 
-SLKTR records exactly what your main speakers play, as a stereo WAV file. The **Recording** page in Settings shows the length and size of the recording, the space left on the drive and the format. It also lets you choose a default save folder (**CHOOSE FOLDER** / **RESET**).
+A recording is one continuous mix. SLKTR does not split it into songs. The **CUE** and **TXT** tracklists give the start time of each song.
+
+SLKTR records exactly what your main speakers play. The small meter beside the time shows the level, so you can see that sound arrives.
+
+### Choose the files
+
+| Choice | What it does |
+| --- | --- |
+| **Full quality** | The file to keep or edit: WAV 16-bit, 24-bit or 32-bit float, or FLAC. FLAC is smaller than WAV and sounds the same. |
+| **Also save MP3** | A small file to share. **320 KBPS** is the largest. **V0** is smaller and sounds about the same. MP3 needs a recording at 32, 44.1 or 48 kHz. |
+| **Trim silence** | Cuts the silence before the first sound and after the last one. The times in the tracklist move with it. |
+| **Highest level** | **KEEP** changes the level only to prevent clipping. **-0.3 dB** and **-1.0 dB** set the loudest moment to that level. |
+| **Save next to audio** | The tracklist, as **CUE** for players, **TXT** for Mixcloud and YouTube, or **JSON** for other programs. |
+
+SLKTR checks every file after it writes it. The window then shows what changed, such as trimmed silence or a lower level.
+
+If files with the same name exist, the button changes to **REPLACE** and nothing is replaced until you click it.
+
+Click **HIDE** to keep mixing during an export. The bottom line shows the progress. Click it to open the window again. When it is finished, a green **EXPORTED** button opens the result. You can start a new recording when you have deleted the original.
+
+### Keep or delete the original
+
+The original recording stays until you delete it.
+
+- **DELETE ORIGINAL** deletes it at once. You cannot undo this. SLKTR refuses if one of the exported files is gone or has changed.
+- **KEEP** closes the window and leaves the recording waiting.
+- **EXPORT MORE** makes other files from the same recording.
+
+An amber line warns you when only the original has full quality, for example after an MP3-only export.
+
+### Tracklist and markers
+
+SLKTR writes down each song that your audience hears for 12 seconds or more. Songs you hear only in your headphones do not count. In Settings > **Recording**, **Add to tracklist after** changes this to 10 or 15 seconds.
+
+SLKTR cannot name a record or a live input. Press `Shift` + `M`, or click **MARK**, to add a marker at that moment.
+
+Before you export, open **TRACKLIST** to change a name. Write it as *Artist - Title*. Click **×** to leave a line out and **+** to put it back. The audio stays the same.
+
+### Record the music and mic separately
+
+Turn on **Multitrack** in Settings > **Recording**. SLKTR then also records the music and the mic separately. **Master** is still your full mix in one file. In the export window, choose **Master**, **Music Only** and **Mic** beside **Audio to export**. The change counts from the next recording.
+
+Music Only and Mic are recorded before the master effects and the limiter. Mixed together, they sound different from the Master. If they are too loud for a file, SLKTR turns both down by the same amount, so their balance stays right.
+
+### Quick Save
+
+Turn on **Quick Save** in Settings > **Recording** to skip the export window. **SAVE** then uses your last choices. The line below the setting shows what it makes.
+
+- It always saves full quality. If **Full quality** was **OFF**, it uses WAV 24-bit.
+- With **Multitrack**, it saves Master, Music Only and Mic.
+- It never replaces a file. If the name exists, it uses a new one.
+- It deletes the original only after every file is checked. If anything fails, the original stays.
 
 ### How long you can record
 
-A recording can be as long as your drive has room for. One hour needs about 1.4 GB at 48 kHz.
+A recording can be as long as your drive has room for. One hour needs about 1.4 GB at 48 kHz, or 4.1 GB with **Multitrack**. The **Recording** page in Settings shows the space left.
 
-SLKTR writes the recording to the drive while you play. It uses your default save folder, or its own folder if you did not choose one. **SAVE** to a different drive makes a copy first, so that drive also needs enough room.
+SLKTR writes the recording to the drive while you play. It uses the **Save folder** from Settings > **Recording**, or its own folder if you did not choose one. An export makes new files, so that drive also needs enough room.
 
 SLKTR warns you when there is room for 10, 5 and 1 more minutes. It stops the recording when less than 100 MB is free. The music continues and SLKTR keeps what it recorded.
 
 - **Use a fast drive.** If a drive falls behind for more than about 10 seconds, the recording has silence in that place, and SLKTR tells you how much is missing. If this happens too often, the recording stops.
-- **Some USB drives stop at 4 GB.** This is a limit of the FAT32 format. At 48 kHz, it is about three hours. Use a drive with the exFAT or NTFS format for longer sets.
-- **Very long recordings use the RF64 format.** SLKTR changes to it before the file reaches 4 GB. The name still ends in `.wav`. Some older programs cannot open RF64 files.
+- **Some USB drives stop at 4 GB.** This is a limit of the FAT32 format. At 48 kHz, it is about three hours, or one hour with **Multitrack**. Use a drive with the exFAT or NTFS format for longer sets.
+- **Very long recordings use the RF64 format.** SLKTR uses it for WAV files close to 4 GB or larger. The name still ends in `.wav`. Some older programs cannot open RF64 files. FLAC does not have this limit.
 
 ### If the recording stops by itself
 
 The bottom line says why. Click **SAVE** to keep what SLKTR recorded, or **×** to delete it.
 
-### If you did not save
+### If you did not export
 
-An unsaved recording stays on the drive, also after a crash or a power cut. SLKTR offers it the next time you start. A power cut can lose about the last 5 seconds.
+A recording that waits stays on the drive, also after a crash or a power cut. SLKTR offers it the next time you start. A power cut can lose about the last 5 seconds. If you close SLKTR during an export, it removes the unfinished files and keeps the recording.
 
-If several recordings wait, SLKTR offers the oldest first. You cannot start a new recording until you save or delete each one.
+If several recordings wait, SLKTR offers the oldest first. You cannot start a new recording until you delete each one, here or with **DELETE ORIGINAL**.
 
 ## Stop everything
 

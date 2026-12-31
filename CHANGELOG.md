@@ -8,7 +8,14 @@
 - **Recordings survive a crash.** SLKTR keeps an unsaved recording on the drive and offers it at the next start.
 - **See the space left.** The Recording page shows the file size, the space left and how long that lasts. SLKTR warns you before the drive is full.
 - **Clear reasons.** If a recording stops by itself, SLKTR says why and keeps what it recorded. Audio lost to a slow drive becomes silence, so the timing stays right.
-- **× asks first.** Deleting a recording now needs a confirmation.
+- **× asks first.** Deleting a recording with **×** now needs a confirmation.
+- **Export as WAV, FLAC or MP3.** Your recording stays one continuous mix. Trim silence, set the highest level and make several files at once. SLKTR checks each file. The original stays until you delete it, and SLKTR warns you when it is your only full-quality copy.
+- **Automatic tracklist.** SLKTR writes down the songs your audience hears and when each one starts. Change the names, then save the list as CUE, TXT or JSON.
+- **Markers.** Press `Shift` + `M` or **MARK** to mark a moment, for example a song on vinyl.
+- **Multitrack.** Also record the music and the mic separately, beside the full mix.
+- **Quick Save.** Export with your last choices in one click. It always saves full quality before it deletes the original.
+- **Keep mixing during an export.** Hide the window and follow the progress in the bottom bar.
+- **Control it from outside.** Start, stop, mark and check a recording from the command line or an AI assistant.
 - Recordings close to 4 GB become RF64 files, which some older programs cannot open.
 
 ### Library

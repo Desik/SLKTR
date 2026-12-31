@@ -110,7 +110,7 @@ Your system needs:
 - **Make some space.** Hold **X** to take the bass out of Deck A. Release it on the first beat of the next bar. Try **Z** and **X** together to cut the sub too.
 - **Catch a snare.** Tap **B** in time with the tune, choose **SYNC** on Tape Echo, then hold **D** just for the snare hit. Let go and listen to the repeats.
 - **Answer the echo.** Choose **Reggae** in the sample player and tap **R** for melodica. Hold **S** for a short burst of dub siren.
-- **Play it back.** Press **M**, or use **REC** in the bottom bar, to start and stop recording the master. Each take is a stereo WAV, as long as your drive has room for.
+- **Play it back.** Press **M**, or use **REC** in the bottom bar, to start and stop recording the master. A take can be as long as your drive has room for. Export it as one continuous WAV, FLAC or MP3, with a tracklist.
 
 <details>
 <summary><strong>Bring your own music · Decks, crates, analysis, sync, cues and MIDI</strong></summary>
@@ -154,7 +154,8 @@ Your system needs:
 | Echo / reverb punch | `D` / `F` |
 | Tap tempo / hold siren | `B` / `S` |
 | Pads 1–8 / 9–16 | `Q W E R T Y U I` / hold `Shift` for row two |
-| Record / open crate | `M` / `Tab` |
+| Record / add a marker | `M` / `Shift` + `M` |
+| Open crate | `Tab` |
 | Switch deck layout / cycle skins | `\` / `/` |
 | Global stop / panic | `Shift` + `Backspace` |
 | Open or close Settings | `Ctrl`/`Cmd` + `,` |
@@ -171,7 +172,7 @@ These are the keys SLKTR starts with. Change them in **SETTINGS → Keybinds**.
 <details>
 <summary><strong>Command line control · slktr-cli</strong></summary>
 
-`slktr-cli` sits in the same download as the app. Deck, Mic, FX, audio, DVS, MIDI, settings and update commands need SLKTR to be open; library commands work either way. In PowerShell, from the extracted folder (on macOS and Linux, write `./slktr-cli`):
+`slktr-cli` sits in the same download as the app. Deck, Mic, FX, audio, DVS, MIDI, recording, settings and update commands need SLKTR to be open; library commands work either way. In PowerShell, from the extracted folder (on macOS and Linux, write `./slktr-cli`):
 
 ```powershell
 .\slktr-cli ping                      # is SLKTR running?
@@ -202,10 +203,14 @@ These are the keys SLKTR starts with. Change them in **SETTINGS → Keybinds**.
 .\slktr-cli midi preset list
 .\slktr-cli midi learn start param:deck_a_pitch
 
+.\slktr-cli record start
+.\slktr-cli record marker "Side B"    # mark this moment
+.\slktr-cli record status
+.\slktr-cli record stop               # then export or delete it in SLKTR
 .\slktr-cli test                      # guided check of your own equipment
 ```
 
-`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, audio, DVS, MIDI, settings, updates, crates and Smart Crates.
+`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, audio, DVS, MIDI, recording, settings, updates, crates and Smart Crates.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -261,7 +266,7 @@ Linux:
 }
 ```
 
-The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, and tooltip mode and language; check for updates; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, tooltip settings and update tools need SLKTR to be open. Library tools work without it. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) for all 40 tools and 3 resources.
+The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, and tooltip mode and language; start, stop, mark and check a recording; check for updates; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, recording, tooltip settings and update tools need SLKTR to be open. Library tools work without it. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) for all 51 tools and 3 resources.
 
 It comes with some safeguards:
 
@@ -271,6 +276,7 @@ It comes with some safeguards:
 - SLKTR refuses to load onto a playing deck or change a **LIVE** deck.
 - SLKTR refuses audio routing changes that would interrupt a playing deck, unless the assistant sends `force: true`.
 - Tooltip changes through `slktr_app_set` need at least one of `tooltip_mode` and `locale`, and save to `settings.json` at once.
+- Recording tools never delete a recording, never save one and never record over one that waits.
 - Updates only show status or start a background check. Neither tool downloads or installs anything.
 
 An assistant with these tools can still start and stop audio, so think twice before connecting one during a live set.

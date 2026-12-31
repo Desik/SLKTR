@@ -72,6 +72,7 @@ The library must be open for `Ctrl` + `F`, `Enter`, the arrows, `F8` to `F10` an
 | Action | Key |
 | --- | --- |
 | Start or stop recording | `M` |
+| Add a marker to the recording | `Shift` + `M` |
 | Stop all sound (SLKTR asks first) | `Shift` + `Backspace` |
 | One deck or two | `\` |
 | Next skin | `/` |

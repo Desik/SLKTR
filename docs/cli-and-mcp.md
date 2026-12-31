@@ -1,6 +1,6 @@
 ---
 title: Command Line and AI Assistants
-description: Control SLKTR decks, Mic Channel, FX Rack, audio routing, DVS (including Sticker Lock), MIDI, tooltip and isolator settings, updates and equipment tests via slktr-cli, JSON-RPC IPC, and slktr-mcp.
+description: Control SLKTR decks, Mic Channel, FX Rack, audio routing, DVS (including Sticker Lock), MIDI, recording, tooltip and isolator settings, updates and equipment tests via slktr-cli, JSON-RPC IPC, and slktr-mcp.
 order: 13
 ---
 
@@ -31,7 +31,7 @@ All `slktr-cli` commands accept these global options:
 
 ## `slktr-cli` command overview
 
-There are 15 top-level commands:
+There are 16 top-level commands:
 
 | Command | Needs SLKTR open? | What it does |
 | --- | --- | --- |
@@ -46,6 +46,7 @@ There are 15 top-level commands:
 | `audio` | Yes | List audio devices and read or change routing, sample rate, buffer and booth level. |
 | `dvs` | Yes | Read or change timecode vinyl settings, calibrate and read telemetry. |
 | `midi` | Yes | Read or change MIDI ports and settings, show incoming messages, learn controls and manage presets. |
+| `record` | Yes | Start, stop, mark and check a recording. |
 | `test` | Guided tests: yes. List and report: no. | Check SLKTR with your own equipment, one step at a time. See [Test Your Equipment](equipment-tests.md). |
 | `library` | Either way | Scan, analyze, search and tag the library. |
 | `crates` | Without the app | List static crates and their tracks. |
@@ -261,7 +262,32 @@ A target is `param:<key>` or `action:<name>[:deck[:slot]]`. The keys `echo_time_
 
 - **Decks:** `play_pause`, `deck_play_pause:<a|b>`, `deck_cue:<a|b>`, `deck_a_rewind`, `deck_b_rewind`, `hot_cue:<a|b>:<1-4>`, `deck_fx_hold:<a|b>`, `dvs_mode:<a|b>:<int|abs|rel|thru>`
 - **Library:** `crate_prev`, `crate_next`, `crate_load_selected`, `crate_toggle`
-- **Other:** `toggle_record`, `tap_tempo`, `trigger_pad:<1-16>`, `cycle_filter_mode`, `mic_ptt`, `global_stop`
+- **Other:** `toggle_record`, `add_marker`, `tap_tempo`, `trigger_pad:<1-16>`, `cycle_filter_mode`, `mic_ptt`, `global_stop`
+
+### Recording (requires SLKTR open)
+
+```powershell
+slktr-cli record start
+slktr-cli record status
+slktr-cli record marker "Side B"          # the title is optional
+slktr-cli record stop
+```
+
+`record status` shows the state, length, size, number of tracks and markers, and the recording time left, for example:
+
+```text
+Recording 1:02:34 · 1.4 GB · multitrack · 14 tracks, 2 markers · about 3 hours left
+```
+
+| State | Meaning |
+| --- | --- |
+| `idle` | Nothing is recording. |
+| `recording` | A recording is running. |
+| `finishing` | The recording stopped. SLKTR is still writing it to the drive. |
+| `waiting` | A finished recording waits in SLKTR. Export or delete it there. |
+| `saving` | SLKTR is writing the files that you asked for. |
+
+These commands never delete a recording, never save one and never record over one that waits. A marker title can have up to 200 characters. It cannot have control characters, such as tabs or line breaks.
 
 ### Equipment tests (requires SLKTR open)
 
@@ -300,9 +326,9 @@ slktr-cli smart-crates list
 slktr-cli smart-crates eval "140 Steppers" --limit 50
 ```
 
-## JSON-RPC IPC methods (38)
+## JSON-RPC IPC methods (42)
 
-`slktr-cli` and `slktr-mcp` talk to the running app with JSON-RPC 2.0. The app handles **38** command methods. `auth.hello` is a separate handshake for a TCP connection and is not counted among the 38. Parameters reject unknown fields (`-32602`). App errors use `-32000` (refused by the current state), `-32001` (timed out), `-32002` (server busy), `-32003` (bad token) and `-32004` (app closing).
+`slktr-cli` and `slktr-mcp` talk to the running app with JSON-RPC 2.0. The app handles **42** command methods. `auth.hello` is a separate handshake for a TCP connection and is not counted among the 42. Parameters reject unknown fields (`-32602`). App errors use `-32000` (refused by the current state), `-32001` (timed out), `-32002` (server busy), `-32003` (bad token) and `-32004` (app closing).
 
 | Area | Method | Params | Result and notes |
 | --- | --- | --- | --- |
@@ -341,6 +367,11 @@ slktr-cli smart-crates eval "140 Steppers" --limit 50
 | MIDI | `midi.preset_list` | `{}` | Active preset and the available presets with binding and LED counts. |
 | MIDI | `midi.preset_load` | `{ name }` | Replaces the active mapping with a preset. |
 | MIDI | `midi.preset_save` | `{ name, overwrite?: bool }` | Saves the active mapping as a preset; refuses to replace one unless `overwrite` is true. |
+| Recording | `record.start`, `record.stop` | `{}` | Starts or stops a recording and returns the same result as `record.status`. |
+| Recording | `record.status` | `{}` | `state` (`idle`, `recording`, `finishing`, `waiting`, `saving`), `seconds`, `bytes`, `multitrack`, `tracks`, `markers`, `lost_seconds`, `free_bytes` and `minutes_left` (the last two can be `null`). |
+| Recording | `record.marker` | `{ title?: string }` | Marks the running recording. Returns `number` and `seconds`. The title can have up to 200 characters and no control characters. |
+
+The `record.*` methods never delete a recording, never save one and never record over one that waits. `waiting` means that a finished recording waits in SLKTR for you to export or delete it.
 
 ## Opt-in TCP IPC setup
 
@@ -372,7 +403,7 @@ By default, SLKTR uses a local per-user pipe/socket with no open network port. T
 | `slktr://crates` | Static crates and their track counts. |
 | `slktr://smart-crates` | Smart Crates, their rules, and live matching track counts. |
 
-### MCP tools (47 total)
+### MCP tools (51 total)
 
 Every tool validates arguments strictly (unknown keys are refused) and declares read/change/overwrite annotations.
 
@@ -388,6 +419,7 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 | **MIDI ports & settings** | `slktr_midi_ports`, `slktr_midi_status`, `slktr_midi_set`, `slktr_midi_monitor` |
 | **MIDI Learn** | `slktr_midi_learn_start`, `slktr_midi_learn_cancel`, `slktr_midi_learn_bind`, `slktr_midi_learn_status` |
 | **MIDI presets** | `slktr_midi_preset_list`, `slktr_midi_preset_load`, `slktr_midi_preset_save` |
+| **Recording** | `slktr_record_start`, `slktr_record_stop`, `slktr_record_status`, `slktr_record_marker` |
 | **Equipment tests** | `slktr_test_list`, `slktr_test_start`, `slktr_test_view`, `slktr_test_answer`, `slktr_test_wait`, `slktr_test_finish` |
 | **Library** | `slktr_library_search`, `slktr_library_tag`, `slktr_library_scan`, `slktr_library_analyze` |
 | **Crates & Smart Crates** | `slktr_crates_list`, `slktr_crates_show`, `slktr_smart_crates_list`, `slktr_smart_crates_eval`, `slktr_smart_crates_save` |
@@ -406,4 +438,5 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 - `slktr_dvs_calibrate` and `slktr_midi_learn_start` return at once. Follow them with `slktr_dvs_status` and `slktr_midi_learn_status`.
 - `slktr_midi_preset_load` replaces the current mapping. Save it first with `slktr_midi_preset_save`, which refuses to replace a saved preset unless `overwrite` is `true`.
 - The `slktr_test_*` tools guide a person through the [equipment tests](equipment-tests.md), one step per call. Every change needs the person's agreement, and every question about what they hear or see needs their answer. If the assistant answers by itself, the test can end as "not sure" at most. SLKTR cannot prove who answered, so this depends on the assistant to be honest. `slktr_test_finish` puts back what the test changed and returns the report.
+- The `slktr_record_*` tools never delete a recording, never save one and never record over one that waits. If a recording waits, only you can export or delete it, in SLKTR.
 - `slktr_midi_monitor` only reads. It returns the messages that arrived since the last call.

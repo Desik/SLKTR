@@ -90,7 +90,7 @@ Play one tune and work the controls:
 2. **Catch a snare.** Tap `B` in time with the tune and turn on **SYNC** in **TAPE ECHO**. Then hold `D` just for the snare.
 3. **Answer the echo.** Choose the **REGGAE** kit in the sample player and press `R` for a melodica.
 4. **Sound the siren.** Hold `S`.
-5. **Keep it.** Press `M` to start recording, and `M` again to stop. Then click **SAVE**.
+5. **Keep it.** Press `M` to start recording, and `M` again to stop. Then click **SAVE** and **EXPORT**.
 
 If the echo gets out of hand, press **FX KILL**.
 
