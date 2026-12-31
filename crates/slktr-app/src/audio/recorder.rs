@@ -14,6 +14,10 @@
 use super::music_only::MusicPath;
 use crate::params::ParamStore;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
+use slktr_core::recording::export::{
+    self, ExportControl, ExportError, ExportReport, ExportRequest, TakeSource,
+};
+use slktr_core::recording::tracklist::{DeckNow, TakeLog, TrackName, TracklistLogger};
 use slktr_core::recording::{ActiveTake, NewTake, StoredTake, TakeFormat};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -149,6 +153,9 @@ pub(crate) struct RecordingProgress {
     pub free_bytes: Option<u64>,
     pub bytes_per_second: u64,
     pub own_folder: bool,
+    pub multitrack: bool,
+    pub tracks: usize,
+    pub markers: usize,
 }
 
 impl RecordingProgress {
@@ -340,6 +347,42 @@ impl TapPort {
     }
 }
 
+/// Which load of each deck has which name. The UI knows the names, the engine knows the loads.
+type DeckNames = [Option<(u64, TrackName)>; 2];
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Follows the decks for the tracklist. It runs on the writer thread, so the log stays exact while
+/// the window is hidden or busy.
+struct Watcher {
+    logger: Arc<Mutex<TracklistLogger>>,
+    names: Arc<Mutex<DeckNames>>,
+    /// The load on each deck and the frames that it was heard.
+    decks: Box<dyn Fn() -> [(u64, u64); 2] + Send>,
+}
+
+impl Watcher {
+    fn observe(&self, position: u64) {
+        let heard = (self.decks)();
+        let names = locked(&self.names).clone();
+        let decks = std::array::from_fn(|deck| {
+            let (load, heard) = heard[deck];
+            let track = names[deck]
+                .as_ref()
+                .filter(|(named, _)| *named == load)
+                .map(|(_, name)| name.clone());
+            DeckNow { load, heard, track }
+        });
+        locked(&self.logger).observe(position, decks);
+    }
+
+    fn log(&self) -> TakeLog {
+        locked(&self.logger).log()
+    }
+}
+
 /// The writer's end of one take.
 struct TapReader {
     frames: FrameReceiver,
@@ -350,6 +393,8 @@ struct TapReader {
     /// Lost frames replaced with silence so far.
     filled: u64,
     next_gap: Option<Gap>,
+    /// Empty when a test reads the capture.
+    watcher: Option<Watcher>,
 }
 
 fn capture_pair(
@@ -393,6 +438,7 @@ fn capture_pair(
         read: 0,
         filled: 0,
         next_gap: None,
+        watcher: None,
     };
     (Box::new(tap), reader)
 }
@@ -402,6 +448,7 @@ trait TakeSink: Send + 'static {
     fn write(&mut self, samples: &[f32]) -> Result<(), String>;
     fn write_gap(&mut self, frames: u64) -> Result<(), String>;
     fn checkpoint(&mut self) -> Result<(), String>;
+    fn set_log(&mut self, log: TakeLog);
     /// Free bytes on the drive, when it can say.
     fn free_space(&self) -> Option<u64>;
 }
@@ -417,6 +464,10 @@ impl TakeSink for ActiveTake {
 
     fn checkpoint(&mut self) -> Result<(), String> {
         ActiveTake::checkpoint(self)
+    }
+
+    fn set_log(&mut self, log: TakeLog) {
+        ActiveTake::set_log(self, log);
     }
 
     fn free_space(&self) -> Option<u64> {
@@ -466,7 +517,17 @@ impl TapReader {
         if result.is_err() {
             self.status.request_stop(StopReason::WriteFailed);
         }
+        self.watch();
+        if let Some(watcher) = &self.watcher {
+            sink.set_log(watcher.log());
+        }
         result
+    }
+
+    fn watch(&self) {
+        if let Some(watcher) = &self.watcher {
+            watcher.observe(self.status.timeline.load(Ordering::Relaxed));
+        }
     }
 
     fn run_until_stopped(&mut self, sink: &mut impl TakeSink, space: &Space) -> Result<(), String> {
@@ -482,6 +543,7 @@ impl TapReader {
             }
             let gave_up = stopping_since.is_some_and(|since| since.elapsed() >= TAP_CLOSE_WAIT);
             let moved = self.drain(sink, &mut buffer)?;
+            self.watch();
             if closed || gave_up {
                 // The gap ring was full when the tap closed. Keep the length right anyway.
                 let missing = self
@@ -504,6 +566,9 @@ impl TapReader {
                 }
             }
             if checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+                if let Some(watcher) = &self.watcher {
+                    sink.set_log(watcher.log());
+                }
                 sink.checkpoint()?;
                 checkpoint = Instant::now();
             }
@@ -519,6 +584,8 @@ pub(crate) struct RecordingOptions {
     /// The user's folder. SLKTR's own folder is used when this is empty or does not work.
     pub folder: Option<PathBuf>,
     pub multitrack: bool,
+    /// How long the audience must hear a track before it is listed.
+    pub track_seconds: u32,
 }
 
 /// How a take ended. `id` is empty when there is nothing to save.
@@ -537,7 +604,14 @@ pub(crate) enum RecorderEvent {
     Stopped(StoppedTake),
     /// The take stopped, but the drive has not finished for [`DRAIN_PATIENCE`]. Sent once.
     DriveNotAnswering,
-    Saved(Result<PathBuf, String>),
+    /// The take still waits, whatever the result. Only [`Recorder::discard`] deletes it.
+    Exported(Result<ExportReport, ExportError>),
+}
+
+/// The take that waits, as the export window shows it.
+pub(crate) struct WaitingTake {
+    pub source: TakeSource,
+    pub started_unix: u64,
 }
 
 struct Written {
@@ -553,9 +627,13 @@ enum Phase {
         writer: JoinHandle<Written>,
         stopped_at: Option<Instant>,
         warned: bool,
+        logger: Arc<Mutex<TracklistLogger>>,
     },
     Pending(StoredTake),
-    Saving(JoinHandle<(StoredTake, Result<PathBuf, String>)>),
+    Exporting {
+        job: JoinHandle<(StoredTake, Result<ExportReport, ExportError>)>,
+        control: Arc<ExportControl>,
+    },
 }
 
 struct Control {
@@ -573,6 +651,7 @@ pub(super) struct Recorder {
     control: Mutex<Control>,
     port: Mutex<Option<TapPort>>,
     space: Arc<Space>,
+    names: Arc<Mutex<DeckNames>>,
 }
 
 impl Recorder {
@@ -593,6 +672,7 @@ impl Recorder {
                 retired: retired_sender,
             })),
             space: Arc::new(Space::new()),
+            names: Arc::default(),
         }
     }
 
@@ -606,13 +686,14 @@ impl Recorder {
     }
 
     /// `sample_rate` runs under the lock that [`Self::rate_changed`] takes, so a take never
-    /// starts at an old rate.
+    /// starts at an old rate. `decks` gives the load on each deck and the frames it was heard.
     pub(super) fn start(
         &self,
         manifest_dir: &Path,
         options: RecordingOptions,
         params: &ParamStore,
         sample_rate: impl Fn() -> u32,
+        decks: impl Fn() -> [(u64, u64); 2] + Send + 'static,
     ) -> Result<(), String> {
         let mut control = self.control();
         if !matches!(control.phase, Phase::Idle) {
@@ -636,6 +717,15 @@ impl Recorder {
         if control.outgoing.is_full() {
             return Err("the audio output is not running".into());
         }
+        let logger = Arc::new(Mutex::new(TracklistLogger::new(
+            sample_rate,
+            options.track_seconds,
+        )));
+        reader.watcher = Some(Watcher {
+            logger: logger.clone(),
+            names: self.names.clone(),
+            decks: Box::new(decks),
+        });
         let status = reader.status.clone();
         let space = self.space.clone();
         space.set(None);
@@ -676,6 +766,7 @@ impl Recorder {
             writer,
             stopped_at: None,
             warned: false,
+            logger,
         };
         Ok(())
     }
@@ -708,23 +799,60 @@ impl Recorder {
         matches!(&self.control().phase, Phase::Running { status, .. } if !status.stopping())
     }
 
+    /// Names the track of one load. The name of another load never reaches the tracklist.
+    pub(super) fn name_deck(&self, deck: usize, load: u64, name: TrackName) {
+        if let Some(slot) = locked(&self.names).get_mut(deck) {
+            *slot = Some((load, name));
+        }
+    }
+
+    /// Adds a marker at this moment. Returns its number and its time in seconds.
+    pub(super) fn mark(&self, title: String) -> Result<(usize, f64), String> {
+        let control = self.control();
+        let Phase::Running {
+            status,
+            format,
+            logger,
+            ..
+        } = &control.phase
+        else {
+            return Err("no recording is running".into());
+        };
+        if status.stopping() {
+            return Err("the recording has stopped".into());
+        }
+        let frame = status.timeline.load(Ordering::Relaxed);
+        let number = locked(logger)
+            .mark(frame, title)
+            .ok_or("there is already a marker here")?;
+        Ok((number, frame as f64 / f64::from(format.sample_rate)))
+    }
+
     /// How the running take is doing. Empty when none runs.
     pub(super) fn progress(&self) -> Option<RecordingProgress> {
         let control = self.control();
-        let Phase::Running { status, format, .. } = &control.phase else {
+        let Phase::Running {
+            status,
+            format,
+            logger,
+            ..
+        } = &control.phase
+        else {
             return None;
         };
+        let (tracks, markers) = locked(logger).counts();
+        let multitrack = usize::from(format.channels) == MULTITRACK_CHANNELS;
         let rate = f64::from(format.sample_rate);
         Some(RecordingProgress {
             seconds: status.timeline.load(Ordering::Relaxed) as f64 / rate,
             lost_seconds: status.lost.load(Ordering::Relaxed) as f64 / rate,
             gaps: status.gaps.load(Ordering::Relaxed),
             free_bytes: self.space.get(),
-            bytes_per_second: bytes_per_second(
-                format.sample_rate,
-                usize::from(format.channels) == MULTITRACK_CHANNELS,
-            ),
+            bytes_per_second: bytes_per_second(format.sample_rate, multitrack),
             own_folder: status.own_folder.load(Ordering::Relaxed),
+            multitrack,
+            tracks,
+            markers,
         })
     }
 
@@ -751,53 +879,67 @@ impl Recorder {
         }
     }
 
-    pub(super) fn discard(&self, id: u64) -> bool {
-        let take = {
-            let mut control = self.control();
-            if control.id != id || !matches!(control.phase, Phase::Pending(_)) {
-                return false;
-            }
-            let Phase::Pending(take) = std::mem::replace(&mut control.phase, Phase::Idle) else {
-                unreachable!()
-            };
-            take
-        };
-        if let Err(error) = take.discard() {
-            eprintln!("slktr audio: could not remove a discarded recording: {error}");
+    /// Deletes the waiting take. After an error it is no longer offered in this run, and the next
+    /// start finds it again.
+    pub(super) fn discard(&self, id: u64) -> Result<(), String> {
+        let mut control = self.control();
+        if control.id != id || !matches!(control.phase, Phase::Pending(_)) {
+            return Err("the recording is not waiting".into());
         }
-        true
+        match std::mem::replace(&mut control.phase, Phase::Idle) {
+            Phase::Pending(take) => take.discard(),
+            _ => Ok(()),
+        }
     }
 
-    pub(super) fn save(&self, id: u64, path: PathBuf) -> Result<(), String> {
+    /// The take that waits for the user.
+    pub(super) fn waiting(&self, id: u64) -> Option<WaitingTake> {
+        let control = self.control();
+        match &control.phase {
+            Phase::Pending(take) if control.id == id => Some(WaitingTake {
+                source: take.source(),
+                started_unix: take.started_unix(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Makes files from the waiting take on another thread. `log` is the tracklist as the user
+    /// left it, and is kept with the take.
+    pub(super) fn export(
+        &self,
+        id: u64,
+        request: ExportRequest,
+        log: TakeLog,
+    ) -> Result<Arc<ExportControl>, String> {
         let mut control = self.control();
         if control.id != id || !matches!(control.phase, Phase::Pending(_)) {
             return Err("recording is no longer pending".into());
         }
-        // The thread takes the recording through this slot, so it stays here if none starts.
-        let slot = Arc::new(Mutex::new(None));
-        let worker = slot.clone();
+        let progress = Arc::new(ExportControl::gentle());
+        let shared = progress.clone();
+        // The take travels through this channel, so it stays here if no thread starts.
+        let (sender, receiver) = std::sync::mpsc::channel::<StoredTake>();
         let job = std::thread::Builder::new()
-            .name("recording-save".into())
+            .name("recording-export".into())
             .spawn(move || {
-                let take: StoredTake = loop {
-                    let next = worker.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    match next {
-                        Some(take) => break take,
-                        None => std::thread::park_timeout(WRITER_IDLE),
-                    }
-                };
-                let result = take.save_to(&path).map(|()| path);
+                let mut take = receiver.recv().expect("the take is sent below");
+                take.set_log(log);
+                let result = export::export(&take.source(), &request, &shared);
                 (take, result)
             })
             .map_err(|error| error.to_string())?;
-        let Phase::Pending(take) = std::mem::replace(&mut control.phase, Phase::Saving(job)) else {
-            unreachable!()
+        let exporting = Phase::Exporting {
+            job,
+            control: progress.clone(),
         };
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(take);
-        Ok(())
+        if let Phase::Pending(take) = std::mem::replace(&mut control.phase, exporting) {
+            let _ = sender.send(take);
+        }
+        Ok(progress)
     }
 
-    /// Reports a finished stop or save. Call it often from the UI.
+    /// Reports a finished stop or export. Call it often from the UI.
     pub(super) fn poll(&self) -> Option<RecorderEvent> {
         let mut control = self.control();
         while control.retired.pop().is_ok() {}
@@ -821,8 +963,8 @@ impl Recorder {
                 }
                 None
             }
-            Phase::Saving(job) if job.is_finished() => {
-                Self::finish_save(&mut control).map(RecorderEvent::Saved)
+            Phase::Exporting { job, .. } if job.is_finished() => {
+                Self::finish_export(&mut control).map(RecorderEvent::Exported)
             }
             _ => None,
         }
@@ -864,17 +1006,18 @@ impl Recorder {
         Some(stopped)
     }
 
-    fn finish_save(control: &mut Control) -> Option<Result<PathBuf, String>> {
-        let Phase::Saving(job) = std::mem::replace(&mut control.phase, Phase::Idle) else {
+    fn finish_export(control: &mut Control) -> Option<Result<ExportReport, ExportError>> {
+        let Phase::Exporting { job, .. } = std::mem::replace(&mut control.phase, Phase::Idle)
+        else {
             return None;
         };
         let Ok((take, result)) = job.join() else {
             // The files are untouched, so the next start offers the take again.
-            return Some(Err("saving stopped unexpectedly".into()));
+            return Some(Err(ExportError::Failed(
+                "The export stopped unexpectedly.".into(),
+            )));
         };
-        if result.is_err() {
-            control.phase = Phase::Pending(take);
-        }
+        control.phase = Phase::Pending(take);
         Some(result)
     }
 
@@ -918,8 +1061,9 @@ impl Recorder {
             }
             Self::finish_capture(&mut control);
         }
-        if let Some(Err(error)) = Self::finish_save(&mut control) {
-            eprintln!("slktr audio: could not save the recording: {error}");
+        if let Phase::Exporting { control: job, .. } = &control.phase {
+            job.cancel();
+            Self::finish_export(&mut control);
         }
     }
 }

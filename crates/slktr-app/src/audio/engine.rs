@@ -31,7 +31,7 @@ use super::meter::{MeterBus, MeterFrame};
 use super::mic::MicChannel;
 use super::music_only::{MusicFrame, MusicTargets};
 use super::output::OutputController;
-use super::recorder::{CaptureTap, Recorder, RecoveredTake, TapPort};
+use super::recorder::{CaptureTap, Recorder, RecoveredTake, TapPort, WaitingTake};
 use super::sampler::{PAD_COUNT, PadPlayMode, SampleBank, Sampler};
 use super::siren::{Siren, SirenLfoShape, SirenWaveform};
 use super::tape_echo::division_seconds;
@@ -48,6 +48,8 @@ use slktr_core::audio::dvs::{
 };
 use slktr_core::audio::output_matrix::BUS_CHANNELS;
 use slktr_core::audio::routing::{AudioRoutingConfig, DeviceCapabilities, InputMode};
+use slktr_core::recording::export::{ExportControl, ExportRequest};
+use slktr_core::recording::tracklist::{TakeLog, TrackName};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
@@ -395,10 +397,15 @@ pub struct DeckAudible {
 }
 
 impl DeckAudible {
+    /// The part of a load generation that a count carries.
+    pub(crate) fn short(generation: u64) -> u64 {
+        generation & AUDIBLE_GENERATION_MASK
+    }
+
     /// Whether this count belongs to the load with `generation`.
     #[allow(dead_code)]
     pub fn is_generation(&self, generation: u64) -> bool {
-        self.generation == generation & AUDIBLE_GENERATION_MASK
+        self.generation == Self::short(generation)
     }
 
     /// Generation and frames share one word, so a reader never pairs a count with the wrong track.
@@ -3137,11 +3144,43 @@ impl Engine {
 
     pub(crate) fn start_recording(&self, options: RecordingOptions) -> Result<(), String> {
         let shared = &self.shared;
-        shared
+        let heard = shared.clone();
+        shared.recorder.start(
+            &Self::recordings_dir(),
+            options,
+            &shared.params,
+            || shared.sample_rate(),
+            move || {
+                std::array::from_fn(|deck| {
+                    let [current, _] = heard.decks[deck].audible_counts();
+                    (current.generation, current.frames)
+                })
+            },
+        )
+    }
+
+    /// Tells the tracklist which track the load `generation` of a deck is.
+    pub(crate) fn name_recorded_deck(&self, deck: usize, generation: u64, name: TrackName) {
+        self.shared
             .recorder
-            .start(&Self::recordings_dir(), options, &shared.params, || {
-                shared.sample_rate()
-            })
+            .name_deck(deck, DeckAudible::short(generation), name);
+    }
+
+    pub(crate) fn mark_recording(&self, title: String) -> Result<(usize, f64), String> {
+        self.shared.recorder.mark(title)
+    }
+
+    pub(crate) fn waiting_recording(&self, id: u64) -> Option<WaitingTake> {
+        self.shared.recorder.waiting(id)
+    }
+
+    pub(crate) fn export_recording(
+        &self,
+        id: u64,
+        request: ExportRequest,
+        log: TakeLog,
+    ) -> Result<Arc<ExportControl>, String> {
+        self.shared.recorder.export(id, request, log)
     }
 
     /// Asks the take to stop. [`Self::poll_recorder`] reports it once it is on disk.
@@ -3172,12 +3211,8 @@ impl Engine {
         self.shared.recorder.is_capturing()
     }
 
-    pub(crate) fn discard_recording(&self, id: u64) -> bool {
+    pub(crate) fn discard_recording(&self, id: u64) -> Result<(), String> {
         self.shared.recorder.discard(id)
-    }
-
-    pub(crate) fn write_recording(&self, id: u64, path: std::path::PathBuf) -> Result<(), String> {
-        self.shared.recorder.save(id, path)
     }
 
     /// Looks for takes that an earlier run left unsaved. A drive may answer slowly, so this
@@ -3197,12 +3232,20 @@ impl Engine {
         }
     }
 
+    /// Finds the takes in `dir` at once, for tests.
+    #[cfg(test)]
+    pub(crate) fn offer_recordings(&self, dir: &std::path::Path) {
+        self.shared
+            .recorder
+            .add_recovered(slktr_core::recording::find_unfinished(dir));
+    }
+
     /// Offers the next unsaved take from an earlier run.
     pub(crate) fn next_recovered_recording(&self) -> Option<RecoveredTake> {
         self.shared.recorder.next_recovered()
     }
 
-    /// `[current, previous]` audible time of a deck's loads. Phase 3 reads it for the tracklist.
+    /// `[current, previous]` audible time of a deck's loads. Only tests read it here.
     #[allow(dead_code)]
     pub fn deck_audible(&self, deck: usize) -> [DeckAudible; 2] {
         self.shared

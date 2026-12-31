@@ -1,4 +1,5 @@
 use super::*;
+use slktr_core::recording::export::{ExportChoices, Mp3Preset};
 use slktr_core::recording::find_unfinished;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
@@ -98,6 +99,8 @@ impl TakeSink for FakeSink {
     fn checkpoint(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    fn set_log(&mut self, _: TakeLog) {}
 
     fn free_space(&self) -> Option<u64> {
         self.free
@@ -229,8 +232,10 @@ fn start(recorder: &Recorder, manifest_dir: &Path, folder: Option<PathBuf>) -> R
     let options = RecordingOptions {
         folder,
         multitrack: false,
+        track_seconds: 1,
     };
-    recorder.start(manifest_dir, options, &ParamStore::new(), || RATE)
+    let silent = || [(0, 0); 2];
+    recorder.start(manifest_dir, options, &ParamStore::new(), || RATE, silent)
 }
 
 fn wait_event(recorder: &Recorder) -> RecorderEvent {
@@ -249,13 +254,6 @@ fn wait_stopped(recorder: &Recorder) -> StoppedTake {
     }
 }
 
-fn wait_saved(recorder: &Recorder) -> Result<PathBuf, String> {
-    match wait_event(recorder) {
-        RecorderEvent::Saved(result) => result,
-        other => panic!("expected a save, got {other:?}"),
-    }
-}
-
 fn read_wav(path: &Path) -> Vec<f32> {
     let mut reader = hound::WavReader::open(path).unwrap();
     assert_eq!(reader.spec().channels, 2);
@@ -264,9 +262,9 @@ fn read_wav(path: &Path) -> Vec<f32> {
 }
 
 #[test]
-fn take_is_recorded_kept_until_it_is_saved_and_leaves_no_files() {
+fn take_is_recorded_kept_until_it_is_deleted_and_leaves_no_files() {
     let folder = Folder::new();
-    let (own, user, out) = (folder.sub("own"), folder.sub("user"), folder.sub("out"));
+    let (own, user) = (folder.sub("own"), folder.sub("user"));
     let recorder = Recorder::new();
     let mut audio = Audio::new(&recorder);
     start(&recorder, &own, Some(user.clone())).unwrap();
@@ -286,19 +284,11 @@ fn take_is_recorded_kept_until_it_is_saved_and_leaves_no_files() {
 
     // A waiting take cannot be lost.
     assert!(start(&recorder, &own, None).is_err());
-    assert!(!recorder.discard(id + 1));
-    assert!(recorder.save(id + 1, out.join("wrong.wav")).is_err());
-    // An impossible destination gives the take back.
-    recorder
-        .save(id, out.join("missing").join("set.wav"))
-        .unwrap();
-    assert!(wait_saved(&recorder).is_err());
-    assert!(start(&recorder, &own, None).is_err());
-    let saved = out.join("set.wav");
-    recorder.save(id, saved.clone()).unwrap();
-    assert_eq!(wait_saved(&recorder), Ok(saved.clone()));
-    assert_eq!(read_wav(&saved), frames.as_flattened());
-    assert_eq!((files(&own), files(&user), files(&out)), (0, 0, 1));
+    assert!(recorder.discard(id + 1).is_err());
+    let take = recorder.waiting(id).unwrap().source.path;
+    assert_eq!(read_wav(&take), frames.as_flattened());
+    recorder.discard(id).unwrap();
+    assert_eq!((files(&own), files(&user)), (0, 0));
 }
 
 #[test]
@@ -321,7 +311,7 @@ fn take_ends_without_audio_on_a_new_rate_and_in_a_fallback_folder() {
     recorder.stop();
     let stopped = wait_stopped(&recorder);
     assert_eq!(stopped.bytes, 50 * 8);
-    assert!(recorder.discard(stopped.id.unwrap()));
+    recorder.discard(stopped.id.unwrap()).unwrap();
     assert_eq!(files(&own), 0);
 
     start(&recorder, &own, None).unwrap();
@@ -330,7 +320,7 @@ fn take_ends_without_audio_on_a_new_rate_and_in_a_fallback_folder() {
     let stopped = wait_stopped(&recorder);
     assert_eq!(stopped.reason, StopReason::RateChanged);
     assert_eq!(stopped.bytes, 30 * 8);
-    assert!(recorder.discard(stopped.id.unwrap()));
+    recorder.discard(stopped.id.unwrap()).unwrap();
 
     let missing = folder.0.join("unplugged");
     start(&recorder, &own, Some(missing.clone())).unwrap();
@@ -345,7 +335,7 @@ fn take_ends_without_audio_on_a_new_rate_and_in_a_fallback_folder() {
     let stopped = wait_stopped(&recorder);
     assert_eq!((stopped.bytes, stopped.error), (20 * 8, None));
     assert!(!missing.exists());
-    assert!(recorder.discard(stopped.id.unwrap()));
+    recorder.discard(stopped.id.unwrap()).unwrap();
     assert_eq!(files(&own), 0);
 }
 
@@ -367,7 +357,7 @@ fn leftover(folder: &Path, frames: usize) {
 #[test]
 fn recovered_takes_come_one_at_a_time_and_stay_until_handled() {
     let folder = Folder::new();
-    let (own, out) = (folder.sub("own"), folder.sub("out"));
+    let own = folder.sub("own");
     for frames in [100, 200, 300, 400] {
         leftover(&own, frames);
     }
@@ -378,17 +368,13 @@ fn recovered_takes_come_one_at_a_time_and_stay_until_handled() {
     assert_eq!((first.bytes, first.waiting), (100 * 8, 3));
     assert!(recorder.next_recovered().is_none(), "one at a time");
     assert!(start(&recorder, &own, None).is_err());
-    assert!(recorder.discard(first.id));
+    recorder.discard(first.id).unwrap();
 
     let second = recorder.next_recovered().unwrap();
     assert_eq!((second.bytes, second.waiting), (200 * 8, 2));
     // A late answer about the first take.
-    assert!(!recorder.discard(first.id));
-    assert!(recorder.save(first.id, out.join("late.wav")).is_err());
-    let saved = out.join("second.wav");
-    recorder.save(second.id, saved.clone()).unwrap();
-    assert_eq!(wait_saved(&recorder), Ok(saved.clone()));
-    assert_eq!(read_wav(&saved).len(), 200 * 2);
+    assert!(recorder.discard(first.id).is_err());
+    recorder.discard(second.id).unwrap();
 
     let third = recorder.next_recovered().unwrap();
     assert_eq!((third.bytes, third.waiting), (300 * 8, 1));
@@ -417,5 +403,126 @@ fn closing_during_a_take_finishes_the_file() {
     assert_eq!(
         read_wav(found[0].audio_path()),
         numbered(0, 40).as_flattened()
+    );
+}
+
+#[test]
+fn tracklist_goes_with_the_take_and_an_export_leaves_the_take_waiting() {
+    let folder = Folder::new();
+    let (own, out) = (folder.sub("own"), folder.sub("out"));
+    let recorder = Recorder::new();
+    let mut audio = Audio::new(&recorder);
+    let name = |title: &str| TrackName {
+        id: title.into(),
+        title: title.into(),
+        artist: "Scientist".into(),
+    };
+    recorder.name_deck(0, 7, name("Dub 1"));
+    // The name of an earlier load must not reach the list.
+    recorder.name_deck(1, 1, name("Old"));
+    let heard = Arc::new(AtomicUsize::new(0));
+    let decks = heard.clone();
+    let options = RecordingOptions {
+        folder: None,
+        multitrack: false,
+        track_seconds: 1,
+    };
+    recorder
+        .start(
+            &own,
+            options,
+            &ParamStore::new(),
+            || RATE,
+            move || [(7, decks.load(Ordering::Relaxed) as u64), (2, 0)],
+        )
+        .unwrap();
+    assert!(recorder.progress().unwrap().tracks == 0);
+    wait_until(|| {
+        audio.block(&numbered(0, 500));
+        heard.fetch_add(500, Ordering::Relaxed);
+        recorder.progress().is_some_and(|now| now.tracks == 1)
+    });
+    let (number, _) = recorder.mark("Vinyl".into()).unwrap();
+    assert_eq!(number, 1);
+    assert!(recorder.mark(String::new()).is_err(), "twice at one place");
+    recorder.stop();
+    audio.block(&[]);
+    let id = wait_stopped(&recorder).id.unwrap();
+    assert!(recorder.mark(String::new()).is_err());
+
+    let mut log = recorder.waiting(id).unwrap().source.log;
+    assert_eq!((log.tracks.len(), log.markers.len()), (1, 1));
+    assert_eq!(log.tracks[0].title, "Dub 1");
+    log.tracks[0].title = "Dub 1 (version)".into();
+
+    let request = |folder: PathBuf| ExportRequest {
+        folder,
+        name: "set".into(),
+        choices: ExportChoices::default(),
+        replace: false,
+    };
+    assert!(
+        recorder
+            .export(id + 1, request(out.clone()), log.clone())
+            .is_err()
+    );
+    let finished = |recorder: &Recorder| match wait_event(recorder) {
+        RecorderEvent::Exported(result) => result,
+        other => panic!("expected an export, got {other:?}"),
+    };
+    recorder
+        .export(id, request(out.join("missing")), log.clone())
+        .unwrap();
+    assert!(finished(&recorder).is_err());
+    recorder
+        .export(id, request(out.clone()), log.clone())
+        .unwrap();
+    let report = finished(&recorder).unwrap();
+    assert_eq!(report.files.len(), files(&out));
+    let text = std::fs::read_to_string(out.join("set.txt")).unwrap();
+    assert!(
+        text.starts_with("0:00 Scientist - Dub 1 (version)\n"),
+        "{text}"
+    );
+
+    // Only the user ends the take, and the changed names stay with it.
+    assert!(start(&recorder, &own, None).is_err());
+    drop(recorder);
+    let mut found = find_unfinished(&own);
+    assert_eq!(found.remove(0).source().log, log);
+}
+
+#[test]
+fn a_running_export_refuses_everything_else_and_closing_cancels_it() {
+    let folder = Folder::new();
+    let (own, out) = (folder.sub("own"), folder.sub("out"));
+    // Long enough that the export cannot end before the checks below.
+    leftover(&own, 60 * RATE as usize);
+    let recorder = Recorder::new();
+    recorder.add_recovered(find_unfinished(&own));
+    let id = recorder.next_recovered().unwrap().id;
+    let request = || ExportRequest {
+        folder: out.clone(),
+        name: "set".into(),
+        choices: ExportChoices {
+            mp3: Some(Mp3Preset::V0),
+            ..ExportChoices::default()
+        },
+        replace: true,
+    };
+    recorder.export(id, request(), TakeLog::default()).unwrap();
+    assert!(start(&recorder, &own, None).is_err(), "REC");
+    assert!(recorder.discard(id).is_err(), "×");
+    assert!(
+        recorder.export(id, request(), TakeLog::default()).is_err(),
+        "a second export"
+    );
+    recorder.close();
+    assert_eq!(files(&out), 0, "no temporary files stay");
+    drop(recorder);
+    assert_eq!(
+        find_unfinished(&own)[0].frames(),
+        60 * u64::from(RATE),
+        "the next start offers the take"
     );
 }
