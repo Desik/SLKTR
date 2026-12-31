@@ -109,6 +109,25 @@ fn schemas_and_handlers_agree() {
 }
 
 #[test]
+fn every_record_tool_reaches_the_live_handler() {
+    let ctx = nowhere();
+    let names: Vec<_> = definitions()
+        .into_iter()
+        .map(|tool| tool.name)
+        .filter(|name| name.starts_with("slktr_record_"))
+        .collect();
+    assert_eq!(names.len(), 4);
+    for name in names {
+        // Only the live handler reports the unusable connection settings.
+        let result = call(&ctx, name, json!({}));
+        assert!(
+            matches!(&result, Err(ToolError::Failed(failure)) if failure.kind == "config"),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn bad_arguments_and_rules_are_refused_before_anything_happens() {
     // Refused before the library or the app is reached, which would be `Failed` here.
     // Bad arguments are refused before anything happens.
@@ -146,6 +165,8 @@ fn bad_arguments_and_rules_are_refused_before_anything_happens() {
             bind(json!({"cc": 1, "note": 1})),
             bind(json!({"note": 1, "fourteen_bit": true})),
             ("slktr_midi_preset_load", json!({"name": ""})),
+            ("slktr_record_marker", json!({"title": "a\u{7}b"})),
+            ("slktr_record_marker", json!({"title": "x".repeat(201)})),
             (
                 "slktr_test_start",
                 json!({"tests": [], "person_agreed": true}),

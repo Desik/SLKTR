@@ -106,6 +106,9 @@ pub enum Command {
     /// Read or change MIDI ports, mappings and presets of the running app
     #[command(subcommand)]
     Midi(MidiCommand),
+    /// Start, stop, mark or check a recording in the running app
+    #[command(subcommand)]
+    Record(RecordCommand),
     /// Check SLKTR with your own equipment, guided one step at a time
     Test(TestArgs),
     /// Scan, analyze, search and tag the library; works without the app
@@ -261,6 +264,22 @@ fn nonzero_beats(text: &str) -> Result<i32, String> {
         Ok(beats) => Ok(beats),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// None of these deletes or saves a recording, or records over one that waits.
+#[derive(Debug, Subcommand)]
+pub enum RecordCommand {
+    /// Start a recording
+    Start,
+    /// Stop the recording; export or delete it in SLKTR
+    Stop,
+    /// Show what the recorder is doing
+    Status,
+    /// Mark this moment of the running recording
+    Marker {
+        /// At most 200 characters
+        title: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -72,6 +72,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
             | Command::Audio(_)
             | Command::Dvs(_)
             | Command::Midi(_)
+            | Command::Record(_)
     );
     // `test list`, `test report` and `test view` work without the app, and `test list --markdown`
     // must work even when the IPC environment is broken.
@@ -110,6 +111,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
         Command::Audio(command) => audio::audio(&ctx, command),
         Command::Dvs(command) => dvs::dvs(&ctx, command),
         Command::Midi(command) => midi::midi(&ctx, command),
+        Command::Record(command) => live::record(&ctx, command),
         Command::Test(args) => test::test(&ctx, args),
         Command::Library(command) => library::library(&ctx, command),
         Command::Crates(command) => library::crates(&ctx, command),

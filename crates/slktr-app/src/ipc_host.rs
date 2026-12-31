@@ -37,8 +37,8 @@ use slktr_ipc::protocol::{
     FxReturnStatus, FxSendPair, FxSendsStatus, FxSetParams, FxStatusResult, FxSummary,
     HotplugState as IpcHotplugState, INVALID_PARAMS, InputRoute, IsolatorMode, LayoutKind,
     LiveInputStatus, Locale, MAX_DVS_SCOPE_POINTS, MicCaptureKind, MicSetParams, MicStatusResult,
-    MicSummary, OutputRoute, PingResult, ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError,
-    TooltipMode, UpdateStatusResult,
+    MicSummary, OutputRoute, PingResult, RecordMarkerResult, RecordState, RecordStatusResult,
+    ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError, TooltipMode, UpdateStatusResult,
 };
 use slktr_ipc::{ENDPOINT_ENV, Endpoint, IpcError, IpcServer, RequestHandler, TcpConfig};
 use std::net::SocketAddr;
@@ -881,6 +881,27 @@ impl State {
             }
             Command::MidiMonitor(params) => Ok(Reply::MidiMonitor(self.ipc_midi_monitor(params))),
             Command::MidiTargets(_) => Ok(Reply::MidiTargets(self.ipc_midi_targets())),
+            Command::RecordStart(_) => {
+                *changed = true;
+                self.record_start().map_err(RpcError::rejected)?;
+                Ok(Reply::RecordStatus(self.ipc_record_status()))
+            }
+            Command::RecordStop(_) => {
+                *changed = true;
+                self.record_stop().map_err(RpcError::rejected)?;
+                Ok(Reply::RecordStatus(self.ipc_record_status()))
+            }
+            Command::RecordStatus(_) => Ok(Reply::RecordStatus(self.ipc_record_status())),
+            Command::RecordMarker(params) => {
+                *changed = true;
+                let (number, seconds) = self
+                    .record_marker(params.title.unwrap_or_default())
+                    .map_err(RpcError::rejected)?;
+                Ok(Reply::RecordMarker(RecordMarkerResult {
+                    number,
+                    seconds: finite(seconds),
+                }))
+            }
             Command::AppPing(_) | Command::DeckLoad(_) | Command::LibraryReload(_) => {
                 Err(RpcError::internal("command was routed incorrectly"))
             }
@@ -1205,6 +1226,28 @@ impl State {
                 _ => DeckId::B,
             }),
             cue_split: Some(self.params.get_bool(ParamId::CUE_SPLIT_MONO)),
+        }
+    }
+
+    fn ipc_record_status(&self) -> RecordStatusResult {
+        let state = match self.recording {
+            RecordingUi::Idle => RecordState::Idle,
+            RecordingUi::Capturing(_) => RecordState::Recording,
+            RecordingUi::Finishing => RecordState::Finishing,
+            RecordingUi::Pending(_) => RecordState::Waiting,
+            RecordingUi::Exporting(_) => RecordState::Saving,
+        };
+        let summary = self.record_summary();
+        RecordStatusResult {
+            state,
+            seconds: finite(summary.seconds),
+            bytes: summary.bytes,
+            multitrack: summary.multitrack,
+            tracks: summary.tracks,
+            markers: summary.markers,
+            lost_seconds: finite(summary.lost_seconds),
+            free_bytes: summary.free_bytes,
+            minutes_left: summary.minutes_left,
         }
     }
 
@@ -2346,6 +2389,7 @@ fn carry_runtime(old: &mut CrateList, new: &mut CrateList) {
 mod tests {
     use super::*;
     use slktr_core::audio::routing::AudioRoutingConfig;
+    use slktr_ipc::protocol::{NoParams, REJECTED};
 
     #[test]
     fn audio_set_accepts_only_the_engine_rates() {
@@ -2428,6 +2472,22 @@ mod tests {
         state.engine.switch_output_device(None);
         assert!(!record.exists(), "the OUT menu");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_commands_without_a_recording_report_idle_and_refuse_a_marker() {
+        let mut state = State::new();
+        let mut changed = false;
+        let status = state
+            .ipc_command(Command::RecordStatus(NoParams {}), &mut changed)
+            .unwrap();
+        let Reply::RecordStatus(status) = status else {
+            panic!("{status:?}");
+        };
+        assert_eq!(status.state, RecordState::Idle);
+        let marker = Command::RecordMarker(Default::default());
+        let refused = state.ipc_command(marker, &mut changed).unwrap_err();
+        assert_eq!(refused.code, REJECTED);
     }
 
     #[test]

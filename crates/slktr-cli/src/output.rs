@@ -14,8 +14,8 @@ use slktr_ipc::protocol::{
     DeckSource, DeckStatusResult, DvsCalibrateResult, DvsCalibrationState, DvsDeckStatus,
     DvsLockState, DvsMode, DvsSignalLossPolicy, DvsStatusResult, DvsTelemetryResult,
     DvsTimecodeFormat, EchoDivision, EchoTimeMode, FxStatusResult, HotplugState, IsolatorMode,
-    LayoutKind, Locale, MicCaptureKind, MicStatusResult, PingResult, ReloadResult, ReverbKind,
-    TooltipMode, UpdateStatusResult,
+    LayoutKind, Locale, MicCaptureKind, MicStatusResult, PingResult, RecordMarkerResult,
+    RecordState, RecordStatusResult, ReloadResult, ReverbKind, TooltipMode, UpdateStatusResult,
 };
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -828,6 +828,78 @@ impl Render for UpdateStatusResult {
                     if self.check_for_updates { "on" } else { "off" }.into(),
                 ),
             ],
+        )
+    }
+}
+
+/// Decimal units, as drives are sold and as the app shows them.
+fn size(bytes: u64) -> String {
+    let megabytes = bytes as f64 / 1.0e6;
+    if megabytes < 1_000.0 {
+        format!("{megabytes:.0} MB")
+    } else {
+        format!("{:.1} GB", megabytes / 1_000.0)
+    }
+}
+
+/// Length, size, kind, counts and lost audio of a recording.
+fn take_summary(take: &RecordStatusResult) -> String {
+    let mut parts = vec![time(take.seconds, false), size(take.bytes)];
+    if take.multitrack {
+        parts.push("multitrack".into());
+    }
+    parts.push(format!(
+        "{}, {}",
+        count(take.tracks as usize, "track"),
+        count(take.markers as usize, "marker")
+    ));
+    if take.lost_seconds > 0.0 {
+        parts.push(format!("{:.1} s lost", take.lost_seconds.max(0.1)));
+    }
+    parts.join(" · ")
+}
+
+fn time_left(minutes: u64) -> String {
+    match minutes {
+        0 => "less than a minute left".into(),
+        1..120 => format!("about {} left", count(minutes as usize, "minute")),
+        _ => format!("about {} hours left", minutes / 60),
+    }
+}
+
+impl Render for RecordStatusResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        let left = self.minutes_left.map(time_left);
+        match self.state {
+            RecordState::Idle => match left {
+                Some(left) => writeln!(out, "Not recording · {left}"),
+                None => writeln!(out, "Not recording"),
+            },
+            RecordState::Recording => {
+                write!(out, "Recording {}", take_summary(self))?;
+                match left {
+                    Some(left) => writeln!(out, " · {left}"),
+                    None => writeln!(out),
+                }
+            }
+            RecordState::Finishing => writeln!(out, "Finishing {}", take_summary(self)),
+            RecordState::Waiting => writeln!(
+                out,
+                "A recording waits in SLKTR: {}\nExport or delete it there.",
+                take_summary(self)
+            ),
+            RecordState::Saving => writeln!(out, "Saving {}", take_summary(self)),
+        }
+    }
+}
+
+impl Render for RecordMarkerResult {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        writeln!(
+            out,
+            "Marker {} at {}",
+            self.number,
+            time(self.seconds, false)
         )
     }
 }

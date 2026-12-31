@@ -20,7 +20,8 @@ use slktr_ipc::protocol::{
     MidiLearnStatusResult, MidiMonitorEvent, MidiMonitorResult, MidiPortsParams, MidiPortsResult,
     MidiPresetListResult, MidiPresetLoadParams, MidiPresetSaveParams, MidiPresetSaveResult,
     MidiSetParams, MidiStatusResult, MidiTargetsResult, NoParams, PingResult, REJECTED,
-    ReloadResult, Reply, ReverbKind, ReverbStatus, RpcError, TooltipMode,
+    RecordMarkerParams, RecordMarkerResult, RecordState, RecordStatusResult, ReloadResult, Reply,
+    ReverbKind, ReverbStatus, RpcError, TooltipMode,
 };
 use slktr_ipc::{Endpoint, IpcServer, TcpConfig};
 use std::io::{Read, Write};
@@ -398,6 +399,23 @@ fn answer(command: &AppCommand) -> Result<Reply, RpcError> {
             devices: vec![],
         }),
         AppCommand::MidiTargets(_) => Reply::MidiTargets(MidiTargetsResult { targets: vec![] }),
+        AppCommand::RecordStart(_) | AppCommand::RecordStop(_) | AppCommand::RecordStatus(_) => {
+            Reply::RecordStatus(RecordStatusResult {
+                state: RecordState::Recording,
+                seconds: 3754.0,
+                bytes: 1_400_000_000,
+                multitrack: true,
+                tracks: 14,
+                markers: 2,
+                lost_seconds: 0.0,
+                free_bytes: Some(9_000_000_000),
+                minutes_left: Some(190),
+            })
+        }
+        AppCommand::RecordMarker(_) => Reply::RecordMarker(RecordMarkerResult {
+            number: 3,
+            seconds: 65.0,
+        }),
         AppCommand::MidiMonitor(params) => Reply::MidiMonitor(monitor_result(params.after)),
         AppCommand::MidiPorts(_) => Reply::MidiPorts(MidiPortsResult {
             inputs: vec!["Mixer".into()],
@@ -945,6 +963,22 @@ fn live_commands_reach_the_app() {
                 isolator_mode: Some(IsolatorMode::Club),
             })
         );
+        for (verb, expected) in [
+            ("start", AppCommand::RecordStart(NoParams {})),
+            ("stop", AppCommand::RecordStop(NoParams {})),
+            ("status", AppCommand::RecordStatus(NoParams {})),
+        ] {
+            let (reply, command) = sent(&["record", verb]);
+            assert_eq!(command, expected);
+            assert_eq!(reply["state"], "recording");
+        }
+        let (marker, command) = sent(&["record", "marker", "Side B"]);
+        assert_eq!(marker, json!({"number": 3, "seconds": 65.0}));
+        let title = Some("Side B".into());
+        assert_eq!(
+            command,
+            AppCommand::RecordMarker(RecordMarkerParams { title })
+        );
         let (deck, command) = sent(&["deck", "status", "a"]);
         assert_eq!(deck["title"], "Dub One");
         assert_eq!(command, AppCommand::DeckStatus(on(a)));
@@ -1215,6 +1249,13 @@ fn live_commands_reach_the_app() {
                 "settings set --locale es",
                 &["tooltip mode", "language", "es"],
             ),
+            (
+                "record status",
+                &[
+                    "Recording 1:02:34 · 1.4 GB · multitrack · 14 tracks, 2 markers · about 3 hours left",
+                ],
+            ),
+            ("record marker", &["Marker 3 at 1:05"]),
             ("mic status", &["USB Mic"]),
             ("fx status", &["Tape Echo", "FX Sends"]),
             ("midi ports", &["Inputs\n  Mixer\n"]),

@@ -1,14 +1,15 @@
 //! Commands answered by the running app.
 
 use super::Context;
-use crate::cli::{Deck, DeckCommand, FxCommand, MicCommand};
+use crate::cli::{Deck, DeckCommand, FxCommand, MicCommand, RecordCommand};
 use crate::error::{CliError, CliResult};
 use crate::output::{Accepted, Reload, redact};
 use slktr_ipc::protocol::{
     AppPing, AppStatus, BeatJumpParams, DeckBeatJump, DeckCue, DeckId, DeckInstantDouble, DeckLoad,
     DeckLoadParams, DeckParams, DeckPause, DeckPlay, DeckStatus, DeckTogglePlay, FxSet,
     FxSetParams, FxStatus, InstantDoubleParams, LibraryReload, Method, MicSet, MicSetParams,
-    MicStatus, NoParams, UpdateCheck, UpdateStatus,
+    MicStatus, NoParams, RecordMarker, RecordMarkerParams, RecordStart, RecordStatus, RecordStop,
+    UpdateCheck, UpdateStatus,
 };
 use slktr_ipc::{IpcClient, IpcError};
 use std::path::Path;
@@ -108,6 +109,20 @@ pub fn deck(ctx: &Context, command: &DeckCommand) -> CliResult {
         ok: true,
         message: format!("Deck {deck:?}: {done}"),
     })
+}
+
+pub fn record(ctx: &Context, command: &RecordCommand) -> CliResult {
+    match command {
+        RecordCommand::Start => ctx.out.emit(&call::<RecordStart>(ctx, &NoParams {})?),
+        RecordCommand::Stop => ctx.out.emit(&call::<RecordStop>(ctx, &NoParams {})?),
+        RecordCommand::Status => ctx.out.emit(&call::<RecordStatus>(ctx, &NoParams {})?),
+        RecordCommand::Marker { title } => {
+            let params = RecordMarkerParams {
+                title: title.clone(),
+            };
+            ctx.out.emit(&call::<RecordMarker>(ctx, &params)?)
+        }
+    }
 }
 
 pub fn mic(ctx: &Context, command: &MicCommand) -> CliResult {

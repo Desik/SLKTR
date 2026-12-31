@@ -218,6 +218,16 @@ methods! {
     MidiMonitor = "midi.monitor" (MidiMonitorParams) -> MidiMonitorResult;
     /// Lists what the active mapping can move, one entry per binding.
     MidiTargets = "midi.targets" (NoParams) -> MidiTargetsResult;
+    /// Starts a recording and returns the resulting state. No `record.*` command deletes a
+    /// recording, saves one or records over one that waits.
+    RecordStart = "record.start" (NoParams) -> RecordStatusResult;
+    /// Stops the recording and returns the resulting state. The recording then waits in SLKTR for
+    /// the user to export or delete it.
+    RecordStop = "record.stop" (NoParams) -> RecordStatusResult;
+    /// Reads what the recorder is doing.
+    RecordStatus = "record.status" (NoParams) -> RecordStatusResult;
+    /// Marks the current position of the running recording.
+    RecordMarker = "record.marker" (RecordMarkerParams) -> RecordMarkerResult;
 }
 
 /// Authenticates one TCP connection. The server answers it itself, so it is not a [`Command`]
@@ -1523,6 +1533,84 @@ pub struct ReloadResult {
     pub smart_crates: usize,
 }
 
+/// The longest title of a recording marker, in characters.
+pub const MAX_MARKER_TITLE_CHARS: usize = 200;
+
+/// Parameters of `record.marker`. Reading them trims the title and drops an empty one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawRecordMarker")]
+pub struct RecordMarkerParams {
+    /// At most [`MAX_MARKER_TITLE_CHARS`] characters and no control characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecordMarker {
+    title: Option<String>,
+}
+
+impl TryFrom<RawRecordMarker> for RecordMarkerParams {
+    type Error = String;
+
+    fn try_from(raw: RawRecordMarker) -> Result<Self, String> {
+        let title = raw.title.as_deref().map(str::trim).unwrap_or_default();
+        if title.chars().count() > MAX_MARKER_TITLE_CHARS {
+            return Err(format!(
+                "title must be at most {MAX_MARKER_TITLE_CHARS} characters"
+            ));
+        }
+        if title.chars().any(char::is_control) {
+            return Err("title must not contain control characters".into());
+        }
+        Ok(Self {
+            title: (!title.is_empty()).then(|| title.to_owned()),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordState {
+    Idle,
+    Recording,
+    /// Stopped, but not all of the audio is on disk yet.
+    Finishing,
+    /// A finished recording waits in SLKTR to be exported or deleted by the user.
+    Waiting,
+    /// SLKTR is writing the files that the user asked for.
+    Saving,
+}
+
+/// What the recorder is doing. All numbers are finite.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordStatusResult {
+    pub state: RecordState,
+    /// Length of the running or waiting recording.
+    pub seconds: f64,
+    pub bytes: u64,
+    pub multitrack: bool,
+    /// Tracks in the tracklist of the recording.
+    pub tracks: u32,
+    pub markers: u32,
+    /// Audio that could not be written and is silent in the recording.
+    pub lost_seconds: f64,
+    /// Free space on the recording drive, when known.
+    pub free_bytes: Option<u64>,
+    /// Recording time that fits in the free space, when known.
+    pub minutes_left: Option<u64>,
+}
+
+/// The marker that `record.marker` set.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordMarkerResult {
+    /// Counts from 1 in each recording.
+    pub number: u32,
+    /// Position in the recording.
+    pub seconds: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateStatusResult {
     pub current_version: String,
@@ -1566,6 +1654,9 @@ pub enum Reply {
     MidiPresetSave(MidiPresetSaveResult),
     MidiMonitor(MidiMonitorResult),
     MidiTargets(MidiTargetsResult),
+    /// Answers `record.start`, `record.stop` and `record.status`.
+    RecordStatus(RecordStatusResult),
+    RecordMarker(RecordMarkerResult),
     Reload(ReloadResult),
 }
 

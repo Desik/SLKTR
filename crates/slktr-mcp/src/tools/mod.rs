@@ -107,6 +107,7 @@ pub fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value, ToolEr
         || name.starts_with("slktr_audio_")
         || name.starts_with("slktr_dvs_")
         || name.starts_with("slktr_midi_")
+        || name.starts_with("slktr_record_")
         || name.starts_with("slktr_update_")
         || name == "slktr_status"
     {

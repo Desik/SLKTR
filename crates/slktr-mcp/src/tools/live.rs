@@ -16,7 +16,8 @@ use slktr_ipc::protocol::{
     MicStatus, MidiLearnBind, MidiLearnBindParams, MidiLearnCancel, MidiLearnStart,
     MidiLearnStartParams, MidiLearnStatus, MidiMonitor, MidiMonitorParams, MidiPorts,
     MidiPortsParams, MidiPresetList, MidiPresetLoad, MidiPresetLoadParams, MidiPresetSave,
-    MidiPresetSaveParams, MidiSet, MidiSetParams, MidiStatus, NoParams, UpdateCheck, UpdateStatus,
+    MidiPresetSaveParams, MidiSet, MidiSetParams, MidiStatus, NoParams, RecordMarker,
+    RecordMarkerParams, RecordStart, RecordStatus, RecordStop, UpdateCheck, UpdateStatus,
 };
 use slktr_ipc::{IpcClient, IpcError};
 use std::path::Path;
@@ -407,6 +408,22 @@ pub(super) fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value,
             let params: MidiPresetSaveParams = args::decode(arguments)?;
             not_blank("name", &params.name)?;
             to_value(&request::<MidiPresetSave>(ctx, &params)?)
+        }
+        "slktr_record_start" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<RecordStart>(ctx, &NoParams {})?)
+        }
+        "slktr_record_stop" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<RecordStop>(ctx, &NoParams {})?)
+        }
+        "slktr_record_status" => {
+            args::decode::<NoArgs>(arguments)?;
+            to_value(&request::<RecordStatus>(ctx, &NoParams {})?)
+        }
+        "slktr_record_marker" => {
+            let params: RecordMarkerParams = args::decode(arguments)?;
+            to_value(&request::<RecordMarker>(ctx, &params)?)
         }
         _ => Err(ToolError::UnknownTool),
     }
@@ -920,6 +937,51 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                     "overwrite": flag("Replace an existing preset of that name; defaults to false."),
                 }),
                 &["name"],
+            ),
+        ),
+        tool(
+            "slktr_record_start",
+            "Start recording",
+            Effect::Change,
+            false,
+            "Starts a recording in the running app and returns the recording status. Refused when \
+             a finished recording waits to be exported or deleted: only the user can do that, in \
+             SLKTR. The record tools never delete a recording, save one or record over one that \
+             waits.",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_record_stop",
+            "Stop recording",
+            Effect::Change,
+            false,
+            "Stops the running recording and returns the recording status. It cannot be continued. \
+             It then waits in SLKTR, where the user must export or delete it.",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_record_status",
+            "Recording status",
+            Effect::Read,
+            true,
+            "Reads the recorder: state (idle, recording, finishing, waiting or saving), length, \
+             size, multitrack, number of tracklist tracks and markers, lost audio, free space and \
+             recording time left. `waiting` means a finished recording waits in SLKTR for the \
+             user to export or delete it.",
+            object(json!({}), &[]),
+        ),
+        tool(
+            "slktr_record_marker",
+            "Mark the recording",
+            Effect::Change,
+            false,
+            "Marks this moment of the running recording and returns the marker's number and \
+             position in seconds.",
+            object(
+                json!({
+                    "title": text("Name of the marker: at most 200 characters, no control characters."),
+                }),
+                &[],
             ),
         ),
     ]

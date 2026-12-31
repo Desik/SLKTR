@@ -565,6 +565,13 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
             }),
             Command::MidiMonitor(_) => Reply::MidiMonitor(midi_monitor()),
             Command::MidiTargets(_) => Reply::MidiTargets(midi_targets()),
+            Command::RecordStart(_) | Command::RecordStop(_) | Command::RecordStatus(_) => {
+                Reply::RecordStatus(record_status())
+            }
+            Command::RecordMarker(_) => Reply::RecordMarker(RecordMarkerResult {
+                number: 1,
+                seconds: 2.5,
+            }),
             Command::DvsSet(p) => Reply::DvsDeck(Box::new(dvs_deck(p.deck))),
             Command::DvsCalibrate(p) => Reply::DvsCalibrate(dvs_calibration(p.deck)),
             Command::DvsTelemetry(p) => Reply::DvsTelemetry(Box::new(dvs_telemetry(p))),
@@ -977,8 +984,26 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
             Value::Null,
             Command::MidiTargets(NoParams {}),
         ),
+        (
+            "record.start",
+            Value::Null,
+            Command::RecordStart(NoParams {}),
+        ),
+        ("record.stop", Value::Null, Command::RecordStop(NoParams {})),
+        (
+            "record.status",
+            Value::Null,
+            Command::RecordStatus(NoParams {}),
+        ),
+        (
+            "record.marker",
+            json!({"title": "  Side B "}),
+            Command::RecordMarker(RecordMarkerParams {
+                title: Some("Side B".into()),
+            }),
+        ),
     ];
-    assert_eq!(Command::METHODS.len(), 38);
+    assert_eq!(Command::METHODS.len(), 42);
     for method in Command::METHODS {
         assert!(
             calls.iter().any(|call| call.0 == *method),
@@ -1001,6 +1026,49 @@ fn every_method_round_trips_and_rejections_keep_the_client_usable() {
         other => panic!("{other:?}"),
     }
     client.call::<DeckPlay>(&a).unwrap();
+}
+
+fn record_status() -> RecordStatusResult {
+    RecordStatusResult {
+        state: RecordState::Waiting,
+        seconds: 61.5,
+        bytes: 1_000,
+        multitrack: true,
+        tracks: 14,
+        markers: 2,
+        lost_seconds: 0.0,
+        free_bytes: Some(5),
+        minutes_left: None,
+    }
+}
+
+#[test]
+fn record_types_keep_their_wire_form_and_refuse_bad_input() {
+    let status = serde_json::to_value(record_status()).unwrap();
+    assert_eq!(status["state"], "waiting");
+    assert_eq!(status["minutes_left"], Value::Null);
+    let back: RecordStatusResult = serde_json::from_value(status).unwrap();
+    assert_eq!(back, record_status());
+
+    let longest = "é".repeat(MAX_MARKER_TITLE_CHARS);
+    for (params, title) in [
+        (json!({}), None),
+        (json!({"title": "  "}), None),
+        (json!({"title": longest}), Some(longest.clone())),
+    ] {
+        let command = Command::parse("record.marker", Some(params)).unwrap();
+        assert_eq!(command, Command::RecordMarker(RecordMarkerParams { title }));
+    }
+    for (params, reason) in [
+        (json!({"title": "x".repeat(201)}), "at most 200 characters"),
+        (json!({"title": "a\nb"}), "control characters"),
+        (json!({"name": "x"}), "unknown field"),
+    ] {
+        let error = Command::parse("record.marker", Some(params)).unwrap_err();
+        assert_eq!(error.code, INVALID_PARAMS);
+        assert!(error.message.contains(reason), "{}", error.message);
+    }
+    assert!(Command::parse("record.start", Some(json!({"force": true}))).is_err());
 }
 
 #[test]
