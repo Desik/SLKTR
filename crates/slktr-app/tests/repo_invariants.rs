@@ -93,6 +93,28 @@ fn interprocess_uses_blocking_sockets_only() {
 }
 
 #[test]
+fn fs4_reads_disk_space_only() {
+    let cargo_toml = fs::read_to_string(app_root().join("Cargo.toml")).expect("read Cargo.toml");
+    let line = cargo_toml
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("fs4 = "))
+        .expect("fs4 dependency in workspace Cargo.toml");
+
+    assert!(
+        line.contains("default-features = false"),
+        "fs4 must disable default features: {line}"
+    );
+    // Files are locked with std::fs::File, so no fs4 feature is needed.
+    for feature in ["tokio", "smol", "async-std", "fs-err"] {
+        assert!(
+            !line.contains(feature),
+            "fs4 must never enable {feature}: {line}"
+        );
+    }
+}
+
+#[test]
 fn clean_checkout_has_no_dev_repo_coupling() {
     let root = app_root();
 

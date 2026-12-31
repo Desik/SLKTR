@@ -10,10 +10,12 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::time::Instant;
 
 use rtrb::RingBuffer;
 use slktr::audio::engine::LiveMixerProbe;
 use slktr_core::audio::graph::{CueReceiver, cue_ring};
+use slktr_core::audio::master::MasterDcBlocker;
 use slktr_core::audio::output_matrix::{BUS_CHANNELS, output_matrix};
 use slktr_core::audio::routing::{
     AudioRoutingConfig, ChannelPair, DeviceRef, OutputAssignment, OutputPlan,
@@ -793,12 +795,7 @@ fn mic_only_mixer(rate: u32) -> (LiveMixerProbe, Block, [f32; BLOCK_FRAMES * 2])
     params.set(ParamId::REVERB_RETURN, 1.0);
     params.set(ParamId::ECHO_TIME_MS, 80.0);
     params.set(ParamId::ECHO_FEEDBACK, 0.8);
-    let capture = std::array::from_fn(|index| {
-        // A whole number of cycles per block, so consecutive blocks join without a step.
-        let phase = (index / 2) as f32 / BLOCK_FRAMES as f32;
-        (std::f32::consts::TAU * 4.0 * phase).sin() * 0.5
-    });
-    (mixer, block, capture)
+    (mixer, block, mic_tone())
 }
 
 #[test]
@@ -858,8 +855,385 @@ fn global_stop_flushes_tails_without_allocating() {
     }
 }
 
-/// The live render loop must never take a blocking mutex: optional key-lock slots and the
-/// recorder use `try_lock`, and the core DSP has no locks at all.
+/// A loud stereo tone for one block of the Mic capture ring. A whole number of cycles per block,
+/// so consecutive blocks join without a step.
+fn mic_tone() -> [f32; BLOCK_FRAMES * 2] {
+    std::array::from_fn(|index| {
+        let phase = (index / 2) as f32 / BLOCK_FRAMES as f32;
+        (std::f32::consts::TAU * 4.0 * phase).sin() * 0.5
+    })
+}
+
+/// Every stage that can be on at once: effects, filters, inserts, Mic with talkover and voice FX,
+/// Aux Punch, siren, and Deck B with FX off.
+fn busy_graph(params: &ParamStore) {
+    for id in [
+        ParamId::ECHO_ENABLED,
+        ParamId::REVERB_ENABLED,
+        ParamId::FILTER_ENABLED,
+        ParamId::COLOR_FILTER_ENABLED,
+        ParamId::BUS_GLUE_ENABLED,
+        ParamId::MIC_ENABLED,
+        ParamId::MIC_TALKOVER_ENABLED,
+        ParamId::AUX_PUNCH_ENABLED,
+        ParamId::ECHO_PUNCH,
+        ParamId::REVERB_PUNCH,
+        ParamId::SIREN_ENABLED,
+        ParamId::SIREN_TRIGGER,
+    ] {
+        params.set_bool(id, true);
+    }
+    params.set_bool(ParamId::MIC_MUTE, false);
+    params.set_bool(ParamId::DECK_B_FX_ENABLED, false);
+    for (id, value) in [
+        (ParamId::DECK_A_ECHO_SEND, 0.5),
+        (ParamId::DECK_B_ECHO_SEND, 0.5),
+        (ParamId::DECK_A_REVERB_SEND, 0.5),
+        (ParamId::DECK_B_REVERB_SEND, 0.5),
+        (ParamId::ECHO_SEND, 1.0),
+        (ParamId::REVERB_SEND, 1.0),
+        (ParamId::ECHO_TIME_MS, 80.0),
+        (ParamId::ECHO_FEEDBACK, 0.7),
+        (ParamId::MIC_ECHO_SEND, 0.6),
+        (ParamId::MIC_REVERB_SEND, 0.4),
+        (ParamId::MIC_TALKOVER_DEPTH_DB, -12.0),
+        (ParamId::MIC_TALKOVER_THRESHOLD_DB, -28.0),
+        (ParamId::MIC_PITCH_ST, 5.0),
+        (ParamId::MIC_VOICE_FILTER, 0.5),
+        (ParamId::SIREN_DRY, 0.5),
+        (ParamId::SIREN_ECHO_SEND, 0.3),
+        (ParamId::COLOR_FILTER_SWEEP, -0.3),
+        (ParamId::FILTER_CUTOFF_HZ, 2_000.0),
+    ] {
+        params.set(id, value);
+    }
+}
+
+/// Renders blocks with the Mic tone arriving and appends the master pair to `master`, which must
+/// already have the room.
+fn render_take(
+    mixer: &mut LiveMixerProbe,
+    block: &mut Block,
+    mic: &[f32],
+    master: &mut Vec<f32>,
+    blocks: usize,
+) {
+    for _ in 0..blocks {
+        mixer.push_mic(mic);
+        render_finite(mixer, block);
+        for frame in block.as_chunks::<BUS_CHANNELS>().0 {
+            master.extend_from_slice(&frame[..2]);
+        }
+    }
+}
+
+/// One stereo pair of a six-channel capture: 0 Master, 2 Music Only, 4 Mic.
+fn stem(frames: &[f32], first: usize) -> Vec<f32> {
+    frames
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .flat_map(|frame| [frame[first], frame[first + 1]])
+        .collect()
+}
+
+fn bits(samples: &[f32]) -> Vec<u32> {
+    samples.iter().map(|sample| sample.to_bits()).collect()
+}
+
+#[test]
+fn stereo_capture_is_the_rendered_master_and_never_allocates() {
+    for rate in ENGINE_RATES {
+        let (mut mixer, mut block) = live_mixer(rate);
+        mixer.set_dedicated_cue(true);
+        mixer.params().set_bool(ParamId::DECK_MONITOR_CUES[0], true);
+        let mic = mic_tone();
+        let blocks = 32;
+        let mut master = Vec::with_capacity((blocks + 1) * BLOCK_FRAMES * 2);
+        let mut capture = mixer.begin_capture(false, (blocks + 1) * BLOCK_FRAMES);
+        // The tap arrives, records, stops and leaves.
+        assert_zero_allocs(|| {
+            render_take(&mut mixer, &mut block, &mic, &mut master, blocks);
+            assert!(!capture.closed());
+            capture.stop();
+            render_finite(&mut mixer, &mut block);
+        });
+        assert!(capture.closed());
+        let frames = (blocks * BLOCK_FRAMES) as u64;
+        assert_eq!(capture.counts(), (frames, 0));
+        assert!(capture.gaps().is_empty());
+        let recorded = capture.read();
+        assert!(recorded.iter().any(|sample| sample.abs() > 0.01));
+        assert!(bits(&recorded) == bits(&master), "not the master at {rate}");
+    }
+}
+
+#[test]
+fn multitrack_capture_renders_without_allocating_and_has_three_stems() {
+    for rate in ENGINE_RATES {
+        let (mut mixer, mut block) = live_mixer(rate);
+        mixer.set_dedicated_cue(true);
+        busy_graph(mixer.params());
+        let params = mixer.params().clone();
+        let mic = mic_tone();
+        let phase = rate as usize / 8 / BLOCK_FRAMES;
+        let total = phase * 3;
+        let mut master = Vec::with_capacity(total * BLOCK_FRAMES * 2);
+        let mut capture = mixer.begin_capture(true, (total + 1) * BLOCK_FRAMES);
+        assert_zero_allocs(|| {
+            params.set_bool(ParamId::MIC_ENABLED, false);
+            render_take(&mut mixer, &mut block, &mic, &mut master, phase);
+            params.set_bool(ParamId::MIC_ENABLED, true);
+            render_take(&mut mixer, &mut block, &mic, &mut master, phase);
+            // Global Stop: the effect tails are flushed on both paths.
+            params.set_bool(ParamId::MIC_ENABLED, false);
+            mixer.clear_fx_tails();
+            render_take(&mut mixer, &mut block, &mic, &mut master, phase);
+            capture.stop();
+            render_finite(&mut mixer, &mut block);
+        });
+        assert!(capture.closed());
+        assert_eq!(capture.counts(), ((total * BLOCK_FRAMES) as u64, 0));
+        let recorded = capture.read();
+        assert_eq!(recorded.len(), total * BLOCK_FRAMES * 6);
+        assert!(recorded.iter().all(|sample| sample.is_finite()));
+        let (music, voice) = (stem(&recorded, 2), stem(&recorded, 4));
+        assert!(bits(&stem(&recorded, 0)) == bits(&master), "Master pair");
+        assert!(music.iter().any(|sample| sample.abs() > 0.01));
+        assert!(bits(&music) != bits(&master), "Music Only pair");
+        let first = phase * BLOCK_FRAMES * 2;
+        assert!(voice[..first].iter().all(|&sample| sample == 0.0));
+        assert!(
+            voice[first..first * 2]
+                .iter()
+                .any(|sample| sample.abs() > 0.01)
+        );
+    }
+}
+
+#[test]
+fn stalled_writer_loses_whole_frames_and_capture_resumes() {
+    let (mut mixer, mut block) = live_mixer(48_000);
+    mixer.set_dedicated_cue(true);
+    let silence = [0.0; BLOCK_FRAMES * 2];
+    let mut master = Vec::with_capacity(12 * BLOCK_FRAMES * 2);
+    // Four blocks of room, so capture resumes once two are free.
+    let mut capture = mixer.begin_capture(false, 4 * BLOCK_FRAMES);
+    assert_zero_allocs(|| render_take(&mut mixer, &mut block, &silence, &mut master, 10));
+    assert_eq!(capture.counts(), (2_560, 1_536));
+    assert!(capture.gaps().is_empty(), "a running gap is not sent yet");
+    let before = capture.read();
+    assert_zero_allocs(|| render_take(&mut mixer, &mut block, &silence, &mut master, 2));
+    assert_eq!(capture.counts(), (3_072, 1_536));
+    assert_eq!(capture.gaps(), [(1_024, 1_536)]);
+    let after = capture.read();
+    assert_eq!((before.len(), after.len()), (1_024 * 2, 512 * 2));
+    assert!(bits(&before) == bits(&master[..1_024 * 2]));
+    assert!(bits(&after) == bits(&master[2_560 * 2..]));
+    assert!(!capture.closed());
+
+    // A drive that stalls again and again ends the take by itself.
+    let (mut mixer, mut block) = live_mixer(48_000);
+    let mut capture = mixer.begin_capture(false, 2 * BLOCK_FRAMES);
+    let mut pushed = 0;
+    let mut stalls = 0;
+    while !capture.closed() {
+        assert!(stalls < 40, "the take never stopped");
+        assert_zero_allocs(|| {
+            for _ in 0..3 {
+                render_finite(&mut mixer, &mut block);
+            }
+        });
+        pushed += capture.read().len() as u64 / 2;
+        stalls += 1;
+    }
+    // Twenty gaps are allowed, and the next one stops the take.
+    assert_eq!(capture.gaps().len(), 21);
+    let (timeline, lost) = capture.counts();
+    assert_eq!(timeline, pushed + lost);
+}
+
+#[test]
+fn recording_does_not_change_the_master() {
+    let mic = mic_tone();
+    let mut mixers = [(); 3].map(|()| live_mixer(48_000));
+    for (mixer, _) in &mut mixers {
+        mixer.set_dedicated_cue(true);
+    }
+    let _stereo = mixers[1].0.begin_capture(false, 48_000);
+    let _multitrack = mixers[2].0.begin_capture(true, 48_000);
+    for step in 0..6u8 {
+        for (mixer, _) in &mixers {
+            let params = mixer.params();
+            busy_graph(params);
+            params.set(ParamId::DUB_FILTER_ROUTING, f32::from(step % 2));
+            params.set(ParamId::FILTER_MODE, f32::from(step % 3));
+            params.set(ParamId::FILTER_CUTOFF_HZ, 300.0 + 900.0 * f32::from(step));
+            params.set_bool(ParamId::MIC_TALKOVER_ENABLED, step != 3);
+            params.set_bool(ParamId::ECHO_PUNCH, step % 2 == 0);
+            params.set_bool(ParamId::BAND_KILLS[0][0], step == 4);
+        }
+        for _ in 0..16 {
+            let [off, stereo, multitrack] = mixers.each_mut().map(|(mixer, block)| {
+                mixer.push_mic(&mic);
+                render_finite(mixer, block);
+                bits(&block[..])
+            });
+            assert!(off == stereo, "stereo changed the output in step {step}");
+            assert!(
+                off == multitrack,
+                "multitrack changed the output in step {step}"
+            );
+        }
+    }
+}
+
+#[test]
+fn music_only_stem_never_hears_the_mic() {
+    let mic = mic_tone();
+    let mut mixers = [(); 2].map(|()| live_mixer(48_000));
+    let mut captures = mixers.each_mut().map(|(mixer, _)| {
+        mixer.set_dedicated_cue(true);
+        busy_graph(mixer.params());
+        mixer.begin_capture(true, 48_000)
+    });
+    mixers[1].0.params().set_bool(ParamId::MIC_ENABLED, false);
+    // Routing per step, and whether the Mic is still open.
+    for (routing, open) in [
+        (0.0, true),
+        (1.0, true),
+        (0.0, true),
+        (0.0, false),
+        (1.0, false),
+        (0.0, false),
+    ] {
+        for (mixer, block) in &mut mixers {
+            mixer.params().set(ParamId::DUB_FILTER_ROUTING, routing);
+            mixer.params().set_bool(ParamId::MIC_MUTE, !open);
+            for _ in 0..24 {
+                mixer.push_mic(&mic);
+                render_finite(mixer, block);
+            }
+        }
+    }
+    let [with_mic, without] = captures.each_mut().map(|capture| capture.read());
+    assert_eq!(with_mic.len(), 6 * 24 * BLOCK_FRAMES * 6);
+    assert_eq!(with_mic.len(), without.len());
+    let music = stem(&with_mic, 2);
+    assert!(music.iter().any(|sample| sample.abs() > 0.01));
+    assert!(bits(&music) == bits(&stem(&without, 2)), "the Mic leaked");
+    assert!(
+        stem(&with_mic, 0)
+            .iter()
+            .zip(stem(&without, 0))
+            .any(|(a, b)| (a - b).abs() > 0.01),
+        "the Mic must change the master"
+    );
+    assert!(stem(&with_mic, 4).iter().any(|sample| sample.abs() > 0.01));
+    assert!(stem(&without, 4).iter().all(|&sample| sample == 0.0));
+}
+
+#[test]
+fn music_only_stem_matches_the_master_while_the_mic_is_off() {
+    let rate = 48_000;
+    let mut mixer = LiveMixerProbe::new(rate);
+    let params = mixer.params().clone();
+    params.set_bool(ParamId::ECHO_ENABLED, true);
+    params.set_bool(ParamId::REVERB_ENABLED, true);
+    params.set(ParamId::ECHO_MODULATION, 0.0);
+    params.set(ParamId::ECHO_SEND, 1.0);
+    params.set(ParamId::REVERB_SEND, 1.0);
+    params.set(ParamId::DECK_A_ECHO_SEND, 0.3);
+    params.set(ParamId::DECK_A_REVERB_SEND, 0.3);
+    let mut block = [0.0; BLOCK_FRAMES * BUS_CHANNELS];
+    // Settle on silence, so both paths start with empty effects and still controls.
+    for _ in 0..(rate as usize / 2).div_ceil(BLOCK_FRAMES) {
+        mixer.render_block(&mut block);
+    }
+    let blocks = rate as usize / 2 / BLOCK_FRAMES;
+    let mut capture = mixer.begin_capture(true, (blocks + 1) * BLOCK_FRAMES);
+    let tone: Vec<f32> = (0..rate)
+        .flat_map(|frame| {
+            let t = frame as f32 / rate as f32;
+            let sample = (std::f32::consts::TAU * 1_000.0 * t).sin() * 0.1;
+            [sample, sample]
+        })
+        .collect();
+    for deck in 0..2 {
+        let track = Track::from_pcm_at("tone", rate, rate, 2, &tone).unwrap();
+        mixer.load_track(deck, track);
+    }
+    for _ in 0..blocks {
+        render_finite(&mut mixer, &mut block);
+    }
+    let recorded = capture.read();
+    let (master, music) = (stem(&recorded, 0), stem(&recorded, 2));
+    assert!(master.iter().any(|sample| sample.abs() > 0.05));
+    // The stem ends before the DC blocker. Everything else after it does nothing here: Bus Glue
+    // is off, the gain is 0 dB and the limiter is below its knee. So the blocker applied to the
+    // stem gives the master, apart from the last bits of controls that are still gliding.
+    let mut blocker = MasterDcBlocker::new(rate as f32);
+    for (index, (out, stem)) in master
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(music.as_chunks::<2>().0)
+        .enumerate()
+    {
+        let (left, right) = blocker.process(stem[0], stem[1]);
+        assert!(
+            (out[0] - left).abs() < 1.0e-4 && (out[1] - right).abs() < 1.0e-4,
+            "frame {index}: master {out:?}, stem {left} {right}"
+        );
+    }
+}
+
+/// Prints a cost to read. It cannot fail:
+/// `verify.ps1 -Measure -Package slktr -Filter measure_multitrack_cost`.
+#[test]
+#[ignore = "timing measurement"]
+fn measure_multitrack_cost() {
+    const BLOCKS: usize = 96;
+    const ROUNDS: usize = 5;
+    let mic = mic_tone();
+    let names = ["off", "stereo", "multitrack"];
+    let mut mixers = [(); 3].map(|()| live_mixer(48_000));
+    for (mixer, _) in &mixers {
+        busy_graph(mixer.params());
+    }
+    let ring = 2 * BLOCKS * BLOCK_FRAMES;
+    let mut captures = [
+        None,
+        Some(mixers[1].0.begin_capture(false, ring)),
+        Some(mixers[2].0.begin_capture(true, ring)),
+    ];
+    let mut times = [(); 3].map(|()| Vec::with_capacity(ROUNDS));
+    for _ in 0..ROUNDS {
+        for (mode, (mixer, block)) in mixers.iter_mut().enumerate() {
+            let start = Instant::now();
+            for _ in 0..BLOCKS {
+                mixer.push_mic(&mic);
+                mixer.render_block(block);
+            }
+            times[mode]
+                .push(start.elapsed().as_secs_f64() * 1.0e9 / (BLOCKS * BLOCK_FRAMES) as f64);
+            if let Some(capture) = &mut captures[mode] {
+                capture.read();
+            }
+        }
+    }
+    for (name, mut rounds) in names.into_iter().zip(times) {
+        rounds.sort_by(f64::total_cmp);
+        let ns = rounds[ROUNDS / 2];
+        println!(
+            "capture {name}: {ns:.0} ns per frame, {:.2} % of real time at 48 kHz",
+            ns * 48_000.0 / 1.0e9 * 100.0
+        );
+    }
+}
+
+/// The live render loop must never take a blocking mutex: optional key-lock slots use
+/// `try_lock`, the recorder uses lock-free rings, and the core DSP has no locks at all.
 #[test]
 fn rt_no_alloc_render_path_uses_only_non_blocking_locks() {
     let source = include_str!("../src/audio/engine.rs");
@@ -879,6 +1253,14 @@ fn rt_no_alloc_render_path_uses_only_non_blocking_locks() {
         body.contains(".try_lock()"),
         "Dsp::render should keep its non-blocking try_lock adapter access"
     );
+    let tap = include_str!("../src/audio/recorder.rs")
+        .split_once("impl CaptureTap {")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .expect("the recording tap moved; update this lock audit")
+        .0;
+    for source in [tap, include_str!("../src/audio/music_only.rs")] {
+        assert!(!source.contains("lock()"), "recording must not take a lock");
+    }
 }
 
 #[test]

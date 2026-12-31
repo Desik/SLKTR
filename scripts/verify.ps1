@@ -6,6 +6,8 @@ param(
     [string]$Package,
     # Optional test filter passed to cargo test (used with -Package or workspace).
     [string]$Filter,
+    # Runs only the ignored timing measurements that match -Filter, in an optimized build.
+    [switch]$Measure,
     # Also compiles the classic ASIO backend. Needs LLVM/Clang and the Steinberg ASIO SDK.
     [switch]$AsioLegacy,
     # Folder with recorded control-vinyl WAV fixtures. When given, only the four ignored fixture
@@ -193,6 +195,9 @@ try {
         $testArgs += $features
         if ($Filter) {
             $testArgs += $Filter
+        }
+        if ($Measure) {
+            $testArgs += @('--release', '--', '--ignored', '--nocapture')
         }
         Invoke-Step -Name 'targeted-tests' -Action {
             Invoke-WithTestAppData -Action {
