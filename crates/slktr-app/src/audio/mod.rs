@@ -20,7 +20,9 @@ pub mod engine;
 pub(crate) mod harness;
 pub mod input;
 mod live_riaa;
+mod music_only;
 pub mod output;
+mod recorder;
 
 pub use engine::Engine;
 pub use input::InputDeviceInfo;

@@ -29,7 +29,9 @@ use super::keylock::{KeylockAdapter, KeylockConfig};
 use super::master::{LookaheadLimiter, MasterDcBlocker};
 use super::meter::{MeterBus, MeterFrame};
 use super::mic::MicChannel;
+use super::music_only::{MusicFrame, MusicTargets};
 use super::output::OutputController;
+use super::recorder::{CaptureTap, Recorder, RecoveredTake, TapPort};
 use super::sampler::{PAD_COUNT, PadPlayMode, SampleBank, Sampler};
 use super::siren::{Siren, SirenLfoShape, SirenWaveform};
 use super::tape_echo::division_seconds;
@@ -48,11 +50,18 @@ use slktr_core::audio::output_matrix::BUS_CHANNELS;
 use slktr_core::audio::routing::{AudioRoutingConfig, DeviceCapabilities, InputMode};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+#[allow(unused_imports)]
+pub use super::recorder::CaptureProbe;
+#[allow(unused_imports)]
+pub(crate) use super::recorder::{
+    RecorderEvent, RecordingOptions, RecordingProgress, StopReason, StoppedTake, bytes_per_second,
+    minutes_left,
+};
 
 const BAND_COUNT: usize = 4;
 pub const DECK_COUNT: usize = 2;
-pub(crate) const RECORD_MAX_SECONDS: usize = 180;
 const KILL_SMOOTH_COEFF: f32 = 0.035; // ~4 ms to 99.9% at 48 kHz
 const PUNCH_SMOOTH_COEFF: f32 = 0.02; // ~4 ms de-click ramp at 48 kHz
 const AUX_PUNCH_RAMP_SECONDS: f32 = 0.008;
@@ -369,189 +378,35 @@ pub(crate) fn protect_cue(sample: f32) -> f32 {
     sample.signum() * (knee + (ceiling - knee) * soft)
 }
 
-type SaveResult = Result<std::path::PathBuf, String>;
+/// Bits of a load generation that travel with an audible frame count.
+const AUDIBLE_GENERATION_MASK: u64 = (1 << 20) - 1;
+const AUDIBLE_FRAME_BITS: u32 = 44;
+const AUDIBLE_FRAME_MASK: u64 = (1 << AUDIBLE_FRAME_BITS) - 1;
+/// -60 dBFS: a block with a lower peak in the master does not count as heard.
+const AUDIBLE_PEAK: f32 = 0.001;
 
-// push, frames and full run in render, so they must be bounded and allocation
-// free. Only the export worker or shutdown path may touch the filesystem.
-trait CaptureStore: Send + Sync + 'static {
-    fn push(&mut self, stereo: [f32; 2]);
-    fn frames(&self) -> usize;
-    fn full(&self) -> bool;
-    fn sample_rate(&self) -> u32;
-    fn export(&self, path: &std::path::Path) -> Result<(), String>;
+/// How long one loaded track was audible in the master.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeckAudible {
+    /// The low 20 bits of the load generation. Compare it with [`Self::is_generation`].
+    pub generation: u64,
+    /// Engine frames.
+    pub frames: u64,
 }
 
-struct RamTake {
-    samples: Vec<f32>,
-    limit: usize,
-    sample_rate: u32,
-}
-
-impl RamTake {
-    #[cfg(test)]
-    fn reserve(frames: usize) -> Result<Self, String> {
-        Self::reserve_at(frames, ENGINE_RATE)
+impl DeckAudible {
+    /// Whether this count belongs to the load with `generation`.
+    #[allow(dead_code)]
+    pub fn is_generation(&self, generation: u64) -> bool {
+        self.generation == generation & AUDIBLE_GENERATION_MASK
     }
 
-    fn reserve_at(frames: usize, sample_rate: u32) -> Result<Self, String> {
-        let limit = frames.checked_mul(2).ok_or("recording too large")?;
-        let mut samples = Vec::new();
-        samples
-            .try_reserve_exact(limit)
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            samples,
-            limit,
-            sample_rate,
-        })
-    }
-}
-
-impl CaptureStore for RamTake {
-    fn push(&mut self, stereo: [f32; 2]) {
-        if !self.full() {
-            self.samples.extend_from_slice(&stereo);
-        }
-    }
-
-    fn frames(&self) -> usize {
-        self.samples.len() / 2
-    }
-
-    fn full(&self) -> bool {
-        self.samples.len() == self.limit
-    }
-
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    fn export(&self, path: &std::path::Path) -> Result<(), String> {
-        Engine::save_recording_at(path, &self.samples, self.sample_rate)
-    }
-}
-
-enum TakeState<S> {
-    Idle,
-    Capturing(S),
-    PendingSave(S),
-    Writing(Arc<S>, std::thread::JoinHandle<SaveResult>),
-}
-
-pub(crate) struct TakeInfo {
-    pub id: u64,
-    pub seconds: f64,
-    pub full: bool,
-}
-
-struct Recording<S = RamTake> {
-    id: u64,
-    state: TakeState<S>,
-}
-
-impl<S: CaptureStore> Recording<S> {
-    fn new() -> Self {
+    /// Generation and frames share one word, so a reader never pairs a count with the wrong track.
+    fn unpack(word: u64) -> Self {
         Self {
-            id: 0,
-            state: TakeState::Idle,
+            generation: word >> AUDIBLE_FRAME_BITS,
+            frames: word & AUDIBLE_FRAME_MASK,
         }
-    }
-
-    fn start(&mut self, store: S) -> Result<(), String> {
-        if !matches!(self.state, TakeState::Idle) {
-            return Err("previous recording is still pending".into());
-        }
-        self.id += 1;
-        self.state = TakeState::Capturing(store);
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Option<TakeInfo> {
-        self.state = match std::mem::replace(&mut self.state, TakeState::Idle) {
-            TakeState::Capturing(store) if store.frames() == 0 => TakeState::Idle,
-            TakeState::Capturing(store) => TakeState::PendingSave(store),
-            other => other,
-        };
-        let TakeState::PendingSave(store) = &self.state else {
-            return None;
-        };
-        Some(TakeInfo {
-            id: self.id,
-            seconds: store.frames() as f64 / f64::from(store.sample_rate()),
-            full: store.full(),
-        })
-    }
-
-    fn discard(&mut self, id: u64) -> Option<S> {
-        if id != self.id || !matches!(self.state, TakeState::PendingSave(_)) {
-            return None;
-        }
-        let TakeState::PendingSave(store) = std::mem::replace(&mut self.state, TakeState::Idle)
-        else {
-            unreachable!()
-        };
-        Some(store)
-    }
-
-    fn write(&mut self, id: u64, path: std::path::PathBuf) -> Result<(), String> {
-        if id != self.id || !matches!(self.state, TakeState::PendingSave(_)) {
-            return Err("recording is no longer pending".into());
-        }
-        let TakeState::PendingSave(store) = std::mem::replace(&mut self.state, TakeState::Idle)
-        else {
-            unreachable!()
-        };
-        let take = Arc::new(store);
-        let worker = take.clone();
-        match std::thread::Builder::new()
-            .name("wav-export".into())
-            .spawn(move || {
-                worker.export(&path)?;
-                Ok(path)
-            }) {
-            Ok(job) => {
-                self.state = TakeState::Writing(take, job);
-                Ok(())
-            }
-            Err(error) => {
-                self.state =
-                    TakeState::PendingSave(Arc::into_inner(take).expect("worker did not start"));
-                Err(error.to_string())
-            }
-        }
-    }
-
-    fn finish_write(&mut self, wait: bool) -> Option<SaveResult> {
-        let TakeState::Writing(_, job) = &self.state else {
-            return None;
-        };
-        if !wait && !job.is_finished() {
-            return None;
-        }
-        let TakeState::Writing(take, job) = std::mem::replace(&mut self.state, TakeState::Idle)
-        else {
-            unreachable!()
-        };
-        let result = job
-            .join()
-            .unwrap_or_else(|_| Err("WAV writer stopped unexpectedly".into()));
-        if result.is_err() {
-            self.state = TakeState::PendingSave(Arc::into_inner(take).expect("writer joined"));
-        }
-        Some(result)
-    }
-
-    fn recover(&mut self, dir: &std::path::Path) -> Option<SaveResult> {
-        self.finish_write(true);
-        self.stop()?;
-        let TakeState::PendingSave(store) = &self.state else {
-            return None;
-        };
-        let result = write_recovery_wav(store, dir);
-        if result.is_ok() {
-            self.state = TakeState::Idle;
-        }
-        Some(result)
     }
 }
 
@@ -656,6 +511,8 @@ struct DeckShared {
     analysis: ArcSwapOption<TrackAnalysis>,
     analysis_write: Mutex<()>,
     load_generation: AtomicU64,
+    /// Audible frames of the current and the previous load. Only the audio thread writes.
+    audible: [AtomicU64; 2],
     /// Load in progress plus outcomes the UI has not taken. Never locked by the audio thread.
     load: Mutex<DeckLoadSlot>,
     backspin: BackspinCell,
@@ -677,6 +534,7 @@ impl DeckShared {
             analysis: ArcSwapOption::empty(),
             analysis_write: Mutex::new(()),
             load_generation: AtomicU64::new(0),
+            audible: Default::default(),
             load: Mutex::new(DeckLoadSlot::default()),
             backspin: BackspinCell::default(),
             transport: Arc::new(AtomicDeckTransport::new()),
@@ -705,6 +563,31 @@ impl DeckShared {
 
     fn frame_at(&self, seconds: f64) -> u64 {
         (seconds * f64::from(self.track_rate())).round() as u64
+    }
+
+    /// Audio side, once per block. A new load starts at zero and keeps the last count.
+    fn count_audible(&self, generation: u64, frames: u64) {
+        let [current, previous] = &self.audible;
+        let seen = current.load(ORDER);
+        let generation = generation & AUDIBLE_GENERATION_MASK;
+        let mut count = DeckAudible::unpack(seen);
+        if count.generation != generation {
+            previous.store(seen, Ordering::Release);
+            count.frames = 0;
+        }
+        let frames = (count.frames + frames).min(AUDIBLE_FRAME_MASK);
+        let next = (generation << AUDIBLE_FRAME_BITS) | frames;
+        if next != seen {
+            current.store(next, Ordering::Release);
+        }
+    }
+
+    /// `[current, previous]`.
+    fn audible_counts(&self) -> [DeckAudible; 2] {
+        // Current first: the writer stores the previous one first.
+        std::array::from_fn(|index| {
+            DeckAudible::unpack(self.audible[index].load(Ordering::Acquire))
+        })
     }
 
     fn load_slot(&self) -> MutexGuard<'_, DeckLoadSlot> {
@@ -756,9 +639,7 @@ pub struct Shared {
     live_riaa: [AtomicBool; DECK_COUNT],
     /// Incremented by Global Stop so the render callback flushes echo/reverb tails.
     fx_tail_clear: AtomicU64,
-    recording: Mutex<Recording>,
-    // Read progress without taking the callback's recording lock.
-    recorded_frames: AtomicU64,
+    pub(super) recorder: Recorder,
 }
 
 impl Shared {
@@ -792,12 +673,11 @@ impl Shared {
             }),
             live_riaa: Default::default(),
             fx_tail_clear: AtomicU64::new(0),
-            recording: Mutex::new(Recording::new()),
+            recorder: Recorder::new(),
             rendered_frames: AtomicU64::new(0),
             fader_muted: Default::default(),
             wash_hz: Default::default(),
             single_deck_side: AtomicU8::new(0),
-            recorded_frames: AtomicU64::new(0),
         }
     }
 
@@ -815,10 +695,7 @@ impl Shared {
         // Rendered time must not jump, and a running take cannot mix two rates.
         let rendered = self.rendered_frames.load(ORDER) as f64 * f64::from(rate) / f64::from(old);
         self.rendered_frames.store(rendered as u64, ORDER);
-        self.recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stop();
+        self.recorder.rate_changed();
         true
     }
 
@@ -1138,7 +1015,6 @@ pub struct OutputSelection {
 
 pub struct Engine {
     shared: Arc<Shared>,
-    writing: AtomicBool,
     output: Mutex<OutputController>,
     input: Arc<Mutex<LiveInputController>>,
     dvs: Mutex<DvsBusControl>,
@@ -1393,7 +1269,7 @@ impl Engine {
         )));
         let (dvs_slots, dvs_control) = dvs_bus();
         let dvs_handles = dvs_control.read_handles();
-        let dsp = Dsp::new_with_dvs(
+        let mut dsp = Dsp::new_with_dvs(
             [
                 InputBus::new(consumer_a, stats_a),
                 InputBus::new(consumer_b, stats_b),
@@ -1401,6 +1277,7 @@ impl Engine {
             InputBus::new(consumer_mic, stats_mic),
             dvs_slots,
         );
+        dsp.attach_recorder(&shared);
         let mut controller = OutputController::new(shared.clone(), dsp, headless);
         // A saved ASIO driver loads into this process. If it ended an earlier launch, skip it.
         let guard_dir = (!headless && !cfg!(test)).then(crate::preset::config_dir);
@@ -1438,7 +1315,6 @@ impl Engine {
             skip_reset: Mutex::new(asio_guard::SkipReset::new(guard_dir)),
             input_rate: AtomicU32::new(ENGINE_RATE),
             shared,
-            writing: AtomicBool::new(false),
             output,
             input,
             dvs: Mutex::new(dvs_control),
@@ -3254,109 +3130,85 @@ impl Engine {
         }
     }
 
-    pub fn start_recording(&self) -> Result<(), String> {
-        let rate = self.sample_rate();
-        let take = RamTake::reserve_at(RECORD_MAX_SECONDS * rate as usize, rate)?;
-        let mut recording = self
-            .shared
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        recording.start(take)?;
-        self.shared.recorded_frames.store(0, ORDER);
-        Ok(())
+    /// Where SLKTR keeps the record of each unsaved take, and the audio when no folder is chosen.
+    fn recordings_dir() -> std::path::PathBuf {
+        crate::preset::config_dir().join("recordings")
     }
 
-    pub(crate) fn recorded_seconds(&self) -> usize {
-        self.shared.recorded_frames.load(ORDER) as usize / self.sample_rate() as usize
+    pub(crate) fn start_recording(&self, options: RecordingOptions) -> Result<(), String> {
+        let shared = &self.shared;
+        shared
+            .recorder
+            .start(&Self::recordings_dir(), options, &shared.params, || {
+                shared.sample_rate()
+            })
+    }
+
+    /// Asks the take to stop. [`Self::poll_recorder`] reports it once it is on disk.
+    pub(crate) fn stop_recording(&self) {
+        self.shared.recorder.stop();
+    }
+
+    pub(crate) fn poll_recorder(&self) -> Option<RecorderEvent> {
+        self.shared.recorder.poll()
+    }
+
+    pub(crate) fn recording_progress(&self) -> Option<RecordingProgress> {
+        self.shared.recorder.progress()
+    }
+
+    /// Free bytes for recordings, once [`Self::check_recording_space`] could read them.
+    pub(crate) fn recording_space(&self) -> Option<u64> {
+        self.shared.recorder.space()
+    }
+
+    pub(crate) fn check_recording_space(&self, folder: Option<std::path::PathBuf>) {
+        self.shared
+            .recorder
+            .check_space(Self::recordings_dir(), folder);
     }
 
     pub(crate) fn is_recording(&self) -> bool {
-        let recording = self
-            .shared
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        matches!(recording.state, TakeState::Capturing(_))
+        self.shared.recorder.is_capturing()
     }
 
     pub(crate) fn discard_recording(&self, id: u64) -> bool {
-        let discarded = self
-            .shared
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .discard(id);
-        discarded.is_some()
-    }
-
-    pub(crate) fn stop_recording(&self) -> Option<TakeInfo> {
-        self.shared
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stop()
+        self.shared.recorder.discard(id)
     }
 
     pub(crate) fn write_recording(&self, id: u64, path: std::path::PathBuf) -> Result<(), String> {
+        self.shared.recorder.save(id, path)
+    }
+
+    /// Looks for takes that an earlier run left unsaved. A drive may answer slowly, so this
+    /// never runs on the caller's thread.
+    pub(crate) fn find_unsaved_recordings(&self) {
+        let shared = self.shared.clone();
+        let dir = Self::recordings_dir();
+        let spawned = std::thread::Builder::new()
+            .name("recording-recovery".into())
+            .spawn(move || {
+                shared
+                    .recorder
+                    .add_recovered(slktr_core::recording::find_unfinished(&dir));
+            });
+        if let Err(error) = spawned {
+            eprintln!("slktr audio: could not look for unsaved recordings: {error}");
+        }
+    }
+
+    /// Offers the next unsaved take from an earlier run.
+    pub(crate) fn next_recovered_recording(&self) -> Option<RecoveredTake> {
+        self.shared.recorder.next_recovered()
+    }
+
+    /// `[current, previous]` audible time of a deck's loads. Phase 3 reads it for the tracklist.
+    #[allow(dead_code)]
+    pub fn deck_audible(&self, deck: usize) -> [DeckAudible; 2] {
         self.shared
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write(id, path)?;
-        self.writing.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    pub(crate) fn poll_recording_write(&self) -> Option<SaveResult> {
-        // Do not contend with the callback's try_lock while capturing.
-        if !self.writing.load(Ordering::Acquire) {
-            return None;
-        }
-        let result = self.shared.recording.try_lock().ok()?.finish_write(false)?;
-        self.writing.store(false, Ordering::Release);
-        Some(result)
-    }
-
-    #[cfg(test)]
-    pub fn save_recording(
-        path: impl AsRef<std::path::Path>,
-        samples: &[f32],
-    ) -> Result<(), String> {
-        Self::save_recording_at(path, samples, ENGINE_RATE)
-    }
-
-    fn save_recording_at(
-        path: impl AsRef<std::path::Path>,
-        samples: &[f32],
-        sample_rate: u32,
-    ) -> Result<(), String> {
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        };
-        let path = path.as_ref();
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let tmp = path.with_file_name(format!(".slktr-{}-{stamp}.tmp", std::process::id()));
-        let file = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
-        let result = (move || -> Result<(), hound::Error> {
-            let mut writer = hound::WavWriter::new(std::io::BufWriter::new(file), spec)?;
-            for sample in samples {
-                writer.write_sample(*sample)?;
-            }
-            writer.finalize()
-        })()
-        .map_err(|e| e.to_string())
-        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| e.to_string()));
-        if result.is_err() {
-            let _ = std::fs::remove_file(tmp);
-        }
-        result
+            .decks
+            .get(deck)
+            .map_or_else(Default::default, DeckShared::audible_counts)
     }
 
     pub fn output_status(&self) -> String {
@@ -3457,18 +3309,7 @@ impl Engine {
             .disable_all();
 
         self.output.lock().unwrap_or_else(|e| e.into_inner()).stop();
-        let recovery = self
-            .shared
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .recover(&crate::preset::config_dir());
-        if let Some(result) = recovery {
-            match result {
-                Ok(path) => eprintln!("slktr audio: recovered recording to {}", path.display()),
-                Err(error) => eprintln!("slktr audio: could not recover recording: {error}"),
-            }
-        }
+        self.shared.recorder.close();
     }
 }
 
@@ -3476,20 +3317,6 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-fn write_recovery_wav(
-    take: &impl CaptureStore,
-    dir: &std::path::Path,
-) -> Result<std::path::PathBuf, String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let path = dir.join(format!("recovery-{stamp}-{}.wav", std::process::id()));
-    take.export(&path)?;
-    Ok(path)
 }
 
 pub(crate) struct Crossover {
@@ -3662,6 +3489,7 @@ impl LiveMixerProbe {
         );
         dsp.set_sample_rate(sample_rate);
         shared.publish_sample_rate(sample_rate);
+        dsp.attach_recorder(&shared);
         Self {
             params,
             shared,
@@ -3708,6 +3536,25 @@ impl LiveMixerProbe {
     /// Requests the Global Stop effect-tail flush, applied by the next block.
     pub fn clear_fx_tails(&self) {
         self.shared.fx_tail_clear.fetch_add(1, Ordering::Release);
+    }
+
+    /// Starts a capture that the test reads itself. `ring_frames` sets how soon it overflows.
+    pub fn begin_capture(
+        &mut self,
+        multitrack: bool,
+        ring_frames: usize,
+    ) -> super::recorder::CaptureProbe {
+        self.shared.recorder.probe(
+            multitrack,
+            ring_frames,
+            &self.params,
+            self.shared.sample_rate(),
+        )
+    }
+
+    #[must_use]
+    pub fn deck_audible(&self, deck: usize) -> [DeckAudible; 2] {
+        self.shared.decks[deck].audible_counts()
     }
 
     /// Renders one block of `out.len() / BUS_CHANNELS` frames: master on 1/2, cue on 3/4.
@@ -3789,6 +3636,10 @@ pub(crate) struct Dsp {
     dvs_thru_fade: [Smoothed; DECK_COUNT],
     /// Tracks whether `SignalLossPolicy::Stop` paused the deck so relock can resume it.
     dvs_forced_pause: [bool; DECK_COUNT],
+    /// Brings capture taps in and takes them out. A test mixer may have none.
+    tap_port: Option<TapPort>,
+    /// The running take. Dropped only off the audio thread, with the mixer.
+    tap: Option<Box<CaptureTap>>,
 }
 
 struct DeckTransport<'a> {
@@ -3899,7 +3750,14 @@ impl Dsp {
             dvs_thru_buf: Box::new([[[0.0; 2]; 4_096]; DECK_COUNT]),
             dvs_thru_fade: std::array::from_fn(|_| Smoothed::with_coeff(0.0, PUNCH_SMOOTH_COEFF)),
             dvs_forced_pause: [false; DECK_COUNT],
+            tap_port: None,
+            tap: None,
         }
+    }
+
+    /// Connects the mixer to the recorder. Call it once, before the mixer renders.
+    pub(crate) fn attach_recorder(&mut self, shared: &Shared) {
+        self.tap_port = shared.recorder.take_port();
     }
 
     pub(crate) fn sample_rate(&self) -> u32 {
@@ -4005,6 +3863,10 @@ impl Dsp {
                 let _ = self.cue_retire_tx.push(old);
             }
         }
+        // First, so a tap that has just arrived also takes a tail flush.
+        if let Some(port) = &mut self.tap_port {
+            port.begin_block(&mut self.tap);
+        }
         let frames = output.len() / channels.max(1);
         let params = shared.params.as_ref();
         // Global Stop flushes effect memories before this block renders. The delay lines and
@@ -4020,6 +3882,9 @@ impl Dsp {
             self.dub_filter_master.reset_if_active();
             self.dc_blocker.reset();
             self.limiter.reset();
+            if let Some(music) = self.tap.as_mut().and_then(|tap| tap.music.as_mut()) {
+                music.clear();
+            }
         }
         // Non-blocking adapter access. If a control thread is replacing an adapter, this block
         // runs varispeed instead of waiting. Guards are held for the block so the adapter cannot
@@ -4032,6 +3897,9 @@ impl Dsp {
         let track_guard_b = shared.decks[1].track.load();
         let loaded_a = &*track_guard_a;
         let loaded_b = &*track_guard_b;
+        // Read with the track guards: an audible frame count belongs to one load.
+        let load_generations: [u64; DECK_COUNT] =
+            std::array::from_fn(|deck| shared.decks[deck].load_generation.load(ORDER));
         let tracks = [
             loaded_a.as_ref().map(|track| track.as_ref()),
             loaded_b.as_ref().map(|track| track.as_ref()),
@@ -4458,16 +4326,9 @@ impl Dsp {
         };
         let echo_send = params.get(ParamId::ECHO_SEND);
         let echo_punch = params.get_bool(ParamId::ECHO_PUNCH);
-        let echo_punch_hz = params.get(ParamId::ECHO_SEND_BANDPASS_HZ);
-        let echo_punch_q = params.get(ParamId::ECHO_SEND_BANDPASS_Q);
         let reverb_send = params.get(ParamId::REVERB_SEND);
         let reverb_punch = params.get_bool(ParamId::REVERB_PUNCH);
-        let reverb_punch_hz = params.get(ParamId::REVERB_SEND_BANDPASS_HZ);
-        let reverb_punch_q = params.get(ParamId::REVERB_SEND_BANDPASS_Q);
-        let filter_cutoff = params.get(ParamId::FILTER_CUTOFF_HZ);
-        let filter_resonance = params.get(ParamId::FILTER_RESONANCE);
-        let filter_mode = FilterMode::from_choice(params.get_choice(ParamId::FILTER_MODE));
-        let filter_enabled = params.get_bool(ParamId::FILTER_ENABLED);
+        let targets = MusicTargets::read(params, echo_time);
         let filter_routing = params.get_choice(ParamId::DUB_FILTER_ROUTING);
         let siren_on =
             params.get_bool(ParamId::SIREN_ENABLED) && params.get_bool(ParamId::SIREN_TRIGGER);
@@ -4496,14 +4357,6 @@ impl Dsp {
             sample_modes[slot] =
                 PadPlayMode::from_choice(params.get_choice(ParamId::SAMPLE_PLAY_MODE[slot]));
         }
-        let mut recorder = shared.recording.try_lock().ok();
-        let mut capturing =
-            recorder
-                .as_deref_mut()
-                .and_then(|recording| match &mut recording.state {
-                    TakeState::Capturing(store) => Some(store),
-                    _ => None,
-                });
         self.sampler
             .begin_block(&sample_bank, &triggers, &sample_starts, &sample_modes);
         self.sampler.begin_block_controls(
@@ -4529,16 +4382,16 @@ impl Dsp {
             filter.set_targets(hz, 0.707, FilterMode::High, hz > 0.0);
         }
         self.dub_filter_music.set_targets(
-            filter_cutoff,
-            filter_resonance,
-            filter_mode,
-            filter_enabled,
+            targets.filter_cutoff,
+            targets.filter_resonance,
+            targets.filter_mode,
+            targets.filter_enabled,
         );
         self.dub_filter_master.set_targets(
-            filter_cutoff,
-            filter_resonance,
-            filter_mode,
-            filter_enabled,
+            targets.filter_cutoff,
+            targets.filter_resonance,
+            targets.filter_mode,
+            targets.filter_enabled,
         );
         let lfo_rate = if params.get_bool(ParamId::FILTER_LFO_SYNC) {
             let frame = &clock_output.frame;
@@ -4572,8 +4425,10 @@ impl Dsp {
         self.reverb_punch.set_active(aux_enabled && reverb_punch);
         self.inserts.set_targets(params);
 
-        self.echo_punch_bp.set(echo_punch_hz, echo_punch_q);
-        self.reverb_punch_bp.set(reverb_punch_hz, reverb_punch_q);
+        self.echo_punch_bp
+            .set(targets.echo_punch_hz, targets.echo_punch_q);
+        self.reverb_punch_bp
+            .set(targets.reverb_punch_hz, targets.reverb_punch_q);
         self.siren.set_waveform(siren_waveform);
         self.siren.set_lfo_shape(siren_lfo_shape);
         self.siren_dry.set(siren_dry);
@@ -4621,6 +4476,18 @@ impl Dsp {
         let cue_route = self.cue_route.load(ORDER);
         let dedicated_cue = cue_route != CUE_ROUTE_OFF;
         let separate_cue = cue_route == CUE_ROUTE_SEPARATE;
+
+        // Out of `self` for the frame loop, and back after it. Moving a box does not allocate.
+        let mut tap = self.tap.take();
+        // Only a multitrack take has the music path.
+        let music_capture = match tap.as_mut().and_then(|tap| tap.music.as_mut()) {
+            Some(music) => {
+                music.set_targets(params, &targets);
+                true
+            }
+            None => false,
+        };
+        let mut deck_peaks = [0.0f32; DECK_COUNT];
 
         for (frame, out) in output.chunks_exact_mut(channels.max(1)).enumerate() {
             let sample_output = self.sampler.next_frame();
@@ -4846,6 +4713,13 @@ impl Dsp {
                 peaks_a[band] = peaks_a[band].max(left_a.abs().max(right_a.abs()));
                 peaks_b[band] = peaks_b[band].max(left_b.abs().max(right_b.abs()));
             }
+            // What the deck puts into the master, with the FX switch in either position.
+            for (peak, (post, weight)) in deck_peaks
+                .iter_mut()
+                .zip([post_a, post_b].into_iter().zip(channel))
+            {
+                *peak = peak.max((post[0] * weight).abs().max((post[1] * weight).abs()));
+            }
             low_peak_a = low_peak_a.max(low_a[0].abs().max(low_a[1].abs()));
             low_peak_b = low_peak_b.max(low_b[0].abs().max(low_b[1].abs()));
 
@@ -4932,6 +4806,9 @@ impl Dsp {
                 + f64::from(mic_out.dry[1]) * f64::from(mic_out.dry[1]);
             talkover_duck_db = talkover_duck_db.max(mic_out.duck_db);
 
+            // The music stem takes these before the ducking and the mic.
+            let music_taps = music_capture.then_some((dry, bypass, echo_input, reverb_input));
+
             dry[0] *= mic_out.talkover_gain;
             dry[1] *= mic_out.talkover_gain;
             let bypass = [
@@ -4984,6 +4861,29 @@ impl Dsp {
             // the full post-FX sum. Outside a routing crossfade, only the active path runs.
             let routing = self.filter_routing.next();
             let sweep = self.filter_lfo.advance();
+            let music_path = tap.as_mut().and_then(|tap| tap.music.as_mut());
+            let music = match (music_taps, music_path) {
+                (Some((dry, bypass, echo, reverb)), Some(path)) => path.process(MusicFrame {
+                    dry: [dry[0] + siren * siren_dry, dry[1] + siren * siren_dry],
+                    bypass,
+                    echo_input: [
+                        echo[0] + siren * siren_echo_send,
+                        echo[1] + siren * siren_echo_send,
+                    ],
+                    reverb_input: [
+                        reverb[0] + siren * siren_reverb_send,
+                        reverb[1] + siren * siren_reverb_send,
+                    ],
+                    music_punch,
+                    echo_punch_gain,
+                    reverb_punch_gain,
+                    echo_send,
+                    reverb_send,
+                    routing,
+                    sweep,
+                }),
+                _ => [0.0; 2],
+            };
             let [left, right] = if routing <= 1.0e-5 {
                 self.dub_filter_master.reset_if_active();
                 let filtered_music = self.dub_filter_music.process_swept(dry, sweep);
@@ -5082,8 +4982,8 @@ impl Dsp {
             clipped_l |= limited_l;
             clipped_r |= limited_r;
 
-            if let Some(store) = capturing.as_deref_mut() {
-                store.push([master_left, master_right]);
+            if let Some(tap) = tap.as_mut() {
+                tap.push([master_left, master_right], music, mic_out.dry);
             }
 
             match out {
@@ -5131,13 +5031,20 @@ impl Dsp {
             Ordering::Release,
         );
 
-        if let Some(store) = capturing {
-            shared.recorded_frames.store(store.frames() as u64, ORDER);
-            if store.full()
-                && let Some(recording) = recorder.as_mut()
-            {
-                recording.stop();
-            }
+        if let Some(tap) = tap.as_mut() {
+            tap.end_block();
+        }
+        self.tap = tap;
+        for (deck, state) in shared.decks.iter().enumerate() {
+            // Track playback only, not LIVE or THRU. Timecode playback counts.
+            let audible = !live_sources[deck]
+                && !dvs_actions[deck].thru_active
+                && tracks[deck].is_some()
+                && deck_peaks[deck] > AUDIBLE_PEAK;
+            state.count_audible(
+                load_generations[deck],
+                if audible { frames as u64 } else { 0 },
+            );
         }
         for (deck, ended) in ended.iter().enumerate() {
             if *ended {
@@ -6543,114 +6450,46 @@ mod tests {
     }
 
     #[test]
-    fn recording_limit_discard_and_recovery() {
-        // Recording limit retains exact stereo prefix and recovers after write error.
-        {
-            let shared = test_shared();
-            let mut dsp = test_dsp();
-            let dir = std::env::temp_dir().join(format!("slktr-take-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            for frames in [31, 32, 33] {
-                shared
-                    .recording
-                    .lock()
-                    .unwrap()
-                    .start(RamTake::reserve(32).unwrap())
-                    .unwrap();
-                dsp.render(&shared, &mut vec![0.0; frames * 2], 2);
-                assert_eq!(shared.recorded_frames.load(ORDER), frames.min(32) as u64);
-                let mut recording = shared.recording.lock().unwrap();
-                let info = recording.stop().unwrap();
-                assert_eq!(info.full, frames >= 32);
-                assert!(recording.start(RamTake::reserve(32).unwrap()).is_err());
-                assert!(recording.write(info.id - 1, dir.join("stale.wav")).is_err());
-                // The destination is a directory: final rename fails after WAV encoding.
-                recording.write(info.id, dir.clone()).unwrap();
-                assert!(recording.discard(info.id).is_none());
-                assert!(recording.finish_write(true).unwrap().is_err());
-                assert_eq!(recording.stop().unwrap().id, info.id);
-                let path = recording.recover(&dir).unwrap().unwrap();
-                let reader = hound::WavReader::open(path).unwrap();
-                assert_eq!(reader.duration() as usize, frames.min(32));
-                assert_eq!(reader.spec().channels, 2);
-                assert!(recording.recover(&dir).is_none());
-            }
-            std::fs::remove_dir_all(dir).unwrap();
+    fn only_audible_track_playback_counts_per_load() {
+        let shared = test_shared();
+        let mut dsp = test_dsp();
+        for deck in 0..DECK_COUNT {
+            shared.set_deck_track(deck, test_sine_track(2));
+            shared.set_deck_playing(deck, true);
         }
-
-        // Recording discard requires pending take and close does not duplicate.
-        {
-            let mut recording = Recording::new();
-            for id in 1..=2 {
-                let mut store = RamTake::reserve(2).unwrap();
-                store.push([0.5, -0.5]);
-                recording.start(store).unwrap();
-                assert!(recording.discard(id).is_none());
-                assert_eq!(recording.stop().unwrap().id, id);
-                assert!(recording.discard(id - 1).is_none());
-                assert!(recording.discard(id).is_some());
-                assert!(recording.stop().is_none());
+        let mut block = vec![0.0f32; 512 * 2];
+        let mut render = |shared: &Shared| {
+            for _ in 0..20 {
+                dsp.render(shared, &mut block, 2);
             }
+        };
+        let frames = |deck: usize| shared.decks[deck].audible_counts()[0].frames;
 
-            let mut recording = Recording::new();
-            let mut take = RamTake::reserve(2).unwrap();
-            take.push([0.25, -0.5]);
-            recording.start(take).unwrap();
-            let info = recording.stop().unwrap();
-            let dir = std::env::temp_dir().join(format!("slktr-writing-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("saved.wav");
-            recording.write(info.id, path.clone()).unwrap();
-            assert!(recording.recover(&dir).is_none());
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-            let samples = hound::WavReader::open(path)
-                .unwrap()
-                .into_samples::<f32>()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-            assert_eq!(samples, [0.25, -0.5]);
-            std::fs::remove_dir_all(dir).unwrap();
-        }
+        render(&shared);
+        assert!(frames(0) > 0 && frames(1) > 0);
 
-        // A full take saves and an interrupted one is recovered.
-        {
-            let dir = std::env::temp_dir().join(format!("slktr-recording-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let frames = |path: &std::path::Path| {
-                let reader = hound::WavReader::open(path).unwrap();
-                assert_eq!(reader.spec().channels, 2);
-                assert_eq!(reader.spec().sample_rate, ENGINE_RATE);
-                reader.duration()
-            };
+        // Deck B behind the crossfader, once its gain has glided down.
+        shared.params.set(ParamId::CROSSFADER, -1.0);
+        render(&shared);
+        render(&shared);
+        let (a, b) = (frames(0), frames(1));
+        render(&shared);
+        assert!(frames(0) > a);
+        assert_eq!(frames(1), b);
 
-            // The render thread fills the take, which then waits to be saved.
-            let shared = test_shared();
-            shared.set_track(test_dc(4_096, 0.25));
-            shared.set_playing(true);
-            let take = RamTake::reserve(1_024).unwrap();
-            shared.recording.lock().unwrap().start(take).unwrap();
-            test_dsp().render(&shared, &mut vec![0.0; 1_024 * 2], 2);
-            let mut recording = shared.recording.lock().unwrap();
-            assert!(matches!(recording.state, TakeState::PendingSave(_)));
-            let take = recording.stop().unwrap();
-            assert!(take.full);
-            let path = dir.join("saved.wav");
-            recording.write(take.id, path.clone()).unwrap();
-            assert_eq!(recording.finish_write(true).unwrap().unwrap(), path);
-            assert!(recording.stop().is_none());
-            assert_eq!(frames(&path), 1_024);
+        // Deck A with its fader down.
+        shared.params.set(ParamId::DECK_FADERS[0], GAIN_MIN_DB);
+        render(&shared);
+        render(&shared);
+        let a = frames(0);
+        render(&shared);
+        assert_eq!(frames(0), a);
 
-            // Still capturing when the app stops.
-            let mut recording = Recording::new();
-            let mut take = RamTake::reserve(2_401).unwrap();
-            for _ in 0..2_400 {
-                take.push([0.25, 0.25]);
-            }
-            recording.start(take).unwrap();
-            let path = recording.recover(&dir.join("recovered")).unwrap().unwrap();
-            assert_eq!(frames(&path), 2_400);
-            std::fs::remove_dir_all(dir).unwrap();
-        }
+        shared.decks[0].load_generation.fetch_add(1, ORDER);
+        render(&shared);
+        let [current, previous] = shared.decks[0].audible_counts();
+        assert!(current.is_generation(1) && previous.is_generation(0));
+        assert_eq!((current.frames, previous.frames), (0, a));
     }
 
     #[test]

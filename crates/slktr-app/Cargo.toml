@@ -29,6 +29,7 @@ slktr-ui.workspace = true
 rune.workspace = true
 arc-swap.workspace = true
 cpal.workspace = true
+fs4.workspace = true
 hound.workspace = true
 rtrb.workspace = true
 serde.workspace = true
