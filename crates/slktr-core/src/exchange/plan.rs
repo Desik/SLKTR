@@ -74,9 +74,9 @@ pub enum KeepReason {
     OtherSource,
     /// It is inside a folder of the library.
     LibraryFolder,
-    /// A crate, playlist, deck or the prepare list uses it.
+    /// A crate, playlist, deck or the prepare list uses it, or it is in [`ImportOptions::in_use`].
     InUse,
-    /// The user changed its details or played it.
+    /// The user changed its details.
     Edited,
 }
 

@@ -272,7 +272,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                         "Absolute path of the library file or folder. One of: {}.",
                         ExchangeFormat::accepted_inputs()
                     )),
-                    "mirror": flag("Also remove what the source no longer has. Only when the user asks."),
+                    "mirror": flag("Also remove what the source no longer has. Only when the user asks. Does not protect tracks that were only played: SLKTR forgets that when it closes."),
                     "open_network": texts("Computers from `network` whose music files the user allows to open."),
                     "apply": apply(),
                     "accept_removals": number("`removals` of the call without `apply`, after the user agreed."),

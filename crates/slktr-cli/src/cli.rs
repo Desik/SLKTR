@@ -1081,6 +1081,9 @@ pub struct ImportArgs {
     #[arg(long)]
     pub dry_run: bool,
     /// Also remove what this source brought earlier and no longer has; SLKTR must be closed
+    ///
+    /// Keeps tracks that you edited, or that are in a crate, on a deck or in a library folder.
+    /// SLKTR forgets which tracks were played when it closes, so this does not protect them.
     #[arg(long)]
     pub mirror: bool,
     /// Confirm how much --mirror removes: `removals` of the dry run

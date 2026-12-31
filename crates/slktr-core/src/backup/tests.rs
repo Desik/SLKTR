@@ -252,6 +252,19 @@ fn only_the_oldest_automatic_backups_are_deleted() {
         snapshot(&config, &folder, true).unwrap(),
     ];
 
+    // Copies of replaced Serato crates can hold the DJ's work, so all of them stay.
+    let backups = config.join("backups");
+    let crates = [
+        "2020-01-01-000000",
+        "2020-01-01-000000-2",
+        "2020-01-02-000000",
+    ]
+    .map(|time| backups.join(format!("{SERATO_CRATES}-{time}/Roots.crate")));
+    for file in &crates {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"mine").unwrap();
+    }
+
     let first = automatic_snapshot(&config, 0).unwrap();
     assert!([&oldest, &second, &tenth].iter().all(|path| path.exists()));
 
@@ -263,6 +276,7 @@ fn only_the_oldest_automatic_backups_are_deleted() {
     assert!(!tenth.exists() && !first.exists() && !newest.exists());
     assert_eq!(preview(&last).unwrap().track_count, 0);
     assert!(kept.iter().all(|path| path.exists()));
+    assert!(crates.iter().all(|file| fs::read(file).unwrap() == b"mine"));
 }
 
 #[test]

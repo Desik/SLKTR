@@ -227,8 +227,8 @@ pub(crate) fn outcome(locale: Locale, kind: ListKind, change: &TrackChange) -> S
                 KeepReason::NotFromSource => ("you had it before", "ya la tenías"),
                 KeepReason::OtherSource => ("another import has it", "está en otra importación"),
                 KeepReason::LibraryFolder => ("in a library folder", "en una carpeta tuya"),
-                KeepReason::InUse => ("in a crate or on a deck", "en un crate o deck"),
-                KeepReason::Edited => ("edited or played", "editada o tocada"),
+                KeepReason::InUse => ("in use or played", "en uso o tocada"),
+                KeepReason::Edited => ("edited", "editada"),
             };
             pick(locale, format!("Keep: {en}"), format!("Queda: {es}"))
         }
