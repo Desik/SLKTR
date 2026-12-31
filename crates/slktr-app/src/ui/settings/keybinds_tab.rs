@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 use super::SettingsTab;
 use super::hairline;
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
