@@ -28,6 +28,8 @@
 - **RESET LIBRARY** saves a backup before clearing the library.
 - Clearing **PLAYED** marks, resetting the library and removing a folder now ask you to confirm in a dialog.
 - SLKTR backs up the library before large changes, such as adding a folder or importing crates. It keeps the newest 10 backups. In Settings you can choose 2, 5, 10, 25 or all.
+- **Safer Rekordbox imports.** Memory cues no longer land on pad 1. Songs from streaming services are skipped with a message, and a damaged or cut-off file imports nothing.
+- Playlists in older text formats now keep accented letters.
 
 ## 0.2.4 - 2026-12-30
 

@@ -28,6 +28,8 @@ You added new music to a folder? Right-click the folder in the list on the left 
 
 Your imported lists appear under **IMPORTED**.
 
+From Rekordbox, hot cues keep their pad, name and color. Memory cues do not come across, because SLKTR has hot cues only. Songs from streaming services are skipped. If the file is damaged or cut short, SLKTR says so and imports nothing. Export it again from Rekordbox.
+
 If a track shows **MISSING**, check that its drive is connected. If the file moved, click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it can match, from your folders and from other apps. Each track keeps its cues, beat grid, BPM choice, tags, crates and place in the queue.
 
 SLKTR compares the size and length too, and skips a track when no file is a certain match. It also skips a file that is already in your library with its own cues, tags, crates, place in the queue or on a deck. The bottom line shows how many tracks it fixed and skipped. The new folder is not added to the sidebar. Add it to see its tracks there; they are not added twice.
