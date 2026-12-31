@@ -930,6 +930,16 @@ pub struct AppSettings {
     /// Rendering preferences. A damaged section falls back to its defaults.
     #[serde(default, deserialize_with = "known_or_default")]
     pub performance: PerformanceSettings,
+    /// How many automatic library backups to keep. `0` keeps them all.
+    #[serde(default = "default_automatic_backups")]
+    pub automatic_backups: u32,
+    /// Folders where the user saved backups, including ones on drives that are not connected now.
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub backup_folders: Vec<PathBuf>,
+}
+
+fn default_automatic_backups() -> u32 {
+    10
 }
 
 impl Default for AppSettings {
@@ -969,6 +979,8 @@ impl Default for AppSettings {
             layout_config: LayoutConfig::default(),
             keybinds: crate::actions::KeybindMap::default(),
             performance: PerformanceSettings::default(),
+            automatic_backups: default_automatic_backups(),
+            backup_folders: Vec::new(),
         }
     }
 }
@@ -3700,6 +3712,8 @@ mod tests {
                 assert_eq!(parsed.midi, MidiSettings::default());
                 assert_eq!(parsed.tooltip_mode, TooltipMode::Detailed);
                 assert_eq!(parsed.locale, Locale::En);
+                assert_eq!(parsed.automatic_backups, 10);
+                assert!(parsed.backup_folders.is_empty());
             }
 
             // DVS decks round-trip separately, and a partial entry fills in the rest.

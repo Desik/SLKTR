@@ -18,7 +18,8 @@ use crate::track_meta::{
     AnalysisSource, BeatGrid, BpmMultiplier, CachedTrackAnalysis, FileFingerprint, HotCue,
     ImportSource, MusicalKey, TrackAnalysis, TrackAnalysisCache, path_cache_key,
 };
-use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -28,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// `PRAGMA user_version` written by this build. Newer files are rejected untouched.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
@@ -135,6 +136,32 @@ CREATE TABLE deck_tracks (
 CREATE INDEX deck_tracks_path_key ON deck_tracks(path_key);
 ";
 
+/// Used for both fresh creation and migration so column types and constraints stay in sync.
+/// Track colors are packed RGB integers. Source timestamps are Unix milliseconds, and importers
+/// supply `path_cache_key(source_path)` alongside the original source path.
+const SCHEMA_V2_ADDITIONS: &str = "
+ALTER TABLE tracks ADD COLUMN saved_loops_json TEXT;
+ALTER TABLE tracks ADD COLUMN rating INTEGER CHECK (rating BETWEEN 0 AND 5);
+ALTER TABLE tracks ADD COLUMN track_color INTEGER;
+ALTER TABLE tracks ADD COLUMN comments TEXT;
+ALTER TABLE tracks ADD COLUMN deep_audit_version INTEGER;
+ALTER TABLE tracks ADD COLUMN deep_audit_json TEXT;
+
+CREATE TABLE import_sources (
+    id                    INTEGER PRIMARY KEY,
+    format                TEXT NOT NULL,
+    source_path           TEXT NOT NULL,
+    source_path_key       TEXT NOT NULL,
+    last_mtime            INTEGER,
+    last_size             INTEGER CHECK (last_size >= 0),
+    last_sync_at          INTEGER,
+    mode                  TEXT NOT NULL,
+    vendor_identity       TEXT,
+    vendor_schema_version TEXT,
+    UNIQUE (format, source_path_key)
+) STRICT;
+";
+
 /// Everything that survives a restart. Runtime-only fields inside are ignored when writing and
 /// start fresh after a load.
 #[derive(Clone, Debug, Default)]
@@ -153,7 +180,7 @@ pub struct TrackTags {
 }
 
 pub struct LibraryDb {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 type R<T> = Result<T, String>;
@@ -175,50 +202,43 @@ impl LibraryDb {
     }
 
     /// Opens or creates a database file, creating its parent directory when needed.
+    /// Before migrating v1, saves a verified standalone copy in a sibling
+    /// `<filename>.pre-v2[-N]/library.db`.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).ctx(&format!("create {}", parent.display()))?;
         }
         let conn = Connection::open(path).ctx(&format!("open {}", path.display()))?;
-        Self::init(conn, true)
+        Self::init(conn, Some(path))
     }
 
     /// Private database that disappears on drop. Used by tests and headless runs.
     pub fn open_in_memory() -> Result<Self, String> {
-        Self::init(Connection::open_in_memory().ctx("open in-memory")?, false)
+        Self::init(Connection::open_in_memory().ctx("open in-memory")?, None)
     }
 
-    fn init(mut conn: Connection, file: bool) -> R<Self> {
+    fn init(mut conn: Connection, path: Option<&Path>) -> R<Self> {
         // Order matters: wait for other writers first, and reject newer files before the first
         // write (even the journal mode switch) so an old build never touches a newer database.
         conn.busy_timeout(BUSY_TIMEOUT).ctx("busy_timeout")?;
         let version = user_version(&conn)?;
         check_version(version)?;
         let mode = enable_wal(&conn)?;
-        if file && !mode.eq_ignore_ascii_case("wal") {
+        if path.is_some() && !mode.eq_ignore_ascii_case("wal") {
             return Err(format!(
                 "library.db: WAL unavailable (journal_mode is {mode})"
             ));
         }
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .ctx("synchronous")?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .ctx("foreign_keys")?;
         conn.set_prepared_statement_cache_capacity(64);
         if version < SCHEMA_VERSION {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .ctx("begin schema")?;
-            // Another process may have created the schema while we waited for the lock.
-            let current = user_version(&tx)?;
-            check_version(current)?;
-            if current < SCHEMA_VERSION {
-                tx.execute_batch(SCHEMA_V1).ctx("create schema")?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                    .ctx("user_version")?;
-            }
-            tx.commit().ctx("commit schema")?;
+            conn.pragma_update(None, "synchronous", "FULL")
+                .ctx("schema synchronous")?;
+            upgrade_schema(&mut conn, path)?;
         }
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .ctx("synchronous")?;
         Ok(Self { conn })
     }
 
@@ -556,6 +576,7 @@ impl LibraryDb {
     /// Moves local track rows to new paths in one transaction. The old row is updated in place,
     /// so `added_at`, `play_count`, `last_played_at`, analysis and rowid order survive. Tags,
     /// crates, PREPARE and decks follow the path. Moves whose old row is gone are skipped.
+    /// A destination with metadata that would be lost requires an explicit merge.
     /// Returns how many moves were applied. On error nothing is written.
     pub fn move_tracks(&mut self, moves: &[TrackMove]) -> Result<usize, String> {
         self.write(|tx| {
@@ -587,14 +608,26 @@ impl LibraryDb {
                     moved += 1;
                     continue;
                 }
-                let new_row: Option<i64> = tx
-                    .prepare_cached("SELECT 1 FROM tracks WHERE path_key = ?1")
-                    .and_then(|mut s| s.query_row([new_key.as_str()], |row| row.get(0)).optional())
-                    .ctx("read track")?;
+                let new_row = relink_destination(tx, &new_key)?;
                 let mut keep_crates: Vec<(i64, i64)> = Vec::new();
                 let mut keep_prepare: Option<i64> = None;
                 let mut keep_decks: Vec<i64> = Vec::new();
-                if new_row.is_some() {
+                if let Some((has_metadata, blob)) = new_row {
+                    if has_metadata
+                        || blob.as_deref().is_some_and(|json| {
+                            serde_json::from_str::<Blob>(json).map_or(true, |analysis| {
+                                !analysis.hot_cues.is_empty()
+                                    || analysis.bpm_multiplier != BpmMultiplier::Normal
+                                    || analysis.beat_grid.is_some()
+                                    || analysis.downbeat_offset != 0.0
+                            })
+                        })
+                    {
+                        return Err(format!(
+                            "library.db: destination {} has metadata; explicit merge required",
+                            track_move.new.display()
+                        ));
+                    }
                     keep_crates = query_params(
                         tx,
                         "SELECT ct.crate_id, ct.position FROM crate_tracks ct
@@ -710,7 +743,7 @@ impl LibraryDb {
     }
 
     /// Stores a new analysis with the semantics of [`TrackAnalysisCache::merge_analysis`]:
-    /// existing user-authored riddim and tags always win.
+    /// existing user-authored riddim, tags and saved cue slots always win.
     pub fn merge_analysis(
         &mut self,
         path: &Path,
@@ -720,7 +753,17 @@ impl LibraryDb {
         let key = key_of(path).ok_or("library.db: merge_analysis needs a path")?;
         self.write(|tx| {
             let mut cache = cache_with(tx, &key)?;
-            cache.merge_analysis(path.to_path_buf(), fingerprint, analysis.clone());
+            let mut incoming = analysis.clone();
+            if let Some(existing) = cache.get(path).filter(|entry| !entry.hot_cues.is_empty()) {
+                let mut cues = existing.hot_cues.clone();
+                for cue in incoming.hot_cues {
+                    if !cues.iter().any(|saved| saved.index == cue.index) {
+                        cues.push(cue);
+                    }
+                }
+                incoming.hot_cues = cues;
+            }
+            cache.merge_analysis(path.to_path_buf(), fingerprint, incoming);
             store_cached(tx, &key, cache.get_entry(path))
         })
     }
@@ -932,6 +975,150 @@ impl LibraryDb {
 fn user_version(conn: &Connection) -> R<i64> {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
         .ctx("user_version")
+}
+
+fn relink_destination(conn: &Connection, key: &str) -> R<Option<(bool, Option<String>)>> {
+    conn.prepare_cached(
+        "SELECT album IS NOT NULL OR genre IS NOT NULL OR riddim IS NOT NULL
+                OR last_played_at IS NOT NULL OR play_count != 0
+                OR saved_loops_json IS NOT NULL OR rating IS NOT NULL
+                OR track_color IS NOT NULL OR comments IS NOT NULL
+                OR deep_audit_version IS NOT NULL OR deep_audit_json IS NOT NULL
+                OR EXISTS (SELECT 1 FROM track_tags WHERE path_key = ?1),
+                analysis_json
+         FROM tracks WHERE path_key = ?1",
+    )
+    .and_then(|mut statement| {
+        statement
+            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+    })
+    .ctx("read relink destination")
+}
+
+fn upgrade_schema(conn: &mut Connection, path: Option<&Path>) -> R<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .ctx("begin schema")?;
+    // Recheck under the write lock. A concurrent opener may already have upgraded.
+    let current = user_version(&tx)?;
+    check_version(current)?;
+    let backup = match current {
+        0 => {
+            tx.execute_batch(SCHEMA_V1).ctx("create library tables")?;
+            None
+        }
+        1 => {
+            let path = path.ok_or("library.db: v1 migration requires a file to back up")?;
+            // The write lock freezes the committed state through backup and migration.
+            // SQLite's backup API needs a separate reader while this connection holds it.
+            Some(save_v1_backup(path)?)
+        }
+        SCHEMA_VERSION => return Ok(()),
+        _ => return Err(format!("library.db: unsupported schema version {current}")),
+    };
+    (|| {
+        tx.execute_batch(SCHEMA_V2_ADDITIONS)
+            .ctx("apply schema v2")?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .ctx("user_version")?;
+        tx.commit().ctx("commit schema")
+    })()
+    .map_err(|error| match backup {
+        Some(backup) => format!("{error}; v1 backup at {}", backup.display()),
+        None => error,
+    })
+}
+
+fn save_v1_backup(path: &Path) -> R<PathBuf> {
+    let file_name = path
+        .file_name()
+        .ok_or("library.db: missing library filename")?;
+    // Reserve a directory without replacing any snapshot from a previous attempt.
+    let mut suffix = 0;
+    let dir = loop {
+        let mut name = file_name.to_os_string();
+        name.push(".pre-v2");
+        if suffix != 0 {
+            name.push(format!("-{suffix}"));
+        }
+        let dir = path.with_file_name(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => suffix += 1,
+            Err(error) => return Err(format!("library.db: create {}: {error}", dir.display())),
+        }
+    };
+
+    let staged = dir.join("library.db.partial");
+    let published = dir.join("library.db");
+    let result = copy_and_verify_v1(path, &staged).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staged)
+            .and_then(|file| file.sync_all())
+            .ctx("sync v1 backup")?;
+        std::fs::rename(&staged, &published).ctx("publish v1 backup")
+    });
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_dir(&dir);
+        return Err(format!("{error} (backup directory: {})", dir.display()));
+    }
+    Ok(published)
+}
+
+fn copy_and_verify_v1(path: &Path, staged: &Path) -> R<()> {
+    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    {
+        let source = Connection::open_with_flags(path, read_only | OpenFlags::SQLITE_OPEN_URI)
+            .ctx("open v1 backup source")?;
+        let mut copy = Connection::open(staged).ctx("open v1 backup destination")?;
+        let step = Backup::new(&source, &mut copy)
+            .ctx("start v1 backup")?
+            .step(-1)
+            .ctx("copy v1 backup")?;
+        if !matches!(step, StepResult::Done) {
+            return Err(format!("library.db: incomplete v1 backup ({step:?})"));
+        }
+        let mode: String = copy
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .ctx("set v1 backup journal mode")?;
+        if mode != "delete" {
+            return Err(format!("library.db: v1 backup has journal mode {mode}"));
+        }
+        copy.close()
+            .map_err(|(_, error)| error)
+            .ctx("close v1 backup")?;
+    }
+
+    // SQLite ignores CHECK constraints on a read-only connection, and so does its integrity check.
+    let copy = Connection::open_with_flags(
+        staged,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ctx("reopen v1 backup")?;
+    if user_version(&copy)? != 1 {
+        return Err("library.db: backup does not have schema version 1".into());
+    }
+    let integrity: String = copy
+        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+        .ctx("verify v1 backup")?;
+    if integrity != "ok" {
+        return Err(format!(
+            "library.db: v1 backup failed integrity check: {integrity}"
+        ));
+    }
+    let first_orphan: Option<String> = copy
+        .query_row("PRAGMA foreign_key_check", [], |row| row.get(0))
+        .optional()
+        .ctx("check v1 backup foreign keys")?;
+    if let Some(table) = first_orphan {
+        return Err(format!(
+            "library.db: v1 backup has a broken reference in {table}"
+        ));
+    }
+    Ok(())
 }
 
 /// Switches to WAL and returns the resulting mode. SQLite skips the busy handler for this switch,
@@ -1873,4 +2060,171 @@ fn sync_decks(conn: &Connection, p: &Flat<'_>, n: &Flat<'_>) -> R<usize> {
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct V1Fixture {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl V1Fixture {
+        fn new() -> (Self, Connection) {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = loop {
+                let dir = std::env::temp_dir().join(format!(
+                    "slktr-schema-test-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => break dir,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create fixture: {error}"),
+                }
+            };
+            let fixture = Self {
+                path: dir.join("library.db"),
+                dir,
+            };
+            let conn = Connection::open(&fixture.path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            (fixture, conn)
+        }
+
+        fn backup(&self) -> PathBuf {
+            self.dir.join("library.db.pre-v2").join("library.db")
+        }
+    }
+
+    impl Drop for V1Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn assert_v1(conn: &Connection) {
+        assert_eq!(user_version(conn).unwrap(), 1);
+        assert!(conn.prepare("SELECT saved_loops_json FROM tracks").is_err());
+    }
+
+    #[test]
+    fn concurrent_v1_opens_preserve_wal_data_in_one_standalone_snapshot() {
+        let (fixture, writer) = V1Fixture::new();
+        writer
+            .execute_batch(
+                "INSERT INTO tracks (rowid, path_key, path, in_library, title, file_size, analysis_json)
+                    VALUES (42, 'track', 'track', 1, 'From the WAL', 7000000000, '{}');
+                 INSERT INTO crates (id, name, sort_order) VALUES (9, 'Crate', 0);
+                 INSERT INTO crate_tracks (crate_id, path_key, position) VALUES (9, 'track', 3);
+                 INSERT INTO track_tags (path_key, tag, position) VALUES ('track', 'tag', 0);
+                 INSERT INTO prepare_tracks (path_key, position) VALUES ('track', 2);
+                 INSERT INTO deck_tracks (deck, path_key) VALUES (0, 'track');",
+            )
+            .unwrap();
+        assert!(fixture.dir.join("library.db-wal").metadata().unwrap().len() > 32);
+
+        let barrier = Barrier::new(2);
+        let open = || {
+            barrier.wait();
+            let db = LibraryDb::open(&fixture.path).unwrap();
+            assert_eq!(user_version(&db.conn).unwrap(), SCHEMA_VERSION);
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(open);
+            open();
+            other.join().unwrap();
+        });
+        assert!(!fixture.dir.join("library.db.pre-v2-1").exists());
+
+        let detached = fixture.dir.join("detached.db");
+        std::fs::copy(fixture.backup(), &detached).unwrap();
+        let backup =
+            Connection::open_with_flags(detached, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_v1(&backup);
+        for conn in [&writer, &backup] {
+            let row = conn
+                .query_row(
+                    "SELECT rowid, title, file_size, analysis_json FROM tracks",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(row, (42, "From the WAL".into(), 7_000_000_000, "{}".into()));
+            let position: i64 = conn
+                .query_row(
+                    "SELECT ct.position FROM crate_tracks ct
+                     JOIN track_tags t USING (path_key)
+                     JOIN prepare_tracks p USING (path_key)
+                     JOIN deck_tracks d USING (path_key)
+                     WHERE ct.crate_id = 9 AND t.tag = 'tag' AND p.position = 2 AND d.deck = 0",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(position, 3);
+        }
+        let notes: Option<String> = writer
+            .query_row("SELECT comments FROM tracks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(notes, None);
+    }
+
+    #[test]
+    fn backup_verification_failure_leaves_v1_in_place() {
+        let (fixture, conn) = V1Fixture::new();
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             INSERT INTO decks (deck) VALUES (2);
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .unwrap();
+
+        let error = LibraryDb::open(&fixture.path).err().unwrap();
+        assert!(error.contains("backup failed integrity check"), "{error}");
+        assert_v1(&conn);
+        assert!(!fixture.backup().exists());
+        let deck: i64 = conn
+            .query_row("SELECT deck FROM decks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(deck, 2);
+    }
+
+    #[test]
+    fn schema_failure_rolls_back_and_retains_v1_snapshot_for_retry() {
+        let (fixture, conn) = V1Fixture::new();
+        conn.execute_batch("CREATE TABLE import_sources (marker TEXT);")
+            .unwrap();
+
+        let error = LibraryDb::open(&fixture.path).err().unwrap();
+        assert!(error.contains("apply schema v2"), "{error}");
+        assert_v1(&conn);
+        let first_backup = std::fs::read(fixture.backup()).unwrap();
+
+        conn.execute_batch("DROP TABLE import_sources;").unwrap();
+        let db = LibraryDb::open(&fixture.path).unwrap();
+        assert_eq!(user_version(&db.conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(std::fs::read(fixture.backup()).unwrap(), first_backup);
+        assert!(fixture.dir.join("library.db.pre-v2-1/library.db").is_file());
+    }
 }

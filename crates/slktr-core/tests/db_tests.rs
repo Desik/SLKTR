@@ -680,6 +680,91 @@ fn merge_analysis_keeps_user_tags_and_matches_the_in_memory_cache() {
     );
 }
 
+#[test]
+fn reanalysis_and_a_stale_delta_save_keep_saved_metadata() {
+    let dir = TempDir::new("save-metadata");
+    let mut db = open(&dir);
+    db.sync(&empty(), &fixture()).unwrap();
+    let path = p(ZULU);
+    let previous = db.load().unwrap();
+    let mut next = previous.clone();
+    next.library.entries[0].title = "New title".into();
+
+    let conn = raw(&dir);
+    conn.execute(
+        "UPDATE tracks SET saved_loops_json = ?2, rating = 0, track_color = 1056816,
+            comments = 'Soundcheck', deep_audit_version = 3, deep_audit_json = '{}'
+         WHERE path_key = ?1",
+        rusqlite::params![
+            key(ZULU),
+            r#"{"version":1,"loops":[{"start":4,"end":8,"slot":1,"label":"Intro"}]}"#
+        ],
+    )
+    .unwrap();
+    let stored_cues = previous.analysis.get(&path).unwrap().hot_cues.clone();
+    let updated_fingerprint = FileFingerprint {
+        size: 789,
+        modified_unix_ms: Some(123),
+    };
+    let mut analyzed = TrackAnalysis::new(updated_fingerprint);
+    analyzed.bpm = Some(130.0);
+    analyzed.hot_cues = vec![
+        HotCue {
+            index: stored_cues[0].index,
+            position_seconds: 99.0,
+            ..HotCue::default()
+        },
+        HotCue {
+            index: 7,
+            position_seconds: 17.0,
+            ..HotCue::default()
+        },
+    ];
+    db.merge_analysis(&path, updated_fingerprint, &analyzed)
+        .unwrap();
+    db.sync(&previous, &next).unwrap();
+    drop(db);
+
+    let db = open(&dir);
+    let loaded = db.load().unwrap();
+    let merged = loaded.analysis.get(&path).unwrap();
+    assert_eq!(merged.bpm, Some(130.0));
+    assert_eq!(merged.fingerprint, updated_fingerprint);
+    assert_eq!(
+        merged.hot_cues,
+        [stored_cues.as_slice(), &analyzed.hot_cues[1..]].concat()
+    );
+    assert_eq!(loaded.library.entries[0].title, "New title");
+    let metadata: (String, i64, i64, String, i64, String) = conn
+        .query_row(
+            "SELECT saved_loops_json, rating, track_color, comments,
+                    deep_audit_version, deep_audit_json FROM tracks WHERE path_key = ?1",
+            [key(ZULU)],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        metadata,
+        (
+            r#"{"version":1,"loops":[{"start":4,"end":8,"slot":1,"label":"Intro"}]}"#.into(),
+            0,
+            1_056_816,
+            "Soundcheck".into(),
+            3,
+            "{}".into(),
+        )
+    );
+}
+
 // ── 4. Static crates and PREPARE ──────────────────────────────────────────────────────────
 
 #[test]
@@ -1261,7 +1346,7 @@ fn schema_is_versioned_indexed_and_newer_files_are_left_untouched() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     let mode: String = conn
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .unwrap();
@@ -1271,6 +1356,29 @@ fn schema_is_versioned_indexed_and_newer_files_are_left_untouched() {
         assert!(tracks.contains(column), "tracks.{column} is indexed");
     }
     assert!(indexed_columns(&conn, "track_tags").contains("tag"));
+    conn.execute_batch(
+        "INSERT INTO tracks
+            (path_key, path, title, saved_loops_json, rating, track_color, comments,
+             deep_audit_version, deep_audit_json)
+         VALUES ('track', 'track', 'Track', '[]', 5, 16711680, 'Cue at chorus', 1, '{}');
+         INSERT INTO import_sources
+            (format, source_path, source_path_key, last_mtime, last_size, last_sync_at, mode)
+         VALUES ('m3u8', 'first.m3u8', 'first.m3u8', NULL, NULL, NULL, 'merge'),
+                ('m3u8', 'second.m3u8', 'second.m3u8', 123, 5000000000, 456, 'merge');",
+    )
+    .unwrap();
+    let sizes = conn
+        .prepare("SELECT last_size FROM import_sources ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, Option<i64>>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(sizes, [None, Some(5_000_000_000)]);
+    assert!(
+        conn.execute("UPDATE import_sources SET last_size = -1", [])
+            .is_err()
+    );
     drop(conn);
 
     let future = dir.file("future.db");
@@ -1294,6 +1402,64 @@ fn schema_is_versioned_indexed_and_newer_files_are_left_untouched() {
 }
 
 // ── Decks and relink moves ────────────────────────────────────────────────────────────────
+
+#[test]
+fn move_tracks_requires_an_explicit_merge_for_destination_metadata() {
+    let dir = TempDir::new("move-conflict");
+    let mut db = open(&dir);
+    db.sync(&empty(), &fixture()).unwrap();
+    let destination = "/music/destination.mp3";
+    db.upsert_track(&entry(destination, "Destination")).unwrap();
+    let conn = raw(&dir);
+    let moves = [
+        TrackMove {
+            old: p(ALPHA),
+            new: p("/moved/alpha.mp3"),
+            fingerprint: FileFingerprint::default(),
+        },
+        TrackMove {
+            old: p(ZULU),
+            new: p(destination),
+            fingerprint: FileFingerprint::default(),
+        },
+    ];
+
+    conn.execute(
+        "UPDATE tracks SET rating = 0 WHERE path_key = ?1",
+        [key(destination)],
+    )
+    .unwrap();
+    let error = db.move_tracks(&moves).unwrap_err();
+    assert!(error.contains("explicit merge required"), "{error}");
+    assert_eq!(rows_of(&conn, "tracks", "/moved/alpha.mp3"), 0);
+    let rating: i64 = conn
+        .query_row(
+            "SELECT rating FROM tracks WHERE path_key = ?1",
+            [key(destination)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rating, 0);
+
+    conn.execute(
+        "UPDATE tracks SET rating = NULL WHERE path_key = ?1",
+        [key(destination)],
+    )
+    .unwrap();
+    let mut analysis = TrackAnalysis::default();
+    analysis.hot_cues.push(HotCue {
+        index: 0,
+        position_seconds: 7.5,
+        label: Some("Keep".into()),
+        color: None,
+    });
+    db.merge_analysis(&p(destination), FileFingerprint::default(), &analysis)
+        .unwrap();
+    let before = db.load().unwrap();
+    let error = db.move_tracks(&moves).unwrap_err();
+    assert!(error.contains("explicit merge required"), "{error}");
+    assert_same(&open(&dir).load().unwrap(), &before);
+}
 
 #[test]
 fn move_tracks_keeps_data_and_rolls_back_safely() {
