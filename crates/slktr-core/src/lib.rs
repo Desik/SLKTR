@@ -23,6 +23,7 @@ pub mod recording;
 pub mod relink;
 mod reset;
 pub mod sample_kit;
+pub mod serato_tags;
 pub mod smart_crate;
 pub mod tooltips;
 pub mod track_meta;

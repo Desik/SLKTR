@@ -28,7 +28,9 @@ mod warning;
 pub use apply::{apply_import, import_with_backup};
 pub use details::Field;
 pub(crate) use legacy::imported_crate;
+pub(crate) use file::replace_checked;
 pub use library::{ExportSelection, export_library};
+pub(crate) use location::network_host;
 pub use location::{LocationError, parse_location};
 pub use model::{
     CueKind, ExchangeCue, ExchangeFormat, ExchangePlaylist, ExchangeTrack, LibraryExchange,

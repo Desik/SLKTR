@@ -83,7 +83,7 @@ impl Drop for Partial {
 
 /// Writes a file beside `target`, lets `check` read it back, and only then puts it in place.
 /// Until that moment an existing file stays as it was.
-pub(super) fn replace_checked(
+pub(crate) fn replace_checked(
     target: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
     check: impl FnOnce(&Path) -> Result<(), String>,

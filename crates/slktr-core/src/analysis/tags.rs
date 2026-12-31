@@ -5,8 +5,9 @@
 //! decode step is bounds-checked and non-fatal: a malformed Serato frame becomes a warning and
 //! the other tags stay usable. Only a file that cannot be opened at all produces `Err`.
 
+use crate::serato_tags::{marks_from_comments, marks_from_id3};
 use crate::track_meta::{
-    AnalysisSource, BeatGrid, FileFingerprint, HotCue, MAX_BPM, MIN_BPM, MusicalKey, TrackAnalysis,
+    AnalysisSource, BeatGrid, FileFingerprint, MAX_BPM, MIN_BPM, MusicalKey, TrackAnalysis,
     is_valid_bpm,
 };
 use lofty::aac::AacFile;
@@ -128,30 +129,31 @@ pub fn read_tags(path: &Path) -> Result<TagMetadata, String> {
             metadata.analysis.set_key(key, 0.0);
         }
 
-        for (descriptor, data) in serato_geob_payloads(id3v2, &mut metadata.warnings) {
-            match descriptor.as_str() {
-                "Serato BeatGrid" => match parse_serato_beatgrid(&data) {
-                    Ok(grid) => {
-                        // Serato's own grid is more specific than `TBPM`, so it wins when both
-                        // are present and the BPM and grid stay consistent with each other.
-                        metadata.analysis.set_bpm(grid.bpm, 0.0);
-                        metadata.analysis.downbeat_offset = grid.first_beat_seconds;
-                        metadata.analysis.beat_grid = Some(grid.beat_grid);
-                    }
-                    Err(error) => metadata.warnings.push(format!("Serato BeatGrid: {error}")),
-                },
-                "Serato Markers2" => match parse_serato_markers2(&data) {
-                    Ok(markers) => {
-                        metadata.warnings.extend(markers.warnings);
-                        if !markers.cues.is_empty() {
-                            metadata.analysis.hot_cues = markers.cues;
-                        }
-                    }
-                    Err(error) => metadata.warnings.push(format!("Serato Markers2: {error}")),
-                },
-                _ => {}
+        if let Some(data) = serato_beatgrid_payload(id3v2) {
+            match parse_serato_beatgrid(&data) {
+                Ok(grid) => {
+                    // Serato's own grid is more specific than `TBPM`, so it wins when both
+                    // are present and the BPM and grid stay consistent with each other.
+                    metadata.analysis.set_bpm(grid.bpm, 0.0);
+                    metadata.analysis.downbeat_offset = grid.first_beat_seconds;
+                    metadata.analysis.beat_grid = Some(grid.beat_grid);
+                }
+                Err(error) => metadata.warnings.push(format!("Serato BeatGrid: {error}")),
             }
         }
+    }
+
+    let marks = match &id3v2 {
+        Some(tag) => marks_from_id3(tag, &mut metadata.warnings),
+        None => Ok(None),
+    };
+    let marks = match marks {
+        Ok(None) => marks_from_comments(path, tagged.file_type(), &mut metadata.warnings),
+        marks => marks,
+    };
+    match marks {
+        Ok(marks) => metadata.analysis.hot_cues = marks.unwrap_or_default().cues,
+        Err(error) => metadata.warnings.push(error),
     }
 
     Ok(metadata)
@@ -242,7 +244,7 @@ fn key_from_item(item: &TagItem) -> Option<MusicalKey> {
 
 /// Read the file again just for its format-specific [`Id3v2Tag`], which the generic
 /// [`TaggedFile`] does not expose. Properties are skipped because only frames are needed.
-fn read_id3v2(path: &Path, file_type: FileType) -> Result<Option<Id3v2Tag>, String> {
+pub(crate) fn read_id3v2(path: &Path, file_type: FileType) -> Result<Option<Id3v2Tag>, String> {
     let options = ParseOptions::new()
         .read_properties(false)
         .parsing_mode(ParsingMode::BestAttempt);
@@ -272,35 +274,21 @@ fn id3_text_frame(tag: &Id3v2Tag, id: &str) -> Option<String> {
     None
 }
 
-/// Decode every Serato `GEOB` frame. `GeneralEncapsulatedObject` strips the encoding byte,
-/// MIME type, file name and descriptor, leaving the frame payload in `data`.
-fn serato_geob_payloads(tag: &Id3v2Tag, warnings: &mut Vec<String>) -> Vec<(String, Vec<u8>)> {
-    let mut payloads = Vec::new();
-    for frame in tag {
-        if frame.id().as_str() != "GEOB" {
-            continue;
-        }
+/// The payload of the `Serato BeatGrid` frame. `marks_from_id3` reports damaged frames.
+fn serato_beatgrid_payload(tag: &Id3v2Tag) -> Option<Vec<u8>> {
+    tag.into_iter().find_map(|frame| {
         let Frame::Binary(binary) = frame else {
-            continue;
+            return None;
         };
-        match GeneralEncapsulatedObject::parse(
+        let object = GeneralEncapsulatedObject::parse(
             &binary.data,
             ParsingMode::BestAttempt,
             FrameFlags::default(),
-        ) {
-            Ok(object) => {
-                let Some(descriptor) = object.descriptor else {
-                    continue;
-                };
-                let descriptor = descriptor.trim().to_owned();
-                if descriptor == "Serato BeatGrid" || descriptor == "Serato Markers2" {
-                    payloads.push((descriptor, object.data));
-                }
-            }
-            Err(error) => warnings.push(format!("could not decode a GEOB frame: {error}")),
-        }
-    }
-    payloads
+        );
+        let object = object.ok().filter(|_| frame.id().as_str() == "GEOB")?;
+        let name = object.descriptor?;
+        (name.trim() == "Serato BeatGrid").then_some(object.data)
+    })
 }
 
 // ── Serato BeatGrid ──────────────────────────────────────────────────────────────────────
@@ -591,183 +579,6 @@ fn decode_fixed_bpm(raw: u32) -> Option<f64> {
         .find(|bpm| is_valid_bpm(*bpm))
 }
 
-// ── Serato Markers2 ─────────────────────────────────────────────────────────────────────
-
-/// Decoded Serato hot cues plus non-fatal messages about individual entries.
-struct ParsedSeratoMarkers2 {
-    cues: Vec<HotCue>,
-    warnings: Vec<String>,
-}
-
-/// A hard cap on marker entries, matching Serato's own small entry counts.
-const MAX_MARKERS2_ENTRIES: usize = 128;
-
-/// The documented layout is a raw `01 01` header followed by base64 text. The decoded payload
-/// starts with another `01 01`, then repeated `name\0 length body` entries. Newlines and NUL
-/// padding are ignored. Raw entry bytes directly after the header are accepted as a fallback.
-fn parse_serato_markers2(data: &[u8]) -> Result<ParsedSeratoMarkers2, String> {
-    let mut warnings = Vec::new();
-    let header_stripped = data.strip_prefix(&[0x01, 0x01]);
-    let text = header_stripped.unwrap_or(data);
-    let text = match text.iter().position(|byte| *byte == 0) {
-        Some(end) => &text[..end],
-        None => text,
-    };
-
-    // Documented path: base64 text decoding to an inner `01 01` header plus entries.
-    if let Some(decoded) = base64_decode_lenient(text)
-        && let Some(entries) = decoded.strip_prefix(&[0x01, 0x01])
-    {
-        let mut cues = Vec::new();
-        parse_markers2_entries(entries, &mut cues, &mut warnings);
-        cues.sort_by_key(|cue| cue.index);
-        return Ok(ParsedSeratoMarkers2 { cues, warnings });
-    }
-
-    // Some writers store the entries directly after the header instead of base64 text.
-    let raw = header_stripped.unwrap_or(data);
-    if raw.is_empty() {
-        return Err("payload is empty".to_owned());
-    }
-    let mut cues = Vec::new();
-    parse_markers2_entries(raw, &mut cues, &mut warnings);
-    if cues.is_empty() && warnings.is_empty() {
-        if base64_decode_lenient(text).is_none() {
-            return Err("payload is not valid base64".to_owned());
-        }
-        return Err("payload does not start with the expected 01 01 header".to_owned());
-    }
-    warnings.push("payload is not base64-encoded; parsed raw entries".to_owned());
-    cues.sort_by_key(|cue| cue.index);
-    Ok(ParsedSeratoMarkers2 { cues, warnings })
-}
-
-fn parse_markers2_entries(entries: &[u8], cues: &mut Vec<HotCue>, warnings: &mut Vec<String>) {
-    let mut offset = 0usize;
-    let mut parsed_entries = 0usize;
-    while offset < entries.len() {
-        if entries[offset] == 0 {
-            break; // The payload ends with a null byte.
-        }
-        if parsed_entries >= MAX_MARKERS2_ENTRIES {
-            warnings.push(format!(
-                "payload has more than {MAX_MARKERS2_ENTRIES} entries; ignoring the rest"
-            ));
-            break;
-        }
-
-        let Some(name_end) = entries[offset..].iter().position(|byte| *byte == 0) else {
-            warnings.push(format!(
-                "entry at byte {offset} has no null-terminated name"
-            ));
-            break;
-        };
-        if name_end == 0 {
-            break;
-        }
-        let name = std::str::from_utf8(&entries[offset..offset + name_end]).ok();
-        offset += name_end + 1;
-
-        let Ok(length) = read_u32_be(entries, offset) else {
-            warnings.push(format!(
-                "entry at byte {offset} is truncated before its length"
-            ));
-            break;
-        };
-        offset += 4;
-        let Some(end) = (length as usize)
-            .checked_add(offset)
-            .filter(|end| *end <= entries.len())
-        else {
-            warnings.push(format!(
-                "entry declares {length} bytes but only {} remain",
-                entries.len().saturating_sub(offset)
-            ));
-            break;
-        };
-        let body = &entries[offset..end];
-        offset = end;
-        parsed_entries += 1;
-
-        match name {
-            Some("CUE") => match parse_cue_entry(body) {
-                Ok(cue) => cues.push(cue),
-                Err(error) => warnings.push(format!("CUE entry: {error}")),
-            },
-            // LOOP, FLIP, COLOR, BPMLOCK and unknown entry types are ignored on purpose.
-            Some(_) => {}
-            None => warnings.push("entry name is not valid UTF-8".to_owned()),
-        }
-    }
-}
-
-/// `CUE` body: `00 index u32-position-ms 00 r g b 00 00 label\0`.
-fn parse_cue_entry(body: &[u8]) -> Result<HotCue, String> {
-    if body.len() < 12 {
-        return Err(format!(
-            "body is {} bytes; expected at least 12",
-            body.len()
-        ));
-    }
-    let index = body[1];
-    let position_ms = u32::from_be_bytes([body[2], body[3], body[4], body[5]]);
-    let color = u32::from_be_bytes([0, body[7], body[8], body[9]]);
-    let name = &body[12..];
-    let name_end = name
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(name.len());
-    let label = String::from_utf8_lossy(&name[..name_end]).trim().to_owned();
-    Ok(HotCue {
-        index,
-        position_seconds: f64::from(position_ms) / 1000.0,
-        label: (!label.is_empty()).then_some(label),
-        color: Some(color),
-    })
-}
-
-/// Decode base64 while ignoring whitespace, `=` and NUL padding. Invalid characters reject the
-/// payload. A trailing single character is padded the way Serato drops the last base64
-/// character.
-fn base64_decode_lenient(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut values = Vec::with_capacity(bytes.len());
-    for byte in bytes {
-        let value = match *byte {
-            b'A'..=b'Z' => *byte - b'A',
-            b'a'..=b'z' => *byte - b'a' + 26,
-            b'0'..=b'9' => *byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\r' | b'\n' | b'\t' | b' ' | 0 => continue,
-            _ => return None,
-        };
-        values.push(value);
-    }
-    if values.is_empty() {
-        return None;
-    }
-
-    let mut output = Vec::with_capacity(values.len() / 4 * 3 + 3);
-    for chunk in values.chunks(4) {
-        match chunk.len() {
-            4 => {
-                output.push((chunk[0] << 2) | (chunk[1] >> 4));
-                output.push((chunk[1] << 4) | (chunk[2] >> 2));
-                output.push((chunk[2] << 6) | chunk[3]);
-            }
-            3 => {
-                output.push((chunk[0] << 2) | (chunk[1] >> 4));
-                output.push((chunk[1] << 4) | (chunk[2] >> 2));
-            }
-            2 => output.push((chunk[0] << 2) | (chunk[1] >> 4)),
-            // Serato may leave one character past the last full group; recover its byte.
-            1 => output.push(chunk[0] << 2),
-            _ => return None,
-        }
-    }
-    Some(output)
-}
-
 // ── Byte helpers ─────────────────────────────────────────────────────────────────────────
 
 fn read_u32_be(data: &[u8], offset: usize) -> Result<u32, String> {
@@ -902,6 +713,19 @@ mod tests {
         ))
     }
 
+    struct Parsed {
+        cues: Vec<crate::track_meta::HotCue>,
+        warnings: Vec<String>,
+    }
+
+    fn markers2(data: &[u8]) -> Result<Parsed, String> {
+        let mut tag = Id3v2Tag::new();
+        tag.insert(geob_frame("Serato Markers2", data.to_vec()));
+        let mut warnings = Vec::new();
+        let cues = marks_from_id3(&tag, &mut warnings)?.unwrap().cues;
+        Ok(Parsed { cues, warnings })
+    }
+
     fn text_frame(id: &'static str, value: &str) -> Frame<'static> {
         Frame::Text(TextInformationFrame::new(
             FrameId::Valid(Cow::Borrowed(id)),
@@ -1010,7 +834,7 @@ mod tests {
                 ("CUE", cue_body(1, 1_500, [0x00, 0x00, 0xcc], "")),
                 ("BPMLOCK", vec![1]),
             ]);
-            let parsed = parse_serato_markers2(&data).unwrap();
+            let parsed = markers2(&data).unwrap();
             assert_eq!(parsed.cues.len(), 2, "unknown entries should be ignored");
             assert_eq!(parsed.cues[0].index, 1);
             assert!((parsed.cues[0].position_seconds - 1.5).abs() < 1.0e-9);
@@ -1028,7 +852,7 @@ mod tests {
             data.extend_from_slice(&(body.len() as u32).to_be_bytes());
             data.extend_from_slice(&body);
             data.push(0);
-            let parsed = parse_serato_markers2(&data).unwrap();
+            let parsed = markers2(&data).unwrap();
             assert_eq!(parsed.cues.len(), 1, "raw fallback should find cue");
             assert_eq!(parsed.cues[0].index, 2);
             assert_eq!(parsed.cues[0].label.as_deref(), Some("Raw"));
@@ -1054,11 +878,10 @@ mod tests {
             ));
             tag.insert(geob_frame("Unrelated", vec![1, 2, 3]));
             tag.insert(text_frame("TIT2", "Test title"));
+            assert!(serato_beatgrid_payload(&tag).is_some());
             let mut warnings = Vec::new();
-            let payloads = serato_geob_payloads(&tag, &mut warnings);
-            assert_eq!(payloads.len(), 2);
-            assert_eq!(payloads[0].0, "Serato BeatGrid");
-            assert_eq!(payloads[1].0, "Serato Markers2");
+            let marks = marks_from_id3(&tag, &mut warnings).unwrap().unwrap();
+            assert_eq!(marks.cues.len(), 1);
             assert!(warnings.is_empty());
         }
         {
@@ -1082,7 +905,7 @@ mod tests {
                 &[0x01, 0x01, b'!', b'!', b'!'][..],
                 &[0xff; 9][..],
             ] {
-                let _ = parse_serato_markers2(data);
+                let _ = markers2(data);
                 let _ = parse_serato_beatgrid(data);
             }
 
@@ -1095,7 +918,7 @@ mod tests {
             entries.extend_from_slice(b"LOOP\0\x00\x00\x00\x20short");
             let mut frame = vec![0x01, 0x01];
             frame.extend_from_slice(base64_encode(&entries).as_bytes());
-            let parsed = parse_serato_markers2(&frame).unwrap();
+            let parsed = markers2(&frame).unwrap();
             assert_eq!(parsed.cues.len(), 1);
             assert!(
                 !parsed.warnings.is_empty(),
