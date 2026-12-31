@@ -29,8 +29,14 @@
 - Clearing **PLAYED** marks, resetting the library and removing a folder now ask you to confirm in a dialog.
 - SLKTR backs up the library before large changes, such as adding a folder or importing crates. It keeps the newest 10 backups. In Settings you can choose 2, 5, 10, 25 or all.
 - **Safer Rekordbox imports.** Memory cues no longer land on pad 1. Songs from streaming services are skipped with a message, and a damaged or cut-off file imports nothing.
+- **Import from more programs.** SLKTR now reads the whole library of Serato, Traktor, Engine DJ, VirtualDJ and Apple Music, beside Rekordbox and playlists. It finds libraries on your computer and drives when you open the window.
+- **See it before it happens.** A review shows what is new, updated or missing. **MERGE** removes nothing. **MIRROR** also removes what the source no longer has, shows it in red and asks twice before a large removal.
+- **RE-IMPORT in one click.** SLKTR remembers your sources and tells you when one has changed.
+- **Export your crates** for Rekordbox, Serato, Traktor or as M3U8 playlists. **LEFT OUT** names what the other program will not get. Serato crates are copied before they are replaced.
+- **Cues for Serato.** If you turn it on, an export also saves your hot cues and loops in the music files. It is off by default, asks first and has no undo.
+- Check, back up, restore, import and export the library from the command line or an AI assistant.
 - Playlists in older text formats now keep accented letters.
-- **More Serato cues.** SLKTR now also reads the hot cues that Serato saved in FLAC and Ogg files. Your music files are not changed.
+- **More Serato cues.** SLKTR now also reads the hot cues that Serato saved in FLAC and Ogg files. Reading them does not change your music files.
 - **Serato crates keep their order.** A crate inside another crate appears in its folder, and a song that is in a crate twice stays there twice.
 
 ## 0.2.4 - 2026-12-30

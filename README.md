@@ -121,7 +121,7 @@ Your system needs:
 
 **Sort by riddim.** Right-click a track and choose **Edit Tags / Riddim...** to set its genre, riddim and tags. A Smart Crate then gathers every track that matches your BPM, key, genre, riddim or tag rules.
 
-**Import, analyze and harmonize.** Use **IMPORT** in the library to read Rekordbox XML, Serato `.crate` files or M3U/M3U8 playlists into virtual crates beside your folder crates. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds music files that you moved. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
+**Import, analyze and harmonize.** Use **IMPORT** in the library to bring in crates and playlists from Rekordbox, Serato, Traktor, Engine DJ, VirtualDJ, Apple Music or M3U8 files. You see what changes first. You can also export your crates for Rekordbox, Serato, Traktor or as M3U8. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds music files that you moved. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
 
 **Lock the clock and edit cues.** Choose **MASTER** on a deck, then **SYNC** the other deck to match tempo and beat phase; **KEY** keeps pitch steady while speed changes, and Tape Echo **CLK** locks repeats to the master clock. Each deck has four hot-cue pads. Hold `Shift` and click **Q** to set the first beat of the bar. You also get beat-grid ticks, downbeat markers, hot-cue flags and the live phase-lock indicator.
 
@@ -266,7 +266,7 @@ Linux:
 }
 ```
 
-The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, and tooltip mode and language; start, stop, mark and check a recording; check for updates; scan, analyze, search and tag your library; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, recording, tooltip settings and update tools need SLKTR to be open. Library tools work without it. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) for all 51 tools and 3 resources.
+The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, and tooltip mode and language; start, stop, mark and check a recording; check for updates; scan, analyze, search, tag, check, back up and restore your library; import from and export to other DJ programs; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, recording, tooltip settings and update tools need SLKTR to be open. Library tools work without it. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) for all 57 tools and 3 resources.
 
 It comes with some safeguards:
 

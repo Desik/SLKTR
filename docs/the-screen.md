@@ -147,7 +147,7 @@ Press `Tab` again to bring the library back.
 ![The library buttons and the queue with eight numbered controls](images/screen-queue.webp)
 
 1. **+ FOLDER.** Add a folder of music.
-2. **IMPORT.** Bring in crates and playlists from other DJ apps.
+2. **IMPORT.** Bring in crates and playlists from other DJ apps, or export yours to them.
 3. **ANALYZE.** Finds the speed, key and loudness of your tracks.
 4. **QUEUE.** Shows or hides the queue.
 5. **ENTER A / ENTER B.** The deck that `Enter` loads. Click it to change the deck. With one deck on screen, it says **LOAD**.

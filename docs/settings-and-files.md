@@ -233,7 +233,7 @@ On Windows, paste the folder name into the address bar of File Explorer.
 | `preset.json` | Your saved sound preset |
 | `mapping.json` and `midi` | Your controller setups |
 | `skins` | Your own skins |
-| `backups` | Safety copies, including [automatic library backups](#back-up-your-settings-and-library) and those made before a settings import |
+| `backups` | Safety copies, including [automatic library backups](#back-up-your-settings-and-library) and those made before a settings import, and [copies of replaced Serato crates](library-and-autodj.md#bring-back-a-replaced-serato-crate) |
 | `update_check.json` | The result of the last update check |
 | `equipment-tests` | Test results, an unfinished test, settings to put back, and the last five safety copies |
 | `asio_starting.lock` | Present while SLKTR starts your saved ASIO driver (Windows) |
@@ -251,7 +251,7 @@ The backup contains your library, including crates, cues and analysis. It also i
 
 SLKTR also makes a backup by itself before it changes many tracks at once, such as when you add a folder, import crates, merge duplicates or reset the library. These are folders named `SLKTR-auto-backup-<date and time>` inside `backups` in [the settings folder](#where-slktr-keeps-its-files).
 
-SLKTR keeps the newest 10. To change this, click **2**, **5**, **10**, **25** or **ALL** beside **Number to keep** on the same page. A lower number takes effect after the next automatic backup. SLKTR never deletes backups you made yourself.
+SLKTR keeps the newest 10. To change this, click **2**, **5**, **10**, **25** or **ALL** beside **Number to keep** on the same page. A lower number takes effect after the next automatic backup. SLKTR never deletes backups you made yourself, or copies of Serato crates.
 
 ### Restore a backup
 

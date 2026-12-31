@@ -6,7 +6,7 @@ order: 4
 
 # Library, Crates and AutoDJ
 
-Press `Tab` to open or close the library. SLKTR never moves, changes or deletes your music files.
+Press `Tab` to open or close the library. SLKTR never moves or deletes your music files. It changes them only if you turn on [cues in music files](#save-cues-in-your-music-files) for a Serato export.
 
 ## Add your music
 
@@ -20,21 +20,116 @@ You added new music to a folder? Right-click the folder in the list on the left 
 
 ## Bring your crates from another app
 
-| App | File to choose in **IMPORT** | What comes across |
+Click **IMPORT** above the library, or press `F9`. You can also open Settings, choose **Library** and click **IMPORT...** under **OTHER DJ PROGRAMS**.
+
+SLKTR looks in the usual places on this computer and its drives. It looks only when you open this window, and never in folders on other computers. If your library is somewhere else, click **CHOOSE FILE...** or **CHOOSE FOLDER...**
+
+| Program | What to choose | What comes across |
 | --- | --- | --- |
-| Rekordbox | The `.xml` file you export from Rekordbox | Playlists and track details |
-| Serato | A `.crate` file | The tracks in that crate, in order. SLKTR then finds the tempo and key. |
-| Most other apps | An `.m3u` or `.m3u8` playlist | The playlist |
+| Rekordbox | The `.xml` file you export from Rekordbox | Playlists, track details, beat grids and hot cues |
+| Serato | The `_Serato_` folder, one `.crate` file, or `master.sqlite` | Crates and track details. Cues and loops come from the music files. |
+| Traktor | `collection.nml` | Playlists, track details, beat grids and hot cues |
+| Engine DJ | `m.db`, in `Engine Library/Database2` | Playlists, track details, beat grids and hot cues |
+| VirtualDJ | `database.xml` | Lists, track details, beat grids and hot cues |
+| Apple Music or iTunes | The library `.xml` file you export | Playlists and track details |
+| Most other programs | An `.m3u` or `.m3u8` playlist | The playlist |
 
-Your imported lists appear under **IMPORTED**.
+1. Click **REVIEW** beside a library. SLKTR reads it and shows what will change. Nothing changes yet.
+2. Choose **MERGE** or **MIRROR**. See the table below.
+3. Check the numbers. Click one to see its tracks. **NOTES** tells what does not come across.
+4. Click **IMPORT**. SLKTR saves a backup first.
 
-From Rekordbox, hot cues keep their pad, name and color. Memory cues do not come across, because SLKTR has hot cues only. Songs from streaming services are skipped. If the file is damaged or cut short, SLKTR says so and imports nothing. Export it again from Rekordbox.
+| Mode | What it does |
+| --- | --- |
+| **MERGE** | Adds and updates. Removes nothing. |
+| **MIRROR** | Also removes from SLKTR what this source brought in earlier and no longer has. |
 
-From Serato, hot cues come from the music files themselves: MP3, AIFF, WAV, FLAC and Ogg. SLKTR reads them when it analyzes a track, and does not change the file. A crate inside another crate appears in a folder. Choose one `.crate` file for each crate you want.
+Your imported lists appear under **IMPORTED**. A list that you put on a deck before stays as it is. Your music files are not changed.
+
+You can click **CANCEL** while SLKTR reads. Once it writes the import, you cannot stop it. Click **HIDE** to keep mixing. The bottom line tells you when it is ready.
+
+If the library has music on another computer, SLKTR asks before it opens those files. If a source says **SLKTR cannot read this version**, it cannot be imported.
+
+### What Mirror removes
+
+A red box shows how many tracks, playlist entries and playlists leave SLKTR. Click **SEE TRACKS** to see which ones. The music files stay on your disk.
+
+Mirror keeps a track if you:
+
+- had it before the import, or got it from another import too
+- added its folder to your library
+- have it in a crate or the queue, or on a deck
+- edited it, for example its tags, cues or beat grid
+- played it since you opened SLKTR.
+
+SLKTR forgets which tracks you played when it closes. After that, playing a track does not protect it. To keep it, add it to a crate.
+
+Before a large removal, SLKTR asks a second time. If SLKTR could not read the whole source, or the source is empty, **MIRROR** is not available.
+
+### Import again
+
+SLKTR remembers your sources under **IMPORTED BEFORE**. **SOURCE UPDATED** means that the library changed since your last import. Click **RE-IMPORT** to add and update in one click. It never removes anything. For **MIRROR**, click **REVIEW**.
+
+**NOT FOUND** means that the file or its drive is away. **NOT CHECKED** means that the source is on another computer, or that its drive did not answer.
+
+### What to know about each program
+
+- **Hot cues** keep their pad, name and color. A deck shows four. SLKTR keeps the others for your exports.
+- **Memory cues** are not shown, because SLKTR has hot cues only.
+- **Songs from streaming services** are skipped.
+- **Serato** keeps cues inside the music files: MP3, AIFF, WAV, AAC, FLAC and Ogg Vorbis. SLKTR reads them and does not change the files.
+- **A damaged Rekordbox file** imports nothing. Export it again from Rekordbox.
 
 If a track shows **MISSING**, check that its drive is connected. If the file moved, click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it can match, from your folders and from other apps. Each track keeps its cues, beat grid, BPM choice, tags, crates and place in the queue.
 
 SLKTR compares the size and length too, and skips a track when no file is a certain match. It also skips a file that is already in your library with its own cues, tags, crates, place in the queue or on a deck. The bottom line shows how many tracks it fixed and skipped. The new folder is not added to the sidebar. Add it to see its tracks there; they are not added twice.
+
+## Take your crates to another app
+
+1. Click **IMPORT** above the library and choose **EXPORT**. Or open Settings, choose **Library** and click **EXPORT...** under **OTHER DJ PROGRAMS**.
+2. Choose **EVERYTHING**, or **CHOOSE CRATES** and mark the ones you want.
+3. Choose the format and where to save it.
+4. Read **LEFT OUT**. It names what the other program will not get. Rest the mouse on a line to see all of it.
+5. Click **EXPORT**.
+
+| Format | What it makes | In the other program |
+| --- | --- | --- |
+| **REKORDBOX XML** | One file | Import it as an XML library in Rekordbox. |
+| **SERATO** | Crates in the `_Serato_` folder you choose | Open Serato. The crates are there. |
+| **TRAKTOR NML** | One file | Import it as a collection in Traktor. |
+| **M3U8** | One playlist for each crate | Most programs can open it. |
+
+For **M3U8**, choose **RELATIVE** if you move the music and the playlists together, for example on a USB drive. Otherwise choose **FULL**.
+
+If something with the same name exists, the button says **REPLACE**. SLKTR never replaces a Traktor collection that it did not make.
+
+**Close Serato before you export to it.** Serato can write its own crates over the new ones.
+
+### Bring back a replaced Serato crate
+
+SLKTR copies your Serato crates before it replaces them. If a copy fails, it replaces nothing. After the export, click **Copies of the replaced crates** to open the folder.
+
+The copies are in `backups` in [the settings folder](settings-and-files.md#where-slktr-keeps-its-files), in a folder named `SLKTR-serato-crates-<date and time>`.
+
+1. Close Serato.
+2. Open the folder with the date you want.
+3. Copy the `.crate` file to `Subcrates` in your `_Serato_` folder. Replace the file there.
+
+SLKTR keeps every copy. Delete old ones yourself if you do not need them.
+
+### Save cues in your music files
+
+Serato keeps hot cues and loops inside the music files. **Cues in music files** is off each time you open the window. Turn it on if you want Serato to show your SLKTR cues.
+
+**This changes your music files, and SLKTR cannot undo it.** A SLKTR library backup does not hold your music. Copy your music first.
+
+- SLKTR tells you how many files change and asks once more.
+- A SLKTR cue replaces the Serato cue in the same slot. Other slots stay.
+- It works with MP3, AIFF, FLAC and Ogg Vorbis. WAV, M4A, AAC and Opus files are left alone, and so are files on a deck.
+- Only tracks in the crates you export are changed.
+- If you cancel, finished files keep their new cues. The other files stay as they were.
+
+The last page shows the result for each file.
 
 ## Check your library
 

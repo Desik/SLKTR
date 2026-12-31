@@ -48,7 +48,7 @@ There are 16 top-level commands:
 | `midi` | Yes | Read or change MIDI ports and settings, show incoming messages, learn controls and manage presets. |
 | `record` | Yes | Start, stop, mark and check a recording. |
 | `test` | Guided tests: yes. List and report: no. | Check SLKTR with your own equipment, one step at a time. See [Test Your Equipment](equipment-tests.md). |
-| `library` | Either way | Scan, analyze, search and tag the library. |
+| `library` | Either way | Scan, analyze, search and tag the library. Check it, back it up, and import from or export to other DJ programs. |
 | `crates` | Without the app | List static crates and their tracks. |
 | `smart-crates` | Without the app | List Smart Crates and the tracks they match. |
 
@@ -320,11 +320,35 @@ slktr-cli library analyze --limit 25              # cap batch size
 slktr-cli library search stalag --bpm-min 70 --bpm-max 80 --key 8A --harmonic
 slktr-cli library tag "D:\Music\tune.flac" --genre Dub --riddim "Stalag" --add-tag steppers
 
+slktr-cli library health                          # missing files, broken entries, duplicates; changes nothing
+slktr-cli library backup "D:\Backups" --zip
+slktr-cli library backups "D:\Backups"            # newest first
+slktr-cli library restore "D:\Backups\my-backup.zip" --dry-run
+slktr-cli library import "D:\Music\rekordbox.xml" --dry-run
+slktr-cli library export serato "D:\Music\_Serato_" --crate "Roots" --dry-run
+
 slktr-cli crates list
 slktr-cli crates show "Roots"
 slktr-cli smart-crates list
 slktr-cli smart-crates eval "140 Steppers" --limit 50
 ```
+
+### Back up, import and export
+
+Use `--dry-run` first. It shows what would change and changes nothing. Then run the same command without it.
+
+| Command | Confirm with | SLKTR must be closed |
+| --- | --- | --- |
+| `library restore` | `--replace-library` | Yes |
+| `library import` | Nothing. It adds and updates, and saves a backup first. | No |
+| `library import --mirror` | `--accept-removals N`, where N is `removals` of the dry run. A large removal also needs `--accept-large-removal`. | Yes |
+| `library export` | `--replace`, if a file or crate has the same name | No |
+| `library export serato --write-cues` | `--accept-file-changes N`, where N is `files` of the dry run | Yes |
+
+- `import` takes the same files and folders as [the import window](library-and-autodj.md#bring-your-crates-from-another-app). `--open-network COMPUTER` lets it open music files on that computer.
+- `export` takes `rekordbox`, `serato`, `traktor` or `m3u8`. `--relative` is for `m3u8` only.
+- **`--mirror` does not protect tracks that you only played.** SLKTR forgets them when it closes. It still keeps tracks that you edited, or that are in a crate, on a deck or in a library folder.
+- **`--write-cues` changes your music files and has no undo.** See [Save cues in your music files](library-and-autodj.md#save-cues-in-your-music-files).
 
 ## JSON-RPC IPC methods (42)
 
@@ -403,7 +427,7 @@ By default, SLKTR uses a local per-user pipe/socket with no open network port. T
 | `slktr://crates` | Static crates and their track counts. |
 | `slktr://smart-crates` | Smart Crates, their rules, and live matching track counts. |
 
-### MCP tools (51 total)
+### MCP tools (57 total)
 
 Every tool validates arguments strictly (unknown keys are refused) and declares read/change/overwrite annotations.
 
@@ -421,7 +445,7 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 | **MIDI presets** | `slktr_midi_preset_list`, `slktr_midi_preset_load`, `slktr_midi_preset_save` |
 | **Recording** | `slktr_record_start`, `slktr_record_stop`, `slktr_record_status`, `slktr_record_marker` |
 | **Equipment tests** | `slktr_test_list`, `slktr_test_start`, `slktr_test_view`, `slktr_test_answer`, `slktr_test_wait`, `slktr_test_finish` |
-| **Library** | `slktr_library_search`, `slktr_library_tag`, `slktr_library_scan`, `slktr_library_analyze` |
+| **Library** | `slktr_library_search`, `slktr_library_tag`, `slktr_library_scan`, `slktr_library_analyze`, `slktr_library_health`, `slktr_library_backup`, `slktr_library_backups`, `slktr_library_restore`, `slktr_library_import`, `slktr_library_export` |
 | **Crates & Smart Crates** | `slktr_crates_list`, `slktr_crates_show`, `slktr_smart_crates_list`, `slktr_smart_crates_eval`, `slktr_smart_crates_save` |
 
 ### Safeguards and background tools
@@ -431,6 +455,8 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 - `slktr_audio_devices` returns the cached device list and starts a background scan when `refresh` is true; call it again to see the finished list. `slktr_audio_status` reports `device_generation` so callers can tell when the list changed.
 - `slktr_deck_load` waits for decode completion and returns decode failures directly (`isError: true`) without replacing the active track, and exposes `load_error` in `slktr_deck_status`.
 - `slktr_library_analyze` never redoes the whole library at once; it only re-analyzes named tracks when `redo: true` is explicitly passed.
+- `slktr_library_backup`, `slktr_library_restore`, `slktr_library_import` and `slktr_library_export` change nothing without `apply: true`. The first call shows what would happen, so the assistant can ask you. Restoring, removing, replacing and changing music files each need their own confirmation. Restore, `mirror` and `write_cues` also need SLKTR to be closed.
+- `slktr_library_import` with `mirror` does not protect tracks that you only played, because SLKTR forgets them when it closes.
 - `slktr_mic_set` and `slktr_fx_set` validate all ranges atomically before applying changes and return the updated status.
 - `slktr_mic_set` takes `pitch_st` and `voice_filter`, and `slktr_fx_set` takes `echo_time_mode` (`tape` or `clean`). The status tools report them.
 - `slktr_audio_set` refuses routing changes that would interrupt a playing deck, including a deck on **LIVE**, in `THRU` or moved by timecode. `force: true` applies the change anyway, so use it only when the user agrees. A change to the booth gain alone always applies. Applying a change fades active outputs over 8 ms to prevent clicks. `sample_rate` accepts `44100` or `48000`; a rate change is refused while a recording is running. If the device does not support the chosen rate, SLKTR runs at the other rate and keeps the choice.
