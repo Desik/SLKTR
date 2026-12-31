@@ -23,12 +23,14 @@ You added new music to a folder? Right-click the folder in the list on the left 
 | App | File to choose in **IMPORT** | What comes across |
 | --- | --- | --- |
 | Rekordbox | The `.xml` file you export from Rekordbox | Playlists and track details |
-| Serato | A `.crate` file | The crate and its smaller crates. SLKTR then finds the tempo and key. |
+| Serato | A `.crate` file | The tracks in that crate, in order. SLKTR then finds the tempo and key. |
 | Most other apps | An `.m3u` or `.m3u8` playlist | The playlist |
 
 Your imported lists appear under **IMPORTED**.
 
 From Rekordbox, hot cues keep their pad, name and color. Memory cues do not come across, because SLKTR has hot cues only. Songs from streaming services are skipped. If the file is damaged or cut short, SLKTR says so and imports nothing. Export it again from Rekordbox.
+
+From Serato, hot cues come from the music files themselves: MP3, AIFF, WAV, FLAC and Ogg. SLKTR reads them when it analyzes a track, and does not change the file. A crate inside another crate appears in a folder. Choose one `.crate` file for each crate you want.
 
 If a track shows **MISSING**, check that its drive is connected. If the file moved, click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it can match, from your folders and from other apps. Each track keeps its cues, beat grid, BPM choice, tags, crates and place in the queue.
 

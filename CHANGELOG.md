@@ -30,6 +30,8 @@
 - SLKTR backs up the library before large changes, such as adding a folder or importing crates. It keeps the newest 10 backups. In Settings you can choose 2, 5, 10, 25 or all.
 - **Safer Rekordbox imports.** Memory cues no longer land on pad 1. Songs from streaming services are skipped with a message, and a damaged or cut-off file imports nothing.
 - Playlists in older text formats now keep accented letters.
+- **More Serato cues.** SLKTR now also reads the hot cues that Serato saved in FLAC and Ogg files. Your music files are not changed.
+- **Serato crates keep their order.** A crate inside another crate appears in its folder, and a song that is in a crate twice stays there twice.
 
 ## 0.2.4 - 2026-12-30
 
