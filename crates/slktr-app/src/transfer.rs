@@ -16,9 +16,9 @@ use slktr_core::exchange::detect::{Detection, Places, TIME_LIMIT, check_sources,
 use slktr_core::exchange::{
     ExchangeFormat, ExportReport, ExportSelection, ExportTarget, ImportMode, ImportOptions,
     ImportPreview, ImportSummary, LibraryExchange, MarkOutcome, MarkPlan, MarkResult,
-    RecordedSource, RemovalBlock, SourceStatus, TrackAction, TrackChange, Warnings, apply_import,
-    export_library, library_hosts, plan_export, plan_marks, preview_import, read_for_import,
-    recognize, recorded_sources, run_export, write_file_marks,
+    RecordedSource, RemovalBlock, SourceStatus, TrackAction, TrackChange, Volume, Warnings,
+    apply_import, export_library, library_hosts, plan_export, plan_marks, preview_import,
+    read_for_import, recognize, recorded_sources, run_export, source_key, write_file_marks,
 };
 use slktr_ui::scrollbar::ScrollBarState;
 use std::collections::{BTreeMap, BTreeSet};
@@ -387,7 +387,7 @@ fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 enum Message {
-    Read(Result<(Source, LibraryExchange), ReadError>),
+    Read(Result<(Source, Box<LibraryExchange>), ReadError>),
     Written(Result<ExportReport, String>),
     Cues(MarkOutcome),
     /// The export is over. True when nothing was left out.
@@ -419,6 +419,8 @@ pub(crate) struct Before {
     pub imported: Option<u64>,
     /// `None` while it is checked.
     pub status: Option<SourceStatus>,
+    /// The USB drive it is at home on.
+    pub volume: Option<Volume>,
 }
 
 impl Before {
@@ -428,7 +430,15 @@ impl Before {
             path: source.path,
             imported: source.imported_unix_ms,
             status,
+            volume: source.volume,
         }
+    }
+
+    /// The same source, also when its drive has another letter now. Another USB drive at the same
+    /// letter is another source.
+    fn is(&self, format: ExchangeFormat, path: &Path, volume: Option<&Volume>) -> bool {
+        self.format == format
+            && source_key(&self.path, self.volume.as_ref()) == source_key(path, volume)
     }
 }
 
@@ -549,15 +559,14 @@ impl Transfer {
 
     /// Libraries that were found and not imported before.
     pub fn new_libraries(&self) -> Vec<&slktr_core::exchange::detect::Found> {
-        let known: HashSet<_> = self
-            .sources
-            .iter()
-            .map(|source| (source.format, path_cache_key(&source.path)))
-            .collect();
         self.detection
             .iter()
             .flat_map(|detection| &detection.found)
-            .filter(|found| !known.contains(&(found.format, path_cache_key(&found.path))))
+            .filter(|found| {
+                let volume = found.volume.as_ref();
+                let mut before = self.sources.iter();
+                !before.any(|before| before.is(found.format, &found.path, volume))
+            })
             .collect()
     }
 }
@@ -758,9 +767,18 @@ impl State {
             Message::Read(Ok((source, exchange))) => {
                 self.transfer.messages = None;
                 self.transfer.progress.set(2, 0);
+                // Another USB drive at the letter of the one that RE-IMPORT means.
+                let mut before = self.transfer.sources.iter();
+                let other = before.any(|before| {
+                    let volume = exchange.source.volume.as_ref();
+                    before.format == source.format
+                        && before.path == source.path
+                        && !before.is(source.format, &source.path, volume)
+                });
                 if let Some(import) = &mut self.transfer.import {
+                    import.one_click &= !other;
                     import.source = Some(source);
-                    import.exchange = Some(Arc::new(exchange));
+                    import.exchange = Some(Arc::new(*exchange));
                     self.transfer.want(Want::Compare);
                 }
             }
@@ -864,7 +882,8 @@ impl State {
                     }
                 } else {
                     let places = places.unwrap_or_else(Places::of_this_computer);
-                    let status = check_sources(&places, &sources, TIME_LIMIT, &|| false);
+                    let mut sources = sources;
+                    let status = check_sources(&places, &mut sources, TIME_LIMIT, &|| false);
                     Found {
                         sources: sources
                             .into_iter()
@@ -1278,7 +1297,7 @@ fn read(
     hosts: &[String],
     progress: &Progress,
     cancel: &AtomicBool,
-) -> Result<(Source, LibraryExchange), ReadError> {
+) -> Result<(Source, Box<LibraryExchange>), ReadError> {
     let (format, path) = match pick {
         Pick::Source(source) => (source.format, source.path),
         Pick::Path(path) => recognize(&path).map_err(ReadError::Unknown)?,
@@ -1295,7 +1314,7 @@ fn read(
         path: exchange.source.path.clone(),
         modified: exchange.source.modified_unix_ms,
     };
-    Ok((source, exchange))
+    Ok((source, Box::new(exchange)))
 }
 
 // ── Export ────────────────────────────────────────────────────────────────────────────────

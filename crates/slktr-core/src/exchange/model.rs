@@ -1,5 +1,6 @@
 //! What a DJ library holds, without the habits of any one program.
 
+use super::volume::{Volume, source_key};
 use super::warning::{WarningKind, Warnings};
 use crate::track_meta::{BeatGrid, HotCue, ImportSource, MusicalKey};
 use serde::{Deserialize, Serialize};
@@ -24,11 +25,15 @@ pub enum ExchangeFormat {
     VirtualDj,
     /// The `Library.xml` of Apple Music and iTunes. Read only.
     AppleMusic,
+    /// Mixxx's `mixxxdb.sqlite`. Read only.
+    Mixxx,
+    /// The `export.pdb` that Rekordbox writes on a USB drive for players. Read only.
+    PioneerUsb,
 }
 
 impl ExchangeFormat {
     /// Everything that a library can be imported from.
-    pub const SOURCES: [Self; 8] = [
+    pub const SOURCES: [Self; 10] = [
         Self::M3u8,
         Self::Rekordbox,
         Self::Serato,
@@ -37,6 +42,8 @@ impl ExchangeFormat {
         Self::EngineDj,
         Self::VirtualDj,
         Self::AppleMusic,
+        Self::Mixxx,
+        Self::PioneerUsb,
     ];
 
     /// The reverse of [`Self::id`], for sources only.
@@ -56,6 +63,8 @@ impl ExchangeFormat {
             Self::EngineDj => "engine_dj",
             Self::VirtualDj => "virtualdj",
             Self::AppleMusic => "apple_music",
+            Self::Mixxx => "mixxx",
+            Self::PioneerUsb => "pioneer_usb",
         }
     }
 
@@ -70,6 +79,8 @@ impl ExchangeFormat {
             Self::EngineDj => "Engine DJ",
             Self::VirtualDj => "VirtualDJ",
             Self::AppleMusic => "Apple Music",
+            Self::Mixxx => "Mixxx",
+            Self::PioneerUsb => "Rekordbox USB",
         }
     }
 
@@ -85,6 +96,8 @@ impl ExchangeFormat {
             Self::EngineDj => "Engine DJ `m.db`",
             Self::VirtualDj => "VirtualDJ `database.xml`",
             Self::AppleMusic => "Apple Music XML",
+            Self::Mixxx => "Mixxx `mixxxdb.sqlite`",
+            Self::PioneerUsb => "Pioneer USB drive (`export.pdb`)",
         }
     }
 
@@ -99,9 +112,10 @@ impl ExchangeFormat {
             Self::Slktr => &[],
             Self::M3u8 => &["m3u8", "m3u"],
             Self::Serato => &["crate"],
-            Self::SeratoSqlite => &["sqlite"],
+            Self::SeratoSqlite | Self::Mixxx => &["sqlite"],
             Self::Traktor => &["nml"],
             Self::EngineDj => &["db"],
+            Self::PioneerUsb => &["pdb"],
             Self::Rekordbox | Self::VirtualDj | Self::AppleMusic => &["xml"],
         }
     }
@@ -141,6 +155,8 @@ impl ExchangeFormat {
             Self::EngineDj => ImportSource::EngineDj,
             Self::VirtualDj => ImportSource::VirtualDj,
             Self::AppleMusic => ImportSource::AppleMusic,
+            Self::Mixxx => ImportSource::Mixxx,
+            Self::PioneerUsb => ImportSource::PioneerUsb,
         }
     }
 
@@ -156,12 +172,15 @@ impl ExchangeFormat {
 pub enum Blocked {
     /// The program changed how it stores its library.
     UnknownVersion,
+    /// A USB drive for new players only. Its database is locked with a key.
+    OneLibrary,
 }
 
 impl Blocked {
     pub fn message(self) -> &'static str {
         match self {
             Self::UnknownVersion => "SLKTR cannot read this version.",
+            Self::OneLibrary => "OneLibrary USB drives are not supported yet.",
         }
     }
 }
@@ -176,6 +195,16 @@ pub struct SourceInfo {
     /// The program that wrote the source, when it says so, and that program's version.
     pub vendor: Option<String>,
     pub vendor_version: Option<String>,
+    /// The drive that the source is at home on, if it moves with that drive. The source is then
+    /// the same one at any letter, and another drive at this letter is another source.
+    pub volume: Option<Volume>,
+}
+
+impl SourceInfo {
+    /// What tells this source from every other one.
+    pub(super) fn key(&self) -> String {
+        source_key(&self.path, self.volume.as_ref())
+    }
 }
 
 /// One library or playlist, read from or on its way to another program.
@@ -451,6 +480,8 @@ impl SavedLoops {
 pub struct ExchangePlaylist {
     pub name: String,
     pub is_folder: bool,
+    /// The source keeps no order here. Another order is then not a change.
+    pub unordered: bool,
     pub tracks: Vec<usize>,
     pub children: Vec<ExchangePlaylist>,
 }
@@ -583,6 +614,74 @@ pub fn grid_from_markers(markers: &[TempoMarker], duration: Option<f64>) -> Opti
         downbeats,
         bars,
     ))
+}
+
+/// The fewest stretches of steady tempo that put every beat within `tolerance` seconds of its
+/// place. `None` when the beats make no grid.
+///
+/// `in_bar` numbers the beats, where 0, 4 and so on start a bar. `stated` is the tempo that the
+/// source gives from a beat on. It is used where the beats agree with it.
+pub(super) fn markers_from_beats(
+    beats: &[f64],
+    tolerance: f64,
+    in_bar: &dyn Fn(usize) -> i64,
+    stated: &dyn Fn(usize) -> Option<f64>,
+) -> Option<Vec<TempoMarker>> {
+    let ordered = beats.windows(2).all(|pair| pair[1] > pair[0]);
+    // Nothing in a track is further than this from its start.
+    let sane = beats.iter().all(|time| time.abs() <= 1.0e6);
+    if beats.len() < 2 || !ordered || !sane {
+        return None;
+    }
+    let mut markers = Vec::new();
+    let (mut first, mut start) = (0, beats[0]);
+    while first + 1 < beats.len() {
+        // The steps from beat to beat that suit all beats so far.
+        let (mut least, mut most) = (0.0f64, f64::INFINITY);
+        let mut next = first + 1;
+        let mut new_bar = false;
+        while let Some(&time) = beats.get(next) {
+            let count = (next - first) as f64;
+            let low = least.max((time - tolerance - start) / count);
+            let high = most.min((time + tolerance - start) / count);
+            new_bar = (in_bar(next) - in_bar(first) - (next - first) as i64).rem_euclid(4) != 0;
+            if low > high || new_bar {
+                break;
+            }
+            (least, most) = (low, high);
+            next += 1;
+        }
+        let last = next - 1;
+        let count = (last - first) as f64;
+        let step = if last > first {
+            stated(first)
+                .map(|bpm| 60.0 / bpm)
+                .filter(|step| (least..=most).contains(step))
+                .unwrap_or_else(|| ((beats[last] - start) / count).clamp(least, most))
+        } else {
+            // One beat before the count starts again.
+            beats[next] - start
+        };
+        let bpm = 60.0 / step;
+        if !crate::track_meta::is_valid_bpm(bpm) {
+            return None;
+        }
+        let marker = TempoMarker::on_beat(start, bpm, in_bar(first));
+        let end = start + count * step;
+        let stop = if new_bar { beats[next] } else { end };
+        // Not a stretch that ends before the track starts.
+        if stop > marker.start || next == beats.len() {
+            markers.push(marker);
+        }
+        if new_bar {
+            (first, start) = (next, beats[next]);
+        } else if last > first {
+            (first, start) = (last, end);
+        } else {
+            return None;
+        }
+    }
+    Some(markers)
 }
 
 /// The reverse of [`grid_from_markers`]: one marker wherever the distance between beats changes.

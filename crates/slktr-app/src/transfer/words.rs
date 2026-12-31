@@ -82,6 +82,11 @@ pub(crate) fn blocked(locale: Locale, reason: Blocked) -> &'static str {
             reason.message(),
             "SLKTR no puede leer esta versión.",
         ),
+        Blocked::OneLibrary => pick(
+            locale,
+            reason.message(),
+            "Las memorias USB OneLibrary aún no son compatibles.",
+        ),
     }
 }
 
@@ -310,6 +315,13 @@ fn left_name(locale: Locale, name: &str) -> String {
         "exact track color" => "color exacto",
         "second entry of one file" => "archivos repetidos",
         "folders" => "carpetas",
+        "composer" => "compositor",
+        "label" => "sello",
+        "year" => "año",
+        "grouping" => "grupo",
+        "album artist" => "artista del álbum",
+        "original artist" => "artista original",
+        "intro and outro" => "intro y outro",
         other => other,
     }
     .to_owned()
@@ -446,6 +458,25 @@ fn sentence(locale: Locale, warning: &Warning, shown: usize) -> String {
         MissingPart => en_es(
             format!("Parts of the library were not found: {names}."),
             format!("No se encontraron partes de la biblioteca: {names}."),
+        ),
+        HiddenTrack => en_es(
+            format!("{} left out: hidden in Mixxx.", track()),
+            format!("{} sin incluir: están ocultas en Mixxx.", track()),
+        ),
+        UnorderedCrate => {
+            let what = crates(locale, warning.count);
+            en_es(
+                format!("{what} without an order, sorted by artist."),
+                format!("{what} sin orden, por artista."),
+            )
+        }
+        PlaysFromDrive => en_es(
+            "These tracks play only while this drive is connected.".into(),
+            "Estas pistas solo suenan con esta unidad conectada.".into(),
+        ),
+        UnknownDrive => en_es(
+            "This drive has no ID, so SLKTR cannot tell it from another one.".into(),
+            "Esta unidad no tiene ID: SLKTR no puede distinguirla de otra.".into(),
         ),
         MemoryCue => {
             let what = c(("memory cue", "memory cue"), ("memory cues", "memory cues"));

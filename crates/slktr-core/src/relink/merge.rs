@@ -565,7 +565,10 @@ pub fn apply_duplicate_merge(
     for duplicate in &preview.duplicates {
         check_fingerprint(duplicate)?;
         merge_memberships(&tx, &duplicate.key, &preview.kept.key)?;
-        replacements.insert(duplicate.key.as_str(), (path, preview.kept.fingerprint));
+        replacements.insert(
+            duplicate.key.as_str(),
+            (path, Some(preview.kept.fingerprint)),
+        );
         if tx
             .execute("DELETE FROM tracks WHERE path_key = ?1", [&duplicate.key])
             .map_err(sql_error)?

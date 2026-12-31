@@ -1,6 +1,7 @@
 //! Made-up computers. No test looks at the folders or drives of this one.
 
 use super::super::detect::*;
+use super::super::volume::Drive;
 use super::super::*;
 use super::import::Lab;
 use super::{TempDir, contents, link, slashes};
@@ -31,6 +32,7 @@ fn computer(system: System) -> (TempDir, Places) {
         drives: vec![dir.0.join("usb"), dir.0.join("disk")],
         network: vec![dir.0.join("nas")],
         drives_known: true,
+        ask: |_| Drive::Folder,
     };
     (dir, places)
 }
@@ -81,6 +83,22 @@ fn every_program_is_found_where_it_keeps_its_library() {
             (AppleMusic, "home/Music/Music/Library.xml", false),
             (AppleMusic, "home/Music/iTunes/iTunes Library.xml", false),
         ];
+        let mixxx = match system {
+            System::Linux => "home/.mixxx/mixxxdb.sqlite".to_owned(),
+            _ => format!("home/{data}/Mixxx/mixxxdb.sqlite"),
+        };
+        let mixxx_alone = match system {
+            System::Windows => None,
+            System::Mac => Some(
+                "home/Library/Containers/org.mixxx.mixxx/Data/Library/Application Support/Mixxx/\
+                 mixxxdb.sqlite",
+            ),
+            System::Linux => Some("home/.var/app/org.mixxx.Mixxx/.mixxx/mixxxdb.sqlite"),
+        };
+        expected.push((Mixxx, &mixxx, false));
+        expected.extend(mixxx_alone.map(|path| (Mixxx, path, false)));
+        expected.push((PioneerUsb, "usb/PIONEER/rekordbox/export.pdb", true));
+        expected.push((PioneerUsb, "disk/.PIONEER/rekordbox/export.pdb", true));
         let mac_only = "home/Library/Pioneer/rekordbox/rekordbox.xml";
         dir.write(mac_only, "x");
         if system == System::Mac {
@@ -123,7 +141,7 @@ fn every_program_is_found_where_it_keeps_its_library() {
     }
 }
 
-const SOURCES: [ExchangeFormat; 8] = ExchangeFormat::SOURCES;
+const SOURCES: [ExchangeFormat; 10] = ExchangeFormat::SOURCES;
 
 #[test]
 fn a_computer_without_any_library_is_not_an_error() {
@@ -313,6 +331,7 @@ fn recorded(dir: &TempDir, format: ExchangeFormat, name: &str) -> RecordedSource
         path,
         imported_unix_ms: None,
         mirrored: true,
+        volume: None,
         state,
     }
 }
@@ -332,7 +351,7 @@ fn an_import_records_what_a_later_look_compares() {
     assert!(!source.mirrored && source.imported_unix_ms > Some(1_600_000_000_000));
 
     let (_dir, places) = computer(System::Linux);
-    let look = || check_sources(&places, &sources, LONG, GO)[0];
+    let look = || check_sources(&places, &mut sources.clone(), LONG, GO)[0];
     assert_eq!(look(), SourceStatus::Unchanged);
     lab.dir.write("home/set.m3u8", text + "x.mp3\n");
     assert_eq!(look(), SourceStatus::Updated);
@@ -353,7 +372,7 @@ fn every_file_of_a_source_counts() {
     dir.write("home/_Serato_/database V2", "database");
     dir.write("home/_Serato_/Subcrates/a.crate", "crate");
     let check =
-        |source: &RecordedSource| check_sources(&places, std::slice::from_ref(source), LONG, GO)[0];
+        |source: &RecordedSource| check_sources(&places, &mut [source.clone()], LONG, GO)[0];
     for (format, source, part) in [
         (EngineDj, "m.db", "m.db"),
         (EngineDj, "m.db", "m.db-wal"),
@@ -423,10 +442,10 @@ fn a_source_on_the_network_is_not_checked() {
     sources.push(gone);
     use SourceStatus::*;
     assert_eq!(
-        check_sources(&places, &sources, LONG, GO),
+        check_sources(&places, &mut sources, LONG, GO),
         [NotChecked, NotChecked, NotChecked, NotFound]
     );
-    let cancelled = check_sources(&places, &sources, LONG, &|| true);
+    let cancelled = check_sources(&places, &mut sources, LONG, &|| true);
     assert_eq!(cancelled, [NotChecked; 4]);
 }
 
@@ -442,7 +461,7 @@ fn a_list_folder_on_the_network_is_not_opened() {
     );
     for folder in ["MyLists", "MyLists/Sub"] {
         places.network = vec![dir.0.join("home/VirtualDJ").join(folder)];
-        let status = check_sources(&places, std::slice::from_ref(&source), LONG, GO);
+        let status = check_sources(&places, &mut [source.clone()], LONG, GO);
         assert_eq!(status, [SourceStatus::NotChecked], "{folder}");
     }
 }

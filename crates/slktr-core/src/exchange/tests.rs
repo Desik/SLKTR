@@ -6,6 +6,8 @@ mod engine_dj;
 mod export;
 mod formats;
 mod import;
+mod mixxx;
+mod pioneer;
 mod serato;
 mod serato_sqlite;
 mod traktor;

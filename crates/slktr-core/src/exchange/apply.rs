@@ -5,7 +5,7 @@ use super::model::SavedLoops;
 use super::plan::{ImportPreview, ImportSummary, PlannedTrack, analysis_of, find_source, title_of};
 use crate::crate_list::{CrateEntry, MediaKind};
 use crate::db::{AnaRow, Cols, LibraryDb, cache_with, enum_name, exec, insert_row, store_cached};
-use crate::track_meta::{CachedTrackAnalysis, path_cache_key};
+use crate::track_meta::CachedTrackAnalysis;
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 
@@ -51,6 +51,9 @@ pub fn apply_import(db: &mut LibraryDb, preview: &ImportPreview) -> Result<Impor
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(fail)?;
     preview.revision.check(&tx)?;
+    if let Some(moves) = &preview.moves {
+        moves.apply(&tx)?;
+    }
     let source = write_source(&tx, preview)?;
     for track in &preview.tracks {
         write_track(&tx, preview, source, track)?;
@@ -86,7 +89,7 @@ fn write_source(conn: &Connection, preview: &ImportPreview) -> Result<i64, Strin
         params![
             exchange.format.id(),
             source.path.to_string_lossy(),
-            path_cache_key(&source.path),
+            source.key(),
             source
                 .modified_unix_ms
                 .and_then(|ms| i64::try_from(ms).ok()),
@@ -282,13 +285,17 @@ fn write_tree(conn: &Connection, preview: &ImportPreview, source: i64) -> Result
         "INSERT INTO imported_crates (scope, id, name, source, origin, playlists_json, sort_order)
          VALUES ('library', ?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(sort_order), -1) + 1
                                                  FROM imported_crates WHERE scope = 'library'))
-         ON CONFLICT (scope, id) DO UPDATE SET playlists_json = excluded.playlists_json",
+         ON CONFLICT (scope, id) DO UPDATE SET playlists_json = excluded.playlists_json,
+            name = CASE WHEN ?6 THEN excluded.name ELSE name END,
+            origin = CASE WHEN ?6 THEN excluded.origin ELSE origin END",
         params![
             preview.tree.id,
             exchange.name,
             enum_name(&exchange.format.import_source())?,
             exchange.source.path.to_string_lossy(),
-            playlists
+            playlists,
+            // Both have the letter of the drive.
+            exchange.source.volume.is_some()
         ],
     )?;
     exec(

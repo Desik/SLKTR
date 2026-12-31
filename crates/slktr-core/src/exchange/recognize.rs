@@ -1,6 +1,6 @@
 //! Tells which program a file or folder that the user chose belongs to.
 
-use super::model::ExchangeFormat;
+use super::model::{Blocked, ExchangeFormat};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -25,11 +25,25 @@ pub fn recognize(path: &Path) -> Result<(ExchangeFormat, PathBuf), String> {
             (VirtualDj, "database.xml"),
             (VirtualDj, "VirtualDJ/database.xml"),
             (Traktor, "collection.nml"),
+            (Mixxx, "mixxxdb.sqlite"),
+            (PioneerUsb, "PIONEER/rekordbox/export.pdb"),
+            (PioneerUsb, ".PIONEER/rekordbox/export.pdb"),
+            (PioneerUsb, "rekordbox/export.pdb"),
+            (PioneerUsb, "export.pdb"),
         ] {
             let inside: PathBuf = path.join(inside).components().collect();
             if inside.exists() && (format != VirtualDj || xml_format(&inside) == Some(VirtualDj)) {
                 return Ok((format, inside));
             }
+        }
+        let newer = [
+            "PIONEER/rekordbox/exportLibrary.db",
+            ".PIONEER/rekordbox/exportLibrary.db",
+            "rekordbox/exportLibrary.db",
+            "exportLibrary.db",
+        ];
+        if newer.iter().any(|inside| path.join(inside).is_file()) {
+            return Err(Blocked::OneLibrary.message().into());
         }
         return Err("There is no DJ library in this folder.".into());
     }
@@ -38,6 +52,21 @@ pub fn recognize(path: &Path) -> Result<(ExchangeFormat, PathBuf), String> {
     }
     if named(path, "m.db") {
         return known(EngineDj);
+    }
+    if named(path, "mixxxdb.sqlite") {
+        return known(Mixxx);
+    }
+    if named(path, "export.pdb") {
+        return known(PioneerUsb);
+    }
+    if named(path, "exportLibrary.db") {
+        // A drive for all players has the older library beside it.
+        let older = path.with_file_name("export.pdb");
+        return if older.is_file() {
+            Ok((PioneerUsb, older))
+        } else {
+            Err(Blocked::OneLibrary.message().into())
+        };
     }
     let extension = path.extension().unwrap_or_default().to_string_lossy();
     match extension.to_ascii_lowercase().as_str() {

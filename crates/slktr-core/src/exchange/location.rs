@@ -109,6 +109,14 @@ pub fn parse_location(text: &str) -> Result<PathBuf, LocationError> {
     clean(text)
 }
 
+/// Reads an absolute path of a program that writes `/` on every system, as Mixxx does.
+pub(super) fn parse_native(text: &str) -> Result<PathBuf, LocationError> {
+    if style_of(text) == Some(Style::Windows) {
+        return clean(&text.replace(['/', '\\'], WINDOWS_SEPARATOR.encode_utf8(&mut [0; 4])));
+    }
+    parse_location(text)
+}
+
 /// Reads one playlist line. Relative paths start in `base`, the folder of the playlist.
 pub fn parse_entry(text: &str, base: &Path) -> Result<PathBuf, LocationError> {
     if is_file_uri(text) || has_scheme(text) || style_of(text).is_some() {

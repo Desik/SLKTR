@@ -10,7 +10,9 @@
 
 use super::location::network_host;
 use super::model::{Blocked, ExchangeFormat};
+use super::pioneer;
 use super::state::{RecordedSource, SourceStatus};
+use super::volume::{AskDrive, Drive, Volume, drive_at, source_key};
 use crate::track_meta::{FileFingerprint, path_cache_key};
 use std::collections::HashSet;
 use std::fs;
@@ -52,6 +54,8 @@ pub struct Places {
     /// False when the system did not say which drives there are. Then only the drive of the home
     /// folder is used on Windows, and nothing at all elsewhere.
     pub drives_known: bool,
+    /// Tells which drive is at the root of a drive.
+    pub(super) ask: AskDrive,
 }
 
 /// A library that is there.
@@ -65,6 +69,8 @@ pub struct Found {
     pub on_drive: bool,
     /// It is shown with this reason, but cannot be imported.
     pub blocked: Option<Blocked>,
+    /// See [`super::SourceInfo::volume`].
+    pub volume: Option<Volume>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,7 +117,9 @@ pub fn detect(places: &Places, limit: Duration, cancelled: &dyn Fn() -> bool) ->
         )
     });
     let mut seen = HashSet::new();
-    found.retain(|found| seen.insert((found.format, path_cache_key(&found.path))));
+    found.retain(|found| {
+        seen.insert((found.format, source_key(&found.path, found.volume.as_ref())))
+    });
     Detection {
         found,
         unanswered,
@@ -121,37 +129,65 @@ pub fn detect(places: &Places, limit: Duration, cancelled: &dyn Fn() -> bool) ->
 
 /// Tells for each source whether it changed since its import, in the same order.
 ///
-/// A source on a network or on a drive that does not answer is [`SourceStatus::NotChecked`].
+/// A source on a network or on a drive that does not answer is [`SourceStatus::NotChecked`]. One
+/// that is at home on a USB drive is looked for on all of them, and gets the path that it has now.
 pub fn check_sources(
     places: &Places,
-    sources: &[RecordedSource],
+    sources: &mut [RecordedSource],
     limit: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Vec<SourceStatus> {
+    type Answers = Vec<(usize, SourceStatus, PathBuf)>;
     let shared = Arc::new(places.clone());
     let mut by_root: Vec<(PathBuf, Vec<(usize, RecordedSource)>)> = Vec::new();
+    let mut moving = Vec::new();
     for (index, source) in sources.iter().enumerate() {
+        if source.volume.is_some() {
+            moving.push((index, source.clone()));
+            continue;
+        }
         let root = places.root_of(&source.path);
         match by_root.iter_mut().find(|(known, _)| *known == root) {
             Some((_, sources)) => sources.push((index, source.clone())),
             None => by_root.push((root, vec![(index, source.clone())])),
         }
     }
-    let jobs = by_root
+    let mut jobs: Vec<Job<Answers>> = by_root
         .into_iter()
         .map(|(root, sources)| {
             let places = Arc::clone(&shared);
             Job::new(&root, move || {
                 sources
                     .into_iter()
-                    .map(|(index, source)| (index, places.status(&source)))
-                    .collect::<Vec<_>>()
+                    .map(|(index, source)| (index, places.status(&source), source.path))
+                    .collect()
             })
         })
         .collect();
+    let mut drives = HashSet::new();
+    if !moving.is_empty() && places.drives_known {
+        for drive in places.drives.iter().take(MAX_DRIVES) {
+            drives.insert(drive.clone());
+            let (places, moving, root) = (Arc::clone(&shared), moving.clone(), drive.clone());
+            jobs.push(Job::new(drive, move || places.on_drive(&root, moving)));
+        }
+    }
     let mut statuses = vec![SourceStatus::NotChecked; sources.len()];
-    for (index, status) in run(jobs, limit, cancelled).0.into_iter().flatten() {
+    let (answers, unanswered) = run(jobs, limit, cancelled);
+    if places.drives_known && !unanswered.iter().any(|root| drives.contains(root)) {
+        // Every drive says that it is another one.
+        for (index, source) in &moving {
+            if !places.is_network(&source.path) {
+                statuses[*index] = SourceStatus::NotFound;
+            }
+        }
+    }
+    let mut answers: Vec<_> = answers.into_iter().flatten().collect();
+    // A drive that does not say which one it is comes before the one that does.
+    answers.sort_by_key(|(_, status, _)| *status != SourceStatus::NotChecked);
+    for (index, status, path) in answers {
         statuses[index] = status;
+        sources[index].move_to(path);
     }
     statuses
 }
@@ -186,9 +222,23 @@ fn home_libraries(places: &Places) -> Vec<Found> {
         (AppleMusic, music.join("Library.xml")),
         (AppleMusic, documents.join("Library.xml")),
     ];
-    if places.system == System::Mac {
-        let pioneer = home.join("Library/Pioneer/rekordbox/rekordbox.xml");
-        candidates.push((Rekordbox, pioneer));
+    match places.system {
+        System::Windows => candidates.push((Mixxx, data.join("Mixxx/mixxxdb.sqlite"))),
+        System::Mac => {
+            let pioneer = home.join("Library/Pioneer/rekordbox/rekordbox.xml");
+            candidates.push((Rekordbox, pioneer));
+            candidates.push((Mixxx, data.join("Mixxx/mixxxdb.sqlite")));
+            // macOS gives Mixxx a folder of its own.
+            let own = home.join("Library/Containers/org.mixxx.mixxx/Data");
+            let own = own.join("Library/Application Support/Mixxx/mixxxdb.sqlite");
+            candidates.push((Mixxx, own));
+        }
+        System::Linux => {
+            candidates.push((Mixxx, home.join(".mixxx/mixxxdb.sqlite")));
+            // The one from Flathub.
+            let own = home.join(".var/app/org.mixxx.Mixxx/.mixxx/mixxxdb.sqlite");
+            candidates.push((Mixxx, own));
+        }
     }
     let native = documents.join("Native Instruments");
     if let Look::At(real) = places.look(&native)
@@ -208,12 +258,37 @@ fn home_libraries(places: &Places) -> Vec<Found> {
 /// The programs that keep a library on each drive with music.
 fn drive_libraries(places: &Places, root: &Path) -> Vec<Found> {
     use ExchangeFormat::*;
-    let candidates = vec![
+    let mut candidates = vec![
         (Serato, root.join("_Serato_")),
         (EngineDj, root.join("Engine Library/Database2/m.db")),
         (VirtualDj, root.join("VirtualDJ/database.xml")),
     ];
-    libraries(places, candidates, true)
+    for folder in pioneer::FOLDERS {
+        candidates.push((PioneerUsb, root.join(folder).join(pioneer::DATABASE)));
+    }
+    let mut found = libraries(places, candidates, true);
+    let mut players = found.iter_mut().filter(|found| found.format == PioneerUsb);
+    if let Some(first) = players.next() {
+        if let Drive::Known(volume) = (places.ask)(root) {
+            first.volume = Some(volume);
+        }
+        // One drive has one such library. Only a Mac can show both names.
+        drop(players);
+        let mut seen = false;
+        found.retain(|found| found.format != PioneerUsb || !std::mem::replace(&mut seen, true));
+        return found;
+    }
+    // Without the older library, only a newer one is left.
+    let newer = pioneer::FOLDERS.map(|folder| {
+        let path = root.join(folder).join(pioneer::ONE_LIBRARY);
+        (PioneerUsb, path)
+    });
+    let newer = libraries(places, newer.into(), true);
+    found.extend(newer.into_iter().take(1).map(|found| Found {
+        blocked: Some(Blocked::OneLibrary),
+        ..found
+    }));
+    found
 }
 
 fn libraries(
@@ -244,6 +319,7 @@ fn libraries(
                 modified_unix_ms: main.modified_unix_ms,
                 on_drive,
                 blocked: None,
+                volume: None,
             })
         })
         .collect()
@@ -355,6 +431,38 @@ impl Places {
             Look::Missing => SourceStatus::NotFound,
             Look::At(_) => source.status(&|part| self.look(part) != Look::Network),
         }
+    }
+
+    /// The sources that are at home on the drive at `root`, and how they are.
+    fn on_drive(
+        &self,
+        root: &Path,
+        sources: Vec<(usize, RecordedSource)>,
+    ) -> Vec<(usize, SourceStatus, PathBuf)> {
+        let mut drive = None;
+        let mut found = Vec::new();
+        for (index, mut source) in sources {
+            let Some(volume) = source.volume.clone() else {
+                continue;
+            };
+            let Ok(inside) = source.path.strip_prefix(&volume.root).map(Path::to_owned) else {
+                continue;
+            };
+            let old = std::mem::take(&mut source.path);
+            source.path = root.join(&inside);
+            // Most drives have no such file. Only those that do have to say which one they are.
+            if !matches!(self.look(&source.path), Look::At(_)) {
+                continue;
+            }
+            match drive.get_or_insert_with(|| (self.ask)(root)) {
+                Drive::Known(here) if here.id == volume.id => {
+                    found.push((index, self.status(&source), source.path));
+                }
+                Drive::Unknown => found.push((index, SourceStatus::NotChecked, old)),
+                _ => {}
+            }
+        }
+        found
     }
 
     /// What a path shares its waiting time with: its drive, or everything else.
@@ -471,11 +579,14 @@ impl Places {
                 Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
             });
             let arguments = ["-NoProfile", "-NonInteractive", "-Command", ASK_WINDOWS];
-            let answer = program.and_then(|program| output(&program, &arguments, wait));
+            let answer = program
+                .and_then(|program| output(&program, &arguments, wait))
+                .and_then(|answer| String::from_utf8(answer).ok());
             Self::windows(home, answer.as_deref().unwrap_or_default())
         } else if cfg!(target_os = "macos") {
             // This lists what is mounted, from memory.
-            let answer = output(Path::new("/sbin/mount"), &[], wait);
+            let answer = output(Path::new("/sbin/mount"), &[], wait)
+                .and_then(|answer| String::from_utf8(answer).ok());
             Self::mac(home, answer.as_deref())
         } else {
             Self::linux(
@@ -485,7 +596,8 @@ impl Places {
         }
     }
 
-    fn new(system: System, home: PathBuf, data: &str) -> Self {
+    /// The usual folders below `home`, without any drive.
+    pub fn new(system: System, home: PathBuf, data: &str) -> Self {
         Self {
             system,
             documents: home.join("Documents"),
@@ -495,6 +607,7 @@ impl Places {
             drives: Vec::new(),
             network: Vec::new(),
             drives_known: false,
+            ask: drive_at,
         }
     }
 
@@ -556,17 +669,7 @@ impl Places {
         ];
         let mut places = Self::new(System::Linux, home, ".local/share");
         places.drives_known = mounts.is_some();
-        for line in mounts.unwrap_or_default().lines() {
-            let mut fields = line.split(' ');
-            let (Some(_), Some(folder), Some(kind)) = (fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            let folder = folder
-                .replace(r"\040", " ")
-                .replace(r"\011", "\t")
-                .replace(r"\012", "\n")
-                .replace(r"\134", r"\");
+        for (_, folder, kind) in mounts_in(mounts.unwrap_or_default()) {
             let roots = ["/media", "/run/media", "/mnt"];
             places.mounted(PathBuf::from(folder), LOCAL.contains(&kind), &roots);
         }
@@ -589,8 +692,30 @@ impl Places {
     }
 }
 
+/// The device, folder and file system of each line.
+fn mounts_in(mounts: &str) -> impl Iterator<Item = (&str, String, &str)> {
+    mounts.lines().filter_map(|line| {
+        let mut fields = line.split(' ');
+        let (device, folder, kind) = (fields.next()?, fields.next()?, fields.next()?);
+        let folder = folder
+            .replace(r"\040", " ")
+            .replace(r"\011", "\t")
+            .replace(r"\012", "\n")
+            .replace(r"\134", r"\");
+        Some((device, folder, kind))
+    })
+}
+
+/// The device that is at `folder` in the lines of `/proc/self/mounts`. The last one counts.
+pub(super) fn mounted_device(mounts: &str, folder: &Path) -> Option<String> {
+    mounts_in(mounts)
+        .filter(|(_, at, _)| Path::new(at) == folder)
+        .last()
+        .map(|(device, _, _)| device.to_owned())
+}
+
 /// What a program of the system writes, or `None` when it fails or takes too long.
-fn output(program: &Path, arguments: &[&str], limit: Duration) -> Option<String> {
+pub(super) fn output(program: &Path, arguments: &[&str], limit: Duration) -> Option<Vec<u8>> {
     let mut command = Command::new(program);
     command
         .args(arguments)
@@ -616,6 +741,5 @@ fn output(program: &Path, arguments: &[&str], limit: Duration) -> Option<String>
         let _ = child.kill();
     }
     let status = child.wait().ok()?;
-    let text = String::from_utf8(bytes?).ok()?;
-    status.success().then_some(text)
+    bytes.filter(|_| status.success())
 }

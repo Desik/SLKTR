@@ -10,7 +10,8 @@
 //! of a file or folder that the user chose.
 //!
 //! An export goes from [`export_library`] through [`plan_export`], which writes nothing, to
-//! [`run_export`]. [`serato_sqlite`], [`engine_dj`], [`virtual_dj`] and [`apple_music`] have none.
+//! [`run_export`]. [`serato_sqlite`], [`engine_dj`], [`virtual_dj`], [`apple_music`], [`mixxx`] and
+//! [`pioneer`] have none.
 //! [`plan_marks`] and [`write_file_marks`] put cues into the music files, for Serato.
 //!
 //! [`detect`] looks where the libraries of other programs usually are, and
@@ -32,7 +33,10 @@ mod legacy;
 mod library;
 mod location;
 pub mod m3u8;
+pub mod mixxx;
 mod model;
+mod moves;
+pub mod pioneer;
 mod plan;
 mod recognize;
 pub mod rekordbox;
@@ -44,6 +48,7 @@ mod state;
 mod tests;
 pub mod traktor;
 pub mod virtual_dj;
+mod volume;
 mod warning;
 mod xml;
 
@@ -67,6 +72,7 @@ pub use plan::{
 };
 pub use recognize::recognize;
 pub use state::{RecordedSource, SourceStatus, recorded_sources};
+pub use volume::{Volume, source_key};
 pub use warning::{Warning, WarningKind, Warnings};
 
 use std::path::{Path, PathBuf};
@@ -100,6 +106,8 @@ pub fn read_source(
         ExchangeFormat::EngineDj => engine_dj::read(path, cancelled),
         ExchangeFormat::VirtualDj => virtual_dj::read(path, cancelled),
         ExchangeFormat::AppleMusic => apple_music::read(path, cancelled),
+        ExchangeFormat::Mixxx => mixxx::read(path, cancelled),
+        ExchangeFormat::PioneerUsb => pioneer::read(path, cancelled),
     }
 }
 
@@ -134,6 +142,7 @@ fn source_info(format: ExchangeFormat, path: &Path) -> SourceInfo {
         size: state.map(|state| state.size),
         vendor: None,
         vendor_version: None,
+        volume: None,
     }
 }
 

@@ -3,8 +3,9 @@
 use super::details::{Details, Field, StoredTrack};
 use super::location::network_host;
 use super::model::{ExchangePlaylist, ExchangeTrack, LibraryExchange};
+use super::moves::Moves;
 use super::warning::{WarningKind, Warnings};
-use crate::crate_list::{is_supported_audio, virtual_crate_id};
+use crate::crate_list::is_supported_audio;
 use crate::db::{LibraryDb, query, query_params};
 use crate::relink::Revision;
 use crate::track_meta::{
@@ -148,6 +149,8 @@ pub struct ImportPreview {
     /// Sources keys that a Mirror import releases.
     pub(super) released: Vec<String>,
     pub(super) tree: PlannedTree,
+    /// The drive of the source got another letter.
+    pub(super) moves: Option<Moves>,
     pub(super) revision: Revision,
 }
 
@@ -241,7 +244,16 @@ pub fn preview_import(
         .unchecked_transaction()
         .map_err(|error| format!("library.db: {error}"))?;
     let source_id = find_source(&conn, &exchange)?;
-    let prior = read_prior(&conn, source_id)?;
+    let moves = match source_id {
+        Some(id) => Moves::plan(&conn, &exchange, id, cancelled)?,
+        None => None,
+    };
+    // The rest sees the library as if its drive had always had this letter. That is tried on a copy
+    // in memory, because a change here would lock the library for as long as the files are checked.
+    let moved = moves.as_ref().map(|moves| moves.try_on_copy(&conn));
+    let moved = moved.transpose()?;
+    let library: &Connection = moved.as_ref().unwrap_or(&conn);
+    let prior = read_prior(library, source_id)?;
     let complete = exchange.complete;
     for track in &mut exchange.tracks {
         // Where nobody looked, the last known details still stand.
@@ -250,7 +262,7 @@ pub fn preview_import(
             track.fill_unread(last, complete);
         }
     }
-    let mut plan = Planner::new(&conn, &exchange, options, source_id, prior)?;
+    let mut plan = Planner::new(library, &exchange, options, source_id, prior)?;
     for (index, track) in exchange.tracks.iter().enumerate() {
         if cancelled() {
             return Err("Import cancelled".into());
@@ -308,6 +320,7 @@ pub fn preview_import(
         removals,
         released,
         tree,
+        moves,
         revision,
     })
 }
@@ -527,9 +540,7 @@ impl<'a> Planner<'a> {
     /// Joins the source's playlists with the tree that is stored for it. The library's own crates
     /// are never part of this.
     fn tree(&mut self, removing: bool) -> Result<PlannedTree, String> {
-        let source = self.exchange.format.import_source();
-        let origin = Some(self.exchange.source.path.as_path());
-        let id = virtual_crate_id(source, origin, &self.exchange.name);
+        let id = tree_id(self.exchange);
         let stored: Option<String> = self
             .conn
             .query_row(
@@ -824,6 +835,16 @@ impl Joiner<'_, '_> {
         let known: HashSet<&String> = old_keys.iter().collect();
         self.planner.summary.entries_added +=
             new_keys.iter().filter(|key| !known.contains(key)).count();
+        let mut in_order: Vec<(ImportedTrack, String)> = tracks.into_iter().zip(new_keys).collect();
+        if new.unordered {
+            // The source has no order, so the one from before stands. New tracks come last.
+            let mut before = HashMap::new();
+            for (at, key) in old_keys.iter().enumerate() {
+                before.entry(key).or_insert(at);
+            }
+            in_order.sort_by_key(|(_, key)| before.get(key).copied().unwrap_or(usize::MAX));
+        }
+        let (mut tracks, new_keys): (Vec<_>, Vec<_>) = in_order.into_iter().unzip();
         let written: HashSet<&String> = new_keys.iter().collect();
         let mut kept = Vec::new();
         let mut removed = 0;
@@ -975,13 +996,20 @@ fn imported_track(source: &ExchangeTrack, planned: &PlannedTrack) -> ImportedTra
     }
 }
 
+/// The name of the tree of a source in `imported_crates`, as
+/// [`crate::crate_list::virtual_crate_id`] makes it.
+pub(super) fn tree_id(exchange: &LibraryExchange) -> String {
+    let label = exchange.format.import_source().label().to_ascii_lowercase();
+    format!("{label}:{}", exchange.source.key())
+}
+
 pub(super) fn find_source(
     conn: &Connection,
     exchange: &LibraryExchange,
 ) -> Result<Option<i64>, String> {
     conn.query_row(
         "SELECT id FROM import_sources WHERE format = ?1 AND source_path_key = ?2",
-        params![exchange.format.id(), path_cache_key(&exchange.source.path)],
+        params![exchange.format.id(), exchange.source.key()],
         |row| row.get(0),
     )
     .optional()

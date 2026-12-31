@@ -62,6 +62,14 @@ pub enum WarningKind {
     UnknownVersion,
     /// A file or folder that belongs to the source is not there.
     MissingPart,
+    /// Tracks that the DJ took out of the source, which only hides them there.
+    HiddenTrack,
+    /// Crates whose source keeps no order. The tracks are sorted by artist and title.
+    UnorderedCrate,
+    /// The music is on the drive of the source, and is gone when that drive is.
+    PlaysFromDrive,
+    /// The drive does not say which one it is, so another one could take its place.
+    UnknownDrive,
     // Fitting into SLKTR
     /// Memory cues have no place in SLKTR. They stay with the source record.
     MemoryCue,
@@ -162,6 +170,12 @@ impl Warning {
             ProtectedFile => format!("Skipped {n} copy-protected file(s)."),
             UnknownVersion => format!("SLKTR does not know version {examples} of this library."),
             MissingPart => format!("{n} part(s) of the library were not found: {examples}."),
+            HiddenTrack => format!("Left out {n} track(s) that are hidden there."),
+            UnorderedCrate => format!("{n} crate(s) have no order there: sorted by artist."),
+            PlaysFromDrive => "These tracks play only while this drive is connected.".to_owned(),
+            UnknownDrive => {
+                "This drive has no ID, so SLKTR cannot tell it from another one.".to_owned()
+            }
             MemoryCue => {
                 format!("{n} memory cue(s) are not shown, because SLKTR has hot cues only.")
             }
@@ -279,6 +293,7 @@ impl Warnings {
             WarningKind::OtherDrive,
             WarningKind::UnknownVersion,
             WarningKind::MissingPart,
+            WarningKind::UnknownDrive,
         ]
         .into_iter()
         .any(|kind| self.count(kind) > 0)

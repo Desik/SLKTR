@@ -437,7 +437,7 @@ pub fn apply_relink(db: &mut LibraryDb, preview: &RelinkPreview) -> Result<usize
         if row.in_tracks {
             move_track(&tx, row, &new_key, path, current)?;
         }
-        replacements.insert(row.key.as_str(), (path, current));
+        replacements.insert(row.key.as_str(), (path, Some(current)));
         applied += 1;
     }
     for root in preview.roots.iter().filter(|root| root.issue.is_none()) {
@@ -485,17 +485,56 @@ fn move_track(
         return Err(format!("Relink source changed: {}", row.old.display()));
     }
     if row.key != new_key {
-        for sql in [
-            "UPDATE track_tags SET path_key = ?2 WHERE path_key = ?1",
-            "UPDATE crate_tracks SET path_key = ?2 WHERE path_key = ?1",
-            "UPDATE prepare_tracks SET path_key = ?2 WHERE path_key = ?1",
-            "UPDATE deck_tracks SET path_key = ?2 WHERE path_key = ?1",
-        ] {
-            conn.execute(sql, params![row.key, new_key])
-                .map_err(sql_error)?;
-        }
-        repoint_decks(conn, &row.key, new_key)?;
-        repoint_import_members(conn, &row.key, new_key)?;
+        follow_track(conn, &row.key, new_key)?;
     }
     Ok(())
+}
+
+/// Everything that names a track by its key follows it.
+fn follow_track(conn: &Connection, old_key: &str, new_key: &str) -> Result<()> {
+    for sql in [
+        "UPDATE track_tags SET path_key = ?2 WHERE path_key = ?1",
+        "UPDATE crate_tracks SET path_key = ?2 WHERE path_key = ?1",
+        "UPDATE prepare_tracks SET path_key = ?2 WHERE path_key = ?1",
+        "UPDATE deck_tracks SET path_key = ?2 WHERE path_key = ?1",
+    ] {
+        conn.execute(sql, params![old_key, new_key])
+            .map_err(sql_error)?;
+    }
+    repoint_decks(conn, old_key, new_key)?;
+    repoint_import_members(conn, old_key, new_key)
+}
+
+/// A track whose drive has another letter now. It is the same file, so its size and time stand.
+#[derive(Debug)]
+pub(crate) struct TrackPathMove {
+    pub old_key: String,
+    pub old: PathBuf,
+    pub new: PathBuf,
+}
+
+/// Moves tracks to free places, inside the transaction of the caller.
+pub(crate) fn move_track_paths(conn: &Connection, moves: &[TrackPathMove]) -> Result<()> {
+    conn.execute_batch("PRAGMA defer_foreign_keys = ON")
+        .map_err(sql_error)?;
+    let mut replacements = BTreeMap::new();
+    for track in moves {
+        let path = track
+            .new
+            .to_str()
+            .ok_or("Destination path must be Unicode")?;
+        let new_key = path_cache_key(&track.new);
+        let updated = conn
+            .execute(
+                "UPDATE tracks SET path_key = ?2, path = ?3 WHERE path_key = ?1",
+                params![track.old_key, new_key, path],
+            )
+            .map_err(sql_error)?;
+        if updated != 1 {
+            return Err(format!("Relink source changed: {}", track.old.display()));
+        }
+        follow_track(conn, &track.old_key, &new_key)?;
+        replacements.insert(track.old_key.as_str(), (path, None));
+    }
+    rewrite_imported(conn, &replacements)
 }

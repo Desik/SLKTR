@@ -87,12 +87,12 @@ impl Lab {
         names
     }
 
-    fn tree(&self) -> Vec<ImportedPlaylist> {
+    pub(super) fn tree(&self) -> Vec<ImportedPlaylist> {
         let json: String = self.value("SELECT playlists_json FROM imported_crates");
         serde_json::from_str(&json).unwrap()
     }
 
-    fn value<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {
+    pub(super) fn value<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {
         self.db.conn.query_row(sql, [], |row| row.get(0)).unwrap()
     }
 
@@ -101,7 +101,7 @@ impl Lab {
     }
 
     /// Everything in the database, to prove that nothing changed.
-    fn dump(&self) -> Vec<(String, Vec<Vec<Value>>)> {
+    pub(super) fn dump(&self) -> Vec<(String, Vec<Vec<Value>>)> {
         let conn = &self.db.conn;
         let mut tables = conn
             .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
@@ -170,7 +170,7 @@ pub(super) fn full(path: PathBuf, title: &str) -> ExchangeTrack {
     }
 }
 
-fn hot(slot: u8, position: f64) -> ExchangeCue {
+pub(super) fn hot(slot: u8, position: f64) -> ExchangeCue {
     ExchangeCue {
         slot: Some(slot),
         position,

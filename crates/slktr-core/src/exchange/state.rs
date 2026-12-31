@@ -1,7 +1,8 @@
 //! The size and time of everything a source consists of, to notice a change without reading it.
 
 use super::model::ExchangeFormat;
-use super::{serato, sqlite, virtual_dj};
+use super::volume::{Volume, source_key, stored_volume};
+use super::{pioneer, serato, sqlite, virtual_dj};
 use crate::db::{LibraryDb, query};
 use crate::track_meta::FileFingerprint;
 use std::ffi::OsString;
@@ -53,7 +54,7 @@ pub(super) fn measure(
             }
             parts.push(crates);
         }
-        ExchangeFormat::SeratoSqlite | ExchangeFormat::EngineDj => {
+        ExchangeFormat::SeratoSqlite | ExchangeFormat::EngineDj | ExchangeFormat::Mixxx => {
             state.add(&main);
             // Sidecars lie beside the real file, not beside a link to it.
             let real = fs::canonicalize(path)?;
@@ -76,6 +77,16 @@ pub(super) fn measure(
         ExchangeFormat::VirtualDj => {
             state.add(&main);
             parts = virtual_dj::list_parts(path, stays_here).ok_or_else(elsewhere)?;
+        }
+        ExchangeFormat::PioneerUsb => {
+            state.add(&main);
+            let analysis = path.parent().and_then(Path::parent);
+            if analysis.is_some_and(|pioneer| !stays_here(&pioneer.join("USBANLZ"))) {
+                return Err(elsewhere());
+            }
+            for file in pioneer::analysis_files(path) {
+                state.add(&file);
+            }
         }
         _ => state.add(&main),
     }
@@ -113,10 +124,20 @@ pub struct RecordedSource {
     pub imported_unix_ms: Option<u64>,
     /// Whether the last import was a Mirror.
     pub mirrored: bool,
+    /// See [`super::SourceInfo::volume`].
+    pub volume: Option<Volume>,
     pub(super) state: State,
 }
 
 impl RecordedSource {
+    /// Its drive has another letter now.
+    pub(super) fn move_to(&mut self, path: PathBuf) {
+        if let Some(volume) = self.volume.take() {
+            self.volume = stored_volume(&source_key(&self.path, Some(&volume)), &path);
+        }
+        self.path = path;
+    }
+
     /// Looks at the drive. [`super::detect::check_sources`] does this with a time limit and stays
     /// off the network.
     pub(super) fn status(&self, stays_here: &dyn Fn(&Path) -> bool) -> SourceStatus {
@@ -134,14 +155,17 @@ pub fn recorded_sources(db: &LibraryDb) -> Result<Vec<RecordedSource>, String> {
     let unsigned = |value: Option<i64>| value.and_then(|value| u64::try_from(value).ok());
     let rows = query(
         &db.conn,
-        "SELECT format, source_path, last_mtime, last_size, last_sync_at, mode FROM import_sources
+        "SELECT format, source_path, last_mtime, last_size, last_sync_at, mode, source_path_key
+         FROM import_sources
          ORDER BY last_sync_at DESC, id DESC",
         |row| {
+            let path = PathBuf::from(row.get::<_, String>(1)?);
             Ok((
                 row.get::<_, String>(0)?,
                 RecordedSource {
                     format: ExchangeFormat::Slktr,
-                    path: PathBuf::from(row.get::<_, String>(1)?),
+                    volume: stored_volume(&row.get::<_, String>(6)?, &path),
+                    path,
                     state: State {
                         modified: unsigned(row.get(2)?),
                         size: unsigned(row.get(3)?).unwrap_or_default(),

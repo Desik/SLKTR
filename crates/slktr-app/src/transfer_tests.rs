@@ -10,22 +10,16 @@ use slktr_core::exchange::{ExchangeFormat, ImportMode, MarkResult, SourceStatus,
 use std::fs;
 
 fn places(root: &Path) -> Places {
-    Places {
-        system: if cfg!(windows) {
-            System::Windows
-        } else if cfg!(target_os = "macos") {
-            System::Mac
-        } else {
-            System::Linux
-        },
-        home: root.to_owned(),
-        documents: root.join("Documents"),
-        music: root.join("Music"),
-        data: root.join("data"),
-        drives: Vec::new(),
-        network: Vec::new(),
-        drives_known: true,
-    }
+    let system = if cfg!(windows) {
+        System::Windows
+    } else if cfg!(target_os = "macos") {
+        System::Mac
+    } else {
+        System::Linux
+    };
+    let mut places = Places::new(system, root.to_owned(), "data");
+    places.drives_known = true;
+    places
 }
 
 /// A Rekordbox library with one playlist of all tracks. The second value of a file is the time of
@@ -198,6 +192,18 @@ fn a_library_is_found_reviewed_merged_and_mirrored() {
     state.import_source(ExchangeFormat::Rekordbox, path.clone(), true);
     until(&mut state, "re-import", imported);
     assert_eq!(state.library.entries.len(), 39);
+    assert_eq!(backups(&dir), 2);
+
+    // The path is right, but it is another drive than the one that was imported. That needs a look.
+    state.open_transfer(Tab::Import);
+    state.leave_transfer_view();
+    until(&mut state, "check", |state| !state.transfer.searching);
+    state.transfer.sources[0].volume = Some(slktr_core::exchange::Volume {
+        id: "1a2b-3c4d".into(),
+        root: dir.0.clone(),
+    });
+    state.import_source(ExchangeFormat::Rekordbox, path.clone(), true);
+    until(&mut state, "another drive", ready);
     assert_eq!(backups(&dir), 2);
 
     // A Mirror that takes out most of it asks twice. CANCEL changes nothing.

@@ -14,6 +14,7 @@ pub use paths::{
     RelinkCandidate, RelinkIssue, RelinkPreview, RelinkRow, RootRelocation, apply_relink,
     preview_prefix_relocation, preview_smart_relink,
 };
+pub(crate) use paths::{TrackPathMove, move_track_paths};
 
 use crate::track_meta::{FileFingerprint, normalize_path_key};
 use rusqlite::{Connection, params};
@@ -132,9 +133,10 @@ fn visit_playlists(
     Ok(changed)
 }
 
+/// Without a fingerprint, only the path changes.
 fn rewrite_imported(
     conn: &Connection,
-    replacements: &BTreeMap<&str, (&str, FileFingerprint)>,
+    replacements: &BTreeMap<&str, (&str, Option<FileFingerprint>)>,
 ) -> Result<()> {
     if replacements.is_empty() {
         return Ok(());
@@ -148,6 +150,9 @@ fn rewrite_imported(
             return Ok(false);
         };
         track.insert("path".into(), Value::from(*new_path));
+        let Some(fingerprint) = fingerprint else {
+            return Ok(true);
+        };
         track.insert("missing".into(), Value::from(false));
         if let Some(analysis) = track.get_mut("analysis").and_then(Value::as_object_mut) {
             analysis.insert("fingerprint".into(), serde_json::json!(fingerprint));

@@ -146,6 +146,7 @@ impl State {
             path: path.into(),
             imported: Some(NOW - days * DAY),
             status: Some(status),
+            volume: None,
         })
         .into();
         let library = |format, path: &str, days| Library {
@@ -154,6 +155,7 @@ impl State {
             modified_unix_ms: Some(NOW - days * DAY),
             on_drive: false,
             blocked: None,
+            volume: None,
         };
         transfer.detection = Some(Detection {
             found: vec![
@@ -177,6 +179,34 @@ impl State {
             unanswered: vec![r"F:\".into()],
             drives_unknown: false,
         });
+        if matches!(stage, "drives" | "usb") {
+            transfer.sources.truncate(2);
+            let usb = |format, path, blocked| Library {
+                on_drive: true,
+                blocked,
+                ..library(format, path, 1)
+            };
+            transfer.detection = Some(Detection {
+                found: vec![
+                    library(
+                        ExchangeFormat::Mixxx,
+                        r"C:\Users\DJ\AppData\Local\Mixxx\mixxxdb.sqlite",
+                        2,
+                    ),
+                    usb(
+                        ExchangeFormat::PioneerUsb,
+                        r"E:\PIONEER\rekordbox\export.pdb",
+                        None,
+                    ),
+                    usb(
+                        ExchangeFormat::PioneerUsb,
+                        r"F:\PIONEER\rekordbox\exportLibrary.db",
+                        Some(Blocked::OneLibrary),
+                    ),
+                ],
+                ..Detection::default()
+            });
+        }
         let network = matches!(stage, "network");
         let (mode, removed) = match stage {
             "mirror" => (ImportMode::Mirror, [6, 11, 0]),
@@ -190,16 +220,26 @@ impl State {
                 .warnings
                 .add_many(WarningKind::DamagedRecord, 2, "Sets");
         }
+        if stage == "usb" {
+            found.warnings = warnings(&[
+                (WarningKind::PlaysFromDrive, 1, ""),
+                (WarningKind::MemoryCue, 37, ""),
+                (WarningKind::UnsupportedField, 5, "label"),
+                (WarningKind::VariableTempo, 8, ""),
+            ]);
+        }
         let serato = matches!(stage, "reading" | "hidden");
         let source = Source {
             format: match stage {
                 _ if serato => ExchangeFormat::Serato,
                 "failed" => ExchangeFormat::EngineDj,
+                "usb" => ExchangeFormat::PioneerUsb,
                 _ => ExchangeFormat::Rekordbox,
             },
             path: match stage {
                 _ if serato => r"C:\Users\DJ\Music\_Serato_",
                 "failed" => r"C:\Users\DJ\Music\Engine Library\Database2\m.db",
+                "usb" => r"E:\PIONEER\rekordbox\export.pdb",
                 _ => r"D:\Music\rekordbox.xml",
             }
             .into(),
@@ -235,7 +275,9 @@ impl State {
         }
         let transfer = &mut self.transfer;
         transfer.view = match stage {
-            "merge" | "mirror" | "large" | "large-ask" | "network" | "changed" => View::Review,
+            "merge" | "mirror" | "large" | "large-ask" | "network" | "changed" | "usb" => {
+                View::Review
+            }
             "gone" => View::Tracks(Listing {
                 kind: ListKind::Gone,
                 rows: (0..found.changes.len())

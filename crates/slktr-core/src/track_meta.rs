@@ -1312,6 +1312,8 @@ pub enum ImportSource {
     EngineDj,
     VirtualDj,
     AppleMusic,
+    Mixxx,
+    PioneerUsb,
 }
 
 impl ImportSource {
@@ -1325,6 +1327,8 @@ impl ImportSource {
             ImportSource::EngineDj => "ENGINE DJ",
             ImportSource::VirtualDj => "VIRTUALDJ",
             ImportSource::AppleMusic => "APPLE MUSIC",
+            ImportSource::Mixxx => "MIXXX",
+            ImportSource::PioneerUsb => "REKORDBOX USB",
         }
     }
 }
