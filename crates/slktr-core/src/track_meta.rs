@@ -964,22 +964,6 @@ impl TrackAnalysisCache {
         true
     }
 
-    /// Removes cached analyses whose normalized path is not referenced by either crate or a
-    /// loaded deck track. Pure in-memory work; returns the number of removed entries.
-    pub fn prune_unreferenced<'a>(
-        &mut self,
-        referenced: impl IntoIterator<Item = &'a Path>,
-    ) -> usize {
-        let keep: HashSet<String> = referenced.into_iter().map(path_cache_key).collect();
-        if self.entries.keys().all(|key| keep.contains(key)) {
-            return 0;
-        }
-        let entries = Arc::make_mut(&mut self.entries);
-        let before = entries.len();
-        entries.retain(|key, _| keep.contains(key));
-        before - entries.len()
-    }
-
     /// Moves cached analyses to their new paths and fingerprints. Applying the same moves again
     /// changes nothing.
     pub fn move_tracks(&mut self, moves: &[TrackMove]) {
@@ -2437,28 +2421,6 @@ mod tests {
             let merged = migrated.get(Path::new("C:/Music/Track.wav")).unwrap();
             assert_eq!(merged.bpm, Some(140.0));
             assert_eq!(merged.key, Some(MusicalKey::minor(9)));
-        }
-        {
-            // Prune unreferenced keeps only referenced paths.
-            let fingerprint = FileFingerprint {
-                size: 7,
-                modified_unix_ms: None,
-            };
-            let kept_a = PathBuf::from("C:/Music/Keep A.wav");
-            let kept_b = PathBuf::from("C:/Music/Keep B.wav");
-            let orphan = PathBuf::from("C:/Music/Orphan.wav");
-            let mut cache = TrackAnalysisCache::default();
-            for path in [&kept_a, &kept_b, &orphan] {
-                cache.insert(path.clone(), fingerprint, TrackAnalysis::new(fingerprint));
-            }
-            assert_eq!(cache.len(), 3);
-            let referenced = [kept_a.as_path(), kept_b.as_path()];
-            assert_eq!(cache.prune_unreferenced(referenced), 1);
-            assert_eq!(cache.len(), 2);
-            assert!(cache.get(&kept_a).is_some());
-            assert!(cache.get(&kept_b).is_some());
-            assert!(cache.get(&orphan).is_none());
-            assert_eq!(cache.prune_unreferenced(referenced), 0);
         }
         {
             // Invalidate keeps user tags across reanalysis.

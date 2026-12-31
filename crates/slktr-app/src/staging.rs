@@ -321,7 +321,6 @@ pub(crate) fn apply_dj_stage_env(state: &mut State) {
             state.open_library_menu(LibraryMenu::Track(path), 838., 480.);
         }
         state.bulk_analysis = Some(BulkAnalysisJob {
-            deck: 0,
             receiver: None,
             total_hint: 24,
             total: 24,
@@ -492,7 +491,6 @@ pub(crate) fn apply_footer_stage_env(state: &mut State) {
             state.autodj.config.auto_enabled = true;
             state.params.set_bool(ParamId::DECK_LOOPS[0], true);
             state.bulk_analysis = Some(BulkAnalysisJob {
-                deck: 0,
                 receiver: None,
                 total_hint: 5_142,
                 total: 5_142,

@@ -890,19 +890,6 @@ impl CrateList {
             .sum()
     }
 
-    /// Every path referenced by this crate's local entries and imported virtual tracks.
-    pub fn referenced_analysis_paths(&self) -> Vec<PathBuf> {
-        let mut paths = self
-            .entries
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect::<Vec<_>>();
-        for virtual_crate in &self.virtual_crates {
-            collect_playlist_paths(&virtual_crate.playlists, &mut paths);
-        }
-        paths
-    }
-
     /// Local entries plus non-missing imported tracks that can be fingerprinted/analyzed.
     pub fn analyzable_paths(&self) -> Vec<PathBuf> {
         let mut paths = self
@@ -2309,13 +2296,6 @@ fn count_missing_tracks(playlists: &[ImportedPlaylist]) -> usize {
                 + count_missing_tracks(&playlist.children)
         })
         .sum()
-}
-
-fn collect_playlist_paths(playlists: &[ImportedPlaylist], paths: &mut Vec<PathBuf>) {
-    for playlist in playlists {
-        paths.extend(playlist.tracks.iter().map(|track| track.path.clone()));
-        collect_playlist_paths(&playlist.children, paths);
-    }
 }
 
 fn collect_analyzable_playlist_paths(playlists: &[ImportedPlaylist], paths: &mut Vec<PathBuf>) {
@@ -3850,10 +3830,6 @@ mod tests {
             .collect::<Vec<_>>();
             assert_eq!(list.add_entries(entries), 1);
             assert_eq!(list.entries.len(), 1);
-            assert!(list.referenced_analysis_paths().iter().any(
-                |path| path_cache_key(path) == path_cache_key(Path::new("C:/Music/Track.wav"))
-            ));
-
             let alternate = Path::new(r"C:\Music\Track.wav");
             assert!(list.set_thumb_hash(alternate, Some("0123abcd".to_owned())));
             assert_eq!(list.entries[0].thumb_hash.as_deref(), Some("0123abcd"));

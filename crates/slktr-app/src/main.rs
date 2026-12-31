@@ -58,13 +58,13 @@ use crate::drop_files::{
     TrackDragPayload, TrackDropTarget, accepts_audio_file, accepts_folder_or_audio, plan_drop,
     summarize_paths, target_label,
 };
+#[cfg(test)]
+use crate::track_meta::BeatGrid;
 use crate::track_meta::{
     ArtResolver, BpmMultiplier, FileFingerprint, GRID_NUDGE_SECONDS, HOT_CUE_SLOTS, HotCue,
     ImportedCrate, ImportedPlaylist, KeyNotation, TrackAnalysis, TrackAnalysisCache,
     path_cache_key,
 };
-#[cfg(test)]
-use crate::track_meta::{BeatGrid, ImportSource, ImportedTrack};
 use audio::capture::CaptureState;
 use audio::clock::{ClockFrame, MASTER_NONE};
 use audio::deck_load::{DeckLoad, DeckLoadSource};
@@ -721,7 +721,6 @@ struct AnalysisProgress {
 }
 
 pub(crate) struct BulkAnalysisJob {
-    deck: usize,
     receiver: Option<Receiver<usize>>,
     total_hint: usize,
     total: usize,
@@ -6517,51 +6516,6 @@ impl State {
         self.analysis_cache.get(path)
     }
 
-    /// Every file on a deck or on its way to one.
-    fn deck_reference_paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<_> = self.deck_track_paths.iter().flatten().cloned().collect();
-        paths.extend((0..2).flat_map(|deck| self.engine.incoming_deck_paths(deck)));
-        paths
-    }
-
-    /// Every path referenced by either crate or by a deck.
-    pub fn referenced_analysis_paths(&self) -> Vec<PathBuf> {
-        referenced_paths_for_cache(&self.crate_a, &self.crate_b, &self.deck_reference_paths())
-    }
-
-    /// Pure cache-pruning path. Removes entries not referenced by either crate's local entries,
-    /// either crate's virtual crates, or a deck's loaded or loading file track. Also drops
-    /// manual-edit bookkeeping and queued/in-flight tracking for unreferenced paths so a late
-    /// worker result cannot resurrect an orphan.
-    pub fn prune_analysis_cache(&mut self) -> usize {
-        let deck_paths = self.deck_reference_paths();
-        let (removed, keep) = prune_cache_for_references(
-            &mut self.analysis_cache,
-            &self.crate_a,
-            &self.crate_b,
-            &deck_paths,
-        );
-        self.manual_analysis_edits
-            .retain(|key, _| keep.contains(key));
-        self.analysis_backlog
-            .retain(|request| keep.contains(&path_cache_key(&request.path)));
-        let seen_before = self.analysis_seen.len();
-        self.analysis_seen.retain(|key, _| keep.contains(key));
-        let seen_changed = self.analysis_seen.len() != seen_before;
-        if removed > 0 {
-            self.library.invalidate_indexes();
-        }
-        if removed > 0 || seen_changed {
-            self.schedule_analysis_save();
-            for (deck, loaded) in self.deck_track_paths.iter().enumerate() {
-                if let Some(path) = loaded {
-                    self.publish_deck_analysis(deck, path);
-                }
-            }
-        }
-        removed
-    }
-
     /// Latest master-clock snapshot for the deck readouts.
     pub fn clock_frame(&self) -> ClockFrame {
         self.staged_clock.unwrap_or_else(|| self.engine.clock())
@@ -7337,7 +7291,6 @@ impl State {
             return;
         }
         self.bulk_analysis = Some(BulkAnalysisJob {
-            deck: self.active_crate_deck(),
             receiver: Some(receiver),
             total_hint,
             total: 0,
@@ -8750,41 +8703,6 @@ impl State {
             self.crate_scan[deck].is_some() || !self.crate_scan_queue[deck].is_empty();
     }
 
-    pub fn clear_crate(&mut self) {
-        if self.library_job_busy() || self.library_writes_paused() {
-            self.status = "Wait for the library job to finish.".into();
-            return;
-        }
-        let deck = self.active_crate_deck();
-        self.crate_scan[deck] = None;
-        self.scanning_root[deck] = None;
-        self.crate_scan_queue[deck].clear();
-        self.crate_scanning[deck] = false;
-        if self
-            .bulk_analysis
-            .as_ref()
-            .is_some_and(|job| job.deck == deck)
-        {
-            self.cancel_bulk_analysis();
-        }
-        if !self.relink_saving() {
-            self.relink_job = None;
-        }
-        self.crate_for_mut(deck).clear();
-        self.crate_search_edits[deck] = TextEdit::default();
-        let pruned = self.prune_analysis_cache();
-        self.save_crate();
-        self.status = if pruned > 0 {
-            format!(
-                "Crate {} cleared; pruned {pruned} unused analysis cache entr{}.",
-                if deck == 0 { "A" } else { "B" },
-                if pruned == 1 { "y" } else { "ies" }
-            )
-        } else {
-            format!("Crate {} cleared.", if deck == 0 { "A" } else { "B" })
-        };
-    }
-
     pub fn toggle_crate_auto_next(&mut self) {
         if self.library_writes_paused() {
             return;
@@ -9874,34 +9792,6 @@ fn present_files(audio: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
 fn clear_session_crate_markers(crate_a: &mut CrateList, crate_b: &mut CrateList) {
     crate_a.loaded = None;
     crate_b.loaded = None;
-}
-
-/// Path set protected from shared analysis-cache pruning.
-fn referenced_paths_for_cache(
-    crate_a: &CrateList,
-    crate_b: &CrateList,
-    on_decks: &[PathBuf],
-) -> Vec<PathBuf> {
-    let mut paths = crate_a.referenced_analysis_paths();
-    paths.extend(crate_b.referenced_analysis_paths());
-    paths.extend_from_slice(on_decks);
-    paths
-}
-
-/// Prunes shared-cache entries to the reference set and returns `(removed, keep_keys)`.
-fn prune_cache_for_references(
-    cache: &mut TrackAnalysisCache,
-    crate_a: &CrateList,
-    crate_b: &CrateList,
-    on_decks: &[PathBuf],
-) -> (usize, HashSet<String>) {
-    let referenced = referenced_paths_for_cache(crate_a, crate_b, on_decks);
-    let keep = referenced
-        .iter()
-        .map(|path| path_cache_key(path))
-        .collect::<HashSet<_>>();
-    let removed = cache.prune_unreferenced(referenced.iter().map(PathBuf::as_path));
-    (removed, keep)
 }
 
 /// Brightness for the downbeat pulse dot in the phase-lock indicator. Keeps a visible resting
@@ -11507,58 +11397,9 @@ mod tests {
             assert_eq!(merged.downbeat_offset, 1.75);
         }
 
-        // Cache pruning keeps other crate virtual and loaded tracks.
-        {
-            let fingerprint = FileFingerprint {
-                size: 1,
-                modified_unix_ms: None,
-            };
-            let local_a = PathBuf::from("C:/Music/local-a.wav");
-            let virtual_path = PathBuf::from("C:/Music/virtual.wav");
-            let local_b = PathBuf::from("C:/Music/local-b.wav");
-            let loaded = PathBuf::from("C:/Music/currently-loaded.wav");
-            let orphan = PathBuf::from("C:/Music/orphan.wav");
-
-            let mut crate_a = CrateList::new();
-            crate_a
-                .entries
-                .push(CrateEntry::from_path(local_a.clone()).unwrap());
-            let mut playlist = ImportedPlaylist::new("Set");
-            let mut track = ImportedTrack::new(virtual_path.clone());
-            track.missing = true;
-            playlist.tracks.push(track);
-            let mut imported = ImportedCrate::new("Import", ImportSource::M3u);
-            imported.playlists.push(playlist);
-            crate_a.add_imported_crate(imported);
-            let mut crate_b = CrateList::new();
-            crate_b
-                .entries
-                .push(CrateEntry::from_path(local_b.clone()).unwrap());
-
-            let mut cache = TrackAnalysisCache::new();
-            for path in [&local_a, &virtual_path, &local_b, &loaded, &orphan] {
-                cache.insert(path.clone(), fingerprint, TrackAnalysis::new(fingerprint));
-            }
-
-            // Clearing Deck A's crate removes its local and virtual references; Deck B and the
-            // currently loaded track stay protected.
-            crate_a.clear();
-            let on_decks = [loaded.clone()];
-            let (removed, keep) =
-                prune_cache_for_references(&mut cache, &crate_a, &crate_b, &on_decks);
-            assert_eq!(removed, 3);
-            assert!(cache.get(&local_a).is_none());
-            assert!(cache.get(&virtual_path).is_none());
-            assert!(cache.get(&orphan).is_none());
-            assert!(cache.get(&local_b).is_some());
-            assert!(cache.get(&loaded).is_some());
-            assert!(!keep.contains(&path_cache_key(&orphan)));
-        }
-
         // Bulk analysis status and candidate filter.
         {
             let mut job = BulkAnalysisJob {
-                deck: 0,
                 receiver: None,
                 total_hint: 7,
                 total: 0,
