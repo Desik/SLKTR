@@ -16,6 +16,10 @@ const MAX_SECTION: u32 = 4 * 1024 * 1024;
 const MAX_WANTED: u64 = 16 * 1024 * 1024;
 const MAX_FILE: u32 = 256 * 1024 * 1024;
 const MAX_SECTIONS: usize = 1000;
+/// Cues and loops in one file, far above what a DJ sets. They are compared with each other.
+const MAX_MARKS: usize = 1000;
+/// Letters of a name.
+const MAX_LABEL: usize = 256;
 /// Times are whole milliseconds.
 const STEADY: f64 = 0.0011;
 
@@ -122,6 +126,9 @@ pub(in crate::exchange) fn parse(
                         &mut analysis.plain
                     };
                     known.extend(marks);
+                    if analysis.rich.len() + analysis.plain.len() > MAX_MARKS {
+                        return Err(Refused);
+                    }
                 }
             }
         }
@@ -260,7 +267,7 @@ fn rich_mark(entry: &[u8]) -> Result<Mark, Refused> {
     let units: Vec<u16> = pairs.iter().map(|pair| u16::from_be_bytes(*pair)).collect();
     let label = String::from_utf16_lossy(&units);
     let label = label.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    mark.label = (!label.is_empty()).then(|| label.to_owned());
+    mark.label = (!label.is_empty()).then(|| label.chars().take(MAX_LABEL).collect());
     if mark.slot.is_some()
         && let Some(&[_, red, green, blue]) = entry.get(end..end + 4)
     {

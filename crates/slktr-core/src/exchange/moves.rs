@@ -5,13 +5,14 @@
 
 use super::model::LibraryExchange;
 use super::plan::tree_id;
-use super::volume::below;
+use super::volume::{KEY, below};
 use crate::db::{exec, query_params};
 use crate::relink::{TrackPathMove, move_track_paths};
 use crate::track_meta::{ImportedPlaylist, path_cache_key};
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -24,7 +25,7 @@ pub(super) struct Moves {
     new_root: PathBuf,
     /// Tracks that move with everything the library knows about them.
     tracks: Vec<TrackPathMove>,
-    /// Tracks that this source had, but that belong to another drive or to other files as well.
+    /// Tracks that this source had, but that belong to another known drive or to other files as well.
     /// They stay where they are, and the source gets its own.
     left: Vec<String>,
 }
@@ -98,10 +99,11 @@ impl Moves {
         let rows = query_params(
             conn,
             "SELECT DISTINCT t.path_key, t.path,
-                EXISTS (SELECT 1 FROM import_tracks o
-                        WHERE o.path_key = t.path_key AND o.source_id != ?1)
+                EXISTS (SELECT 1 FROM import_tracks o JOIN import_sources s ON s.id = o.source_id
+                        WHERE o.path_key = t.path_key AND o.source_id != ?1
+                            AND substr(s.source_path_key, 1, length(?2)) = ?2)
              FROM import_tracks i JOIN tracks t USING (path_key) WHERE i.source_id = ?1",
-            [source_id],
+            params![source_id, KEY],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -110,6 +112,11 @@ impl Moves {
                 ))
             },
         )?;
+        // Sources without a drive of their own, such as another program on the same drive, find the
+        // track again at its new place, as after RELINK.
+        let no_access = |error: &std::io::Error| error.kind() == ErrorKind::PermissionDenied;
+        // Nothing, an empty card reader or a lost network drive can have the old letter now.
+        let letter_free = std::fs::read_dir(old_root).is_err_and(|error| !no_access(&error));
         let mut taken = BTreeSet::new();
         for (key, path, shared) in rows {
             if cancelled() {
@@ -129,10 +136,8 @@ impl Moves {
                 )
                 .map_err(failed)?;
             // Another drive can have the old letter now, with a file of the same name.
-            let gone = matches!(
-                std::fs::symlink_metadata(&old_path),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            );
+            let gone = letter_free
+                || std::fs::symlink_metadata(&old_path).is_err_and(|error| !no_access(&error));
             if shared || occupied || !gone || !taken.insert(to_key) {
                 moves.left.push(key);
                 continue;

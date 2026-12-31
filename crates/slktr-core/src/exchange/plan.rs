@@ -4,6 +4,7 @@ use super::details::{Details, Field, StoredTrack};
 use super::location::network_host;
 use super::model::{ExchangePlaylist, ExchangeTrack, LibraryExchange};
 use super::moves::Moves;
+use super::volume::KEY;
 use super::warning::{WarningKind, Warnings};
 use crate::crate_list::is_supported_audio;
 use crate::db::{LibraryDb, query, query_params};
@@ -244,6 +245,9 @@ pub fn preview_import(
         .unchecked_transaction()
         .map_err(|error| format!("library.db: {error}"))?;
     let source_id = find_source(&conn, &exchange)?;
+    if source_id.is_none() {
+        check_drive(&conn, &exchange)?;
+    }
     let moves = match source_id {
         Some(id) => Moves::plan(&conn, &exchange, id, cancelled)?,
         None => None,
@@ -1001,6 +1005,31 @@ fn imported_track(source: &ExchangeTrack, planned: &PlannedTrack) -> ImportedTra
 pub(super) fn tree_id(exchange: &LibraryExchange) -> String {
     let label = exchange.format.import_source().label().to_ascii_lowercase();
     format!("{label}:{}", exchange.source.key())
+}
+
+/// A drive that did not say which one it is, in the place of one that SLKTR knows, is most likely
+/// the same. As a source of its own it would bring everything a second time.
+fn check_drive(conn: &Connection, exchange: &LibraryExchange) -> Result<(), String> {
+    if exchange.warnings.count(WarningKind::UnknownDrive) == 0 {
+        return Ok(());
+    }
+    let paths = query_params(
+        conn,
+        "SELECT source_path FROM import_sources
+         WHERE format = ?1 AND substr(source_path_key, 1, length(?2)) = ?2",
+        params![exchange.format.id(), KEY],
+        |row| row.get::<_, String>(0),
+    )?;
+    let here = path_cache_key(&exchange.source.path);
+    if paths
+        .iter()
+        .any(|path| path_cache_key(Path::new(path)) == here)
+    {
+        return Err(
+            "The USB drive did not say which one it is. Connect it again and retry.".into(),
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn find_source(

@@ -34,6 +34,10 @@ pub(super) const ONE_LIBRARY: &str = "rekordbox/exportLibrary.db";
 const MAX_FILE: u64 = 256 * 1024 * 1024;
 /// The most tempo markers of one import, for the memory they stay in.
 const MAX_MARKERS: usize = 5_000_000;
+/// The same for cues and loops.
+const MAX_MARKS: usize = if cfg!(test) { 2_000 } else { 1_000_000 };
+/// The same for texts. Many tracks can name one artist, and each gets a copy.
+const MAX_TEXT: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
 /// Files and folders of `USBANLZ`, and how deep they are.
 const MAX_ANALYSIS_FILES: usize = 1_000_000;
 const MAX_DEPTH: usize = 6;
@@ -109,6 +113,7 @@ pub(super) fn read_in(
     exchange.source = source_info(ExchangeFormat::PioneerUsb, path);
     let source = exchange.source.path.clone();
     let root = root_of(&source).ok_or(CHOOSE)?.to_owned();
+    check_no_links(&source)?;
     let drive = ask(&root);
     let warnings = &mut exchange.warnings;
     if drive != Drive::Folder {
@@ -145,6 +150,8 @@ pub(super) fn read_in(
         warnings: &mut exchange.warnings,
         folders: HashSet::new(),
         markers: 0,
+        marks: 0,
+        text_left: MAX_TEXT,
     };
     let (tracks, places) = reader.tracks(&database, cancelled)?;
     let playlists = reader.playlists(database, &places);
@@ -157,6 +164,16 @@ pub(super) fn read_in(
     }
     exchange.complete = !exchange.warnings.say_incomplete();
     Ok(exchange)
+}
+
+/// A link on the drive could lead to another computer.
+fn check_no_links(database: &Path) -> Result<(), String> {
+    for step in database.ancestors().take(3) {
+        if fs::symlink_metadata(step).is_ok_and(|found| found.is_symlink()) {
+            return Err("SLKTR does not follow links on a USB drive.".into());
+        }
+    }
+    Ok(())
 }
 
 fn load(path: &Path) -> Result<Vec<u8>, String> {
@@ -177,9 +194,11 @@ struct Reader<'a> {
     root: &'a Path,
     pioneer: PathBuf,
     warnings: &'a mut Warnings,
-    /// Folders of `USBANLZ` that are known to be real ones.
+    /// Folders of the drive that are known to be real ones.
     folders: HashSet<PathBuf>,
     markers: usize,
+    marks: usize,
+    text_left: usize,
 }
 
 /// Where each track of the database is in the exchange. `None` for one that was left out and
@@ -208,6 +227,9 @@ impl Reader<'_> {
                 tracks.len() - 1
             });
             places.insert(row.id, place);
+            if self.text_left == 0 {
+                return Err("The database of this USB drive is too large.".into());
+            }
         }
         Ok((tracks, places))
     }
@@ -260,7 +282,10 @@ impl Reader<'_> {
 
     fn text(&mut self, text: &Text) -> Option<String> {
         match text {
-            Ok(text) => Some(text.clone()).filter(|text| !text.is_empty()),
+            Ok(text) => {
+                self.text_left = self.text_left.saturating_sub(text.len());
+                Some(text.clone()).filter(|text| !text.is_empty())
+            }
             Err(_) => {
                 self.warnings.add(WarningKind::DamagedText, "");
                 None
@@ -283,10 +308,21 @@ impl Reader<'_> {
     }
 
     /// A path such as `/Contents/Artist/Album/Track.mp3`, which cannot lead out of the drive.
-    fn inside(&self, path: &str) -> Option<PathBuf> {
+    /// Neither can a link on it, which could lead to another computer.
+    fn inside(&mut self, path: &str) -> Option<PathBuf> {
         let mut found = self.root.to_owned();
         for part in parts(path)? {
             found.push(part);
+            if self.folders.contains(&found) {
+                continue;
+            }
+            match fs::symlink_metadata(&found) {
+                Ok(step) if step.is_symlink() => return None,
+                Ok(step) if step.is_dir() => {
+                    self.folders.insert(found.clone());
+                }
+                _ => {}
+            }
         }
         Some(found)
     }
@@ -349,7 +385,13 @@ impl Reader<'_> {
         let rich = read.iter().map(|file| file.rich.as_slice());
         let plain = read.iter().map(|file| file.plain.as_slice());
         let lists: Vec<&[anlz::Mark]> = rich.chain(plain).collect();
-        anlz::add_marks(track, &lists, self.warnings);
+        self.marks += lists.iter().map(|list| list.len()).sum::<usize>();
+        if self.marks > MAX_MARKS {
+            track.marks_unread = true;
+            damaged = true;
+        } else {
+            anlz::add_marks(track, &lists, self.warnings);
+        }
         if damaged {
             self.warnings
                 .add(WarningKind::UnreadableMarks, label(track));
@@ -412,16 +454,19 @@ impl Reader<'_> {
             playlist.is_folder = list.is_folder;
             let mut members = entries.remove(&list.id).unwrap_or_default();
             members.sort_by_key(|(order, _)| *order);
+            let mut unknown = 0;
             for (_, track) in members {
                 match places.get(&track) {
                     Some(Some(place)) => playlist.tracks.push(*place),
                     // Counted with the tracks.
                     Some(None) => {}
-                    None => {
-                        let name = playlist.name.clone();
-                        self.warnings.add(WarningKind::UnknownPlaylistTrack, name);
-                    }
+                    None => unknown += 1,
                 }
+            }
+            if unknown > 0 {
+                let name = playlist.name.clone();
+                self.warnings
+                    .add_many(WarningKind::UnknownPlaylistTrack, unknown, name);
             }
             flat.push(FlatPlaylist {
                 id: list.id,

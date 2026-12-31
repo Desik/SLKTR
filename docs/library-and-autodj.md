@@ -85,6 +85,7 @@ SLKTR remembers your sources under **IMPORTED BEFORE**. **SOURCE UPDATED** means
   - If the drive gets another letter, SLKTR finds it again. Your next import moves its tracks to the new letter, and they keep your edits.
   - If the cue and beat grid files of a track are missing or damaged, SLKTR keeps what it already has and tells you.
   - Drives that have only the newer OneLibrary format are not supported yet. Drives with both formats work.
+  - An exact copy of a drive, made with an imaging program, counts as the same drive. Use **MERGE** if you have such a copy.
 - **Mixxx:** crates have no order, so SLKTR sorts them by artist and title. Hidden tracks, the Auto DJ list and the history are left out.
 
 If a track shows **MISSING**, check that its drive is connected. If the file moved, click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it can match, from your folders and from other apps. Each track keeps its cues, beat grid, BPM choice, tags, crates and place in the queue.

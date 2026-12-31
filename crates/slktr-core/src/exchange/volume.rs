@@ -33,7 +33,8 @@ pub(super) enum Drive {
 /// Tests put a made-up answer in the place of [`drive_at`].
 pub(super) type AskDrive = fn(&Path) -> Drive;
 
-const KEY: &str = "volume:";
+/// What the key of a source on a known drive starts with.
+pub(super) const KEY: &str = "volume:";
 
 /// The identity of a source in the library. Without a volume, that is its path. With one, it is
 /// the volume and the place on it, whatever its letter is now.

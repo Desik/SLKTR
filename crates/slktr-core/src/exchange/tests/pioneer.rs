@@ -875,6 +875,48 @@ fn hostile_analysis_files_are_refused() {
 }
 
 #[test]
+fn too_many_cues_in_one_file_are_refused() {
+    let file = |count: u32| {
+        let cues: Vec<_> = (0..count).map(|at| (0, at * 10, None)).collect();
+        parse(&analysis(&[
+            plain(false, &cues[..cues.len() / 2]),
+            plain(false, &cues[cues.len() / 2..]),
+        ]))
+    };
+    assert_eq!(file(1000).unwrap().plain.len(), 1000);
+    assert_eq!(file(1002), Err(Refused));
+}
+
+#[test]
+fn many_tracks_cannot_fill_the_memory_with_one_name_or_file() {
+    let dir = TempDir::new();
+    let mut songs: Vec<Song> = (1..=3).map(|id| song(id, &format!("S{id}"))).collect();
+    let stick = Stick::new(&dir, "e", "a-1", &songs);
+    // Three tracks with the same analysis file.
+    let cues: Vec<_> = (0..1000).map(|at| (0, at * 10, None)).collect();
+    stick.anlz(1, "DAT", &analysis(&[steady(), plain(false, &cues)]));
+    for song in &mut songs {
+        song.analysis = "/PIONEER/USBANLZ/P001/00000001/ANLZ0000.DAT".into();
+    }
+    stick.database(&database(&tables(&songs)));
+    let exchange = stick.read().unwrap();
+    let unread: Vec<_> = exchange.tracks.iter().map(|t| t.marks_unread).collect();
+    assert_eq!(unread, [false, false, true]);
+    assert!(!exchange.complete);
+
+    let songs: Vec<Song> = (1..=800)
+        .map(|id| Song {
+            names: [9, 0, 0, 0],
+            ..song(id, "x")
+        })
+        .collect();
+    let mut all = tables(&songs);
+    all[2].1 = vec![artist(9, &"n".repeat(1_500), true)];
+    stick.database(&database(&all));
+    assert!(stick.read().unwrap_err().contains("too large"));
+}
+
+#[test]
 fn marks_that_cannot_be_used_are_counted() {
     let mut track = ExchangeTrack::default();
     let mut warnings = Warnings::default();
@@ -1170,4 +1212,71 @@ fn another_drive_at_the_letter_keeps_its_own_tracks() {
     assert_eq!(preview.summary().removed, 1);
     let left: i64 = lab.value("SELECT COUNT(*) FROM tracks");
     assert_eq!(left, 3);
+}
+
+#[test]
+fn tracks_move_although_another_program_has_them_too() {
+    let mut lab = Lab::new();
+    let dir = TempDir::new();
+    let stick = Stick::new(&dir, "e", "a-1", &two());
+    let exchange = stick.read().unwrap();
+    lab.merge(&exchange);
+    // Another program on the same drive, which is known by its path only.
+    let mut other = exchange.clone();
+    other.format = ExchangeFormat::EngineDj;
+    other.source.volume = None;
+    other.source.path = stick.root().join("Engine Library/Database2/m.db");
+    lab.merge(&other);
+    lab.run("UPDATE tracks SET rating = 5 WHERE title = 'One'");
+
+    // The old letter is now a place without a drive.
+    std::fs::rename(dir.0.join("e"), dir.0.join("f")).unwrap();
+    std::fs::write(dir.0.join("e"), "").unwrap();
+    let moved = Stick {
+        dir: &dir,
+        name: "f",
+    };
+    let preview = lab.merge(&moved.read().unwrap());
+    assert_eq!(
+        (preview.summary().added, preview.summary().unchanged),
+        (0, 2)
+    );
+    let count: i64 = lab.value("SELECT COUNT(*) FROM tracks");
+    assert_eq!(count, 2);
+    let path: String = lab.value("SELECT path FROM tracks WHERE rating = 5");
+    assert!(slashes(Path::new(&path)).ends_with("/f/Contents/A/One.mp3"));
+}
+
+#[test]
+fn a_known_drive_that_does_not_answer_is_not_a_new_source() {
+    let mut lab = Lab::new();
+    let dir = TempDir::new();
+    let stick = Stick::new(&dir, "e", "a-1", &two());
+    lab.merge(&stick.read().unwrap());
+    stick.write(".volume", "?");
+    let unknown = stick.read().unwrap();
+    let error = preview_import(&lab.db, unknown.clone(), &ImportOptions::default(), GO)
+        .map(drop)
+        .unwrap_err();
+    assert!(error.contains("did not say which one"), "{error}");
+    // Without a known one at this place, it can be imported.
+    let empty = Lab::new();
+    preview_import(&empty.db, unknown, &ImportOptions::default(), GO).unwrap();
+}
+
+#[test]
+fn links_on_a_drive_are_not_followed() {
+    let dir = TempDir::new();
+    let stick = Stick::new(&dir, "e", "a-1", &two());
+    let folder = |name: &str| -> PathBuf { stick.root().join(name).components().collect() };
+    std::fs::rename(folder("Contents/A"), dir.0.join("music")).unwrap();
+    link(&dir.0.join("music"), &folder("Contents/A"));
+    let exchange = read_in(&stick.path(), ask, GO).unwrap();
+    assert!(exchange.tracks.is_empty() && !exchange.complete);
+    assert_eq!(exchange.warnings.count(WarningKind::UnsupportedLocation), 2);
+
+    std::fs::rename(folder("PIONEER/rekordbox"), dir.0.join("database")).unwrap();
+    link(&dir.0.join("database"), &folder("PIONEER/rekordbox"));
+    let error = read_in(&stick.path(), ask, GO).unwrap_err();
+    assert!(error.contains("does not follow links"), "{error}");
 }
