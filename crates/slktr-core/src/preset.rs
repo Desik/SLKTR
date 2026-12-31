@@ -13,6 +13,7 @@ use crate::audio::routing::{
 use crate::midi::mapping::{MappingProfile, MappingTable, RelativeEncoding};
 use crate::midi::presets::validate_preset_name;
 use crate::params::{IsolatorMode, ParamId, ParamStore};
+use crate::recording::export::ExportChoices;
 pub use crate::tooltips::{Locale, TooltipMode};
 use crate::track_meta::KeyNotation;
 use serde::de::DeserializeOwned;
@@ -478,6 +479,10 @@ pub fn clamp_sidebar_width(width: f32, window_w: f32, queue_open: bool) -> f32 {
     value.clamp(min_w, max_for_window)
 }
 
+fn default_track_seconds() -> u32 {
+    12
+}
+
 fn default_true() -> bool {
     true
 }
@@ -871,12 +876,21 @@ pub struct AppSettings {
     /// Look for a newer release at launch.
     #[serde(default = "default_true")]
     pub check_for_updates: bool,
-    /// Starting directory for the Save recording dialog.
+    /// Where recordings are made, and the first folder that the export window offers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_folder: Option<PathBuf>,
-    /// Also records the music without the mic, and the mic alone. No visible control yet.
+    /// Also records the music without the mic, and the mic alone.
     #[serde(default)]
     pub record_multitrack: bool,
+    /// How many seconds the audience must hear a track before the tracklist gets it.
+    #[serde(default = "default_track_seconds")]
+    pub record_track_seconds: u32,
+    /// SAVE skips the export window: full quality, every recorded track and the last choices.
+    #[serde(default)]
+    pub record_quick_save: bool,
+    /// The choices of the last export.
+    #[serde(default)]
+    pub record_export: ExportChoices,
     /// MIDI ports, LED feedback and soft-takeover. Older files load with the defaults.
     #[serde(default)]
     pub midi: MidiSettings,
@@ -964,6 +978,9 @@ impl Default for AppSettings {
             check_for_updates: true,
             recording_folder: None,
             record_multitrack: false,
+            record_track_seconds: default_track_seconds(),
+            record_quick_save: false,
+            record_export: ExportChoices::default(),
             midi: MidiSettings::default(),
             key_notation: KeyNotation::Standard,
             library_sidebar_width: SIDEBAR_WIDTH_DEFAULT,

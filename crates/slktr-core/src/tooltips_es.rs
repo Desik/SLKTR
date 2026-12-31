@@ -607,11 +607,92 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::FooterRecordSave => Some(tip(
             "Guardar grabación",
-            "Guarda la grabación como archivo.",
+            "Elige qué archivos crear a partir de la grabación. Con Quick Save activado, SLKTR los crea al momento.",
         )),
         Id::FooterRecordDiscard => Some(tip(
             "Descartar grabación",
             "Borra la grabación que acabas de hacer.",
+        )),
+        Id::FooterRecordMark => Some(key(
+            "Marcar este momento",
+            "Añade una marca a la lista de temas. Úsala con vinilos y entradas en vivo.",
+            "Shift+M",
+        )),
+        Id::FooterExportProgress => Some(tip(
+            "Exportación",
+            "Mira cuánto falta o cancela. Puedes seguir mezclando.",
+        )),
+        Id::ExportClose => Some(tip(
+            "Cerrar",
+            "La grabación se conserva. Una exportación en curso continúa.",
+        )),
+        Id::ExportStems => Some(tip(
+            "Audio que exportar",
+            "Music Only y Mic se graban antes de los efectos y del limitador del máster.",
+        )),
+        Id::ExportMain => Some(tip(
+            "Calidad completa",
+            "El archivo para guardar o editar. FLAC ocupa menos que WAV y suena igual.",
+        )),
+        Id::ExportMp3 => Some(tip(
+            "MP3",
+            "Un archivo pequeño para compartir. V0 ocupa menos que 320 kbps y suena casi igual.",
+        )),
+        Id::ExportTrim => Some(tip(
+            "Recortar silencio",
+            "Quita el silencio antes del primer sonido y después del último.",
+        )),
+        Id::ExportLevel => Some(tip(
+            "Nivel más alto",
+            "KEEP solo cambia el nivel para evitar la saturación. Los demás ajustan el momento más fuerte a ese nivel.",
+        )),
+        Id::ExportLists => Some(tip(
+            "Archivos de la lista",
+            "CUE para reproductores, TXT para Mixcloud y YouTube, JSON para otros programas.",
+        )),
+        Id::ExportStart => Some(tip(
+            "Exportar",
+            "Crea los archivos y los comprueba. El original se conserva hasta que lo borres.",
+        )),
+        Id::ExportHide => Some(tip(
+            "Ocultar",
+            "Vuelve a la mezcla. La exportación continúa.",
+        )),
+        Id::ExportCancel => Some(tip(
+            "Cancelar exportación",
+            "Detiene y borra los archivos sin terminar. La grabación se conserva.",
+        )),
+        Id::ExportKeep => Some(tip(
+            "Conservar original",
+            "Cierra y deja la grabación original en espera.",
+        )),
+        Id::ExportMore => Some(tip(
+            "Exportar más",
+            "Crea otros archivos a partir de la misma grabación.",
+        )),
+        Id::ExportDeleteOriginal => Some(tip(
+            "Borrar original",
+            "Borra la grabación original de tu disco. Los archivos exportados se conservan. No se puede deshacer.",
+        )),
+        Id::ExportListEdit => Some(tip(
+            "Cambiar el nombre",
+            "Escríbelo como Artista - Título. El audio no cambia.",
+        )),
+        Id::ExportListRemove => Some(tip(
+            "Quitar o recuperar",
+            "Quita esta línea de la lista de temas o la recupera. El audio no cambia.",
+        )),
+        Id::RecordMultitrack => Some(tip(
+            "Multipista",
+            "El cambio se aplica desde la próxima grabación.",
+        )),
+        Id::RecordQuickSave => Some(tip(
+            "Guardado rápido",
+            "El original solo se borra cuando todos los archivos están comprobados.",
+        )),
+        Id::RecordTrackSeconds => Some(tip(
+            "Añadir a la lista de temas tras",
+            "Cuánto tiempo debe oír el público un tema para que entre en la lista.",
         )),
         Id::FooterStopAll => Some(key(
             "Detener todo el audio",

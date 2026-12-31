@@ -16,6 +16,7 @@ asio-new = []
 asio = []
 
 [dependencies]
+flacenc.workspace = true
 hound.workspace = true
 lofty.workspace = true
 midir.workspace = true
@@ -23,6 +24,7 @@ opuscule.workspace = true
 quick-xml.workspace = true
 rtrb.workspace = true
 rusqlite.workspace = true
+rusty_mp3.workspace = true
 zip.workspace = true
 serde.workspace = true
 serde_json.workspace = true

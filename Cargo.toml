@@ -40,6 +40,7 @@ clap = { version = "4.6", features = ["derive", "env"] }
 # Unreleased 0.19 code, pinned because only it has `asio-new` (ASIO without LLVM or the Steinberg
 # SDK). Move back to crates.io once 0.19 is published.
 cpal = { git = "https://github.com/RustAudio/cpal", rev = "371bcadeaae13d0f8f05a78da10f324c745fa83c", features = ["realtime"] }
+flacenc = { version = "=0.5.1", default-features = false }
 # Free disk space only, so no async features.
 fs4 = { version = "1.1.1", default-features = false }
 hound = "3.5"
@@ -51,6 +52,7 @@ opuscule = "0.2.2"
 quick-xml = "0.42"
 rtrb = "0.4"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+rusty_mp3 = "=1.9.0"
 zip = { version = "9", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

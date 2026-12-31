@@ -1,4 +1,4 @@
-//! The files of one take and their life: capture, checkpoint, save, discard and recovery.
+//! The files of one take and their life: capture, checkpoint, discard and recovery.
 //!
 //! ```text
 //! <manifest_dir>/<id>.json             what the take is, and how far it is safe
@@ -7,18 +7,19 @@
 //! ```
 
 use super::TakeFormat;
+use super::export::TakeSource;
+use super::tracklist::TakeLog;
 use super::wav::{self, TakeWriter};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MANIFEST_VERSION: u32 = 1;
-const COPY_BYTES: usize = 1024 * 1024;
-/// A real manifest is far smaller.
-const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+/// Room for the log of a very long set. A real manifest is far smaller.
+const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -50,6 +51,8 @@ struct Manifest {
     state: State,
     #[serde(default)]
     started_unix: u64,
+    #[serde(default)]
+    log: TakeLog,
 }
 
 /// Where a new take goes.
@@ -71,7 +74,7 @@ pub struct ActiveTake {
     lock: File,
 }
 
-/// A take on disk that waits to be saved or discarded.
+/// A take on disk that waits to be exported or discarded.
 pub struct StoredTake {
     manifest_path: PathBuf,
     lock_path: PathBuf,
@@ -81,14 +84,14 @@ pub struct StoredTake {
     data_offset: u64,
     frames: u64,
     lost: u64,
+    log: TakeLog,
+    started_unix: u64,
     recovered: bool,
-    /// The header on disk cannot be trusted, so a save writes a new one.
-    rebuild_header: bool,
     /// Keeps other SLKTR processes away until the take is dropped.
     _lock: File,
 }
 
-fn io_message(error: &io::Error) -> String {
+pub(super) fn io_message(error: &io::Error) -> String {
     use io::ErrorKind as Kind;
     match error.kind() {
         Kind::StorageFull | Kind::QuotaExceeded => "The drive is full.".into(),
@@ -220,6 +223,7 @@ impl ActiveTake {
                 started_unix: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |time| time.as_secs()),
+                log: TakeLog::default(),
             };
             write_manifest(&manifest_path, &manifest)?;
             Ok((writer, manifest))
@@ -269,6 +273,11 @@ impl ActiveTake {
         self.writer.write_gap(frames).map_err(|e| io_message(&e))
     }
 
+    /// Replaces the log. The next checkpoint puts it on the drive.
+    pub fn set_log(&mut self, log: TakeLog) {
+        self.manifest.log = log;
+    }
+
     /// Makes what was recorded so far safe against a crash.
     pub fn checkpoint(&mut self) -> Result<(), String> {
         let result = (|| -> io::Result<()> {
@@ -297,7 +306,6 @@ impl ActiveTake {
         let header = writer
             .update_header()
             .and_then(|()| writer.sink().sync_data());
-        let rebuild_header = header.is_err();
         let frames = writer.frames();
         drop(writer);
 
@@ -320,8 +328,9 @@ impl ActiveTake {
             data_offset: manifest.data_offset,
             frames,
             lost: manifest.lost_frames,
+            log: manifest.log,
+            started_unix: manifest.started_unix,
             recovered: false,
-            rebuild_header,
             _lock: lock,
         };
         (take, error)
@@ -360,128 +369,31 @@ impl StoredTake {
         &self.audio_path
     }
 
-    fn data_bytes(&self) -> u64 {
-        self.frames * self.format.frame_bytes()
+    /// Keeps a changed log with the take. Without a drive, only this run remembers it.
+    pub fn set_log(&mut self, log: TakeLog) {
+        if log == self.log {
+            return;
+        }
+        if let Some(mut manifest) = read_manifest(&self.manifest_path) {
+            manifest.log = log.clone();
+            let _ = write_manifest(&self.manifest_path, &manifest);
+        }
+        self.log = log;
     }
 
-    /// Whether the file at `path` is exactly this take with a correct header.
-    fn is_exact(&self, path: &Path) -> bool {
-        let Ok(mut file) = File::open(path) else {
-            return false;
-        };
-        let Ok(length) = file.metadata().map(|data| data.len()) else {
-            return false;
-        };
-        wav::read_header(&mut file).is_ok_and(|info| {
-            info.take_id == Some(self.id)
-                && info.format == self.format
-                && info.data_offset == self.data_offset
-                && info.data_bytes == self.data_bytes()
-                && length == self.data_offset + self.data_bytes()
-        })
+    /// When the recording started, in seconds since 1970. 0 when it is not known.
+    pub fn started_unix(&self) -> u64 {
+        self.started_unix
     }
 
-    /// Whether `destination` is the take's own file under any name. Saving there would end with
-    /// the only copy deleted.
-    fn is_own_file(&self, destination: &Path) -> bool {
-        if destination == self.audio_path {
-            return true;
-        }
-        if let (Ok(a), Ok(b)) = (
-            fs::canonicalize(destination),
-            fs::canonicalize(&self.audio_path),
-        ) && a == b
-        {
-            return true;
-        }
-        // Two routes to one folder, such as a share and a drive letter, can differ in name.
-        File::open(destination).is_ok_and(|mut file| {
-            wav::read_header(&mut file).is_ok_and(|info| info.take_id == Some(self.id))
-        })
-    }
-
-    /// Puts the take at `destination`, replacing a file there. On an error the take stays as it
-    /// is, and the save can be tried again.
-    pub fn save_to(&self, destination: &Path) -> Result<(), String> {
-        let original = fs::symlink_metadata(&self.audio_path).map_err(|e| io_message(&e))?;
-        if !original.is_file() {
-            return Err("The recording file is not available.".into());
-        }
-        if self.is_own_file(destination) {
-            return Err("Choose a different file from the unsaved recording.".into());
-        }
-        // A rename fails across drives. The copy below then does the work or reports why not.
-        if !self.rebuild_header
-            && self.is_exact(&self.audio_path)
-            && fs::rename(&self.audio_path, destination).is_ok()
-        {
-            self.forget();
-            return Ok(());
-        }
-
-        let folder = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let temp = folder.join(format!(".slktr-{}.tmp", hex(self.id)));
-        // Left by an attempt that was cut off. Only this take uses the name.
-        let _ = fs::remove_file(&temp);
-        let copied = self
-            .copy_verified(&temp)
-            .and_then(|()| fs::rename(&temp, destination));
-        if let Err(error) = copied {
-            let _ = fs::remove_file(&temp);
-            return Err(io_message(&error));
-        }
-        // The manifest goes first, so the take cannot come back if the rest fails.
-        self.forget();
-        let _ = fs::remove_file(&self.audio_path);
-        Ok(())
-    }
-
-    /// Copies the take with a new header and reads every byte back.
-    fn copy_verified(&self, temp: &Path) -> io::Result<()> {
-        let data_bytes = self.data_bytes();
-        let header = wav::header_bytes(
-            self.format,
-            self.id,
-            self.frames,
-            wav::needs_rf64(self.format, data_bytes),
-        );
-        let mut source = File::open(&self.audio_path)?;
-        source.seek(SeekFrom::Start(self.data_offset))?;
-        let mut copy = new_file(temp)?;
-        copy.write_all(&header)?;
-        let mut buffer = vec![0; COPY_BYTES];
-        let mut left = data_bytes;
-        while left > 0 {
-            let part = usize::try_from(left).map_or(COPY_BYTES, |left| left.min(COPY_BYTES));
-            source.read_exact(&mut buffer[..part])?;
-            copy.write_all(&buffer[..part])?;
-            left -= part as u64;
-        }
-        copy.sync_all()?;
-        drop(copy);
-
-        let mut copy = File::open(temp)?;
-        let mut written_header = vec![0; header.len()];
-        copy.read_exact(&mut written_header)?;
-        let mut same =
-            written_header == header && copy.metadata()?.len() == header.len() as u64 + data_bytes;
-        source.seek(SeekFrom::Start(self.data_offset))?;
-        let mut check = vec![0; COPY_BYTES];
-        let mut left = data_bytes;
-        while same && left > 0 {
-            let part = usize::try_from(left).map_or(COPY_BYTES, |left| left.min(COPY_BYTES));
-            source.read_exact(&mut buffer[..part])?;
-            copy.read_exact(&mut check[..part])?;
-            same = buffer[..part] == check[..part];
-            left -= part as u64;
-        }
-        if same {
-            Ok(())
-        } else {
-            Err(io::Error::other("the copy did not match the recording"))
+    /// What an export reads. The take must stay until the export has ended.
+    pub fn source(&self) -> TakeSource {
+        TakeSource {
+            path: self.audio_path.clone(),
+            format: self.format,
+            data_offset: self.data_offset,
+            frames: self.frames,
+            log: self.log.clone(),
         }
     }
 
@@ -538,7 +450,7 @@ fn recover(manifest_path: PathBuf) -> Option<(u64, StoredTake)> {
         .open(&lock_path)
         .ok()?;
     lock.try_lock().ok()?;
-    // Its owner may have saved it in the meantime.
+    // Its owner may have deleted it in the meantime.
     let Some(manifest) = read_manifest(&manifest_path) else {
         if !manifest_path.exists() {
             let _ = fs::remove_file(&lock_path);
@@ -569,7 +481,7 @@ fn recover(manifest_path: PathBuf) -> Option<(u64, StoredTake)> {
     let data_offset = wav::data_offset(format);
     // The physical audio counts, not the header. A partial last frame is left out.
     let frames = found.len().saturating_sub(data_offset) / format.frame_bytes();
-    let mut take = StoredTake {
+    let take = StoredTake {
         manifest_path,
         lock_path,
         audio_path: manifest.audio,
@@ -578,15 +490,15 @@ fn recover(manifest_path: PathBuf) -> Option<(u64, StoredTake)> {
         data_offset,
         frames,
         lost: manifest.lost_frames,
+        log: manifest.log,
+        started_unix: manifest.started_unix,
         recovered: true,
-        rebuild_header: manifest.state != State::Finished,
         _lock: lock,
     };
     if frames == 0 {
         let _ = take.discard();
         return None;
     }
-    take.rebuild_header = take.rebuild_header || !take.is_exact(&take.audio_path);
     Some((manifest.started_unix, take))
 }
 
@@ -610,6 +522,7 @@ pub fn find_unfinished(manifest_dir: &Path) -> Vec<StoredTake> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::export::{ExportChoices, ExportControl, ExportRequest, MainFormat, export};
     use super::*;
 
     struct Folder(PathBuf);
@@ -653,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn finished_take_is_saved_with_its_exact_samples() {
+    fn finished_take_holds_its_exact_samples() {
         let folder = Folder::new();
         let mut take = start(&folder);
         take.write(&[0.5, -0.5, 1.5, -1.5]).unwrap();
@@ -662,15 +575,13 @@ mod tests {
         assert_eq!(error, None);
         assert_eq!((take.frames(), take.lost_frames()), (3, 1));
 
-        let saved = folder.0.join("set.wav");
-        take.save_to(&saved).unwrap();
-        assert_eq!(samples(&saved), [0.5, -0.5, 1.5, -1.5, 0.0, 0.0]);
-        drop(take);
-        assert_eq!(files(&folder), 1);
+        assert_eq!(samples(take.audio_path()), [0.5, -0.5, 1.5, -1.5, 0.0, 0.0]);
+        take.discard().unwrap();
+        assert_eq!(files(&folder), 0);
     }
 
     #[test]
-    fn crashed_take_is_recovered_and_kept_until_it_is_saved() {
+    fn crashed_take_is_recovered_and_can_be_exported() {
         let folder = Folder::new();
         let mut take = start(&folder);
         take.write(&[0.25, -0.25]).unwrap();
@@ -692,24 +603,26 @@ mod tests {
         assert!(take.recovered());
         assert_eq!(take.frames(), 2);
 
-        assert!(
-            take.save_to(&folder.0.join("missing").join("set.wav"))
-                .is_err()
-        );
-        let blocked = folder.0.join("blocked");
-        fs::create_dir(&blocked).unwrap();
-        assert!(take.save_to(&blocked).is_err());
-        assert!(take.save_to(&audio).is_err());
+        // The header still has the old length. An export goes by the audio that is there.
+        let out = folder.0.join("out");
+        fs::create_dir(&out).unwrap();
+        let request = ExportRequest {
+            folder: out.clone(),
+            name: "set".into(),
+            choices: ExportChoices {
+                main: MainFormat::Wav32Float,
+                ..ExportChoices::default()
+            },
+            replace: false,
+        };
+        export(&take.source(), &request, &ExportControl::new()).unwrap();
+        assert_eq!(samples(&out.join("set.wav")), [0.25, -0.25, 0.75, -0.75]);
         assert!(audio.is_file());
 
-        let saved = folder.0.join("set.wav");
-        take.save_to(&saved).unwrap();
-        assert_eq!(samples(&saved), [0.25, -0.25, 0.75, -0.75]);
+        take.discard().unwrap();
         assert!(!audio.exists());
-        drop(take);
         assert!(find_unfinished(&folder.0).is_empty());
-        // The saved file and the folder that blocked it, with no temporary files.
-        assert_eq!(files(&folder), 2);
+        assert_eq!(files(&folder), 1);
     }
 
     #[test]

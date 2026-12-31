@@ -103,7 +103,8 @@ tooltip_ids! {
     FxDubFilterMix, FxDubFilterLfoSync, FxDubFilterLfoWave, FxAuxPunch, FxDubSirenTrigger, FxDubSirenFreq,
     FxDubSirenRate, FxDubSirenDepth, FxDubSirenMode, FxPresetStepPill,
     // Footer and updates
-    FooterRecordToggle, FooterRecordSave, FooterRecordDiscard, FooterStopAll, FooterUpdateBadge,
+    FooterRecordToggle, FooterRecordSave, FooterRecordDiscard, FooterRecordMark, FooterExportProgress,
+    FooterStopAll, FooterUpdateBadge,
     // Modals
     AudioSettingsDevice, AudioSettingsSampleRate, AudioSettingsBufferSize,
     AudioSettingsChannelPair, AudioSettingsApply, AudioSettingsCancel, AudioSettingsRefresh,
@@ -115,6 +116,10 @@ tooltip_ids! {
     MidiLearnPickupToggle, MidiLearnLedToggle, MidiLearnClearBinding, MidiLearnExit,
     SmartCrateAddRule, SmartCrateRemoveRule, SmartCrateSave, SmartCrateCancel, ExitModalCancel,
     ExitModalConfirm, PresetReplace,
+    ExportClose, ExportStems, ExportMain, ExportMp3, ExportTrim, ExportLevel, ExportLists,
+    ExportStart, ExportHide, ExportCancel, ExportKeep, ExportMore, ExportDeleteOriginal,
+    ExportListEdit, ExportListRemove,
+    RecordMultitrack, RecordQuickSave, RecordTrackSeconds,
 }
 
 /// Localized tooltip entry without English fallback, when a translation exists for `locale`.
@@ -630,8 +635,80 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
         ),
 
         Id::FooterRecordToggle => key("Record mix", "Start or stop recording what you play.", "M"),
-        Id::FooterRecordSave => tip("Save recording", "Keep the recording as a file."),
+        Id::FooterRecordSave => tip(
+            "Save recording",
+            "Choose which files to make from the recording. With Quick Save on, SLKTR makes them at once.",
+        ),
         Id::FooterRecordDiscard => tip("Discard recording", "Delete the recording you just made."),
+        Id::FooterRecordMark => key(
+            "Mark this moment",
+            "Add a marker to the tracklist. Use it for vinyl and live inputs.",
+            "Shift+M",
+        ),
+        Id::FooterExportProgress => tip(
+            "Export",
+            "See how far the export is, or cancel it. You can keep mixing.",
+        ),
+        Id::ExportClose => tip("Close", "The recording stays. A running export goes on."),
+        Id::ExportStems => tip(
+            "Audio to export",
+            "Music Only and Mic are recorded before the master effects and limiter.",
+        ),
+        Id::ExportMain => tip(
+            "Full quality",
+            "The file to keep or edit. FLAC is smaller than WAV and sounds the same.",
+        ),
+        Id::ExportMp3 => tip(
+            "MP3",
+            "A small file to share. V0 is smaller than 320 kbps and sounds about the same.",
+        ),
+        Id::ExportTrim => tip(
+            "Trim silence",
+            "Cut the silence before the first sound and after the last one.",
+        ),
+        Id::ExportLevel => tip(
+            "Highest level",
+            "KEEP changes the level only to prevent clipping. The others set the loudest moment to this level.",
+        ),
+        Id::ExportLists => tip(
+            "Tracklist files",
+            "CUE for players, TXT for Mixcloud and YouTube, JSON for other programs.",
+        ),
+        Id::ExportStart => tip(
+            "Export",
+            "Make the files and check them. The original stays until you delete it.",
+        ),
+        Id::ExportHide => tip("Hide", "Go back to the mix. The export goes on."),
+        Id::ExportCancel => tip(
+            "Cancel export",
+            "Stop and remove the unfinished files. The recording stays.",
+        ),
+        Id::ExportKeep => tip(
+            "Keep original",
+            "Close, and leave the original recording waiting.",
+        ),
+        Id::ExportMore => tip("Export more", "Make other files from the same recording."),
+        Id::ExportDeleteOriginal => tip(
+            "Delete original",
+            "Delete the original recording from your disk. The exported files stay. You cannot undo this.",
+        ),
+        Id::ExportListEdit => tip(
+            "Change the name",
+            "Write it as Artist - Title. The audio stays the same.",
+        ),
+        Id::ExportListRemove => tip(
+            "Leave out or put back",
+            "Take this line out of the tracklist, or put it back. The audio stays the same.",
+        ),
+        Id::RecordMultitrack => tip("Multitrack", "A change counts from the next recording."),
+        Id::RecordQuickSave => tip(
+            "Quick Save",
+            "The original is deleted only after every file is checked.",
+        ),
+        Id::RecordTrackSeconds => tip(
+            "Add to tracklist after",
+            "How long the audience must hear a track before it goes on the tracklist.",
+        ),
         Id::FooterStopAll => key(
             "Stop all audio",
             "Stop every sound at once.",

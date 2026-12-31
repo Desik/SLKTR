@@ -3,7 +3,9 @@
 //! An [`ActiveTake`] is written while it plays. A [`StoredTake`] waits to be saved or discarded.
 //! [`find_unfinished`] brings back the takes that an earlier run left behind.
 
+pub mod export;
 mod session;
+pub mod tracklist;
 pub mod wav;
 
 pub use session::{ActiveTake, NewTake, StoredTake, find_unfinished};

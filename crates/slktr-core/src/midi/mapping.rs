@@ -168,6 +168,8 @@ pub enum MidiAction {
     DeckARewind,
     DeckBRewind,
     ToggleRecord,
+    /// Marks this moment of the running recording.
+    AddMarker,
     TapTempo,
     TriggerPad(usize),
     CycleFilterMode,
@@ -438,6 +440,7 @@ impl LearnTarget {
             ["deck_a_rewind"] => MidiAction::DeckARewind,
             ["deck_b_rewind"] => MidiAction::DeckBRewind,
             ["toggle_record"] => MidiAction::ToggleRecord,
+            ["add_marker"] => MidiAction::AddMarker,
             ["tap_tempo"] => MidiAction::TapTempo,
             ["trigger_pad", n] => {
                 MidiAction::TriggerPad(slot(n, crate::audio::sampler::PAD_COUNT)?)
@@ -497,6 +500,7 @@ impl LearnTarget {
             MidiAction::DeckARewind => "deck_a_rewind".to_owned(),
             MidiAction::DeckBRewind => "deck_b_rewind".to_owned(),
             MidiAction::ToggleRecord => "toggle_record".to_owned(),
+            MidiAction::AddMarker => "add_marker".to_owned(),
             MidiAction::TapTempo => "tap_tempo".to_owned(),
             MidiAction::TriggerPad(pad) => format!("trigger_pad:{}", pad + 1),
             MidiAction::CycleFilterMode => "cycle_filter_mode".to_owned(),
@@ -2594,6 +2598,7 @@ mod tests {
                 "action:deck_a_rewind",
                 "action:deck_b_rewind",
                 "action:toggle_record",
+                "action:add_marker",
                 "action:tap_tempo",
                 "action:trigger_pad:1",
                 "action:trigger_pad:16",

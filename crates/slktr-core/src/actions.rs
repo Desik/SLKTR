@@ -122,6 +122,7 @@ pub enum ActionId {
     ToggleFullscreen,
     // System
     ToggleRecord,
+    AddMarker,
     GlobalStop,
 }
 
@@ -825,6 +826,13 @@ const REGISTRY: &[ActionMeta] = {
         .key(plain(K::F11)),
         // System
         row(Id::ToggleRecord, "toggle_record", "Recording", System).key(plain(K::M)),
+        row(
+            Id::AddMarker,
+            "add_marker",
+            "Add a recording marker",
+            System,
+        )
+        .key(shift(K::M)),
         row(Id::GlobalStop, "global_stop", "Stop everything", System).key(shift(K::Backspace)),
     ]
 };
@@ -913,6 +921,7 @@ impl ActionId {
             Self::DeckBackspin(0) => MidiAction::DeckARewind,
             Self::DeckBackspin(_) => MidiAction::DeckBRewind,
             Self::ToggleRecord => MidiAction::ToggleRecord,
+            Self::AddMarker => MidiAction::AddMarker,
             Self::TapTempo => MidiAction::TapTempo,
             Self::SamplerPad(pad) => MidiAction::TriggerPad(pad.into()),
             Self::CycleFilterMode => MidiAction::CycleFilterMode,
@@ -944,6 +953,7 @@ impl ActionId {
             MidiAction::DeckARewind => Self::DeckBackspin(0),
             MidiAction::DeckBRewind => Self::DeckBackspin(1),
             MidiAction::ToggleRecord => Self::ToggleRecord,
+            MidiAction::AddMarker => Self::AddMarker,
             MidiAction::TapTempo => Self::TapTempo,
             MidiAction::TriggerPad(pad) if pad < crate::audio::sampler::PAD_COUNT => {
                 Self::SamplerPad(pad as u8)
@@ -1095,6 +1105,7 @@ mod tests {
             MidiAction::DeckARewind,
             MidiAction::DeckBRewind,
             MidiAction::ToggleRecord,
+            MidiAction::AddMarker,
             MidiAction::TapTempo,
             MidiAction::CycleFilterMode,
             MidiAction::CratePrev,
