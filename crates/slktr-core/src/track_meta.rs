@@ -1304,6 +1304,9 @@ pub enum ImportSource {
     Serato,
     M3u,
     Traktor,
+    EngineDj,
+    VirtualDj,
+    AppleMusic,
 }
 
 impl ImportSource {
@@ -1314,6 +1317,9 @@ impl ImportSource {
             ImportSource::Serato => "SERATO",
             ImportSource::M3u => "M3U",
             ImportSource::Traktor => "TRAKTOR",
+            ImportSource::EngineDj => "ENGINE DJ",
+            ImportSource::VirtualDj => "VIRTUALDJ",
+            ImportSource::AppleMusic => "APPLE MUSIC",
         }
     }
 }

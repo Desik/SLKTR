@@ -4521,6 +4521,7 @@ name = "slktr-core"
 version = "0.2.4"
 dependencies = [
  "flacenc",
+ "flate2",
  "hound",
  "lofty",
  "midir",

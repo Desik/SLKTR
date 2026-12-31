@@ -17,6 +17,7 @@ asio = []
 
 [dependencies]
 flacenc.workspace = true
+flate2.workspace = true
 hound.workspace = true
 lofty.workspace = true
 midir.workspace = true

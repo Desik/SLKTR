@@ -47,6 +47,8 @@ hound = "3.5"
 # Blocking local sockets only; never enable its `tokio` feature.
 interprocess = { version = "2.4", default-features = false }
 lofty = "0.26"
+# Pure Rust only: no C zlib. `lofty` already brings in the same version.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 midir = "0.11"
 opuscule = "0.2.2"
 quick-xml = "0.42"

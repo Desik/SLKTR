@@ -86,7 +86,7 @@ pub fn read(path: &Path) -> Result<LibraryExchange, String> {
     }
     let mut exchange =
         LibraryExchange::new(ExchangeFormat::Rekordbox, file_title(path, "Rekordbox"));
-    exchange.source = source_info(path);
+    exchange.source = source_info(ExchangeFormat::Rekordbox, path);
 
     let mut reader = Reader::from_reader(TagLimit::new(file, MAX_ELEMENT));
     let mut state = State::default();
@@ -411,11 +411,11 @@ fn read_tempo(attributes: &Attributes, track: &mut ExchangeTrack, warnings: &mut
     let start = attributes.time("Inizio");
     let bpm = attributes.number("Bpm").filter(|bpm| is_valid_bpm(*bpm));
     let (Some(start), Some(bpm)) = (start, bpm) else {
-        warnings.add(WarningKind::InvalidTempo, label(track));
+        track.drop_mark(WarningKind::InvalidTempo, warnings);
         return;
     };
     if track.tempo.len() >= MAX_GRID {
-        warnings.add(WarningKind::InvalidTempo, label(track));
+        track.drop_mark(WarningKind::InvalidTempo, warnings);
         return;
     }
     // `4/4`. Older files have only the first number.
@@ -447,7 +447,7 @@ fn read_mark(attributes: &Attributes, track: &mut ExchangeTrack, warnings: &mut 
     };
     let full = track.cues.len() + track.loops.len() >= MAX_MARKS;
     let Some(start) = attributes.time("Start").filter(|_| !full) else {
-        warnings.add(invalid, label(track));
+        track.drop_mark(invalid, warnings);
         return;
     };
     let name = attributes.owned("Name");
@@ -464,7 +464,7 @@ fn read_mark(attributes: &Attributes, track: &mut ExchangeTrack, warnings: &mut 
     }
     if is_loop {
         let Some(end) = attributes.time("End").filter(|end| *end > start) else {
-            warnings.add(invalid, label(track));
+            track.drop_mark(invalid, warnings);
             return;
         };
         track.loops.push(SavedLoop {
@@ -482,7 +482,7 @@ fn read_mark(attributes: &Attributes, track: &mut ExchangeTrack, warnings: &mut 
         "2" => CueKind::FadeOut,
         "3" => CueKind::Load,
         _ => {
-            warnings.add(invalid, label(track));
+            track.drop_mark(invalid, warnings);
             return;
         }
     };

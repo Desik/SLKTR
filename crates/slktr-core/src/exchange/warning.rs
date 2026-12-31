@@ -32,8 +32,14 @@ pub enum WarningKind {
     UnsupportedField,
     /// A crate, record or row that could not be read.
     DamagedRecord,
-    /// The audio file could not be opened for the cues and loops inside it.
+    /// The cues, loops or grid of a track could not be read. They may well exist.
     UnreadableMarks,
+    /// Bought or rented music that only its shop's program can play.
+    ProtectedFile,
+    /// A version of the source that SLKTR does not know. The read can lack something.
+    UnknownVersion,
+    /// A file or folder that belongs to the source is not there.
+    MissingPart,
     // Fitting into SLKTR
     /// Memory cues have no place in SLKTR. They stay with the source record.
     MemoryCue,
@@ -110,7 +116,12 @@ impl Warning {
             DamagedText => format!("Skipped {n} damaged text value(s)."),
             UnsupportedField => format!("SLKTR has no place for {n} value(s): {examples}."),
             DamagedRecord => format!("Skipped {n} damaged entry(ies): {examples}."),
-            UnreadableMarks => format!("Could not read the cues inside {n} file(s): {examples}."),
+            UnreadableMarks => {
+                format!("Could not read the cues or beat grid of {n} track(s): {examples}.")
+            }
+            ProtectedFile => format!("Skipped {n} copy-protected file(s)."),
+            UnknownVersion => format!("SLKTR does not know version {examples} of this library."),
+            MissingPart => format!("{n} part(s) of the library were not found: {examples}."),
             MemoryCue => {
                 format!("{n} memory cue(s) are not shown, because SLKTR has hot cues only.")
             }
@@ -193,6 +204,26 @@ impl Warnings {
             .iter()
             .find(|w| w.kind == kind)
             .map_or(0, |w| w.count)
+    }
+
+    /// Whether something in the source may be missing from the read, so that nothing may be
+    /// concluded from what is not there.
+    pub(super) fn say_incomplete(&self) -> bool {
+        [
+            WarningKind::UnsupportedLocation,
+            WarningKind::MissingTrackId,
+            WarningKind::RepeatedTrackId,
+            WarningKind::UnknownPlaylistTrack,
+            WarningKind::CountMismatch,
+            WarningKind::DamagedText,
+            WarningKind::DamagedRecord,
+            WarningKind::UnreadableMarks,
+            WarningKind::OtherDrive,
+            WarningKind::UnknownVersion,
+            WarningKind::MissingPart,
+        ]
+        .into_iter()
+        .any(|kind| self.count(kind) > 0)
     }
 
     pub fn is_empty(&self) -> bool {

@@ -12,8 +12,8 @@ use super::file::{read_limited, replace_checked};
 use super::location::{LocationError, is_stream, parse_location};
 use super::model::{ExchangeFormat, ExchangePlaylist, ExchangeTrack, LibraryExchange, file_title};
 use super::warning::{WarningKind, Warnings};
-use super::{ExportReport, source_info};
-use crate::track_meta::{FileFingerprint, MusicalKey, is_valid_bpm, path_cache_key};
+use super::{ExportReport, check_unchanged, source_info};
+use crate::track_meta::{MusicalKey, is_valid_bpm, path_cache_key};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -211,14 +211,12 @@ struct Reader {
     known: HashMap<String, usize>,
     crates: Node,
     entries: usize,
-    modified: Option<u64>,
-    size: u64,
 }
 
 impl Reader {
     fn new(source: &Path, serato: &str, name: String) -> Self {
         let mut exchange = LibraryExchange::new(ExchangeFormat::Serato, name);
-        exchange.source = source_info(source);
+        exchange.source = source_info(ExchangeFormat::Serato, source);
         exchange.source.vendor = Some("Serato".to_owned());
         Self {
             exchange,
@@ -226,17 +224,7 @@ impl Reader {
             known: HashMap::new(),
             crates: Node::default(),
             entries: 0,
-            modified: None,
-            size: 0,
         }
-    }
-
-    fn file(&mut self, path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-        let bytes = read_limited(path, limit)?;
-        let modified = FileFingerprint::from_path(path).and_then(|found| found.modified_unix_ms);
-        self.modified = self.modified.max(modified);
-        self.size += bytes.len() as u64;
-        Ok(bytes)
     }
 
     fn damaged(&mut self, example: &str) {
@@ -387,8 +375,6 @@ impl Reader {
             .into_iter()
             .map(Node::into_playlist)
             .collect();
-        exchange.source.modified_unix_ms = self.modified;
-        exchange.source.size = Some(self.size);
         exchange.complete &= [
             WarningKind::DamagedRecord,
             WarningKind::DamagedText,
@@ -482,7 +468,10 @@ fn kind_of(path: &Path) -> Result<Option<fs::FileType>, String> {
 }
 
 /// The files in `folder` with this extension. Also counts those that cannot be used.
-fn files(folder: &Path, extension: &str) -> Result<(Vec<(String, PathBuf)>, usize), String> {
+pub(super) fn files(
+    folder: &Path,
+    extension: &str,
+) -> Result<(Vec<(String, PathBuf)>, usize), String> {
     let explain = |error| format!("Could not read {}: {error}", folder.display());
     let mut found = Vec::new();
     let mut unusable = 0;
@@ -535,7 +524,7 @@ pub fn read(folder: &Path) -> Result<LibraryExchange, String> {
     let mut reader = Reader::new(folder, &absolute(folder), "Serato".to_owned());
     match database_kind {
         Some(kind) if kind.is_file() => {
-            let bytes = reader.file(&database, MAX_DATABASE)?;
+            let bytes = read_limited(&database, MAX_DATABASE)?;
             reader.database(&bytes)?;
         }
         Some(_) => reader.damaged("database V2 is not a plain file"),
@@ -548,7 +537,7 @@ pub fn read(folder: &Path) -> Result<LibraryExchange, String> {
                 reader.damaged("a crate that is not a plain file");
             }
             for (stem, path) in crates {
-                match reader.file(&path, MAX_CRATE) {
+                match read_limited(&path, MAX_CRATE) {
                     Ok(bytes) if version(&bytes, "Crate").is_some() => {
                         reader.add_crate(&bytes, &stem)?;
                     }
@@ -565,7 +554,9 @@ pub fn read(folder: &Path) -> Result<LibraryExchange, String> {
             reader.exchange.warnings.add(WarningKind::SmartCrate, stem);
         }
     }
-    Ok(reader.finish())
+    let exchange = reader.finish();
+    check_unchanged(&exchange)?;
+    Ok(exchange)
 }
 
 /// Reads one `.crate` file. Its tracks have a path and nothing else.
@@ -582,13 +573,14 @@ pub fn read_crate(path: &Path) -> Result<LibraryExchange, String> {
     if serato.is_none() && reader.root.starts_with('/') {
         reader.root = "/".to_owned();
     }
-    let bytes = reader
-        .file(path, MAX_CRATE)
+    let bytes = read_limited(path, MAX_CRATE)
         .map_err(|error| format!("Could not read Serato crate: {error}"))?;
     reader.exchange.source.vendor_version =
         Some(version(&bytes, "Crate").ok_or("This file is not a Serato crate.")?);
     reader.add_crate(&bytes, &stem)?;
-    Ok(reader.finish())
+    let exchange = reader.finish();
+    check_unchanged(&exchange)?;
+    Ok(exchange)
 }
 
 // ── Writing ───────────────────────────────────────────────────────────────────────────────

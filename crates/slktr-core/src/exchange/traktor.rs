@@ -110,7 +110,7 @@ pub fn read(path: &Path) -> Result<LibraryExchange, String> {
         return Err("Could not open the Traktor file: the file is too large".into());
     }
     let mut exchange = LibraryExchange::new(ExchangeFormat::Traktor, file_title(path, "Traktor"));
-    exchange.source = source_info(path);
+    exchange.source = source_info(ExchangeFormat::Traktor, path);
 
     let not_traktor = || "This file is not a Traktor collection.".to_owned();
     let mut reader = Reader::from_reader(TagLimit::new(file, MAX_ELEMENT));
@@ -361,7 +361,7 @@ impl State {
                     beats_per_bar: 4,
                     beat_in_bar: 1,
                 }),
-                None => warnings.add(WarningKind::InvalidTempo, label(&track)),
+                None => track.drop_mark(WarningKind::InvalidTempo, warnings),
             }
         }
         track.tempo.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -472,7 +472,7 @@ impl OpenEntry {
         let full =
             track.cues.len() + track.loops.len() >= MAX_MARKS || self.grids.len() >= MAX_GRID;
         let Some(start) = attributes.time("START").filter(|_| !full) else {
-            return warnings.add(invalid, label(track));
+            return track.drop_mark(invalid, warnings);
         };
         let start = start / 1000.0;
         if kind == "4" {
@@ -513,7 +513,7 @@ impl OpenEntry {
             "3" => CueKind::Load,
             "5" => {
                 let Some(length) = attributes.number("LEN").filter(|length| *length > 0.0) else {
-                    return warnings.add(invalid, label(track));
+                    return track.drop_mark(invalid, warnings);
                 };
                 track.loops.push(SavedLoop {
                     start,
@@ -524,7 +524,7 @@ impl OpenEntry {
                 });
                 return;
             }
-            _ => return warnings.add(invalid, label(track)),
+            _ => return track.drop_mark(invalid, warnings),
         };
         track.cues.push(ExchangeCue {
             slot,

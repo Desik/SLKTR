@@ -67,13 +67,14 @@ fn has_scheme(text: &str) -> bool {
 /// Internet music, which can be left out of a library knowingly. Any other address, such as `smb:`
 /// for a shared folder, may well stand for a file.
 pub(super) fn is_stream(text: &str) -> bool {
-    const STREAMS: [&str; 14] = [
+    const STREAMS: [&str; 15] = [
         "http",
         "https",
         "rtmp",
         "rtsp",
         "mms",
         "streaming",
+        "netsearch",
         "soundcloud",
         "beatport",
         "beatsource",

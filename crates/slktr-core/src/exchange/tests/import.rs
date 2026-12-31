@@ -11,19 +11,19 @@ use std::path::PathBuf;
 
 const GO: &dyn Fn() -> bool = &|| false;
 
-struct Lab {
-    dir: TempDir,
-    db: LibraryDb,
+pub(super) struct Lab {
+    pub(super) dir: TempDir,
+    pub(super) db: LibraryDb,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = TempDir::new();
         let db = LibraryDb::open(&dir.0.join("config/library.db")).unwrap();
         Self { dir, db }
     }
 
-    fn song(&self, name: &str) -> PathBuf {
+    pub(super) fn song(&self, name: &str) -> PathBuf {
         let path = self.dir.0.join("music").join(name);
         if !path.exists() {
             self.dir.write(&format!("music/{name}"), name);
@@ -50,7 +50,7 @@ impl Lab {
         self.source(file, tracks)
     }
 
-    fn preview(&self, exchange: &LibraryExchange, mode: ImportMode) -> ImportPreview {
+    pub(super) fn preview(&self, exchange: &LibraryExchange, mode: ImportMode) -> ImportPreview {
         let options = ImportOptions {
             mode,
             ..ImportOptions::default()
@@ -58,22 +58,22 @@ impl Lab {
         preview_import(&self.db, exchange.clone(), &options, GO).unwrap()
     }
 
-    fn import(&mut self, exchange: &LibraryExchange, mode: ImportMode) -> ImportPreview {
+    pub(super) fn import(&mut self, exchange: &LibraryExchange, mode: ImportMode) -> ImportPreview {
         let preview = self.preview(exchange, mode);
         let done = apply_import(&mut self.db, &preview).unwrap();
         assert_eq!(done, preview.summary);
         preview
     }
 
-    fn merge(&mut self, exchange: &LibraryExchange) -> ImportPreview {
+    pub(super) fn merge(&mut self, exchange: &LibraryExchange) -> ImportPreview {
         self.import(exchange, ImportMode::Merge)
     }
 
-    fn mirror(&mut self, exchange: &LibraryExchange) -> ImportPreview {
+    pub(super) fn mirror(&mut self, exchange: &LibraryExchange) -> ImportPreview {
         self.import(exchange, ImportMode::Mirror)
     }
 
-    fn collection(&self) -> Vec<String> {
+    pub(super) fn collection(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .db
             .load()
@@ -164,6 +164,7 @@ fn full(path: PathBuf, title: &str) -> ExchangeTrack {
             color: None,
         }],
         marks_unread: false,
+        grid_unread: false,
         details_unread: false,
     }
 }
@@ -996,4 +997,30 @@ fn a_large_removal_needs_a_yes() {
     preview.accept_large_removal();
     apply_import(&mut lab.db, &preview).unwrap();
     assert_eq!(lab.collection().len(), 40);
+}
+
+#[test]
+fn a_mark_that_cannot_be_used_is_not_one_that_was_removed() {
+    let mut lab = Lab::new();
+    let source = lab.songs("a.xml", &["one.mp3"]);
+    lab.merge(&source);
+    for (kind, field) in [
+        (WarningKind::InvalidCue, Field::Cues),
+        (WarningKind::InvalidLoop, Field::Loops),
+        (WarningKind::InvalidTempo, Field::Tempo),
+    ] {
+        let mut dropped = source.clone();
+        let track = &mut dropped.tracks[0];
+        match field {
+            Field::Cues => track.cues.clear(),
+            Field::Loops => track.loops.clear(),
+            _ => track.tempo.clear(),
+        }
+        let preview = lab.preview(&dropped, ImportMode::Merge);
+        assert_eq!(preview.changes()[0].changed, [field], "read and gone");
+        dropped.tracks[0].drop_mark(kind, &mut dropped.warnings);
+        let preview = lab.preview(&dropped, ImportMode::Merge);
+        assert!(preview.changes()[0].changed.is_empty(), "{kind:?}");
+        assert_eq!(dropped.warnings.count(kind), 1);
+    }
 }

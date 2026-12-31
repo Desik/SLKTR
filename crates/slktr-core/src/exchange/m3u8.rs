@@ -32,7 +32,7 @@ pub fn read(path: &Path) -> Result<LibraryExchange, String> {
         .map_err(|error| format!("Could not read M3U playlist: {error}"))?;
     let name = file_title(path, "Playlist");
     let mut exchange = LibraryExchange::new(ExchangeFormat::M3u8, name.clone());
-    exchange.source = source_info(path);
+    exchange.source = source_info(ExchangeFormat::M3u8, path);
     let text = decode(&bytes, &mut exchange);
     let base = path.parent().unwrap_or_else(|| Path::new(""));
 

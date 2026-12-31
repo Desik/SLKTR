@@ -7,15 +7,20 @@
 //! An import has three steps. The `read` function of a format reads the source,
 //! [`preview_import`] tells what would happen, and [`import_with_backup`] does it. Nothing is
 //! written before the third step, and a failure there changes nothing. An export goes from
-//! [`export_library`] to the `write` function of a format. [`serato_sqlite`] has none.
+//! [`export_library`] to the `write` function of a format. [`serato_sqlite`],
+//! [`engine_dj`], [`virtual_dj`] and [`apple_music`] have none.
+//!
+//! [`recorded_sources`] tells where earlier imports came from.
 //!
 //! Serato keeps cues and loops in the audio files. [`crate::serato_tags::add_file_marks`] adds
 //! them to an exchange before the preview.
 //!
 //! All of this reads drives. Call it from a worker, never while drawing or on the audio thread.
 
+pub mod apple_music;
 mod apply;
 mod details;
+pub mod engine_dj;
 mod file;
 mod legacy;
 mod library;
@@ -26,9 +31,12 @@ mod plan;
 pub mod rekordbox;
 pub mod serato;
 pub mod serato_sqlite;
+mod sqlite;
+mod state;
 #[cfg(test)]
 mod tests;
 pub mod traktor;
+pub mod virtual_dj;
 mod warning;
 mod xml;
 
@@ -47,9 +55,9 @@ pub use plan::{
     ImportMode, ImportOptions, ImportPreview, ImportSummary, KeepReason, RemovalBlock, TrackAction,
     TrackChange, preview_import,
 };
+pub use state::{RecordedSource, SourceStatus, recorded_sources};
 pub use warning::{Warning, WarningKind, Warnings};
 
-use crate::track_meta::FileFingerprint;
 use std::path::{Path, PathBuf};
 
 /// What an export wrote and what it had to leave out.
@@ -61,15 +69,52 @@ pub struct ExportReport {
     pub warnings: Warnings,
 }
 
-fn source_info(path: &Path) -> SourceInfo {
+/// Reads any source. `path` is what the format's own `read` takes. A `.crate` file is a Serato
+/// source too.
+pub fn read_source(
+    format: ExchangeFormat,
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<LibraryExchange, String> {
+    match format {
+        ExchangeFormat::Slktr => Err("SLKTR's own library is not an import source.".into()),
+        ExchangeFormat::M3u8 => m3u8::read(path),
+        ExchangeFormat::Rekordbox => rekordbox::read(path),
+        ExchangeFormat::Serato if path.is_file() => serato::read_crate(path),
+        ExchangeFormat::Serato => serato::read(path),
+        ExchangeFormat::SeratoSqlite => serato_sqlite::read(path, cancelled),
+        ExchangeFormat::Traktor => traktor::read(path),
+        ExchangeFormat::EngineDj => engine_dj::read(path, cancelled),
+        ExchangeFormat::VirtualDj => virtual_dj::read(path, cancelled),
+        ExchangeFormat::AppleMusic => apple_music::read(path, cancelled),
+    }
+}
+
+/// Call this before reading, so that a later change is never taken for one that was read.
+fn source_info(format: ExchangeFormat, path: &Path) -> SourceInfo {
     // One file must be one source, however the user got to it.
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let fingerprint = FileFingerprint::from_path(&path).unwrap_or_default();
+    let state = state::measure(format, &path, &|_| true).ok();
     SourceInfo {
         path,
-        modified_unix_ms: fingerprint.modified_unix_ms,
-        size: Some(fingerprint.size),
+        modified_unix_ms: state.and_then(|state| state.modified),
+        size: state.map(|state| state.size),
         vendor: None,
         vendor_version: None,
+    }
+}
+
+/// Refuses a read during which another program wrote to the source: it could hold parts of both.
+fn check_unchanged(exchange: &LibraryExchange) -> Result<(), String> {
+    let source = &exchange.source;
+    let now = state::measure(exchange.format, &source.path, &|_| true).ok();
+    if now.map(|now| (Some(now.size), now.modified)) == Some((source.size, source.modified_unix_ms))
+    {
+        Ok(())
+    } else {
+        Err(
+            "The library changed while it was read. Close the program it belongs to and try again."
+                .into(),
+        )
     }
 }

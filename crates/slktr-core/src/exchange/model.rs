@@ -1,6 +1,6 @@
 //! What a DJ library holds, without the habits of any one program.
 
-use super::warning::Warnings;
+use super::warning::{WarningKind, Warnings};
 use crate::track_meta::{BeatGrid, HotCue, ImportSource, MusicalKey};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -18,9 +18,32 @@ pub enum ExchangeFormat {
     SeratoSqlite,
     /// Traktor's `collection.nml`.
     Traktor,
+    /// Engine DJ's `Database2/m.db`. Read only.
+    EngineDj,
+    /// VirtualDJ's `database.xml` with the lists beside it. Read only.
+    VirtualDj,
+    /// The `Library.xml` of Apple Music and iTunes. Read only.
+    AppleMusic,
 }
 
 impl ExchangeFormat {
+    /// Everything that a library can be imported from.
+    pub const SOURCES: [Self; 8] = [
+        Self::M3u8,
+        Self::Rekordbox,
+        Self::Serato,
+        Self::SeratoSqlite,
+        Self::Traktor,
+        Self::EngineDj,
+        Self::VirtualDj,
+        Self::AppleMusic,
+    ];
+
+    /// The reverse of [`Self::id`], for sources only.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::SOURCES.into_iter().find(|format| format.id() == id)
+    }
+
     /// The stable name in `import_sources.format`.
     pub fn id(self) -> &'static str {
         match self {
@@ -30,6 +53,9 @@ impl ExchangeFormat {
             Self::Serato => "serato",
             Self::SeratoSqlite => "serato_sqlite",
             Self::Traktor => "traktor_nml",
+            Self::EngineDj => "engine_dj",
+            Self::VirtualDj => "virtualdj",
+            Self::AppleMusic => "apple_music",
         }
     }
 
@@ -40,6 +66,9 @@ impl ExchangeFormat {
             Self::Rekordbox => ImportSource::Rekordbox,
             Self::Serato | Self::SeratoSqlite => ImportSource::Serato,
             Self::Traktor => ImportSource::Traktor,
+            Self::EngineDj => ImportSource::EngineDj,
+            Self::VirtualDj => ImportSource::VirtualDj,
+            Self::AppleMusic => ImportSource::AppleMusic,
         }
     }
 
@@ -50,7 +79,8 @@ impl ExchangeFormat {
     }
 }
 
-/// Where an exchange was read from. Times are Unix milliseconds.
+/// Where an exchange was read from. Times are Unix milliseconds. `size` and `modified_unix_ms`
+/// cover every file of the source, see [`super::state`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceInfo {
     pub path: PathBuf,
@@ -143,12 +173,26 @@ pub struct ExchangeTrack {
     /// here does not mean that the DJ removed them.
     #[serde(skip)]
     pub marks_unread: bool,
+    /// The same for the beat grid: it is there, but could not be read completely.
+    #[serde(skip)]
+    pub grid_unread: bool,
     /// The source only names this file here, and says nothing about it.
     #[serde(skip)]
     pub details_unread: bool,
 }
 
 impl ExchangeTrack {
+    /// Counts a cue, loop or tempo marker that is in the source but cannot be used. The DJ did not
+    /// remove it, so the last known ones stand.
+    pub(super) fn drop_mark(&mut self, kind: WarningKind, warnings: &mut Warnings) {
+        if kind == WarningKind::InvalidTempo {
+            self.grid_unread = true;
+        } else {
+            self.marks_unread = true;
+        }
+        warnings.add(kind, super::xml::label(self));
+    }
+
     /// Puts what `last` knew in the places that this read could not fill. An empty place is news
     /// only if the read was `complete` and looked there.
     pub(super) fn fill_unread(&mut self, last: &Self, complete: bool) {
@@ -167,10 +211,16 @@ impl ExchangeTrack {
             fill(&mut self.key, &last.key);
             fill(&mut self.rating, &last.rating);
             fill(&mut self.color, &last.color);
-            if self.bpm.is_none() && self.tempo.is_empty() {
+            // Without a grid, the last one still fits as long as the BPM did not change.
+            if self.tempo.is_empty() && (self.bpm.is_none() || self.bpm == last.bpm) {
                 self.bpm = last.bpm;
                 self.tempo.clone_from(&last.tempo);
             }
+        }
+        // A grid and its BPM belong together.
+        if self.grid_unread && !last.tempo.is_empty() {
+            self.bpm = last.bpm;
+            self.tempo.clone_from(&last.tempo);
         }
         if self.marks_unread || (!complete && self.cues.is_empty()) {
             self.cues.clone_from(&last.cues);
@@ -189,6 +239,21 @@ pub struct TempoMarker {
     pub beats_per_bar: u8,
     /// Which beat of the bar `start` is, from 1.
     pub beat_in_bar: u8,
+}
+
+impl TempoMarker {
+    /// A marker in 4/4 on beat number `beat`, where beat 0 starts a bar. A grid can start before
+    /// the track. The marker then moves on to the first beat inside it.
+    pub(super) fn on_beat(start: f64, bpm: f64, beat: i64) -> Self {
+        let interval = 60.0 / bpm;
+        let skipped = (-start / interval).ceil().max(0.0);
+        Self {
+            start: (start + skipped * interval).max(0.0),
+            bpm,
+            beats_per_bar: 4,
+            beat_in_bar: beat.wrapping_add(skipped as i64).rem_euclid(4) as u8 + 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +374,63 @@ impl ExchangePlaylist {
             ..Self::default()
         }
     }
+}
+
+const MAX_FOLDER_DEPTH: usize = 64;
+
+/// A playlist of a source that names the folder of each playlist.
+pub(super) struct FlatPlaylist<K> {
+    pub id: K,
+    /// `None` at the top.
+    pub parent: Option<K>,
+    pub playlist: ExchangePlaylist,
+}
+
+/// Puts playlists into their folders and keeps their order. Also returns the names of those with a
+/// missing folder, which move to the top, and of those left out because their folders form a circle
+/// or are too deep.
+pub(super) fn nest<K: Copy + Eq + std::hash::Hash>(
+    flat: Vec<FlatPlaylist<K>>,
+) -> (Vec<ExchangePlaylist>, Vec<String>) {
+    type Children<K> = std::collections::HashMap<Option<K>, Vec<(K, ExchangePlaylist)>>;
+    fn level<K: Copy + Eq + std::hash::Hash>(
+        parent: Option<K>,
+        depth: usize,
+        children: &mut Children<K>,
+    ) -> Vec<ExchangePlaylist> {
+        if depth >= MAX_FOLDER_DEPTH {
+            return Vec::new();
+        }
+        let found = children.remove(&parent).unwrap_or_default();
+        found
+            .into_iter()
+            .map(|(id, mut playlist)| {
+                playlist.children = level(Some(id), depth + 1, children);
+                playlist
+            })
+            .collect()
+    }
+    let known: std::collections::HashSet<K> = flat.iter().map(|list| list.id).collect();
+    let mut lost = Vec::new();
+    let mut children: Children<K> = Children::new();
+    for list in flat {
+        let parent = list.parent.filter(|parent| known.contains(parent));
+        if parent != list.parent {
+            lost.push(list.playlist.name.clone());
+        }
+        children
+            .entry(parent)
+            .or_default()
+            .push((list.id, list.playlist));
+    }
+    let top = level(None, 0, &mut children);
+    lost.extend(
+        children
+            .into_values()
+            .flatten()
+            .map(|(_, playlist)| playlist.name),
+    );
+    (top, lost)
 }
 
 /// The longest grid drawn from tempo markers. A damaged file must not fill the memory.

@@ -2,12 +2,10 @@
 
 use super::super::serato_sqlite::read_in;
 use super::super::*;
-use super::{TempDir, slashes};
+use super::{TempDir, contents, names, slashes};
 use crate::track_meta::MusicalKey;
 use rusqlite::Connection;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::PathBuf;
 
 const SCHEMA: &str = "
 CREATE TABLE space (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
@@ -122,26 +120,6 @@ impl Library {
     fn error(&self) -> String {
         self.read().unwrap_err()
     }
-}
-
-fn contents(folder: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
-    std::fs::read_dir(folder)
-        .unwrap()
-        .map(|entry| {
-            let path = entry.unwrap().path();
-            let modified = path.metadata().unwrap().modified().unwrap();
-            let bytes = std::fs::read(&path).unwrap();
-            (path, (bytes, modified))
-        })
-        .collect()
-}
-
-fn names(exchange: &LibraryExchange) -> Vec<(usize, &str, bool, Vec<usize>)> {
-    exchange
-        .walk_playlists()
-        .into_iter()
-        .map(|(depth, p)| (depth, p.name.as_str(), p.is_folder, p.tracks.clone()))
-        .collect()
 }
 
 #[test]
