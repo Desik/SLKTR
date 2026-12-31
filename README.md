@@ -110,7 +110,7 @@ Your system needs:
 - **Make some space.** Hold **X** to take the bass out of Deck A. Release it on the first beat of the next bar. Try **Z** and **X** together to cut the sub too.
 - **Catch a snare.** Tap **B** in time with the tune, choose **SYNC** on Tape Echo, then hold **D** just for the snare hit. Let go and listen to the repeats.
 - **Answer the echo.** Choose **Reggae** in the sample player and tap **R** for melodica. Hold **S** for a short burst of dub siren.
-- **Play it back.** Press **M**, or use **REC** in the bottom bar, to start and stop recording the master. Each take is a stereo WAV of up to three minutes.
+- **Play it back.** Press **M**, or use **REC** in the bottom bar, to start and stop recording the master. Each take is a stereo WAV, as long as your drive has room for.
 
 <details>
 <summary><strong>Bring your own music · Decks, crates, analysis, sync, cues and MIDI</strong></summary>
@@ -455,8 +455,8 @@ per-deck sends ─► tape echo / spring-room returns ─► back into the music
 
 The engine reads parameters from atomics once per render block. The decoded deck tracks and sample
 bank are swapped with `arc-swap`, so loading a file never locks the audio callback. The callback takes
-one uncontended mutex around the DSP state (Rune's `on_render` callback is an `Fn`) and a
-`try_lock` for the recording tap; there is no per-sample heap allocation.
+one uncontended mutex around the DSP state (Rune's `on_render` callback is an `Fn`) and uses
+lock-free rings for the recording tap; there is no per-sample heap allocation.
 
 ## MIDI
 

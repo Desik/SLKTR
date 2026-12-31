@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Recording
+
+- **Record sets of any length.** The three-minute limit is gone. SLKTR writes to the drive while you play, until the drive is almost full.
+- **Recordings survive a crash.** SLKTR keeps an unsaved recording on the drive and offers it at the next start.
+- **See the space left.** The Recording page shows the file size, the space left and how long that lasts. SLKTR warns you before the drive is full.
+- **Clear reasons.** If a recording stops by itself, SLKTR says why and keeps what it recorded. Audio lost to a slow drive becomes silence, so the timing stays right.
+- **× asks first.** Deleting a recording now needs a confirmation.
+- Recordings close to 4 GB become RF64 files, which some older programs cannot open.
+
 ### Library
 
 - Run a library health scan to find missing or unreadable files, identical audio files, broken library references and stale artwork entries. Click a result to see the tracks behind it.

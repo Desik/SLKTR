@@ -257,11 +257,31 @@ A kit remembers where your sound files are. If you move the files, SLKTR cannot 
 
 1. Press `M`, or click **REC** at the bottom.
 2. Press `M` again, or click **END**, to stop.
-3. Click **SAVE** and choose a place. Click **×** to throw the recording away.
+3. Click **SAVE** and choose a place. To delete the recording, click **×** and confirm.
 
-SLKTR records exactly what your main speakers play, as a stereo WAV file. The **Recording** page in Settings shows the status of the recording, its format and the longest take, and lets you choose a default save folder (**CHOOSE FOLDER** / **RESET**).
+SLKTR records exactly what your main speakers play, as a stereo WAV file. The **Recording** page in Settings shows the length and size of the recording, the space left on the drive and the format. It also lets you choose a default save folder (**CHOOSE FOLDER** / **RESET**).
 
-> **Each recording can be up to three minutes long.** SLKTR shows a warning for the last 15 seconds, then stops recording. The music continues. To record a longer set, use a separate recorder.
+### How long you can record
+
+A recording can be as long as your drive has room for. One hour needs about 1.4 GB at 48 kHz.
+
+SLKTR writes the recording to the drive while you play. It uses your default save folder, or its own folder if you did not choose one. **SAVE** to a different drive makes a copy first, so that drive also needs enough room.
+
+SLKTR warns you when there is room for 10, 5 and 1 more minutes. It stops the recording when less than 100 MB is free. The music continues and SLKTR keeps what it recorded.
+
+- **Use a fast drive.** If a drive falls behind for more than about 10 seconds, the recording has silence in that place, and SLKTR tells you how much is missing. If this happens too often, the recording stops.
+- **Some USB drives stop at 4 GB.** This is a limit of the FAT32 format. At 48 kHz, it is about three hours. Use a drive with the exFAT or NTFS format for longer sets.
+- **Very long recordings use the RF64 format.** SLKTR changes to it before the file reaches 4 GB. The name still ends in `.wav`. Some older programs cannot open RF64 files.
+
+### If the recording stops by itself
+
+The bottom line says why. Click **SAVE** to keep what SLKTR recorded, or **×** to delete it.
+
+### If you did not save
+
+An unsaved recording stays on the drive, also after a crash or a power cut. SLKTR offers it the next time you start. A power cut can lose about the last 5 seconds.
+
+If several recordings wait, SLKTR offers the oldest first. You cannot start a new recording until you save or delete each one.
 
 ## Stop everything
 
