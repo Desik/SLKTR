@@ -1,7 +1,9 @@
 //! Made-up `_Serato_` folders, built record by record.
 
 use super::{TempDir, slashes};
-use crate::exchange::serato::{drive_root, put, read, read_crate, relative, resolve, write};
+use crate::exchange::serato::{
+    CrateJob, drive_root, put, read, read_crate, relative, resolve, write,
+};
 use crate::exchange::{
     ExchangePlaylist, ExchangeTrack, LibraryExchange, LocationError, WarningKind,
 };
@@ -280,7 +282,7 @@ fn crates_survive_a_round_trip_and_nothing_else_changes() {
     let before = std::fs::read(serato.join("database V2")).unwrap();
     let exchange = read(&serato).unwrap();
     let out = temp.0.join("copy/_Serato_");
-    let report = write(&exchange, &out, false).unwrap();
+    let report = write(&exchange, &out, None).unwrap();
 
     assert_eq!(report.playlists, 4);
     assert_eq!(report.tracks, 2);
@@ -312,8 +314,8 @@ fn crates_survive_a_round_trip_and_nothing_else_changes() {
     assert_eq!(names(&back), names(&exchange));
 
     // The same export again is fine, and the database is never touched.
-    write(&exchange, &out, false).unwrap();
-    write(&exchange, &serato, true).unwrap();
+    write(&exchange, &out, None).unwrap();
+    write(&exchange, &serato, Some(&temp.0)).unwrap();
     assert_eq!(std::fs::read(serato.join("database V2")).unwrap(), before);
 }
 
@@ -325,7 +327,7 @@ fn other_contents_are_only_replaced_when_asked() {
     let mut exchange = on_drive(&out, &["one.mp3"]);
     exchange.playlists = vec![list("A", &[0]), list("B", &[0])];
 
-    let error = write(&exchange, &out, false).unwrap_err();
+    let error = write(&exchange, &out, None).unwrap_err();
     assert!(
         error.contains("B") && error.contains("Nothing was written"),
         "{error}"
@@ -333,7 +335,19 @@ fn other_contents_are_only_replaced_when_asked() {
     assert_eq!(crates(&out), ["b.crate"]);
     assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
 
-    write(&exchange, &out, true).unwrap();
+    // Without a copy nothing is replaced.
+    let blocked = temp.write("blocked", "a file, not a folder");
+    let error = write(&exchange, &out, Some(&blocked)).unwrap_err();
+    assert!(error.starts_with("Nothing was written"), "{error}");
+    assert_eq!(crates(&out), ["b.crate"]);
+    assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+
+    let backups = temp.0.join("backups");
+    let report = write(&exchange, &out, Some(&backups)).unwrap();
+    let copies = report.copies.unwrap();
+    assert_eq!(copies.parent().unwrap(), backups);
+    assert_eq!(std::fs::read(copies.join("b.crate")).unwrap(), b"mine");
+    assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 1);
     // The name that was there stays, whatever its case.
     assert_eq!(crates(&out).len(), 2);
     assert!(read(&out).unwrap().tracks.len() == 1);
@@ -344,11 +358,24 @@ fn a_failure_removes_the_new_crates() {
     let temp = TempDir::new();
     let old = temp.write("Old.crate", "mine");
     let jobs = [
-        (temp.0.join("A.crate"), crate_file(&[]), true),
-        (old.clone(), crate_file(&[]), false),
-        (temp.0.join("gone/B.crate"), crate_file(&[]), true),
-    ];
-    let error = put(&jobs).unwrap_err();
+        (temp.0.join("A.crate"), true),
+        (old.clone(), false),
+        (temp.0.join("gone/B.crate"), true),
+    ]
+    .map(|(target, new)| CrateJob {
+        stem: String::new(),
+        target,
+        bytes: crate_file(&[]),
+        new,
+    });
+    // Serato wrote to the crate after its copy was made.
+    let copies = TempDir::new();
+    copies.write("Old.crate", "older");
+    let error = put(&jobs, Some(&copies.0)).unwrap_err();
+    assert!(error.contains("changed it just now"), "{error}");
+    assert_eq!(std::fs::read(&old).unwrap(), b"mine");
+
+    let error = put(&jobs, None).unwrap_err();
     assert!(
         error.contains("Removed the 1 new") && error.contains("1 crate(s)"),
         "{error}"
@@ -360,7 +387,7 @@ fn a_failure_removes_the_new_crates() {
     let mut exchange = on_drive(&out, &["one.mp3"]);
     exchange.playlists = vec![list("A", &[0]), list("B", &[0])];
     std::fs::create_dir_all(out.join("Subcrates/B.crate")).unwrap();
-    assert!(write(&exchange, &out, true).is_err());
+    assert!(write(&exchange, &out, Some(&temp.0)).is_err());
     assert_eq!(crates(&out), ["B.crate"]);
 }
 
@@ -385,7 +412,7 @@ fn names_and_drives_that_serato_cannot_hold_are_counted() {
         ExchangePlaylist::folder("50%", vec![list("%x", &[0])]),
         list("", &[]),
     ];
-    let report = write(&exchange, &out, false).unwrap();
+    let report = write(&exchange, &out, None).unwrap();
 
     assert_eq!(report.tracks, 1);
     assert_eq!(report.warnings.count(WarningKind::OtherDrive), 1);

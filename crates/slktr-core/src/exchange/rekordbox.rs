@@ -509,6 +509,15 @@ fn slot_used(track: &ExchangeTrack, slot: u8) -> bool {
 
 /// Writes the whole exchange. The file is read back and compared before it replaces `target`.
 pub fn write(exchange: &LibraryExchange, target: &Path) -> Result<ExportReport, String> {
+    run(exchange, target, true)
+}
+
+/// What [`write`] would report. Writes nothing.
+pub(super) fn plan(exchange: &LibraryExchange, target: &Path) -> Result<ExportReport, String> {
+    run(exchange, target, false)
+}
+
+fn run(exchange: &LibraryExchange, target: &Path, save: bool) -> Result<ExportReport, String> {
     let mut out = Out {
         warnings: exchange.warnings.clone(),
         ids: vec![None; exchange.tracks.len()],
@@ -526,12 +535,18 @@ pub fn write(exchange: &LibraryExchange, target: &Path) -> Result<ExportReport, 
             ),
         }
     }
-    replace_checked(
-        target,
-        |file| out.library(&mut Writer::new_with_indent(file, b' ', 2), exchange, &uris),
-        |partial| check(partial, exchange, &uris),
-    )?;
+    if save {
+        replace_checked(
+            target,
+            |file| out.library(&mut Writer::new_with_indent(file, b' ', 2), exchange, &uris),
+            |partial| check(partial, exchange, &uris),
+        )?;
+    } else {
+        out.library(&mut Writer::new(io::sink()), exchange, &uris)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(ExportReport {
+        copies: None,
         path: target.to_owned(),
         tracks: uris.len(),
         playlists: exchange

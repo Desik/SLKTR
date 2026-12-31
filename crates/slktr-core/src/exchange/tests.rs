@@ -3,6 +3,7 @@
 mod apple_music;
 mod detect;
 mod engine_dj;
+mod export;
 mod formats;
 mod import;
 mod serato;

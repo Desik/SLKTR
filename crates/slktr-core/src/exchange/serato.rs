@@ -592,7 +592,7 @@ struct Crate {
 }
 
 /// A name that Windows, macOS and Serato accept as one level of a crate.
-fn clean_name(name: &str, nested: bool, has_children: bool) -> String {
+pub(super) fn clean_name(name: &str, nested: bool, has_children: bool) -> String {
     let mut clean: String = name
         .chars()
         .map(|c| {
@@ -806,13 +806,83 @@ fn existing(subcrates: &Path) -> Result<HashMap<String, PathBuf>, String> {
 
 /// Writes one crate for each playlist and folder into `<folder>/Subcrates`.
 ///
-/// Nothing is written when a crate of the same name has other contents and `replace_existing` is
-/// false. Nothing is ever deleted, apart from the new files of an export that failed halfway.
+/// A crate of the same name can hold work that was done in Serato. It is only replaced when
+/// `copies` names a folder, and only after a checked copy of every such crate is in there.
+/// Without `copies`, nothing is written when such a crate has other contents. Nothing is ever
+/// deleted, apart from the new files of an export that failed halfway.
 pub fn write(
     exchange: &LibraryExchange,
     folder: &Path,
-    replace_existing: bool,
+    copies: Option<&Path>,
 ) -> Result<ExportReport, String> {
+    let Prepared {
+        mut report, jobs, ..
+    } = prepare(exchange, folder)?;
+    let old: Vec<&Path> = jobs
+        .iter()
+        .filter(|job| !job.new)
+        .map(|job| job.target.as_path())
+        .collect();
+    if !old.is_empty() {
+        let Some(copies) = copies else {
+            let mut names: Vec<String> = jobs
+                .iter()
+                .filter(|job| !job.new)
+                .map(|job| job.stem.clone())
+                .collect();
+            let more = names.len().saturating_sub(10);
+            names.truncate(10);
+            let mut names = names.join(", ");
+            if more > 0 {
+                names = format!("{names} and {more} more");
+            }
+            return Err(format!(
+                "These crates already exist with other contents: {names}. Nothing was written."
+            ));
+        };
+        let saved = crate::backup::copy_crates(copies, &old, MAX_CRATE).map_err(|error| {
+            format!("Nothing was written, because a crate could not be copied first: {error}")
+        })?;
+        report.copies = Some(saved);
+    }
+    if !jobs.is_empty() {
+        fs::create_dir_all(&report.path)
+            .map_err(|error| format!("Could not create {}: {error}", report.path.display()))?;
+    }
+    put(&jobs, report.copies.as_deref())?;
+    Ok(report)
+}
+
+/// What [`write`] would report, the crates it would replace, and the tracks that are in a crate.
+/// Writes nothing.
+pub(super) fn plan(
+    exchange: &LibraryExchange,
+    folder: &Path,
+) -> Result<(ExportReport, Vec<String>, Vec<usize>), String> {
+    let Prepared {
+        report,
+        jobs,
+        tracks,
+    } = prepare(exchange, folder)?;
+    let old = jobs.into_iter().filter(|job| !job.new);
+    Ok((report, old.map(|job| job.stem).collect(), tracks))
+}
+
+struct Prepared {
+    report: ExportReport,
+    jobs: Vec<CrateJob>,
+    tracks: Vec<usize>,
+}
+
+/// One crate file that has to change.
+pub(super) struct CrateJob {
+    pub stem: String,
+    pub target: PathBuf,
+    pub bytes: Vec<u8>,
+    pub new: bool,
+}
+
+fn prepare(exchange: &LibraryExchange, folder: &Path) -> Result<Prepared, String> {
     let serato = absolute(folder);
     let root = drive_root(&serato);
     let paths = exchange
@@ -847,7 +917,6 @@ pub fn write(
     let subcrates = folder.join("Subcrates");
     let present = existing(&subcrates)?;
     let mut jobs = Vec::new();
-    let mut in_the_way = Vec::new();
     let mut total = 0usize;
     for list in &plan.crates {
         let bytes = crate_bytes(&list.entries);
@@ -864,46 +933,44 @@ pub fn write(
                 return Err(format!("{} is not a plain file.", target.display()));
             }
             Some(_) if read_limited(&target, MAX_CRATE).is_ok_and(|found| found == bytes) => {}
-            Some(_) => {
-                if !replace_existing {
-                    in_the_way.push(list.stem.clone());
-                }
-                jobs.push((target, bytes, false));
-            }
-            None => jobs.push((target, bytes, true)),
+            found => jobs.push(CrateJob {
+                stem: list.stem.clone(),
+                target,
+                bytes,
+                new: found.is_none(),
+            }),
         }
     }
-    if !in_the_way.is_empty() {
-        let more = in_the_way.len().saturating_sub(10);
-        in_the_way.truncate(10);
-        let mut names = in_the_way.join(", ");
-        if more > 0 {
-            names = format!("{names} and {more} more");
-        }
-        return Err(format!(
-            "These crates already exist with other contents: {names}. Nothing was written."
-        ));
-    }
-    if !jobs.is_empty() {
-        fs::create_dir_all(&subcrates)
-            .map_err(|error| format!("Could not create {}: {error}", subcrates.display()))?;
-    }
-    put(&jobs)?;
-    Ok(ExportReport {
-        path: subcrates,
-        tracks: plan.written.len(),
-        playlists: plan.crates.len(),
-        warnings: plan.warnings,
+    let mut tracks: Vec<usize> = plan.written.into_iter().collect();
+    tracks.sort_unstable();
+    Ok(Prepared {
+        report: ExportReport {
+            path: subcrates,
+            tracks: tracks.len(),
+            playlists: plan.crates.len(),
+            warnings: plan.warnings,
+            copies: None,
+        },
+        jobs,
+        tracks,
     })
 }
 
-/// Writes `(target, contents, new)` in turn. A failure removes the new files written so far.
-pub(super) fn put(jobs: &[(PathBuf, Vec<u8>, bool)]) -> Result<(), String> {
-    for (done, (target, bytes, _)) in jobs.iter().enumerate() {
+/// Writes the crates in turn. A failure removes the new files written so far. A crate that is no
+/// longer the same as its copy in `copies` was changed meanwhile, and stays.
+pub(super) fn put(jobs: &[CrateJob], copies: Option<&Path>) -> Result<(), String> {
+    for (done, job) in jobs.iter().enumerate() {
+        let CrateJob { target, bytes, .. } = job;
         let result = replace_checked(
             target,
             |file| file.write_all(bytes),
             |partial| {
+                if let (false, Some(copies), Some(name)) = (job.new, copies, target.file_name())
+                    && read_limited(target, MAX_CRATE)?
+                        != read_limited(&copies.join(name), MAX_CRATE)?
+                {
+                    return Err("another program changed it just now".into());
+                }
                 let back = read_limited(partial, MAX_CRATE)?;
                 if back == *bytes && version(&back, "Crate").is_some() {
                     Ok(())
@@ -914,16 +981,20 @@ pub(super) fn put(jobs: &[(PathBuf, Vec<u8>, bool)]) -> Result<(), String> {
         );
         if let Err(error) = result {
             let (mut removed, mut replaced) = (0, 0);
-            for (target, _, new) in &jobs[..done] {
-                if !*new {
+            for job in &jobs[..done] {
+                if !job.new {
                     replaced += 1;
-                } else if fs::remove_file(target).is_ok() {
+                } else if fs::remove_file(&job.target).is_ok() {
                     removed += 1;
                 }
             }
             return Err(format!(
                 "{error}. Removed the {removed} new crate(s) of this export again. \
-                 {replaced} crate(s) had already been replaced."
+                 {replaced} crate(s) had already been replaced.{}",
+                copies.map_or(String::new(), |copies| format!(
+                    " Copies of the old ones are in {}.",
+                    copies.display()
+                ))
             ));
         }
     }

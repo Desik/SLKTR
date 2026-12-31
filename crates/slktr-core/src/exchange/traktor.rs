@@ -711,6 +711,15 @@ impl Location {
 /// Writes a new NML file for the DJ to import into Traktor. The file is read back and compared
 /// before it replaces `target`. A collection that SLKTR did not write is never replaced.
 pub fn write(exchange: &LibraryExchange, target: &Path) -> Result<ExportReport, String> {
+    run(exchange, target, true)
+}
+
+/// What [`write`] would report. Writes nothing.
+pub(super) fn plan(exchange: &LibraryExchange, target: &Path) -> Result<ExportReport, String> {
+    run(exchange, target, false)
+}
+
+fn run(exchange: &LibraryExchange, target: &Path, save: bool) -> Result<ExportReport, String> {
     refuse_foreign(target)?;
     let mut out = Out {
         warnings: exchange.warnings.clone(),
@@ -743,18 +752,24 @@ pub fn write(exchange: &LibraryExchange, target: &Path) -> Result<ExportReport, 
             written.push((index, location));
         }
     }
-    replace_checked(
-        target,
-        |file| {
-            out.library(
-                &mut Writer::new_with_indent(file, b' ', 2),
-                exchange,
-                &written,
-            )
-        },
-        |partial| check(partial, exchange, &written, &positions),
-    )?;
+    if save {
+        replace_checked(
+            target,
+            |file| {
+                out.library(
+                    &mut Writer::new_with_indent(file, b' ', 2),
+                    exchange,
+                    &written,
+                )
+            },
+            |partial| check(partial, exchange, &written, &positions),
+        )?;
+    } else {
+        out.library(&mut Writer::new(io::sink()), exchange, &written)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(ExportReport {
+        copies: None,
         path: target.to_owned(),
         tracks: written.len(),
         playlists: exchange

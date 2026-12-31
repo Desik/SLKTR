@@ -145,6 +145,32 @@ pub fn write(
     target: &Path,
     mode: PathMode,
 ) -> Result<ExportReport, String> {
+    let list = render(exchange, playlist, target, mode)?;
+    save(&list, target)?;
+    Ok(ExportReport {
+        path: target.to_owned(),
+        tracks: list.written.len(),
+        playlists: 1,
+        warnings: list.warnings,
+        copies: None,
+    })
+}
+
+/// A playlist file that is ready to be written.
+pub(super) struct Rendered {
+    pub text: String,
+    /// The path key of each entry.
+    pub written: Vec<String>,
+    pub warnings: Warnings,
+}
+
+/// Writes nothing.
+pub(super) fn render(
+    exchange: &LibraryExchange,
+    playlist: &ExchangePlaylist,
+    target: &Path,
+    mode: PathMode,
+) -> Result<Rendered, String> {
     let mut warnings = Warnings::default();
     let mut order = Vec::new();
     let mut stack = vec![playlist];
@@ -194,9 +220,17 @@ pub fn write(
         text.push_str(&format!("#EXTINF:{seconds},{clean}\n{line}\n"));
         written.push(path_cache_key(&track.path));
     }
+    Ok(Rendered {
+        text,
+        written,
+        warnings,
+    })
+}
+
+pub(super) fn save(list: &Rendered, target: &Path) -> Result<(), String> {
     replace_checked(
         target,
-        |file| file.write_all(text.as_bytes()),
+        |file| file.write_all(list.text.as_bytes()),
         |partial| {
             let back = read(partial)?;
             let found: Vec<_> = back.playlists[0]
@@ -204,19 +238,13 @@ pub fn write(
                 .iter()
                 .map(|&index| path_cache_key(&back.tracks[index].path))
                 .collect();
-            if back.complete && found == written {
+            if back.complete && found == list.written {
                 Ok(())
             } else {
                 Err("the playlist reads back differently".into())
             }
         },
-    )?;
-    Ok(ExportReport {
-        path: target.to_owned(),
-        tracks: written.len(),
-        playlists: 1,
-        warnings,
-    })
+    )
 }
 
 fn entry_line(path: &Path, base: &Path, mode: PathMode, warnings: &mut Warnings) -> Option<String> {

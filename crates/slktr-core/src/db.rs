@@ -826,6 +826,24 @@ impl LibraryDb {
         })
     }
 
+    /// See [`TrackAnalysisCache::replace_fingerprint`].
+    pub fn replace_fingerprint(
+        &mut self,
+        path: &Path,
+        before: FileFingerprint,
+        after: FileFingerprint,
+    ) -> Result<bool, String> {
+        let key = key_of(path).ok_or("library.db: replace_fingerprint needs a path")?;
+        self.write(|tx| {
+            let mut cache = cache_with(tx, &key)?;
+            let replaced = cache.replace_fingerprint(path, before, after);
+            if replaced {
+                store_cached(tx, &key, cache.get_entry(path))?;
+            }
+            Ok(replaced)
+        })
+    }
+
     /// Replaces genre, riddim and tags, normalized like [`TrackAnalysisCache::set_track_tags`].
     /// Touches only the track row and its `track_tags` rows.
     pub fn set_track_tags(

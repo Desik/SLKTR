@@ -23,6 +23,8 @@ const PORTABLE_SETTINGS: &str = "slktr-settings.json";
 const AUTOMATIC: &str = "SLKTR-auto-backup";
 /// Name of the backups the user makes.
 const USER_MADE: &str = "SLKTR-backup";
+/// Name of the folders with crates that an export to Serato replaced.
+const SERATO_CRATES: &str = "SLKTR-serato-crates";
 const DB_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 const JSON_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -196,22 +198,57 @@ fn publish(
     } else {
         (payload, "")
     };
-    // Two backups can finish within the same second. Never replace an earlier one.
+    let destination = free_path(destination_dir, &format!("{prefix}-{time}"), extension)?;
+    fs::rename(staged, &destination).context("publish backup")?;
+    files::sync_directory(destination_dir)?;
+    Ok(destination)
+}
+
+/// Two backups can finish within the same second. Never replace an earlier one.
+fn free_path(folder: &Path, name: &str, extension: &str) -> Result<PathBuf, String> {
     let mut copy = 1;
-    let destination = loop {
+    loop {
         let suffix = if copy == 1 {
             String::new()
         } else {
             format!("-{copy}")
         };
-        let path = destination_dir.join(format!("{prefix}-{time}{suffix}{extension}"));
+        let path = folder.join(format!("{name}{suffix}{extension}"));
         if files::metadata(&path)?.is_none() {
-            break path;
+            return Ok(path);
         }
         copy += 1;
-    };
-    fs::rename(staged, &destination).context("publish backup")?;
-    files::sync_directory(destination_dir)?;
+    }
+}
+
+/// Copies Serato crates into a new dated folder in `folder`, before an export replaces them.
+/// Compares every copy with its crate. On an error no copy stays. Nothing deletes the copies
+/// later: their name is not one of an automatic backup.
+pub(crate) fn copy_crates(folder: &Path, crates: &[&Path], limit: u64) -> Result<PathBuf, String> {
+    fs::create_dir_all(folder).context("create backup folder")?;
+    files::check_directory(folder)?;
+    let stage = Stage::new(folder)?;
+    let copies = stage.path.join("crates");
+    fs::create_dir(&copies).context("create backup folder")?;
+    for path in crates {
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("{} is not a file", path.display()))?;
+        let copy = copies.join(name);
+        copy_file(path, &copy, limit)?;
+        let same = fs::read(path)
+            .and_then(|old| Ok(old == fs::read(&copy)?))
+            .map_err(|error| format!("Read {}: {error}", path.display()))?;
+        if !same {
+            return Err(format!("The copy of {} is not the same", path.display()));
+        }
+    }
+    files::sync_directory(&copies)?;
+    let clock = rusqlite::Connection::open_in_memory().context("read local time")?;
+    let time = local_time(&clock, "%Y-%m-%d-%H%M%S", stage.unix_secs)?;
+    let destination = free_path(folder, &format!("{SERATO_CRATES}-{time}"), "")?;
+    fs::rename(copies, &destination).context("publish crate copies")?;
+    files::sync_directory(folder)?;
     Ok(destination)
 }
 

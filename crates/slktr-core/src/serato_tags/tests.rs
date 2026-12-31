@@ -704,3 +704,63 @@ fn an_exchange_gets_its_cues_from_the_files() {
     add_file_marks(&mut exchange, &[], &|| false).unwrap();
     assert!(exchange.tracks[0].marks_unread);
 }
+
+#[test]
+fn an_export_changes_free_files_only_and_the_library_keeps_their_analysis() {
+    use crate::exchange::{
+        ExchangeTrack, LibraryExchange, MarkResult, plan_marks, write_file_marks,
+    };
+    use crate::track_meta::TrackAnalysis;
+    let dir = TempDir::new();
+    let paths = ["free.mp3", "loaded.mp3", "stopped.mp3"].map(|name| dir.write(name, &mpeg()));
+    let mut exchange = LibraryExchange::new(ExchangeFormat::Slktr, "SLKTR");
+    let mut db = crate::db::LibraryDb::open_in_memory().unwrap();
+    for path in &paths {
+        exchange.tracks.push(ExchangeTrack {
+            path: path.clone(),
+            cues: vec![cue(0, 0.5, "Drop")],
+            ..ExchangeTrack::default()
+        });
+        let analysis = TrackAnalysis {
+            bpm: Some(120.0),
+            ..TrackAnalysis::default()
+        };
+        let known = FileFingerprint::from_path(path).unwrap();
+        db.merge_analysis(path, known, &analysis).unwrap();
+    }
+    let before = paths.clone().map(|path| std::fs::read(path).unwrap());
+    let plan = plan_marks(&exchange, &[0, 1, 2], &[]);
+    let seen = Cell::new(0);
+    // A deck loads the second file after the plan was made, and the user cancels at the third.
+    let finished = write_file_marks(
+        &plan.ready,
+        &|| vec![paths[1].clone()],
+        &|| seen.get() == 2,
+        &mut |outcome| {
+            seen.set(seen.get() + 1);
+            match outcome.result {
+                MarkResult::Written { before, after } => {
+                    assert_eq!(outcome.path, paths[0]);
+                    // A file that the library knew in another state stays a changed one.
+                    let other = FileFingerprint::default();
+                    assert!(!db.replace_fingerprint(&outcome.path, other, after).unwrap());
+                    assert!(
+                        db.replace_fingerprint(&outcome.path, before, after)
+                            .unwrap()
+                    );
+                }
+                MarkResult::NotChanged(why) => assert!(why.contains("on a deck"), "{why}"),
+                MarkResult::UpToDate => panic!("{outcome:?}"),
+            }
+        },
+    );
+    assert!(!finished);
+    assert_eq!(read_marks(&paths[0]).unwrap().0.unwrap().cues.len(), 1);
+    for index in [1, 2] {
+        assert_eq!(std::fs::read(&paths[index]).unwrap(), before[index]);
+    }
+    let stored = db.load().unwrap().analysis;
+    let now = FileFingerprint::from_path(&paths[0]).unwrap();
+    assert!(stored.is_current(&paths[0], now));
+    assert_eq!(stored.get(&paths[0]).unwrap().bpm, Some(120.0));
+}

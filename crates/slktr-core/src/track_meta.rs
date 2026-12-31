@@ -863,6 +863,27 @@ impl TrackAnalysisCache {
         );
     }
 
+    /// For a file that SLKTR itself changed without touching its sound: its analysis stays valid.
+    /// Does nothing if the file was not in the state the library knew.
+    pub fn replace_fingerprint(
+        &mut self,
+        path: &Path,
+        before: FileFingerprint,
+        after: FileFingerprint,
+    ) -> bool {
+        if before.is_empty() || !self.is_current(path, before) {
+            return false;
+        }
+        let key = path_cache_key(path);
+        let Some(entry) = Arc::make_mut(&mut self.entries).get_mut(&key) else {
+            return false;
+        };
+        let entry = Arc::make_mut(entry);
+        entry.fingerprint = after;
+        entry.analysis.fingerprint = after;
+        true
+    }
+
     pub fn insert_analysis(&mut self, path: PathBuf, analysis: TrackAnalysis) {
         let fingerprint = analysis.fingerprint;
         self.insert(path, fingerprint, analysis);

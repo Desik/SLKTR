@@ -6,9 +6,12 @@
 //!
 //! An import has three steps. The `read` function of a format reads the source,
 //! [`preview_import`] tells what would happen, and [`import_with_backup`] does it. Nothing is
-//! written before the third step, and a failure there changes nothing. An export goes from
-//! [`export_library`] to the `write` function of a format. [`serato_sqlite`],
-//! [`engine_dj`], [`virtual_dj`] and [`apple_music`] have none.
+//! written before the third step, and a failure there changes nothing. [`recognize`] tells the format
+//! of a file or folder that the user chose.
+//!
+//! An export goes from [`export_library`] through [`plan_export`], which writes nothing, to
+//! [`run_export`]. [`serato_sqlite`], [`engine_dj`], [`virtual_dj`] and [`apple_music`] have none.
+//! [`plan_marks`] and [`write_file_marks`] put cues into the music files, for Serato.
 //!
 //! [`detect`] looks where the libraries of other programs usually are, and
 //! [`recorded_sources`] tells which imported ones have changed since.
@@ -23,13 +26,16 @@ mod apply;
 mod details;
 pub mod detect;
 pub mod engine_dj;
+mod export;
 mod file;
+mod file_marks;
 mod legacy;
 mod library;
 mod location;
 pub mod m3u8;
 mod model;
 mod plan;
+mod recognize;
 pub mod rekordbox;
 pub mod serato;
 pub mod serato_sqlite;
@@ -44,7 +50,9 @@ mod xml;
 
 pub use apply::{apply_import, import_with_backup};
 pub use details::Field;
+pub use export::{ExportPlan, ExportTarget, plan_export, run_export};
 pub(crate) use file::replace_checked;
+pub use file_marks::{MarkJob, MarkOutcome, MarkPlan, MarkResult, plan_marks, write_file_marks};
 pub(crate) use legacy::imported_crate;
 pub use library::{ExportSelection, export_library};
 pub(crate) use location::network_host;
@@ -57,6 +65,7 @@ pub use plan::{
     ImportMode, ImportOptions, ImportPreview, ImportSummary, KeepReason, RemovalBlock, TrackAction,
     TrackChange, preview_import,
 };
+pub use recognize::recognize;
 pub use state::{RecordedSource, SourceStatus, recorded_sources};
 pub use warning::{Warning, WarningKind, Warnings};
 
@@ -69,6 +78,8 @@ pub struct ExportReport {
     pub tracks: usize,
     pub playlists: usize,
     pub warnings: Warnings,
+    /// Where the Serato crates are that this export replaced.
+    pub copies: Option<PathBuf>,
 }
 
 /// Reads any source. `path` is what the format's own `read` takes. A `.crate` file is a Serato
