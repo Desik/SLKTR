@@ -2,13 +2,20 @@
 
 #![forbid(unsafe_code)]
 
-use super::{hairline, pane, placeholder, section_title, setting_line};
+use super::library_tab::{heading, note};
+use super::{hairline, pane, setting_line};
 use crate::audio::engine::bytes_per_second;
+use crate::recording::export::{describe, quick_choices};
 use crate::recording::{clock, file_size, space_left};
 use crate::ui::controls::{tiny_button, tiny_button_tx};
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
+use crate::ui::tooltip::TooltipExt;
 use crate::{RecordingUi, State};
 use rune::{El, col, row};
+use slktr_core::tooltips::TooltipId;
+use slktr_ui::settings::{ToggleSwitchSpec, segmented_control, toggle_switch};
+
+const TRACK_SECONDS: [u32; 3] = [10, 12, 15];
 
 fn line(p: &Palette, name: &str, value: &str, color: rune::Color) -> El {
     row()
@@ -39,10 +46,8 @@ fn status_card(state: &State, p: &Palette) -> El {
             p.amber,
             Some(view.waiting_bytes),
         ),
-        RecordingUi::ChoosingPath(_) => ("Choosing a file".to_owned(), p.amber, None),
-        RecordingUi::Writing(_) => ("Saving".to_owned(), p.green, None),
+        RecordingUi::Exporting(_) => ("Exporting".to_owned(), p.green, Some(view.waiting_bytes)),
     };
-    let size = bytes.map_or_else(|| "-".to_owned(), file_size);
     let space = view.progress.free_bytes.map(|free| {
         let (text, low) = space_left(free, bytes_a_second);
         (text, if low { p.amber } else { p.green })
@@ -55,27 +60,10 @@ fn status_card(state: &State, p: &Palette) -> El {
         .gap(6.0)
         .radius(HARDWARE_RADIUS)
         .border(1.0, p.line)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(label("Master recording", 12.5, 700.0, p.ink))
-                .child(label(&status, TYPE_META, 700.0, color)),
-        )
+        .child(line(p, "Status", &status, color))
         .child(hairline(p))
-        .child(line(p, "File size", &size, p.muted))
+        .children(bytes.map(|bytes| line(p, "File size", &file_size(bytes), p.muted)))
         .child(line(p, "Space left", &space, space_color))
-        .child(line(
-            p,
-            "Space used per minute",
-            &file_size(bytes_a_second * 60),
-            p.muted,
-        ))
-}
-
-fn fact(p: &Palette, name: &str, value: String) -> El {
-    setting_line(p, name, mono(value, TYPE_BUTTON_SMALL, 500.0, p.muted))
 }
 
 fn folder_controls(state: &State, p: &Palette) -> El {
@@ -122,40 +110,124 @@ fn folder_controls(state: &State, p: &Palette) -> El {
     col()
         .w_full()
         .shrink_by(0.0)
-        .child(setting_line(p, "Default save folder", buttons))
-        .child(placeholder(
+        .child(setting_line(p, "Save folder", buttons))
+        .child(note(
             p,
             &folder.map_or_else(
-                || "Use the system default".to_owned(),
+                || "System default".to_owned(),
                 |path| path.display().to_string(),
             ),
         ))
 }
 
+fn switch(
+    p: &Palette,
+    key: &str,
+    name: &str,
+    on: bool,
+    tip: TooltipId,
+    flip: fn(&mut State),
+) -> El {
+    let control = toggle_switch(
+        p,
+        ToggleSwitchSpec {
+            key: key.to_owned(),
+            label: name.to_owned(),
+            on,
+            on_label: "ON".to_owned(),
+            off_label: "OFF".to_owned(),
+            disabled: false,
+            accent: None,
+        },
+        move |state: &mut State| {
+            flip(state);
+            state.save_settings();
+        },
+    );
+    setting_line(p, name, control.tooltip(tip))
+}
+
+/// Quick Save, and what it would make now.
+fn quick_save(state: &State, p: &Palette) -> El {
+    let settings = &state.settings;
+    let makes = settings.record_quick_save.then(|| {
+        let choices = quick_choices(&settings.record_export, state.engine.sample_rate());
+        describe(&choices, settings.record_multitrack)
+    });
+    col()
+        .w_full()
+        .shrink_by(0.0)
+        .child(switch(
+            p,
+            "recording-quick-save",
+            "Quick Save",
+            settings.record_quick_save,
+            TooltipId::RecordQuickSave,
+            |state| state.settings.record_quick_save ^= true,
+        ))
+        .child(note(p, "SAVE exports at once, then deletes the original."))
+        .children(makes.map(|makes| {
+            label(&makes, TYPE_META, 700.0, p.ink)
+                .key("recording-quick-save-makes")
+                .mt(5.0)
+                .w_full()
+                .truncate()
+        }))
+}
+
+fn track_seconds(state: &State, p: &Palette) -> El {
+    let now = state.settings.record_track_seconds;
+    let active = TRACK_SECONDS
+        .iter()
+        .position(|seconds| *seconds == now)
+        .unwrap_or(usize::MAX);
+    setting_line(
+        p,
+        "Add to tracklist after",
+        segmented_control(
+            p,
+            "recording-track-seconds",
+            &["10 s", "12 s", "15 s"],
+            active,
+            |state: &mut State, index| {
+                state.settings.record_track_seconds = TRACK_SECONDS[index];
+                state.save_settings();
+            },
+        )
+        .tooltip(TooltipId::RecordTrackSeconds),
+    )
+}
+
 pub(super) fn view(state: &State, p: &Palette) -> El {
-    let khz = f64::from(state.engine.sample_rate()) / 1_000.0;
+    let a_minute = file_size(bytes_per_second(state.engine.sample_rate(), true) * 60);
+    let section = |title| {
+        col()
+            .w_full()
+            .shrink_by(0.0)
+            .child(heading(p, title).mb(4.0))
+    };
     pane()
-        .gap(8.0)
+        .gap(21.0)
         .child(status_card(state, p))
-        .child(section_title(p, "SAVE RECORDINGS"))
-        .child(hairline(p))
-        .child(folder_controls(state, p))
-        .child(section_title(p, "CAPTURE DETAILS"))
-        .child(hairline(p))
-        .child(fact(p, "Format", "WAV 32-bit float".to_owned()))
-        .child(hairline(p))
-        .child(fact(p, "Source", "Master (stereo)".to_owned()))
-        .child(hairline(p))
-        .child(fact(p, "Sample rate", format!("{khz} kHz")))
-        .child(hairline(p))
-        .child(fact(
-            p,
-            "Longest take",
-            "Until the drive is full".to_owned(),
-        ))
-        .child(hairline(p))
-        .child(placeholder(
-            p,
-            "Use REC to start and stop. Choose SAVE to confirm the file name and location.",
-        ))
+        .child(
+            section("WHILE RECORDING")
+                .child(switch(
+                    p,
+                    "recording-multitrack",
+                    "Multitrack",
+                    state.settings.record_multitrack,
+                    TooltipId::RecordMultitrack,
+                    |state| state.settings.record_multitrack ^= true,
+                ))
+                .child(note(
+                    p,
+                    &format!("Also records music and mic separately. {a_minute} a minute."),
+                ))
+                .child(track_seconds(state, p).mt(6.0)),
+        )
+        .child(
+            section("AFTER RECORDING")
+                .child(quick_save(state, p))
+                .child(folder_controls(state, p).mt(6.0)),
+        )
 }

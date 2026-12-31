@@ -9,6 +9,8 @@ use super::*;
 #[derive(Clone, Debug)]
 pub(crate) enum Editor {
     LibraryCare,
+    /// The export of the waiting take. It lives in `State::take_export`.
+    Export,
     SmartCrate(Box<SmartCrateModal>),
     TrackTags(Box<TrackTagModal>),
 }
@@ -100,6 +102,9 @@ impl State {
 
     pub(crate) fn close_editor(&mut self) {
         self.care.clear_review();
+        if self.export_window_open() {
+            self.export_window_closed();
+        }
         match &mut self.modal {
             Some(Modal::Confirm { over, .. }) => *over = None,
             modal => *modal = None,

@@ -833,7 +833,7 @@ impl Drop for ArtWorker {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordingUi {
     Idle,
     /// Seconds recorded so far.
@@ -841,8 +841,8 @@ enum RecordingUi {
     /// Stopped, but not all on disk yet.
     Finishing,
     Pending(u64),
-    ChoosingPath(u64),
-    Writing(u64),
+    /// Files are being made from the take.
+    Exporting(u64),
 }
 
 /// One quick-recall LIVE input preset: buffer target, high-pass cutoff and stereo width.
@@ -1241,6 +1241,7 @@ pub struct State {
     exit_confirmed: bool,
     recording: RecordingUi,
     recording_view: recording::RecordingView,
+    pub(crate) take_export: Option<Box<recording::export::TakeExport>>,
     /// A take from an earlier run was offered, so the next one follows its result.
     recovered_offered: bool,
     pub sample_names: [String; PAD_COUNT],
@@ -1285,6 +1286,8 @@ pub struct State {
     /// Top-down cells of the limiter's own reduction bar, 1 dB each.
     pub live_limiter_cells: [Live<f32>; 8],
     pub live_master_segments: [SegmentMeter; 2],
+    /// Left and right master level from 0 to 1, for the recording chip.
+    pub live_record_level: [Live<f32>; 2],
     pub live_band_segments: [[SegmentMeter; 4]; 2],
     pub live_echo_return: Live<f32>,
     pub live_reverb_return: Live<f32>,
@@ -1933,6 +1936,7 @@ impl State {
             held: HeldControls::default(),
             recording: RecordingUi::Idle,
             recording_view: Default::default(),
+            take_export: None,
             recovered_offered: false,
             sample_names,
             sample_paths: std::array::from_fn(|_| None),
@@ -1974,6 +1978,7 @@ impl State {
             live_gr_cells: std::array::from_fn(|_| Live::new(0.0)),
             live_limiter_cells: std::array::from_fn(|_| Live::new(0.0)),
             live_master_segments: std::array::from_fn(|_| SegmentMeter::new()),
+            live_record_level: std::array::from_fn(|_| Live::new(0.0)),
             live_band_segments: std::array::from_fn(|_| {
                 std::array::from_fn(|_| SegmentMeter::new())
             }),
@@ -2073,6 +2078,7 @@ impl State {
             dvs::apply_dvs_preview_env(&mut state);
             staging::apply_smart_crate_stage_env(&mut state);
             staging::apply_footer_stage_env(&mut state);
+            staging::apply_export_stage_env(&mut state);
             #[cfg(debug_assertions)]
             state.apply_key_mode_stage_env();
             staging::apply_settings_stage_env(&mut state);
@@ -8840,7 +8846,8 @@ impl State {
             MidiAction::DeckCue(deck) => self.jump_to_cue(deck.min(1)),
             MidiAction::DeckARewind => self.trigger_backspin(0),
             MidiAction::DeckBRewind => self.trigger_backspin(1),
-            MidiAction::ToggleRecord => self.toggle_recording(tx),
+            MidiAction::ToggleRecord => self.toggle_recording(),
+            MidiAction::AddMarker => self.add_recording_marker(),
             MidiAction::TapTempo => self.tap_tempo(),
             MidiAction::TriggerPad(slot) if slot < PAD_COUNT => self.trigger_sample(slot),
             MidiAction::TriggerPad(_) => {}
@@ -9251,7 +9258,10 @@ impl State {
             changed = true;
         }
         changed |= self.poll_recording();
-        if self.settings_ui.open && self.settings_ui.tab == ui::settings::SettingsTab::Recording {
+        if self.export_window_open()
+            || (self.settings_ui.open
+                && self.settings_ui.tab == ui::settings::SettingsTab::Recording)
+        {
             changed |= self.poll_recording_space();
         }
 
@@ -9573,6 +9583,8 @@ impl State {
         self.live_rms_r.set(meter_px(self.rms_hold_r));
         let master_l = meter_px(self.rms_hold_l) / 96.0;
         let master_r = meter_px(self.rms_hold_r) / 96.0;
+        self.live_record_level[0].set(master_l);
+        self.live_record_level[1].set(master_r);
         self.live_master_segments[0].update(master_l, meter_px(self.peak_hold_l) / 96.0);
         self.live_master_segments[1].update(master_r, meter_px(self.peak_hold_r) / 96.0);
 
@@ -10208,12 +10220,14 @@ const CLOSE_CAPTURING: &str =
     "A recording is running. SLKTR stops it, keeps it and offers it at the next start.";
 const CLOSE_UNSAVED: &str =
     "A recording is not saved. SLKTR keeps it and offers it at the next start.";
+const CLOSE_EXPORTING: &str = "An export is running. Closing cancels it. SLKTR keeps the original recording and offers it at the next start.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CloseRecordingState {
     Idle,
     Capturing,
     Unsaved,
+    Exporting,
 }
 
 impl CloseRecordingState {
@@ -10221,10 +10235,8 @@ impl CloseRecordingState {
         match recording {
             RecordingUi::Idle => Self::Idle,
             RecordingUi::Capturing(_) => Self::Capturing,
-            RecordingUi::Finishing
-            | RecordingUi::Pending(_)
-            | RecordingUi::ChoosingPath(_)
-            | RecordingUi::Writing(_) => Self::Unsaved,
+            RecordingUi::Finishing | RecordingUi::Pending(_) => Self::Unsaved,
+            RecordingUi::Exporting(_) => Self::Exporting,
         }
     }
 }
@@ -10260,6 +10272,9 @@ fn close_activity_reasons_for(
         }
         CloseRecordingState::Unsaved => {
             reasons.push(CLOSE_UNSAVED);
+        }
+        CloseRecordingState::Exporting => {
+            reasons.push(CLOSE_EXPORTING);
         }
     }
     reasons
@@ -10406,6 +10421,7 @@ fn action_label(action: MidiAction) -> &'static str {
         MidiAction::DeckCue(0) => "Deck A cue",
         MidiAction::DeckCue(_) => "Deck B cue",
         MidiAction::ToggleRecord => "Record",
+        MidiAction::AddMarker => "Recording marker",
         MidiAction::TapTempo => "Tap tempo",
         MidiAction::TriggerPad(_) => "Sample pad",
         MidiAction::CycleFilterMode => "Filter mode",
@@ -10784,7 +10800,8 @@ fn run_action(state: &mut State, id: ActionId, event: &KeyEvent, tx: &mut Tx) ->
         Id::ToggleMidiLearn => state.toggle_midi_learn(),
         Id::TogglePresetMenu => state.toggle_dropdown(DropdownId::SoundPreset),
         Id::ToggleFullscreen => tx.toggle_full_screen(),
-        Id::ToggleRecord => state.toggle_recording(tx),
+        Id::ToggleRecord => state.toggle_recording(),
+        Id::AddMarker => state.add_recording_marker(),
         Id::GlobalStop => state.request_stop(),
     }
     true
@@ -11944,17 +11961,16 @@ mod tests {
                 CloseRecordingState::from_ui(&RecordingUi::Capturing(7)),
                 CloseRecordingState::Capturing
             );
-            for ui in [
-                RecordingUi::Finishing,
-                RecordingUi::Pending(1),
-                RecordingUi::ChoosingPath(2),
-                RecordingUi::Writing(3),
-            ] {
+            for ui in [RecordingUi::Finishing, RecordingUi::Pending(1)] {
                 let state = CloseRecordingState::from_ui(&ui);
                 assert_eq!(state, CloseRecordingState::Unsaved);
                 let reasons = close_activity_reasons_for([false; 2], [false; 2], false, state);
                 assert_eq!(reasons, vec![CLOSE_UNSAVED]);
             }
+
+            let exporting = CloseRecordingState::from_ui(&RecordingUi::Exporting(1));
+            let reasons = close_activity_reasons_for([false; 2], [false; 2], false, exporting);
+            assert_eq!(reasons, [CLOSE_EXPORTING]);
 
             // Combined: every active reason appears in one dialog body.
             let combined = close_activity_reasons_for(

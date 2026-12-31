@@ -133,7 +133,7 @@ fn cycle_button(
     .on_press(move |state: &mut State| on_press(state))
 }
 
-fn text_field(
+pub(super) fn text_field(
     p: &Palette,
     edit: &TextEdit,
     key: impl Into<String>,
@@ -397,7 +397,12 @@ fn rule_row(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
 
 /// The backdrop is the modal, not the card, so the window buttons can sit inside it. They cover
 /// the ones in the header and stay usable while the editor blocks everything else.
-fn editor_overlay(key: &'static str, title: &'static str, card: El, window_controls: El) -> El {
+pub(super) fn editor_overlay(
+    key: &'static str,
+    title: &'static str,
+    card: El,
+    window_controls: El,
+) -> El {
     el().key(key)
         .role("dialog")
         .label(title)

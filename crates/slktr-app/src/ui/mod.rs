@@ -12,6 +12,7 @@ mod dj_master;
 pub(crate) mod dvs_scope;
 pub(crate) mod dvs_transport;
 mod exit_modal;
+mod export_modal;
 mod footer;
 mod header;
 mod icons;
@@ -460,6 +461,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         root = root.child(modal);
     }
     if let Some(modal) = smart_crate_modal::track_tag_modal(state, window_controls()) {
+        root = root.child(modal);
+    }
+    if let Some(modal) = export_modal::export_modal(state, window_controls()) {
         root = root.child(modal);
     }
     if let Some(review) = care_review::overlay(state) {

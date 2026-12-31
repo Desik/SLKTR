@@ -186,6 +186,7 @@ fn bound_shortcut(id: TooltipId, map: &KeybindMap) -> Option<Option<String>> {
         }
         Id::FxDubSirenTrigger => key(Act::SirenHold),
         Id::FooterRecordToggle => key(Act::ToggleRecord),
+        Id::FooterRecordMark => key(Act::AddMarker),
         Id::FooterStopAll => key(Act::GlobalStop),
         _ => return None,
     })

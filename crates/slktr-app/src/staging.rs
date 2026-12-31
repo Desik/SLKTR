@@ -379,6 +379,12 @@ pub(crate) fn apply_settings_stage_env(state: &mut State) {
     if flag("SLKTR_STAGE_MIRRORED") {
         state.settings.layout_config.mirrored_decks = true;
     }
+    if flag("SLKTR_STAGE_QUICK_SAVE") {
+        state.settings.record_quick_save = true;
+    }
+    if flag("SLKTR_STAGE_MULTITRACK") {
+        state.settings.record_multitrack = true;
+    }
     if flag("SLKTR_STAGE_LAYOUT_REORDERED") {
         let layout = &mut state.settings.layout_config;
         layout.unit_slots = vec![
@@ -453,6 +459,8 @@ pub(crate) fn apply_footer_stage_env(state: &mut State) {
     view.progress.free_bytes = Some(212 * gigabyte);
     view.waiting_seconds = 3_754.0;
     view.waiting_bytes = 1_441_536_000;
+    view.progress.multitrack = std::env::var_os("SLKTR_STAGE_MULTITRACK").is_some();
+    view.progress.markers = 2;
     state.recording = match stage.trim() {
         "pending" => RecordingUi::Pending(1),
         "recording" => RecordingUi::Capturing(3_754),
@@ -501,6 +509,25 @@ pub(crate) fn apply_footer_stage_env(state: &mut State) {
         }
         _ => return,
     };
+}
+
+/// Snapshot / verification hook for the export window: `SLKTR_STAGE_EXPORT=files`, `tracklist`,
+/// `replace`, `running`, `hidden`, `exported`, `failed`, `gone`, `done` or `mp3only`.
+/// `SLKTR_STAGE_MULTITRACK` and `SLKTR_STAGE_96K` change the take. Headless only.
+pub(crate) fn apply_export_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    let Ok(stage) = std::env::var("SLKTR_STAGE_EXPORT") else {
+        return;
+    };
+    let multitrack = std::env::var_os("SLKTR_STAGE_MULTITRACK").is_some();
+    let rate = if std::env::var_os("SLKTR_STAGE_96K").is_some() {
+        96_000
+    } else {
+        48_000
+    };
+    recording::export::stage(state, stage.trim(), multitrack, rate);
 }
 
 fn live_preview_waveform() -> [f32; INPUT_WAVEFORM_BINS] {

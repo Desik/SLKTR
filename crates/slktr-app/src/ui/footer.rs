@@ -1,7 +1,7 @@
 //! Bottom utility bar: activity chips, the status line, MIDI/audio telemetry, then recording and
 //! Global Stop at the right edge. Only the status line gives way when space runs out.
 
-use super::controls::tiny_button_tx;
+use super::controls::tiny_button;
 use super::header::{header_button, keycap};
 use super::icons::{CLOSE, RECORD, STOP};
 use super::learn::{
@@ -13,11 +13,14 @@ use super::theme::{
 };
 use super::tooltip::TooltipExt;
 use crate::midi::mapping::MidiAction;
+use crate::recording::export::ExportView;
 use crate::recording::{clock, space_is_low};
 use crate::{RecordingUi, State};
-use rune::{Cursor, El, el, icon, row, text};
+use rune::{Cursor, El, col, el, icon, row, text};
 use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
+use slktr_ui::badge::{Badge, badge};
+use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 
 /// Height of the chips inside the bar.
 const CHIP_H: f32 = 18.0;
@@ -25,9 +28,20 @@ const CHIP_H: f32 = 18.0;
 fn recording_controls(state: &State, p: &Palette) -> El {
     let active = match state.recording {
         RecordingUi::Pending(id) => {
-            let save = tiny_button_tx(p, "record", "SAVE", true, p.amber, State::toggle_recording)
-                .label("Save recording")
-                .tooltip(TooltipId::FooterRecordSave);
+            // An export finished while its window was hidden.
+            let exported = state
+                .take_export
+                .as_ref()
+                .is_some_and(|take| matches!(take.view, ExportView::Done(_)));
+            let save = if exported {
+                let open = move |state: &mut State| state.open_export(id);
+                tiny_button(p, "record", "EXPORTED", true, p.green, open)
+                    .label("Export finished. Keep or delete the original")
+            } else {
+                tiny_button(p, "record", "SAVE", true, p.amber, State::toggle_recording)
+                    .label("Save recording")
+            }
+            .tooltip(TooltipId::FooterRecordSave);
             let discard = el()
                 .key("record-discard")
                 .role("button")
@@ -47,10 +61,11 @@ fn recording_controls(state: &State, p: &Palette) -> El {
                 .gap(2.0)
                 .items_center()
                 .shrink_by(0.0)
-                .child(header_button(save, 44.0))
+                .child(header_button(save, if exported { 72.0 } else { 44.0 }))
                 .child(header_button(discard, 22.0));
         }
-        RecordingUi::Finishing | RecordingUi::ChoosingPath(_) | RecordingUi::Writing(_) => {
+        RecordingUi::Exporting(id) => return export_progress(state, p, id),
+        RecordingUi::Finishing => {
             return label("Saving…", TYPE_META, 700.0, p.amber)
                 .key("saving-recording")
                 .shrink_by(0.0);
@@ -71,6 +86,91 @@ fn recording_controls(state: &State, p: &Palette) -> El {
     .on_press(State::toggle_recording)
     .learn_press(state, MidiAction::ToggleRecord)
     .key_mode_press(state, ActionId::ToggleRecord)
+}
+
+/// The export goes on while its window is hidden. A click opens the window.
+fn export_progress(state: &State, p: &Palette, id: u64) -> El {
+    let percent = state.take_export.as_ref().map_or(0, |take| take.percent());
+    row()
+        .key("export-footer-progress")
+        .role("button")
+        .label(format!("Exporting {percent}%. Open the export window"))
+        .focusable(true)
+        .press_on_return()
+        .h(22.0)
+        .px(8.0)
+        .gap(7.0)
+        .shrink_by(0.0)
+        .items_center()
+        .radius(HARDWARE_RADIUS)
+        .fill(p.panel_hi)
+        .border(1.0, p.line)
+        .hover_fill(p.control_hover)
+        .hover_border(p.control_hover_line)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| state.open_export(id))
+        .child(
+            el().w(48.0)
+                .min_w(48.0)
+                .h(6.0)
+                .fill(p.well)
+                .border(1.0, p.line)
+                .child(el().h_full().w_frac(percent as f32 / 100.0).fill(p.green)),
+        )
+        .child(mono(
+            format!("EXPORTING {percent}%"),
+            TYPE_META,
+            700.0,
+            p.green,
+        ))
+        .tooltip(TooltipId::FooterExportProgress)
+}
+
+/// The master level next to the timer, so that a silent recording shows at once.
+fn record_level(state: &State, p: &Palette) -> El {
+    col()
+        .key("record-level")
+        .role("meter")
+        .label("Master level")
+        .w(44.0)
+        .gap(2.0)
+        .shrink_by(0.0)
+        .children(
+            [&state.live_record_level[0], &state.live_record_level[1]].map(|level| {
+                el().w_full().h(4.0).fill(p.well).clip_x().child(
+                    el().h_full()
+                        .w_full()
+                        .origin(0.0, 0.5)
+                        .fill(p.green)
+                        .live_w_frac(level),
+                )
+            }),
+        )
+}
+
+fn mark_button(state: &State, p: &Palette, markers: usize) -> El {
+    let caption = if markers == 0 {
+        "MARK".to_owned()
+    } else {
+        format!("MARK {markers}")
+    };
+    text_button(
+        TextButton {
+            label: format!("Add a recording marker. {markers} so far"),
+            height: Some(22.0),
+            min_height: Some(22.0),
+            pad_x: 8.0,
+            font: TYPE_META,
+            shrink: false,
+            press_on_return: true,
+            ..TextButton::new("record-mark", caption)
+        },
+        TextButtonColors::solid(p, false, p.amber),
+    )
+    .tooltip(TooltipId::FooterRecordMark)
+    .on_press(State::add_recording_marker)
+    .learn_press(state, MidiAction::AddMarker)
+    .key_mode_press(state, ActionId::AddMarker)
 }
 
 /// Stops all audio, not the recording. Named apart from the sampler's STOP ALL, which only stops
@@ -123,8 +223,28 @@ pub(crate) fn footer(state: &State) -> El {
                 .shrink_by(0.0)
                 .center()
                 .fill(colour.alpha(0.12))
-                .child(super::theme::reading_label(&text, TYPE_META, 700.0, colour)),
+                .child(
+                    row()
+                        .items_center()
+                        .gap(7.0)
+                        .child(super::theme::reading_label(&text, TYPE_META, 700.0, colour))
+                        // The time left matters more when the bar is full.
+                        .children(low.is_none().then(|| record_level(state, p)))
+                        .children(progress.multitrack.then(|| {
+                            badge(
+                                p,
+                                Badge {
+                                    font: 8.5,
+                                    pad_x: 4.0,
+                                    pad_y: 1.0,
+                                    shrink: false,
+                                    ..Badge::outline("MULTI", colour)
+                                },
+                            )
+                        })),
+                ),
         );
+        recording = recording.child(mark_button(state, p, progress.markers));
     }
     recording = recording.child(recording_controls(state, p));
     let autodj_status = state.autodj.footer_status(state);

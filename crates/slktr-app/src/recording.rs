@@ -1,10 +1,13 @@
 //! REC, SAVE and ×: what the user sees of the recorder in `audio::engine`.
 
+pub(crate) mod export;
+pub(crate) mod local_time;
+
 use crate::audio::engine::{
     RecorderEvent, RecordingOptions, RecordingProgress, StopReason, StoppedTake, minutes_left,
 };
 use crate::{PendingModal, RecordingUi, State};
-use rune::{FileDialogOptions, Tx};
+use slktr_core::recording::tracklist::TrackName;
 use std::time::{Duration, Instant};
 
 /// Warn when this many minutes of space are left, once each.
@@ -16,13 +19,27 @@ const SPACE_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(crate) struct RecordingView {
     pub progress: RecordingProgress,
-    /// Length of the take that waits for SAVE.
+    /// Length of the take that waits.
     pub waiting_seconds: f64,
     pub waiting_bytes: u64,
     reported_gaps: u32,
     reported_minutes: Option<u64>,
     reported_own_folder: bool,
     space_checked: Option<Instant>,
+    /// The load on each deck whose name the recorder has.
+    named_loads: [Option<u64>; 2],
+}
+
+/// The recorder in numbers, for the command line and MCP.
+pub(crate) struct RecordSummary {
+    pub seconds: f64,
+    pub bytes: u64,
+    pub multitrack: bool,
+    pub tracks: u32,
+    pub markers: u32,
+    pub lost_seconds: f64,
+    pub free_bytes: Option<u64>,
+    pub minutes_left: Option<u64>,
 }
 
 /// `m:ss`, or `h:mm:ss` from one hour.
@@ -154,38 +171,157 @@ fn sentence(error: &str) -> String {
 }
 
 impl State {
-    pub fn toggle_recording(&mut self, tx: &mut Tx) {
+    pub fn toggle_recording(&mut self) {
         match self.recording {
-            RecordingUi::Idle => self.start_recording(),
+            RecordingUi::Idle => {
+                if let Err(error) = self.record_start() {
+                    self.status = format!("Could not start recording: {error}");
+                }
+            }
             RecordingUi::Capturing(_) => {
-                self.engine.stop_recording();
-                self.recording = RecordingUi::Finishing;
+                let _ = self.record_stop();
             }
             // A waiting take is never recorded over: REC and M save it first.
-            RecordingUi::Pending(id) => self.save_take(id, tx),
-            RecordingUi::Finishing | RecordingUi::ChoosingPath(_) | RecordingUi::Writing(_) => {}
+            RecordingUi::Pending(id) => self.save_take(id),
+            // A key or a controller must not put a window over a running mix.
+            RecordingUi::Exporting(_) => {
+                self.status = "SLKTR is still exporting the last recording. You can record again \
+                    when that is finished."
+                    .into();
+            }
+            RecordingUi::Finishing => {}
         }
     }
 
-    fn start_recording(&mut self) {
-        let options = RecordingOptions {
+    /// Starts a take, unless one runs or waits. Nothing is ever recorded over.
+    pub(crate) fn record_start(&mut self) -> Result<(), String> {
+        match self.recording {
+            RecordingUi::Idle => {}
+            RecordingUi::Capturing(_) => return Err("A recording is already running.".into()),
+            RecordingUi::Finishing => {
+                return Err("SLKTR is still finishing the last recording.".into());
+            }
+            RecordingUi::Exporting(_) => {
+                return Err("SLKTR is still exporting the last recording.".into());
+            }
+            RecordingUi::Pending(_) => {
+                return Err(
+                    "The last recording is waiting in SLKTR. Export it or delete it there first."
+                        .into(),
+                );
+            }
+        }
+        self.engine.start_recording(RecordingOptions {
             folder: self.settings.recording_folder.clone(),
             multitrack: self.settings.record_multitrack,
+            track_seconds: self.settings.record_track_seconds.clamp(1, 60),
+        })?;
+        local_time::refresh();
+        self.recording_view = RecordingView::default();
+        self.name_recorded_decks();
+        self.recording = RecordingUi::Capturing(0);
+        self.status = "Recording the master bus to WAV…".into();
+        Ok(())
+    }
+
+    pub(crate) fn record_stop(&mut self) -> Result<(), String> {
+        let RecordingUi::Capturing(_) = self.recording else {
+            return Err("No recording is running.".into());
         };
-        match self.engine.start_recording(options) {
-            Ok(()) => {
-                self.recording_view = RecordingView::default();
-                self.recording = RecordingUi::Capturing(0);
-                self.status = "Recording the master bus to WAV…".into();
+        self.engine.stop_recording();
+        self.recording = RecordingUi::Finishing;
+        Ok(())
+    }
+
+    /// Marks this moment. Returns the marker's number and its time in seconds.
+    pub(crate) fn record_marker(&mut self, title: String) -> Result<(u32, f64), String> {
+        let (number, seconds) = self
+            .engine
+            .mark_recording(title)
+            .map_err(|error| sentence(&error))?;
+        self.status = format!("Marker {number} at {}.", clock(seconds as usize));
+        Ok((u32::try_from(number).unwrap_or(u32::MAX), seconds))
+    }
+
+    /// The marker button and key.
+    pub(crate) fn add_recording_marker(&mut self) {
+        if let Err(error) = self.record_marker(String::new()) {
+            self.status = error;
+        }
+    }
+
+    pub(crate) fn record_summary(&self) -> RecordSummary {
+        let view = &self.recording_view;
+        let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
+        if let Some(progress) = self.engine.recording_progress() {
+            return RecordSummary {
+                seconds: progress.seconds,
+                bytes: (progress.seconds * progress.bytes_per_second as f64) as u64,
+                multitrack: progress.multitrack,
+                tracks: count(progress.tracks),
+                markers: count(progress.markers),
+                lost_seconds: progress.lost_seconds,
+                free_bytes: progress.free_bytes,
+                minutes_left: progress.minutes_left(),
+            };
+        }
+        let waiting = self.recording != RecordingUi::Idle;
+        RecordSummary {
+            seconds: if waiting { view.waiting_seconds } else { 0.0 },
+            bytes: if waiting { view.waiting_bytes } else { 0 },
+            multitrack: if waiting {
+                view.progress.multitrack
+            } else {
+                self.settings.record_multitrack
+            },
+            tracks: if waiting {
+                count(view.progress.tracks)
+            } else {
+                0
+            },
+            markers: if waiting {
+                count(view.progress.markers)
+            } else {
+                0
+            },
+            lost_seconds: if waiting {
+                view.progress.lost_seconds
+            } else {
+                0.0
+            },
+            free_bytes: view.progress.free_bytes,
+            minutes_left: None,
+        }
+    }
+
+    /// Tells the recorder what is on the decks. A name goes with the load it was read for.
+    fn name_recorded_decks(&mut self) {
+        for deck in 0..2 {
+            let load = self.deck_generations[deck];
+            if self.recording_view.named_loads[deck] == Some(load) {
+                continue;
             }
-            Err(error) => self.status = format!("Could not start recording: {error}"),
+            self.recording_view.named_loads[deck] = Some(load);
+            let title = self.deck_names[deck].clone();
+            let id = self.deck_track_paths[deck]
+                .as_deref()
+                .map_or_else(|| title.clone(), slktr_core::track_meta::path_cache_key);
+            let artist = self.deck_artists[deck].clone();
+            self.engine
+                .name_recorded_deck(deck, load, TrackName { id, title, artist });
         }
     }
 
     /// × asks first: a take can be hours long.
     pub(crate) fn ask_discard_take(&mut self, id: u64) {
-        if self.recording == RecordingUi::Pending(id) {
-            self.ask(PendingModal::DiscardRecording(id));
+        match self.recording {
+            RecordingUi::Pending(now) if now == id => {
+                self.ask(PendingModal::DiscardRecording(id));
+            }
+            RecordingUi::Exporting(_) => {
+                self.status = "Cancel the export before you delete the recording.".into();
+            }
+            _ => {}
         }
     }
 
@@ -194,64 +330,54 @@ impl State {
         let Some(PendingModal::DiscardRecording(id)) = asked else {
             return;
         };
-        if confirmed
-            && self.recording == RecordingUi::Pending(id)
-            && self.engine.discard_recording(id)
-        {
-            self.recording = RecordingUi::Idle;
-            self.status = "Recording deleted.".into();
+        if confirmed && self.recording == RecordingUi::Pending(id) {
+            match self.engine.discard_recording(id) {
+                Ok(()) => {
+                    self.forget_take();
+                    self.status = "Recording deleted.".into();
+                }
+                Err(error) => self.discard_failed(&error),
+            }
         }
     }
 
-    fn save_take(&mut self, id: u64, tx: &mut Tx) {
-        self.recording = RecordingUi::ChoosingPath(id);
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs());
-        let options = FileDialogOptions {
-            title: "Save dub recording".into(),
-            directory: self.settings.recording_folder.clone(),
-            file_name: Some(format!("slktr-{stamp}.wav")),
-            filters: vec![("WAV audio".into(), vec!["wav".into()])],
-            ..Default::default()
-        };
-        tx.save_file(options, move |state: &mut State, result, _| {
-            if state.recording != RecordingUi::ChoosingPath(id) {
-                return;
-            }
-            let outcome = match result {
-                Ok(Some(path)) => state.engine.write_recording(id, path),
-                Ok(None) => Err("Save cancelled".into()),
-                Err(error) => Err(format!("Save dialog error: {error}")),
-            };
-            match outcome {
-                Ok(()) => {
-                    state.recording = RecordingUi::Writing(id);
-                    state.status = "Saving recording…".into();
-                }
-                Err(error) => {
-                    state.recording = RecordingUi::Pending(id);
-                    state.status = format!("{error}. Recording retained; press SAVE to retry.");
-                }
-            }
-        });
+    /// Shows a take that waits, whether it just stopped or comes from an earlier run.
+    fn show_waiting(&mut self, id: u64, seconds: f64, bytes: u64) {
+        self.recording = RecordingUi::Pending(id);
+        self.take_export = None;
+        let view = &mut self.recording_view;
+        view.waiting_seconds = seconds;
+        view.waiting_bytes = bytes;
+        if let Some(waiting) = self.engine.waiting_recording(id) {
+            let source = waiting.source;
+            view.progress.multitrack = source.format.channels > 2;
+            view.progress.tracks = source.log.tracks.len();
+            view.progress.markers = source.log.markers.len();
+        }
     }
 
     /// Follows the recorder. Returns true when the screen must change.
     pub(crate) fn poll_recording(&mut self) -> bool {
         let mut changed = false;
+        if matches!(self.recording, RecordingUi::Capturing(_)) {
+            self.name_recorded_decks();
+        }
         if let RecordingUi::Capturing(shown) = self.recording
             && let Some(progress) = self.engine.recording_progress()
         {
             let seconds = progress.seconds as usize;
-            let space_changed =
-                progress.free_bytes.is_some() != self.recording_view.progress.free_bytes.is_some();
+            let before = &self.recording_view.progress;
+            let space_changed = progress.free_bytes.is_some() != before.free_bytes.is_some()
+                || progress.markers != before.markers;
             self.recording_view.progress = progress;
             if seconds != shown || space_changed {
                 self.recording = RecordingUi::Capturing(seconds);
                 changed = true;
             }
             changed |= self.report_recording_trouble();
+        }
+        if matches!(self.recording, RecordingUi::Exporting(_)) {
+            changed |= self.poll_export();
         }
         if let Some(event) = self.engine.poll_recorder() {
             self.on_recorder_event(event);
@@ -260,10 +386,9 @@ impl State {
         if self.recording == RecordingUi::Idle
             && let Some(take) = self.engine.next_recovered_recording()
         {
-            self.recording_view.waiting_seconds = take.seconds;
-            self.recording_view.waiting_bytes = take.bytes;
-            self.recording = RecordingUi::Pending(take.id);
-            // Keeps "Saved …" or "Recording deleted." in view when the next take follows it.
+            local_time::refresh();
+            self.show_waiting(take.id, take.seconds, take.bytes);
+            // Keeps "Original recording deleted." or "Recording deleted." in view when the next take follows it.
             let before = if self.recovered_offered {
                 format!("{} ", self.status)
             } else {
@@ -279,9 +404,10 @@ impl State {
     fn on_recorder_event(&mut self, event: RecorderEvent) {
         match event {
             RecorderEvent::Stopped(stopped) => {
-                self.recording = stopped.id.map_or(RecordingUi::Idle, RecordingUi::Pending);
-                self.recording_view.waiting_seconds = stopped.seconds;
-                self.recording_view.waiting_bytes = stopped.bytes;
+                match stopped.id {
+                    Some(id) => self.show_waiting(id, stopped.seconds, stopped.bytes),
+                    None => self.recording = RecordingUi::Idle,
+                }
                 self.status = stop_message(&stopped);
             }
             RecorderEvent::DriveNotAnswering => {
@@ -289,19 +415,7 @@ impl State {
                     recording. Do not unplug the drive."
                     .into();
             }
-            RecorderEvent::Saved(Ok(path)) => {
-                self.recording = RecordingUi::Idle;
-                self.status = format!("Saved {}", path.display());
-            }
-            RecorderEvent::Saved(Err(error)) => {
-                if let RecordingUi::Writing(id) = self.recording {
-                    self.recording = RecordingUi::Pending(id);
-                }
-                self.status = format!(
-                    "Could not save recording. {} Press SAVE to retry.",
-                    sentence(&error)
-                );
-            }
+            RecorderEvent::Exported(result) => self.export_finished(result),
         }
     }
 
@@ -320,7 +434,7 @@ impl State {
         if progress.own_folder && !view.reported_own_folder {
             view.reported_own_folder = true;
             self.status = "Your recording folder does not work, so SLKTR records to its own \
-                folder. SAVE still asks you where to put the file."
+                folder. You can still export to any folder."
                 .into();
             return true;
         }
@@ -335,19 +449,24 @@ impl State {
         false
     }
 
-    /// Keeps "Space left" on the Recording page fresh while nothing records.
+    /// Keeps the free space on the Recording page and in the export window fresh while nothing
+    /// records.
     pub(crate) fn poll_recording_space(&mut self) -> bool {
         if matches!(self.recording, RecordingUi::Capturing(_)) {
             return false;
         }
+        let exporting = self.export_window_open();
         let view = &mut self.recording_view;
         if view
             .space_checked
             .is_none_or(|at| at.elapsed() >= SPACE_INTERVAL)
         {
             view.space_checked = Some(Instant::now());
-            self.engine
-                .check_recording_space(self.settings.recording_folder.clone());
+            let folder = match &self.take_export {
+                Some(take) if exporting => Some(take.folder.clone()),
+                _ => self.settings.recording_folder.clone(),
+            };
+            self.engine.check_recording_space(folder);
         }
         let free = self.engine.recording_space();
         let changed = free != view.progress.free_bytes;

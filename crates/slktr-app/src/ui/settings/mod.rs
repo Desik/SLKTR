@@ -211,7 +211,9 @@ impl SettingsTab {
                 "output pairs master cue phones booth channel",
                 "live mic inputs deck a deck b channel",
             ],
-            Self::Recording => &["recording record wav take folder"],
+            Self::Recording => &[
+                "recording record wav flac mp3 take folder multitrack separate music mic full mix quick save export tracklist songs marker",
+            ],
             Self::Mixer => deck_mixer_tab::KEYWORDS,
             Self::Dvs => dvs_tab::KEYWORDS,
             Self::Midi => {
