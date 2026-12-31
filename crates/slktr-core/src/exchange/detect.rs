@@ -273,7 +273,6 @@ fn drive_libraries(places: &Places, root: &Path) -> Vec<Found> {
             first.volume = Some(volume);
         }
         // One drive has one such library. Only a Mac can show both names.
-        drop(players);
         let mut seen = false;
         found.retain(|found| found.format != PioneerUsb || !std::mem::replace(&mut seen, true));
         return found;

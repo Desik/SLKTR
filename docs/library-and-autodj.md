@@ -27,10 +27,12 @@ SLKTR looks in the usual places on this computer and its drives. It looks only w
 | Program | What to choose | What comes across |
 | --- | --- | --- |
 | Rekordbox | The `.xml` file you export from Rekordbox | Playlists, track details, beat grids and hot cues |
+| Rekordbox USB drive | The drive, or `export.pdb` in `PIONEER/rekordbox` | Playlists, track details, beat grids and hot cues |
 | Serato | The `_Serato_` folder, one `.crate` file, or `master.sqlite` | Crates and track details. Cues and loops come from the music files. |
 | Traktor | `collection.nml` | Playlists, track details, beat grids and hot cues |
 | Engine DJ | `m.db`, in `Engine Library/Database2` | Playlists, track details, beat grids and hot cues |
 | VirtualDJ | `database.xml` | Lists, track details, beat grids and hot cues |
+| Mixxx 2.3 or newer | `mixxxdb.sqlite` | Playlists, crates, track details, beat grids and hot cues |
 | Apple Music or iTunes | The library `.xml` file you export | Playlists and track details |
 | Most other programs | An `.m3u` or `.m3u8` playlist | The playlist |
 
@@ -70,7 +72,7 @@ Before a large removal, SLKTR asks a second time. If SLKTR could not read the wh
 
 SLKTR remembers your sources under **IMPORTED BEFORE**. **SOURCE UPDATED** means that the library changed since your last import. Click **RE-IMPORT** to add and update in one click. It never removes anything. For **MIRROR**, click **REVIEW**.
 
-**NOT FOUND** means that the file or its drive is away. **NOT CHECKED** means that the source is on another computer, or that its drive did not answer.
+**NOT FOUND** means that the file or its drive is away, or that another Rekordbox USB drive now has its letter. **NOT CHECKED** means that the source is on another computer, or that its drive did not answer.
 
 ### What to know about each program
 
@@ -79,6 +81,11 @@ SLKTR remembers your sources under **IMPORTED BEFORE**. **SOURCE UPDATED** means
 - **Songs from streaming services** are skipped.
 - **Serato** keeps cues inside the music files: MP3, AIFF, WAV, AAC, FLAC and Ogg Vorbis. SLKTR reads them and does not change the files.
 - **A damaged Rekordbox file** imports nothing. Export it again from Rekordbox.
+- **Rekordbox USB drives** keep the music on the drive, so the tracks play only while it is connected. SLKTR never writes to the drive.
+  - If the drive gets another letter, SLKTR finds it again. Your next import moves its tracks to the new letter, and they keep your edits.
+  - If the cue and beat grid files of a track are missing or damaged, SLKTR keeps what it already has and tells you.
+  - Drives that have only the newer OneLibrary format are not supported yet. Drives with both formats work.
+- **Mixxx:** crates have no order, so SLKTR sorts them by artist and title. Hidden tracks, the Auto DJ list and the history are left out.
 
 If a track shows **MISSING**, check that its drive is connected. If the file moved, click **RELINK** and choose the folder where your music is now. SLKTR looks for files with the same name and fixes every missing track it can match, from your folders and from other apps. Each track keeps its cues, beat grid, BPM choice, tags, crates and place in the queue.
 
