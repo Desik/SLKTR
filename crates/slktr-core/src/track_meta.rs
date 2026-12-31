@@ -1297,6 +1297,7 @@ pub enum ImportSource {
     Rekordbox,
     Serato,
     M3u,
+    Traktor,
 }
 
 impl ImportSource {
@@ -1306,6 +1307,7 @@ impl ImportSource {
             ImportSource::Rekordbox => "REKORDBOX",
             ImportSource::Serato => "SERATO",
             ImportSource::M3u => "M3U",
+            ImportSource::Traktor => "TRAKTOR",
         }
     }
 }

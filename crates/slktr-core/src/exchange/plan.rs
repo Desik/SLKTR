@@ -200,7 +200,7 @@ struct Prior {
 /// `cancelled` stops it with an error. Nothing is written in any case.
 pub fn preview_import(
     db: &LibraryDb,
-    exchange: LibraryExchange,
+    mut exchange: LibraryExchange,
     options: &ImportOptions,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ImportPreview, String> {
@@ -209,7 +209,21 @@ pub fn preview_import(
         .conn
         .unchecked_transaction()
         .map_err(|error| format!("library.db: {error}"))?;
-    let mut plan = Planner::new(&conn, &exchange, options)?;
+    let source_id = find_source(&conn, &exchange)?;
+    let prior = read_prior(&conn, source_id)?;
+    for track in exchange
+        .tracks
+        .iter_mut()
+        .filter(|track| track.marks_unread)
+    {
+        // Nobody looked, so the last known cues and loops still stand.
+        let prior = prior.get(&path_cache_key(&track.path));
+        if let Some(last) = prior.and_then(|prior| prior.last.as_ref()) {
+            track.cues.clone_from(&last.cues);
+            track.loops.clone_from(&last.loops);
+        }
+    }
+    let mut plan = Planner::new(&conn, &exchange, options, source_id, prior)?;
     for (index, track) in exchange.tracks.iter().enumerate() {
         if cancelled() {
             return Err("Import cancelled".into());
@@ -261,6 +275,31 @@ pub fn preview_import(
     })
 }
 
+fn read_prior(conn: &Connection, source_id: Option<i64>) -> Result<HashMap<String, Prior>, String> {
+    let Some(id) = source_id else {
+        return Ok(HashMap::new());
+    };
+    let rows = query_params(
+        conn,
+        "SELECT i.source_key, i.path_key, t.path, i.created, i.source_json
+         FROM import_tracks i JOIN tracks t USING (path_key) WHERE i.source_id = ?1",
+        [id],
+        |row| {
+            let json: String = row.get(4)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                Prior {
+                    key: row.get(1)?,
+                    path: PathBuf::from(row.get::<_, String>(2)?),
+                    created: row.get(3)?,
+                    last: serde_json::from_str(&json).ok(),
+                },
+            ))
+        },
+    )?;
+    Ok(rows.into_iter().collect())
+}
+
 struct Planner<'a> {
     conn: &'a Connection,
     exchange: &'a LibraryExchange,
@@ -282,30 +321,9 @@ impl<'a> Planner<'a> {
         conn: &'a Connection,
         exchange: &'a LibraryExchange,
         options: &ImportOptions,
+        source_id: Option<i64>,
+        prior: HashMap<String, Prior>,
     ) -> Result<Self, String> {
-        let source_id = find_source(conn, exchange)?;
-        let mut prior = HashMap::new();
-        if let Some(id) = source_id {
-            let rows = query_params(
-                conn,
-                "SELECT i.source_key, i.path_key, t.path, i.created, i.source_json
-                 FROM import_tracks i JOIN tracks t USING (path_key) WHERE i.source_id = ?1",
-                [id],
-                |row| {
-                    let json: String = row.get(4)?;
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        Prior {
-                            key: row.get(1)?,
-                            path: PathBuf::from(row.get::<_, String>(2)?),
-                            created: row.get(3)?,
-                            last: serde_json::from_str(&json).ok(),
-                        },
-                    ))
-                },
-            )?;
-            prior.extend(rows);
-        }
         let mut trusted: HashSet<String> = options
             .trusted_hosts
             .iter()

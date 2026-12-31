@@ -12,6 +12,12 @@ pub enum ExchangeFormat {
     Slktr,
     M3u8,
     Rekordbox,
+    /// A `_Serato_` folder, or one `.crate` file.
+    Serato,
+    /// The `master.sqlite` of Serato DJ Pro 4 and 5. Read only.
+    SeratoSqlite,
+    /// Traktor's `collection.nml`.
+    Traktor,
 }
 
 impl ExchangeFormat {
@@ -21,6 +27,9 @@ impl ExchangeFormat {
             Self::Slktr => "slktr",
             Self::M3u8 => "m3u8",
             Self::Rekordbox => "rekordbox_xml",
+            Self::Serato => "serato",
+            Self::SeratoSqlite => "serato_sqlite",
+            Self::Traktor => "traktor_nml",
         }
     }
 
@@ -29,6 +38,8 @@ impl ExchangeFormat {
             Self::Slktr => ImportSource::Unknown,
             Self::M3u8 => ImportSource::M3u,
             Self::Rekordbox => ImportSource::Rekordbox,
+            Self::Serato | Self::SeratoSqlite => ImportSource::Serato,
+            Self::Traktor => ImportSource::Traktor,
         }
     }
 
@@ -128,6 +139,10 @@ pub struct ExchangeTrack {
     pub cues: Vec<ExchangeCue>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub loops: Vec<SavedLoop>,
+    /// The source keeps cues and loops in the audio file, and this read did not open it. No cues
+    /// here does not mean that the DJ removed them.
+    #[serde(skip)]
+    pub marks_unread: bool,
 }
 
 /// From `start` on, beats follow each other at `bpm`.

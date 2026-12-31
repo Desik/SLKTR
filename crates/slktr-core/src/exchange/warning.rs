@@ -30,6 +30,10 @@ pub enum WarningKind {
     DamagedText,
     /// Values that SLKTR has no field for, named in the examples.
     UnsupportedField,
+    /// A crate, record or row that could not be read.
+    DamagedRecord,
+    /// The audio file could not be opened for the cues and loops inside it.
+    UnreadableMarks,
     // Fitting into SLKTR
     /// Memory cues have no place in SLKTR. They stay with the source record.
     MemoryCue,
@@ -61,6 +65,10 @@ pub enum WarningKind {
     SmartCrate,
     /// Saved loops that this build of SLKTR does not understand.
     UnreadableLoops,
+    /// Serato keeps one folder for each drive, and these tracks are on another one.
+    OtherDrive,
+    /// A name that the format or the drive does not allow was changed.
+    RenamedPlaylist,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +109,8 @@ impl Warning {
             GuessedEncoding => "The text is not Unicode. Check names with accents.".to_owned(),
             DamagedText => format!("Skipped {n} damaged text value(s)."),
             UnsupportedField => format!("SLKTR has no place for {n} value(s): {examples}."),
+            DamagedRecord => format!("Skipped {n} damaged entry(ies): {examples}."),
+            UnreadableMarks => format!("Could not read the cues inside {n} file(s): {examples}."),
             MemoryCue => {
                 format!("{n} memory cue(s) are not shown, because SLKTR has hot cues only.")
             }
@@ -113,11 +123,13 @@ impl Warning {
             UnwritablePath => format!("Left out {n} track(s) whose path cannot be written."),
             RemovedCharacters => format!("Removed unsupported characters from {n} text(s)."),
             AbsolutePath => format!("Wrote {n} full path(s), because they are on another drive."),
-            MovedToMemory => format!("{n} hot cue(s) or loop(s) have no free slot in Rekordbox."),
+            MovedToMemory => format!("{n} hot cue(s) or loop(s) have no free slot there."),
             MovedSlot => format!("{n} loop(s) moved to another slot, next to the hot cues."),
             RoundedTempo => format!("Rounded {n} tempo value(s) to two decimals."),
             SmartCrate => format!("Left out {n} Smart Crate(s)."),
             UnreadableLoops => format!("Left out the saved loops of {n} track(s)."),
+            OtherDrive => format!("Left out {n} entry(ies) on another drive: {examples}."),
+            RenamedPlaylist => format!("Changed {n} playlist name(s): {examples}."),
         }
     }
 }

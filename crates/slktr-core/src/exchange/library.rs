@@ -293,6 +293,7 @@ fn exchange_track(
         color: details.color,
         cues,
         loops: details.loops,
+        marks_unread: false,
     }
 }
 

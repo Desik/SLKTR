@@ -163,6 +163,7 @@ fn full(path: PathBuf, title: &str) -> ExchangeTrack {
             label: Some("Loop".into()),
             color: None,
         }],
+        marks_unread: false,
     }
 }
 
@@ -806,4 +807,20 @@ fn exports_take_a_selection_and_the_tempo_the_dj_hears() {
     );
     let report = rekordbox::write(&out, &lab.dir.0.join("all.xml")).unwrap();
     assert_eq!((report.tracks, report.playlists), (3, 3));
+}
+
+#[test]
+fn cues_that_nobody_read_are_not_cues_that_were_removed() {
+    let mut lab = Lab::new();
+    let mut source = lab.songs("a.xml", &["one.mp3"]);
+    lab.merge(&source);
+    source.tracks[0].marks_unread = true;
+    source.tracks[0].cues.clear();
+    source.tracks[0].loops.clear();
+    let preview = lab.merge(&source);
+    assert!(preview.changes()[0].changed.is_empty());
+    // And the record still has them, for the import after this one.
+    source.tracks[0].marks_unread = false;
+    let preview = lab.preview(&source, ImportMode::Merge);
+    assert_eq!(preview.changes()[0].changed, [Field::Loops, Field::Cues]);
 }
