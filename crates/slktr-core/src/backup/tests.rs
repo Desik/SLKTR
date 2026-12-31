@@ -316,3 +316,30 @@ fn recent_backups_list_the_newest_and_a_missing_folder_returns() {
     fs::rename(&away, &drive).unwrap();
     assert_eq!(recent(&config, &folders, 5), list);
 }
+
+#[test]
+fn backups_of_every_library_version_can_be_restored() {
+    for version in 1..=crate::db::SCHEMA_VERSION {
+        let temp = test_dir();
+        let config = temp.path.join("config");
+        fs::create_dir_all(&config).unwrap();
+        let file = config.join(DATABASE);
+        let old = crate::db::reference_schema(version).unwrap();
+        old.execute(
+            "INSERT INTO tracks (path_key, path, in_library, title) VALUES ('a', 'a', 1, 'Old')",
+            [],
+        )
+        .unwrap();
+        old.pragma_update(None, "user_version", version).unwrap();
+        old.execute("VACUUM INTO ?1", [file.to_str().unwrap()])
+            .unwrap();
+        let backup = snapshot(&config, &temp.path.join("backups"), true).unwrap();
+        fs::remove_file(&file).unwrap();
+        drop(LibraryDb::open(&file).unwrap());
+        restore(&config, &backup).unwrap();
+        let restored = LibraryDb::open(&file).unwrap();
+        let entries = restored.load().unwrap().library.entries;
+        assert_eq!(entries.len(), 1, "version {version}");
+        assert_eq!(entries[0].title, "Old");
+    }
+}

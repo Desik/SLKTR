@@ -1,7 +1,7 @@
 use super::{
     Result, Revision, file_metadata, fingerprint_values, repoint_decks, rewrite_imported, sql_error,
 };
-use crate::db::LibraryDb;
+use crate::db::{LibraryDb, repoint_import_members};
 use crate::track_meta::{FileFingerprint, HOT_CUE_SLOTS, path_cache_key};
 use rusqlite::{
     Connection, TransactionBehavior, params, params_from_iter, types::Value as SqlValue,
@@ -595,8 +595,11 @@ fn merge_memberships(conn: &Connection, old: &str, new: &str) -> Result<()> {
         "INSERT INTO deck_tracks (deck, path_key)
          SELECT deck, ?2 FROM deck_tracks WHERE path_key = ?1
          ON CONFLICT (deck, path_key) DO NOTHING",
+        // The user chose this entry, so no source may remove it later.
+        "UPDATE import_tracks SET created = 0, path_key = ?2 WHERE path_key IN (?1, ?2)",
     ] {
         conn.execute(sql, params![old, new]).map_err(sql_error)?;
     }
+    repoint_import_members(conn, old, new)?;
     repoint_decks(conn, old, new)
 }

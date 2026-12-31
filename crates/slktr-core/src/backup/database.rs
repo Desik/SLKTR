@@ -1,6 +1,6 @@
 use super::files::{Context, create_file, plain_file};
 use super::{DATABASE, DB_LIMIT};
-use crate::db::{LibraryDb, SCHEMA_VERSION};
+use crate::db::{SCHEMA_VERSION, reference_schema};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -123,24 +123,7 @@ fn validate(db: &Connection) -> Result<(), String> {
     if !(1..=SCHEMA_VERSION).contains(&version) {
         return Err(format!("Unsupported library schema version {version}"));
     }
-    let reference = LibraryDb::open_in_memory()?;
-    let mut expected = schema(&reference.conn)?;
-    if version == 1 {
-        // SQLite appends ALTER TABLE columns to the original CREATE TABLE text. Remove the
-        // contiguous v2 additions from the trusted schema to check a pre-migration copy.
-        expected.retain(|(_, _, table, _)| table != "import_sources");
-        let sql = expected
-            .iter_mut()
-            .find(|(kind, name, _, _)| kind == "table" && name == "tracks")
-            .and_then(|(_, _, _, sql)| sql.as_mut())
-            .ok_or("Could not find the reference tracks schema")?;
-        let first = sql
-            .find(", saved_loops_json TEXT")
-            .ok_or("Missing first v2 column")?;
-        let last_column = ", deep_audit_json TEXT";
-        let last = sql.find(last_column).ok_or("Missing last v2 column")? + last_column.len();
-        sql.replace_range(first..last, "");
-    }
+    let expected = schema(&reference_schema(version)?)?;
     if schema(db)? != expected {
         return Err(format!(
             "Backup database does not match the SLKTR v{version} schema"

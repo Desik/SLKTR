@@ -4,7 +4,7 @@ use super::{
 };
 use crate::analysis::tags::read_tags;
 use crate::crate_list::scan_folder;
-use crate::db::LibraryDb;
+use crate::db::{LibraryDb, repoint_import_members};
 use crate::track_meta::{FileFingerprint, path_cache_key};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
@@ -495,6 +495,7 @@ fn move_track(
                 .map_err(sql_error)?;
         }
         repoint_decks(conn, &row.key, new_key)?;
+        repoint_import_members(conn, &row.key, new_key)?;
     }
     Ok(())
 }

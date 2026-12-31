@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// `PRAGMA user_version` written by this build. Newer files are rejected untouched.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
@@ -162,6 +162,55 @@ CREATE TABLE import_sources (
 ) STRICT;
 ";
 
+/// Which source brought in each track and playlist membership, so that a Mirror import removes
+/// only what that source owns.
+///
+/// `import_tracks` maps a source's own track (`source_key`, the path key of its location) to the
+/// library row it became. `created = 1` means that this import added the track to the collection.
+/// Anything else that takes it out or puts it back makes it the user's, which the trigger records.
+/// `source_json` is the track as the source last gave it: the base for telling user edits from
+/// source edits, and the only home of data that SLKTR has no place for.
+///
+/// `playlist_key` names a playlist by its path inside the source. Its members refer to the tree in
+/// `imported_crates`, not to `tracks`, because that tree also outlives a removed track.
+const SCHEMA_V3_ADDITIONS: &str = "
+CREATE TABLE import_tracks (
+    source_id   INTEGER NOT NULL REFERENCES import_sources(id) ON DELETE CASCADE,
+    source_key  TEXT NOT NULL,
+    external_id TEXT,
+    path_key    TEXT NOT NULL REFERENCES tracks(path_key) ON DELETE CASCADE ON UPDATE CASCADE,
+    created     INTEGER NOT NULL DEFAULT 0 CHECK (created IN (0, 1)),
+    source_json TEXT NOT NULL,
+    PRIMARY KEY (source_id, source_key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX import_tracks_path_key ON import_tracks(path_key);
+
+CREATE TABLE import_playlists (
+    source_id    INTEGER NOT NULL REFERENCES import_sources(id) ON DELETE CASCADE,
+    playlist_key TEXT NOT NULL,
+    PRIMARY KEY (source_id, playlist_key)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE import_playlist_tracks (
+    source_id    INTEGER NOT NULL,
+    playlist_key TEXT NOT NULL,
+    path_key     TEXT NOT NULL,
+    PRIMARY KEY (source_id, playlist_key, path_key),
+    FOREIGN KEY (source_id, playlist_key)
+        REFERENCES import_playlists(source_id, playlist_key) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX import_playlist_tracks_path_key ON import_playlist_tracks(path_key);
+
+CREATE TRIGGER import_tracks_release AFTER UPDATE OF in_library ON tracks
+WHEN OLD.in_library != NEW.in_library
+BEGIN
+    UPDATE import_tracks SET created = 0 WHERE path_key = NEW.path_key;
+END;
+";
+
+/// The statements that take a library from version `n` to `n + 1`, for `n` from 0.
+const SCHEMA_STEPS: [&str; SCHEMA_VERSION as usize] =
+    [SCHEMA_V1, SCHEMA_V2_ADDITIONS, SCHEMA_V3_ADDITIONS];
+
 /// Everything that survives a restart. Runtime-only fields inside are ignored when writing and
 /// start fresh after a load.
 #[derive(Clone, Debug, Default)]
@@ -183,7 +232,7 @@ pub struct LibraryDb {
     pub(crate) conn: Connection,
 }
 
-type R<T> = Result<T, String>;
+pub(crate) type R<T> = Result<T, String>;
 
 trait Ctx<T> {
     fn ctx(self, what: &str) -> R<T>;
@@ -202,8 +251,8 @@ impl LibraryDb {
     }
 
     /// Opens or creates a database file, creating its parent directory when needed.
-    /// Before migrating v1, saves a verified standalone copy in a sibling
-    /// `<filename>.pre-v2[-N]/library.db`.
+    /// Before converting an older library, saves a verified standalone copy in a sibling
+    /// `<filename>.pre-v2[-N]/library.db` (from v1) or `<filename>.pre-v3[-N]/library.db` (from v2).
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).ctx(&format!("create {}", parent.display()))?;
@@ -672,6 +721,7 @@ impl LibraryDb {
                 ] {
                     exec(tx, sql, params![old_key.as_str(), new_key.as_str()])?;
                 }
+                repoint_import_members(tx, &old_key, &new_key)?;
                 exec(
                     tx,
                     "UPDATE decks SET selected_key = ?2 WHERE selected_key = ?1",
@@ -996,6 +1046,18 @@ fn relink_destination(conn: &Connection, key: &str) -> R<Option<(bool, Option<St
     .ctx("read relink destination")
 }
 
+/// Keeps a source's claim on its playlist entries when their track moves. `import_tracks` follows
+/// by itself through its foreign key.
+pub(crate) fn repoint_import_members(conn: &Connection, old_key: &str, new_key: &str) -> R<()> {
+    for sql in [
+        "UPDATE OR IGNORE import_playlist_tracks SET path_key = ?2 WHERE path_key = ?1",
+        "DELETE FROM import_playlist_tracks WHERE path_key = ?1 AND ?1 != ?2",
+    ] {
+        exec(conn, sql, params![old_key, new_key])?;
+    }
+    Ok(())
+}
+
 fn upgrade_schema(conn: &mut Connection, path: Option<&Path>) -> R<()> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1004,33 +1066,41 @@ fn upgrade_schema(conn: &mut Connection, path: Option<&Path>) -> R<()> {
     let current = user_version(&tx)?;
     check_version(current)?;
     let backup = match current {
-        0 => {
-            tx.execute_batch(SCHEMA_V1).ctx("create library tables")?;
-            None
-        }
-        1 => {
-            let path = path.ok_or("library.db: v1 migration requires a file to back up")?;
+        0 => None,
+        SCHEMA_VERSION => return Ok(()),
+        1..SCHEMA_VERSION => {
+            let path = path.ok_or("library.db: a migration requires a file to back up")?;
             // The write lock freezes the committed state through backup and migration.
             // SQLite's backup API needs a separate reader while this connection holds it.
-            Some(save_v1_backup(path)?)
+            Some(save_old_library(path, current)?)
         }
-        SCHEMA_VERSION => return Ok(()),
         _ => return Err(format!("library.db: unsupported schema version {current}")),
     };
     (|| {
-        tx.execute_batch(SCHEMA_V2_ADDITIONS)
-            .ctx("apply schema v2")?;
+        for (from, step) in SCHEMA_STEPS.iter().enumerate().skip(current as usize) {
+            tx.execute_batch(step)
+                .ctx(&format!("apply schema v{}", from + 1))?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .ctx("user_version")?;
         tx.commit().ctx("commit schema")
     })()
     .map_err(|error| match backup {
-        Some(backup) => format!("{error}; v1 backup at {}", backup.display()),
+        Some(backup) => format!("{error}; v{current} backup at {}", backup.display()),
         None => error,
     })
 }
 
-fn save_v1_backup(path: &Path) -> R<PathBuf> {
+/// An empty database with the tables of an older or current schema version.
+pub(crate) fn reference_schema(version: i64) -> R<Connection> {
+    let conn = Connection::open_in_memory().ctx("open in-memory")?;
+    for step in SCHEMA_STEPS.iter().take(version.max(0) as usize) {
+        conn.execute_batch(step).ctx("create reference schema")?;
+    }
+    Ok(conn)
+}
+
+fn save_old_library(path: &Path, version: i64) -> R<PathBuf> {
     let file_name = path
         .file_name()
         .ok_or("library.db: missing library filename")?;
@@ -1038,7 +1108,7 @@ fn save_v1_backup(path: &Path) -> R<PathBuf> {
     let mut suffix = 0;
     let dir = loop {
         let mut name = file_name.to_os_string();
-        name.push(".pre-v2");
+        name.push(format!(".pre-v{}", version + 1));
         if suffix != 0 {
             name.push(format!("-{suffix}"));
         }
@@ -1052,13 +1122,13 @@ fn save_v1_backup(path: &Path) -> R<PathBuf> {
 
     let staged = dir.join("library.db.partial");
     let published = dir.join("library.db");
-    let result = copy_and_verify_v1(path, &staged).and_then(|()| {
+    let result = copy_and_verify(path, &staged, version).and_then(|()| {
         std::fs::OpenOptions::new()
             .write(true)
             .open(&staged)
             .and_then(|file| file.sync_all())
-            .ctx("sync v1 backup")?;
-        std::fs::rename(&staged, &published).ctx("publish v1 backup")
+            .ctx("sync library backup")?;
+        std::fs::rename(&staged, &published).ctx("publish library backup")
     });
     if let Err(error) = result {
         let _ = std::fs::remove_file(&staged);
@@ -1068,28 +1138,30 @@ fn save_v1_backup(path: &Path) -> R<PathBuf> {
     Ok(published)
 }
 
-fn copy_and_verify_v1(path: &Path, staged: &Path) -> R<()> {
+fn copy_and_verify(path: &Path, staged: &Path, version: i64) -> R<()> {
     let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     {
         let source = Connection::open_with_flags(path, read_only | OpenFlags::SQLITE_OPEN_URI)
-            .ctx("open v1 backup source")?;
-        let mut copy = Connection::open(staged).ctx("open v1 backup destination")?;
+            .ctx("open library backup source")?;
+        let mut copy = Connection::open(staged).ctx("open library backup destination")?;
         let step = Backup::new(&source, &mut copy)
-            .ctx("start v1 backup")?
+            .ctx("start library backup")?
             .step(-1)
-            .ctx("copy v1 backup")?;
+            .ctx("copy library backup")?;
         if !matches!(step, StepResult::Done) {
-            return Err(format!("library.db: incomplete v1 backup ({step:?})"));
+            return Err(format!("library.db: incomplete library backup ({step:?})"));
         }
         let mode: String = copy
             .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
-            .ctx("set v1 backup journal mode")?;
+            .ctx("set library backup journal mode")?;
         if mode != "delete" {
-            return Err(format!("library.db: v1 backup has journal mode {mode}"));
+            return Err(format!(
+                "library.db: library backup has journal mode {mode}"
+            ));
         }
         copy.close()
             .map_err(|(_, error)| error)
-            .ctx("close v1 backup")?;
+            .ctx("close library backup")?;
     }
 
     // SQLite ignores CHECK constraints on a read-only connection, and so does its integrity check.
@@ -1097,25 +1169,27 @@ fn copy_and_verify_v1(path: &Path, staged: &Path) -> R<()> {
         staged,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .ctx("reopen v1 backup")?;
-    if user_version(&copy)? != 1 {
-        return Err("library.db: backup does not have schema version 1".into());
+    .ctx("reopen library backup")?;
+    if user_version(&copy)? != version {
+        return Err(format!(
+            "library.db: backup does not have schema version {version}"
+        ));
     }
     let integrity: String = copy
         .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
-        .ctx("verify v1 backup")?;
+        .ctx("verify library backup")?;
     if integrity != "ok" {
         return Err(format!(
-            "library.db: v1 backup failed integrity check: {integrity}"
+            "library.db: library backup failed integrity check: {integrity}"
         ));
     }
     let first_orphan: Option<String> = copy
         .query_row("PRAGMA foreign_key_check", [], |row| row.get(0))
         .optional()
-        .ctx("check v1 backup foreign keys")?;
+        .ctx("check library backup foreign keys")?;
     if let Some(table) = first_orphan {
         return Err(format!(
-            "library.db: v1 backup has a broken reference in {table}"
+            "library.db: library backup has a broken reference in {table}"
         ));
     }
     Ok(())
@@ -1152,13 +1226,13 @@ fn sql_error(sql: &str, error: impl Display) -> String {
     format!("library.db: `{label}`: {error}")
 }
 
-fn exec(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> R<usize> {
+pub(crate) fn exec(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> R<usize> {
     conn.prepare_cached(sql)
         .and_then(|mut statement| statement.execute(params))
         .map_err(|error| sql_error(sql, error))
 }
 
-fn query<T>(
+pub(crate) fn query<T>(
     conn: &Connection,
     sql: &str,
     map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
@@ -1166,7 +1240,7 @@ fn query<T>(
     query_params(conn, sql, [], map)
 }
 
-fn query_params<T, P: rusqlite::Params>(
+pub(crate) fn query_params<T, P: rusqlite::Params>(
     conn: &Connection,
     sql: &str,
     params: P,
@@ -1177,7 +1251,7 @@ fn query_params<T, P: rusqlite::Params>(
         .map_err(|error| sql_error(sql, error))
 }
 
-fn enum_name<T: Serialize>(value: &T) -> R<String> {
+pub(crate) fn enum_name<T: Serialize>(value: &T) -> R<String> {
     match serde_json::to_value(value).ctx("encode enum")? {
         serde_json::Value::String(name) => Ok(name),
         other => Err(format!("library.db: unexpected enum encoding {other}")),
@@ -1193,7 +1267,7 @@ fn lossy(path: &Path) -> Cow<'_, str> {
     path.to_string_lossy()
 }
 
-fn key_of(path: &Path) -> Option<String> {
+pub(crate) fn key_of(path: &Path) -> Option<String> {
     (!path.as_os_str().is_empty()).then(|| path_cache_key(path))
 }
 
@@ -1216,17 +1290,17 @@ fn stub_title(path: &Path) -> Cow<'_, str> {
 
 /// Entry columns of a `tracks` row.
 #[derive(Clone, Copy, PartialEq)]
-struct Cols<'a> {
-    title: &'a str,
-    artist: Option<&'a str>,
-    format: &'a str,
-    kind: MediaKind,
-    duration: Option<f64>,
-    art: Option<&'a str>,
+pub(crate) struct Cols<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) artist: Option<&'a str>,
+    pub(crate) format: &'a str,
+    pub(crate) kind: MediaKind,
+    pub(crate) duration: Option<f64>,
+    pub(crate) art: Option<&'a str>,
 }
 
 impl<'a> Cols<'a> {
-    fn of(entry: &'a CrateEntry) -> Self {
+    pub(crate) fn of(entry: &'a CrateEntry) -> Self {
         Self {
             title: &entry.title,
             artist: entry.artist.as_deref(),
@@ -1245,7 +1319,7 @@ impl<'a> Cols<'a> {
 }
 
 /// The analysis-derived columns plus the JSON blob for everything else.
-struct AnaRow<'a> {
+pub(crate) struct AnaRow<'a> {
     cached: &'a CachedTrackAnalysis,
     key: Option<String>,
     json: String,
@@ -1278,7 +1352,7 @@ struct Blob {
 }
 
 impl<'a> AnaRow<'a> {
-    fn new(cached: &'a CachedTrackAnalysis) -> R<Self> {
+    pub(crate) fn new(cached: &'a CachedTrackAnalysis) -> R<Self> {
         let a = &cached.analysis;
         let json = serde_json::to_string(&BlobRef {
             bpm_confidence: a.bpm_confidence,
@@ -1330,7 +1404,7 @@ impl<'a> AnaVals<'a> {
 
 /// Inserts a row unless it exists; returns whether it was inserted. Without `cols` it is a stub
 /// (`in_library = 0`, title from the file stem).
-fn insert_row(
+pub(crate) fn insert_row(
     conn: &Connection,
     key: &str,
     path: &Path,
@@ -1477,6 +1551,12 @@ fn put_entry(conn: &Connection, entry: &CrateEntry) -> R<bool> {
     cols.duration = cols.duration.or(*duration);
     cols.art = cols.art.or(art.as_deref());
     update_entry(conn, &key, &entry.path, true, &cols)?;
+    // Someone added the file by hand or with a folder, so it no longer belongs to an import alone.
+    exec(
+        conn,
+        "UPDATE import_tracks SET created = 0 WHERE path_key = ?1 AND created = 1",
+        [&key],
+    )?;
     Ok(!in_library)
 }
 
@@ -1551,7 +1631,7 @@ fn build_cached(path: PathBuf, raw: RawAna, tags: Vec<String>) -> CachedTrackAna
 
 /// A one-entry cache holding the stored analysis of `key`, so the cache's own merge and tag
 /// rules can run on it.
-fn cache_with(conn: &Connection, key: &str) -> R<TrackAnalysisCache> {
+pub(crate) fn cache_with(conn: &Connection, key: &str) -> R<TrackAnalysisCache> {
     let mut cache = TrackAnalysisCache::new();
     let found = conn
         .prepare_cached(
@@ -1580,7 +1660,11 @@ fn query_tags(conn: &Connection, key: &str) -> R<Vec<String>> {
 }
 
 /// Writes a merged analysis back onto its row, creating a stub row when needed.
-fn store_cached(conn: &Connection, key: &str, cached: Option<&CachedTrackAnalysis>) -> R<()> {
+pub(crate) fn store_cached(
+    conn: &Connection,
+    key: &str,
+    cached: Option<&CachedTrackAnalysis>,
+) -> R<()> {
     let Some(cached) = cached else {
         return Ok(());
     };
@@ -2188,6 +2272,52 @@ mod schema_tests {
             .query_row("SELECT comments FROM tracks", [], |row| row.get(0))
             .unwrap();
         assert_eq!(notes, None);
+    }
+
+    #[test]
+    fn a_v2_library_gains_ownership_tables_and_keeps_its_data() {
+        let (fixture, writer) = V1Fixture::new();
+        writer.execute_batch(SCHEMA_V2_ADDITIONS).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA user_version = 2;
+                 INSERT INTO tracks (path_key, path, in_library, title, rating, comments)
+                    VALUES ('track', 'track', 1, 'Kept', 4, 'note');
+                 INSERT INTO import_sources (id, format, source_path, source_path_key, mode)
+                    VALUES (7, 'rekordbox_xml', 'a.xml', 'a.xml', 'merge');
+                 INSERT INTO imported_crates (scope, id, name, source, origin, playlists_json, sort_order)
+                    VALUES ('library', 'rekordbox:a.xml', 'a', 'rekordbox', 'a.xml', '[]', 0);",
+            )
+            .unwrap();
+        let db = LibraryDb::open(&fixture.path).unwrap();
+        assert_eq!(user_version(&db.conn).unwrap(), 3);
+        let row: (String, i64, String, i64, i64) = db
+            .conn
+            .query_row(
+                "SELECT title, rating, comments, (SELECT id FROM import_sources),
+                    (SELECT COUNT(*) FROM import_tracks) FROM tracks",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        // Nobody recorded who brought in older tracks, so no source owns them.
+        assert_eq!(row, ("Kept".into(), 4, "note".into(), 7, 0));
+        assert_eq!(db.load().unwrap().library.entries.len(), 1);
+        let saved = fixture.dir.join("library.db.pre-v3").join("library.db");
+        let saved = Connection::open_with_flags(saved, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(user_version(&saved).unwrap(), 2);
+        let kept: String = saved
+            .query_row("SELECT comments FROM tracks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, "note");
     }
 
     #[test]

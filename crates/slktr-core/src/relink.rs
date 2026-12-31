@@ -24,15 +24,16 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Tells whether the library is still the one a preview was made from.
 #[derive(Debug, PartialEq, Eq)]
-struct Revision {
+pub(crate) struct Revision {
     db_path: Option<String>,
     data_version: i64,
     total_changes: u64,
 }
 
 impl Revision {
-    fn read(conn: &Connection) -> Result<Self> {
+    pub(crate) fn read(conn: &Connection) -> Result<Self> {
         Ok(Self {
             db_path: conn.path().map(str::to_owned),
             data_version: conn
@@ -42,7 +43,7 @@ impl Revision {
         })
     }
 
-    fn check(&self, conn: &Connection) -> Result<()> {
+    pub(crate) fn check(&self, conn: &Connection) -> Result<()> {
         if *self == Self::read(conn)? {
             Ok(())
         } else {
