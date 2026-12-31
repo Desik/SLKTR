@@ -243,6 +243,7 @@ fn close(a: Option<f64>, b: Option<f64>, limit: f64) -> bool {
 }
 
 pub(super) fn same_tempo(a: &Details, b: &Details) -> bool {
+    let (a_downbeat, b_downbeat) = (a.downbeat, b.downbeat);
     let same_grid = match (&a.grid, &b.grid) {
         (Some(a), Some(b)) => {
             a.kind == b.kind
@@ -253,6 +254,7 @@ pub(super) fn same_tempo(a: &Details, b: &Details) -> bool {
                     .iter()
                     .zip(&b.beats)
                     .all(|(a, b)| (a - b).abs() < SAME_TIME)
+                && (a_downbeat - b_downbeat).abs() < SAME_TIME
         }
         (a, b) => a.is_none() && b.is_none(),
     };
@@ -292,7 +294,7 @@ pub(super) struct StoredTrack {
     pub multiplier: BpmMultiplier,
     /// The loops column holds something this build cannot read. It must stay as it is.
     pub foreign_loops: bool,
-    /// Tags, a riddim or play history, which no source gives.
+    /// Tags, a riddim, a hand-moved grid or play history, which no source gives.
     pub personal: bool,
 }
 
@@ -356,6 +358,7 @@ impl StoredTrack {
             details.cues.sort_by_key(|cue| cue.index);
             details.artist = details.artist.take().or_else(|| text(&analysis.artist));
             track.multiplier = analysis.bpm_multiplier;
+            track.personal |= analysis.grid_edited;
         }
         Ok(Some(track))
     }

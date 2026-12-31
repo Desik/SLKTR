@@ -10585,6 +10585,9 @@ fn merge_analysis_preserving_manual_edits(
         if edits.grid && existing.beat_grid.is_some() {
             current.beat_grid = existing.beat_grid;
         }
+        if edits.grid || edits.downbeat {
+            current.grid_edited = existing.grid_edited;
+        }
         if edits.downbeat {
             current.downbeat_offset = existing.downbeat_offset;
         }

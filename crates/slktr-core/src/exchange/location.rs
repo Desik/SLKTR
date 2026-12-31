@@ -64,6 +64,29 @@ fn has_scheme(text: &str) -> bool {
     })
 }
 
+/// Internet music, which can be left out of a library knowingly. Any other address, such as `smb:`
+/// for a shared folder, may well stand for a file.
+pub(super) fn is_stream(text: &str) -> bool {
+    const STREAMS: [&str; 14] = [
+        "http",
+        "https",
+        "rtmp",
+        "rtsp",
+        "mms",
+        "streaming",
+        "soundcloud",
+        "beatport",
+        "beatsource",
+        "tidal",
+        "spotify",
+        "applemusic",
+        "deezer",
+        "qobuz",
+    ];
+    text.split_once(':')
+        .is_some_and(|(scheme, _)| STREAMS.contains(&scheme.to_ascii_lowercase().as_str()))
+}
+
 fn is_file_uri(text: &str) -> bool {
     text.get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
@@ -76,7 +99,11 @@ pub fn parse_location(text: &str) -> Result<PathBuf, LocationError> {
         return clean(&uri_to_path(text)?);
     }
     if has_scheme(text) {
-        return Err(LocationError::Stream);
+        return Err(if is_stream(text) {
+            LocationError::Stream
+        } else {
+            LocationError::Unsupported
+        });
     }
     clean(text)
 }
@@ -361,6 +388,8 @@ mod tests {
             r"\\?\GLOBALROOT\Device\a.mp3",
             "//./pipe/a.mp3",
             r"C:\Music\a.mp3:hidden.mp3",
+            "smb://nas/a.mp3",
+            "afp://nas/a.mp3",
             "file://localhost/C:/a%00.mp3",
             "/music/a\u{7}.mp3",
             "file:///C:/bad%FFutf8.mp3",
@@ -371,11 +400,7 @@ mod tests {
             location(&format!("/{}", "a".repeat(40_000))),
             Err(LocationError::Unsupported)
         );
-        for text in [
-            "https://example.com/a.mp3",
-            "smb://nas/a.mp3",
-            "soundcloud://1",
-        ] {
+        for text in ["https://example.com/a.mp3", "soundcloud://1"] {
             assert_eq!(location(text), Err(LocationError::Stream), "{text}");
         }
         for (text, clean) in [

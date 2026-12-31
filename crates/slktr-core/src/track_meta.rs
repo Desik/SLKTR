@@ -1026,6 +1026,9 @@ pub struct TrackAnalysis {
     pub bpm_multiplier: BpmMultiplier,
     #[serde(default)]
     pub downbeat_offset: f64,
+    /// The user moved this grid or its downbeat by hand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grid_edited: bool,
     #[serde(default)]
     pub fingerprint: FileFingerprint,
     #[serde(default)]
@@ -1130,6 +1133,7 @@ impl TrackAnalysis {
             return false;
         }
         self.downbeat_offset = seconds;
+        self.grid_edited = true;
         if let Some(grid) = self.beat_grid.as_mut()
             && (grid.is_constant() || grid.beats.is_empty())
         {
@@ -1195,6 +1199,7 @@ impl TrackAnalysis {
         if self.downbeat_offset.is_finite() {
             self.downbeat_offset += applied;
         }
+        self.grid_edited = true;
         Some(applied)
     }
 
@@ -1247,6 +1252,7 @@ impl TrackAnalysis {
             && let Some(grid) = other.beat_grid.as_ref().filter(|grid| !grid.is_empty())
         {
             self.beat_grid = Some(grid.clone());
+            self.grid_edited |= other.grid_edited;
         }
         if self.key.is_none()
             && let Some(key) = other.key

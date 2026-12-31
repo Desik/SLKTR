@@ -21,16 +21,30 @@ pub fn import_with_backup(
     preview: &ImportPreview,
 ) -> Result<(ImportSummary, PathBuf), String> {
     // Do not spend a backup on an import that cannot go ahead.
+    confirmed(preview)?;
     preview.revision.check(&db.conn)?;
     let backup = crate::backup::automatic_snapshot(config_dir, keep)
         .map_err(|error| format!("Nothing was imported, because the backup failed: {error}"))?;
     apply_import(db, preview).map(|summary| (summary, backup))
 }
 
+fn confirmed(preview: &ImportPreview) -> Result<(), String> {
+    let summary = preview.summary();
+    if preview.large_removal() {
+        return Err(format!(
+            "This import would remove {} of {} tracks and {} of {} playlist entries that came from \
+             this source. Confirm that first.",
+            summary.removed, summary.owned_tracks, summary.entries_removed, summary.owned_entries
+        ));
+    }
+    Ok(())
+}
+
 /// Applies a reviewed import, all or nothing. Refuses when the library changed since the preview.
 ///
 /// This makes no backup. See [`import_with_backup`].
 pub fn apply_import(db: &mut LibraryDb, preview: &ImportPreview) -> Result<ImportSummary, String> {
+    confirmed(preview)?;
     let fail = |error: rusqlite::Error| format!("Import: {error}");
     let tx = db
         .conn
@@ -218,6 +232,7 @@ fn update_track(conn: &Connection, track: &PlannedTrack, title: &str) -> Result<
         stored.bpm_confidence = new.bpm_confidence;
         stored.beat_grid = new.beat_grid;
         stored.downbeat_offset = new.downbeat_offset;
+        stored.grid_edited = false;
     }
     if has(Field::Key) {
         stored.key = new.key;

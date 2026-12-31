@@ -89,6 +89,9 @@ pub(super) fn replace_checked(
     check: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Write through a link, so that it still leads to the file afterwards.
+    let real = fs::canonicalize(target).unwrap_or_else(|_| target.to_owned());
+    let target = if target.is_symlink() { &real } else { target };
     let explain =
         |action: &str, error: io::Error| format!("{action} {}: {error}", target.display());
     let name = target
@@ -96,6 +99,10 @@ pub(super) fn replace_checked(
         .ok_or_else(|| format!("{} is not a file name", target.display()))?;
     if target.is_dir() {
         return Err(format!("{} is a folder", target.display()));
+    }
+    let permissions = fs::metadata(target).ok().map(|old| old.permissions());
+    if permissions.as_ref().is_some_and(fs::Permissions::readonly) {
+        return Err(format!("{} is read-only", target.display()));
     }
     let (partial, file) = loop {
         let mut partial = std::ffi::OsString::from(".");
@@ -127,5 +134,9 @@ pub(super) fn replace_checked(
             target.display()
         )
     })?;
+    if let Some(permissions) = permissions {
+        fs::set_permissions(&partial.0, permissions)
+            .map_err(|error| explain("Could not write", error))?;
+    }
     fs::rename(&partial.0, target).map_err(|error| explain("Could not replace", error))
 }

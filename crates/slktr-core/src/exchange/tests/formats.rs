@@ -486,3 +486,25 @@ fn grids_survive_the_way_through_markers() {
         assert!((a - b).abs() < 0.001, "{a} {b}");
     }
 }
+
+#[test]
+fn an_export_follows_a_link_and_leaves_a_locked_file_alone() {
+    let dir = TempDir::new();
+    let target = dir.write("locked.m3u8", "old");
+    let mut locked = std::fs::metadata(&target).unwrap().permissions();
+    let open = locked.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&target, locked).unwrap();
+    let error = rekordbox::write(&sample(), &target).unwrap_err();
+    std::fs::set_permissions(&target, open).unwrap();
+    assert!(error.contains("read-only"), "{error}");
+    assert_eq!(text_of(&target), "old");
+    #[cfg(unix)]
+    {
+        let link = dir.0.join("link.xml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        rekordbox::write(&sample(), &link).unwrap();
+        assert!(link.is_symlink());
+        assert!(text_of(&target).contains("DJ_PLAYLISTS"));
+    }
+}

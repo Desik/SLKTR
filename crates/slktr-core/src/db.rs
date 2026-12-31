@@ -709,6 +709,14 @@ impl LibraryDb {
                         params![new_key.as_str(), old_key.as_str()],
                         |row| row.get(0),
                     )?;
+                    // Sources that list the file under its new path keep their claim on it. Two
+                    // entries became one, so no single source may remove it later.
+                    exec(
+                        tx,
+                        "UPDATE import_tracks SET created = 0, path_key = ?1
+                         WHERE path_key IN (?1, ?2)",
+                        params![old_key.as_str(), new_key.as_str()],
+                    )?;
                     // The old row takes the new path; drop the duplicate row and its child rows
                     // first so the key updates below cannot collide.
                     exec(tx, "DELETE FROM tracks WHERE path_key = ?1", [&new_key])?;
@@ -1334,6 +1342,8 @@ struct BlobRef<'a> {
     key_confidence: f32,
     bpm_multiplier: BpmMultiplier,
     downbeat_offset: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    grid_edited: bool,
     source: AnalysisSource,
     artist: &'a Option<String>,
 }
@@ -1347,6 +1357,7 @@ struct Blob {
     key_confidence: f32,
     bpm_multiplier: BpmMultiplier,
     downbeat_offset: f64,
+    grid_edited: bool,
     source: AnalysisSource,
     artist: Option<String>,
 }
@@ -1361,6 +1372,7 @@ impl<'a> AnaRow<'a> {
             key_confidence: a.key_confidence,
             bpm_multiplier: a.bpm_multiplier,
             downbeat_offset: a.downbeat_offset,
+            grid_edited: a.grid_edited,
             source: a.source,
             artist: &a.artist,
         })
@@ -1619,6 +1631,7 @@ fn build_cached(path: PathBuf, raw: RawAna, tags: Vec<String>) -> CachedTrackAna
             key_confidence: blob.key_confidence,
             bpm_multiplier: blob.bpm_multiplier,
             downbeat_offset: blob.downbeat_offset,
+            grid_edited: blob.grid_edited,
             fingerprint,
             source: blob.source,
             artist: blob.artist,

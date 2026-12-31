@@ -824,3 +824,149 @@ fn cues_that_nobody_read_are_not_cues_that_were_removed() {
     let preview = lab.preview(&source, ImportMode::Merge);
     assert_eq!(preview.changes()[0].changed, [Field::Loops, Field::Cues]);
 }
+
+/// Changes the saved analysis of one track, as the deck and the tag editor do.
+fn edit(lab: &mut Lab, path: &std::path::Path, change: impl FnOnce(&mut TrackAnalysis)) {
+    let mut cache = lab.db.load().unwrap().analysis;
+    let mut analysis = cache.get(path).cloned().unwrap_or_default();
+    change(&mut analysis);
+    cache.insert(
+        path.to_owned(),
+        FileFingerprint::from_path(path).unwrap(),
+        analysis,
+    );
+    let entry = cache.get_entry(path).unwrap();
+    crate::db::store_cached(&lab.db.conn, &path_cache_key(path), Some(entry)).unwrap();
+}
+
+#[test]
+fn mirror_keeps_a_genre_or_grid_that_the_user_set() {
+    for format in [ExchangeFormat::Rekordbox, ExchangeFormat::M3u8] {
+        let mut lab = Lab::new();
+        let source = |lab: &Lab, names: &[&str]| {
+            let mut source = lab.songs("a", names);
+            source.format = format;
+            for track in &mut source.tracks {
+                *track = ExchangeTrack {
+                    path: track.path.clone(),
+                    ..ExchangeTrack::default()
+                };
+            }
+            source
+        };
+        let first = source(&lab, &["genre.mp3", "grid.mp3", "analyzed.mp3", "stay.mp3"]);
+        lab.merge(&first);
+        let path = |lab: &Lab, name: &str| lab.song(name);
+        let grid = || crate::track_meta::BeatGrid::constant(140.0, 0.5);
+        let song = path(&lab, "genre.mp3");
+        edit(&mut lab, &song, |a| a.genre = Some("Steppers".into()));
+        let song = path(&lab, "grid.mp3");
+        edit(&mut lab, &song, |a| {
+            a.beat_grid = grid();
+            a.nudge_beat_grid(0.01).unwrap();
+        });
+        // What analysis finds by itself is not the user's work.
+        let song = path(&lab, "analyzed.mp3");
+        edit(&mut lab, &song, |a| {
+            a.beat_grid = grid();
+            a.set_bpm(140.0, 1.0);
+        });
+        let last = source(&lab, &["stay.mp3"]);
+        let preview = lab.mirror(&last);
+        for name in ["genre.mp3", "grid.mp3"] {
+            let kept = TrackAction::Keep(KeepReason::Edited);
+            assert_eq!(action_of(&preview, name), kept, "{name}");
+        }
+        assert_eq!(action_of(&preview, "analyzed.mp3"), TrackAction::Remove);
+    }
+}
+
+#[test]
+fn a_moved_downbeat_in_a_variable_grid_is_a_user_edit() {
+    let mut lab = Lab::new();
+    let mut source = lab.songs("a.xml", &["one.mp3"]);
+    source.tracks[0].tempo.push(TempoMarker {
+        start: 20.0,
+        bpm: 150.0,
+        beats_per_bar: 4,
+        beat_in_bar: 1,
+    });
+    lab.merge(&source);
+    let song = lab.song("one.mp3");
+    edit(&mut lab, &song, |a| assert!(a.set_downbeat(1.75)));
+    source.tracks[0].tempo[1].bpm = 151.0;
+    let preview = lab.merge(&source);
+    assert_eq!(preview.changes()[0].kept, [Field::Tempo]);
+    let analysis = lab.db.load().unwrap().analysis;
+    assert_eq!(analysis.get(&song).unwrap().downbeat_offset, 1.75);
+}
+
+#[test]
+fn mirror_keeps_tracks_that_the_caller_is_using() {
+    let mut lab = Lab::new();
+    lab.merge(&lab.songs("a.xml", &["deck.mp3", "stay.mp3"]));
+    let options = ImportOptions {
+        mode: ImportMode::Mirror,
+        in_use: vec![lab.song("deck.mp3")],
+        ..ImportOptions::default()
+    };
+    let preview = preview_import(&lab.db, lab.songs("a.xml", &["stay.mp3"]), &options, GO).unwrap();
+    assert_eq!(
+        action_of(&preview, "deck.mp3"),
+        TrackAction::Keep(KeepReason::InUse)
+    );
+}
+
+#[test]
+fn relink_keeps_the_claim_of_the_source_at_the_new_path() {
+    let mut lab = Lab::new();
+    lab.merge(&lab.songs("a.xml", &["old.mp3", "stay.mp3"]));
+    let mut other = lab.songs("b.xml", &["new.mp3"]);
+    other.tracks[0] = ExchangeTrack {
+        path: lab.song("new.mp3"),
+        ..ExchangeTrack::default()
+    };
+    other.playlists.clear();
+    lab.merge(&other);
+    let (old, new) = (lab.song("old.mp3"), lab.song("new.mp3"));
+    let fingerprint = FileFingerprint::from_path(&new).unwrap();
+    let step = TrackMove {
+        old,
+        new,
+        fingerprint,
+    };
+    assert_eq!(lab.db.move_tracks(&[step]).unwrap(), 1);
+    let preview = lab.mirror(&lab.songs("a.xml", &["stay.mp3"]));
+    assert_eq!(preview.summary().removed, 0);
+    // The other source still finds its track, and may not remove it either.
+    assert_eq!(lab.merge(&other).summary().added, 0);
+    let mut empty = lab.songs("b.xml", &["stay.mp3"]);
+    empty.playlists.clear();
+    assert_eq!(lab.mirror(&empty).summary().removed, 0);
+    assert_eq!(lab.collection(), ["new.mp3", "stay.mp3"]);
+}
+
+#[test]
+fn a_large_removal_needs_a_yes() {
+    let mut lab = Lab::new();
+    let names: Vec<String> = (0..60).map(|n| format!("{n}.mp3")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    lab.merge(&lab.songs("a.xml", &names));
+    let small = lab.preview(&lab.songs("a.xml", &names[..45]), ImportMode::Mirror);
+    assert_eq!(
+        (small.summary().removed, small.large_removal()),
+        (15, false)
+    );
+    let cut = lab.songs("a.xml", &names[..40]);
+    let mut preview = lab.preview(&cut, ImportMode::Mirror);
+    assert!(preview.large_removal());
+    let done = preview.summary();
+    assert_eq!((done.removed, done.owned_tracks), (20, 60));
+    assert_eq!((done.entries_removed, done.owned_entries), (20, 60));
+    let before = lab.dump();
+    assert!(apply_import(&mut lab.db, &preview).is_err());
+    assert_eq!(lab.dump(), before);
+    preview.accept_large_removal();
+    apply_import(&mut lab.db, &preview).unwrap();
+    assert_eq!(lab.collection().len(), 40);
+}

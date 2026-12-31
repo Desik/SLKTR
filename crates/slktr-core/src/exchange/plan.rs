@@ -9,7 +9,7 @@ use crate::db::{LibraryDb, query, query_params};
 use crate::relink::Revision;
 use crate::track_meta::{
     AnalysisSource, BpmMultiplier, FileFingerprint, ImportedPlaylist, ImportedTrack, TrackAnalysis,
-    path_cache_key,
+    normalize_tag_text, path_cache_key,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -39,6 +39,21 @@ pub struct ImportOptions {
     /// Network computers the user agreed to open files from. Computers that the library already
     /// uses, and the one the source itself is on, need no permission.
     pub trusted_hosts: Vec<String>,
+    /// Files that a Mirror import must keep, such as the ones on a deck and the ones played since
+    /// the start. The library does not store those.
+    pub in_use: Vec<PathBuf>,
+}
+
+/// A Mirror import that would take out much of the library or of its playlists. A shortened file
+/// and a real clean-up look the same, so the user has to say which one it is. The numbers are in
+/// [`ImportSummary`], next to what the source owned before.
+fn is_large(summary: &ImportSummary, in_library: usize) -> bool {
+    /// Below this number a removal is easy to read through, whatever part of the source it is.
+    const MIN: usize = 20;
+    let much = |removed: usize, before: usize| removed >= MIN && removed * 4 >= before;
+    much(summary.removed, summary.owned_tracks)
+        || much(summary.entries_removed, summary.owned_entries)
+        || (summary.removed >= MIN && summary.removed * 2 >= in_library)
 }
 
 /// Why a Mirror import removes nothing this time.
@@ -111,6 +126,10 @@ pub struct ImportSummary {
     pub playlists_removed: usize,
     pub entries_added: usize,
     pub entries_removed: usize,
+    /// Tracks that this source had added to the library before this import, and playlist entries
+    /// it had made. Only those can be removed.
+    pub owned_tracks: usize,
+    pub owned_entries: usize,
 }
 
 /// What an import will do. Apply it with [`super::apply_import`] through the same open database.
@@ -122,6 +141,7 @@ pub struct ImportPreview {
     pub(super) changes: Vec<TrackChange>,
     pub(super) warnings: Warnings,
     pub(super) removal_block: Option<RemovalBlock>,
+    pub(super) large_removal: bool,
     pub(super) network_hosts: Vec<String>,
     pub(super) tracks: Vec<PlannedTrack>,
     pub(super) removals: Vec<String>,
@@ -156,6 +176,17 @@ impl ImportPreview {
 
     pub fn removal_block(&self) -> Option<RemovalBlock> {
         self.removal_block
+    }
+
+    /// Set when the import would remove much of the library. [`super::apply_import`] refuses it
+    /// until [`Self::accept_large_removal`] is called.
+    pub fn large_removal(&self) -> bool {
+        self.large_removal
+    }
+
+    /// Call this only after the user has seen the numbers and agreed.
+    pub fn accept_large_removal(&mut self) {
+        self.large_removal = false;
     }
 
     /// Network computers that need the user's permission first.
@@ -242,13 +273,22 @@ pub fn preview_import(
     let removing = options.mode == ImportMode::Mirror && removal_block.is_none();
     let tree = plan.tree(removing)?;
     let (removals, released) = if removing {
-        plan.removals(&tree)?
+        plan.removals(&tree, &options.in_use, cancelled)?
     } else {
         Default::default()
     };
     if cancelled() {
         return Err("Import cancelled".into());
     }
+    plan.summary.owned_tracks = plan.prior.values().filter(|prior| prior.created).count();
+    let in_library: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tracks WHERE in_library = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Count tracks: {error}"))?;
+    let large_removal = is_large(&plan.summary, in_library as usize);
     let Planner {
         summary,
         changes,
@@ -266,6 +306,7 @@ pub fn preview_import(
         changes,
         warnings,
         removal_block,
+        large_removal,
         network_hosts,
         tracks,
         removals,
@@ -513,6 +554,7 @@ impl<'a> Planner<'a> {
                 owned.entry(playlist).or_default().insert(track);
             }
         }
+        self.summary.owned_entries = owned.values().map(HashSet::len).sum();
         let mut tree = PlannedTree {
             id,
             ..PlannedTree::default()
@@ -530,7 +572,12 @@ impl<'a> Planner<'a> {
     // ── Mirror ────────────────────────────────────────────────────────────────────────────
 
     /// The tracks a Mirror import takes out of the library, and the source keys it forgets.
-    fn removals(&mut self, tree: &PlannedTree) -> Result<(Vec<String>, Vec<String>), String> {
+    fn removals(
+        &mut self,
+        tree: &PlannedTree,
+        in_use: &[PathBuf],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
         let present: HashSet<String> = self
             .exchange
             .tracks
@@ -551,7 +598,7 @@ impl<'a> Planner<'a> {
             "SELECT path_key FROM library_roots WHERE scope != 'excluded'",
             |row| row.get(0),
         )?;
-        let mut used = HashSet::new();
+        let mut used: HashSet<String> = in_use.iter().map(|path| path_cache_key(path)).collect();
         collect_keys(&tree.playlists, &mut used);
         for (scope, id, json) in query(
             self.conn,
@@ -576,6 +623,9 @@ impl<'a> Planner<'a> {
         let mut released = Vec::new();
         let mut lines = Vec::new();
         for (source_key, prior) in gone {
+            if cancelled() {
+                return Err("Import cancelled".into());
+            }
             released.push(source_key.clone());
             // Two source tracks can stand for one row. It counts once, and stays if one is left.
             if self.by_key.contains_key(&prior.key) || removals.contains(&prior.key) {
@@ -652,6 +702,11 @@ impl<'a> Planner<'a> {
         {
             return Ok(Some(KeepReason::InUse));
         }
+        let last_genre = prior.last.as_ref().map(Details::of).and_then(|d| d.genre);
+        let own_genre =
+            stored.details.genre.as_ref().is_some_and(|genre| {
+                last_genre.as_ref() != Some(genre) && !file_says(genre, prior)
+            });
         let edited = match &prior.last {
             Some(last) if self.exchange.format.describes_tracks() => {
                 stored.details.edited_since(&Details::of(last))
@@ -667,10 +722,20 @@ impl<'a> Planner<'a> {
             }
             None => true,
         };
-        let personal =
-            stored.personal || stored.foreign_loops || stored.multiplier != BpmMultiplier::Normal;
+        let personal = own_genre
+            || stored.personal
+            || stored.foreign_loops
+            || stored.multiplier != BpmMultiplier::Normal;
         Ok((edited || personal).then_some(KeepReason::Edited))
     }
+}
+
+/// Whether a genre came from the tag in the audio file, and so not from the user.
+fn file_says(genre: &str, prior: &Prior) -> bool {
+    crate::analysis::tags::read_tags(&prior.path)
+        .ok()
+        .and_then(|tags| normalize_tag_text(&tags.analysis.genre?))
+        .is_some_and(|tag| tag == genre)
 }
 
 fn self_playlists<'a>(planner: &Planner<'a>) -> Vec<&'a ExchangePlaylist> {
