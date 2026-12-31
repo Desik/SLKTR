@@ -61,6 +61,7 @@ pub(crate) enum LogCategory {
     Dvs,
     Skin,
     Config,
+    Library,
 }
 
 impl LogCategory {
@@ -72,6 +73,7 @@ impl LogCategory {
             Self::Dvs => "DVS",
             Self::Skin => "Skin",
             Self::Config => "Config",
+            Self::Library => "Library",
         }
     }
 }

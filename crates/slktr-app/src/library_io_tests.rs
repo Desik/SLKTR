@@ -35,6 +35,212 @@ fn poll_until(state: &mut State, done: impl Fn(&State) -> bool) {
 }
 
 #[test]
+fn reset_requires_a_snapshot_and_restore_never_resaves_the_old_library() {
+    let dir = TempDir::new("library-maintenance");
+    let file = dir.0.join("library.db");
+    let backups = dir.0.join("backups");
+    let mut state = State::with_library(Some(file.clone()));
+
+    add_crate(&mut state, "Before reset");
+    // A pending save is flushed on the worker, but an unusable backup destination stops reset.
+    std::fs::write(&backups, b"not a directory").unwrap();
+    state.reset_library();
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert!(
+        state.status.starts_with("Library reset failed."),
+        "{}",
+        state.status
+    );
+    assert_eq!(saved_crates(&file), ["Before reset"]);
+    assert_eq!(state.library.custom_crates[0].name, "Before reset");
+    std::fs::remove_file(&backups).unwrap();
+
+    // The reset snapshot includes unsaved edits.
+    add_crate(&mut state, "Still dirty");
+    state.reset_library();
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert_eq!(state.status, "Library reset.");
+    assert!(state.library.custom_crates.is_empty());
+    assert!(saved_crates(&file).is_empty());
+    let snapshot = std::fs::read_dir(&backups)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // Opening a database switches it to WAL, so read a copy and leave the backup as saved.
+    let copy = dir.0.join("backup-copy.db");
+    std::fs::copy(snapshot.join("library.db"), &copy).unwrap();
+    assert_eq!(saved_crates(&copy), ["Before reset", "Still dirty"]);
+
+    // Restore runs after both an already queued save and any newer edits.
+    add_crate(&mut state, "Queued");
+    state.persistence.save = SaveState::Dirty {
+        due: Instant::now(),
+    };
+    state.poll_library_io();
+    assert!(state.persistence.save.is_saving());
+    add_crate(&mut state, "Dirty");
+    state
+        .start_library_restore(snapshot, |_, result| result.unwrap())
+        .unwrap();
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert_eq!(
+        state
+            .library
+            .custom_crates
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Before reset", "Still dirty"]
+    );
+    add_crate(&mut state, "Next save");
+    drop(state);
+    assert_eq!(
+        saved_crates(&file),
+        ["Before reset", "Next save", "Still dirty"]
+    );
+}
+
+#[test]
+fn audit_and_merge_run_as_library_jobs_and_closing_stops_an_audit() {
+    let dir = TempDir::new("library-care");
+    let tracks = [dir.wav("a.wav", 1), dir.wav("b.wav", 1)];
+    let mut state = State::with_library(Some(dir.0.join("library.db")));
+    state.handle_file_drop(DropTarget::LibraryTable, &tracks);
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert_eq!(state.library.entries.len(), 2, "{}", state.status);
+
+    state.care_audit();
+    poll_until(&mut state, |state| !state.care.auditing);
+    assert!(
+        state.care.status.contains("complete. Checked 2 of 2"),
+        "{}",
+        state.care.status
+    );
+
+    // Each result opens the tracks behind it.
+    use crate::library_care::ListKind;
+    state.open_settings(crate::ui::settings::SettingsTab::Library);
+    let lost = dir.wav("lost.wav", 2);
+    state.handle_file_drop(DropTarget::LibraryTable, std::slice::from_ref(&lost));
+    poll_until(&mut state, |state| !state.library_job_busy());
+    std::fs::remove_file(&lost).unwrap();
+    state.care_scan();
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert_eq!(state.care_count(ListKind::Missing), Some(1));
+    assert_eq!(state.care_count(ListKind::Duplicates), Some(1));
+    state.care_open_list(ListKind::Missing);
+    let list = state.care_review().unwrap();
+    assert_eq!(list.rows.len(), 1);
+    assert_eq!(list.rows[0].name, "lost");
+    assert_eq!(list.rows[0].note, "File not found");
+    state.care_open_list(ListKind::Duplicates);
+    assert_eq!(state.care_review().unwrap().rows.len(), 2);
+
+    // A track that left the library after the scan is not listed.
+    state.close_editor();
+    state.library.entries.retain(|entry| entry.path != lost);
+    state.schedule_library_save();
+    state.care_open_list(ListKind::Missing);
+    let list = state.care_review().unwrap();
+    assert!(list.rows.is_empty() && !list.enabled);
+    state.close_editor();
+
+    // Untagged copies that were both audited still merge, and both files stay.
+    state.care_merge();
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert!(
+        state.care_review().is_some_and(|review| review.enabled),
+        "{}",
+        state.care.status
+    );
+    state.care_select(1);
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert!(state.care_review().unwrap().rows[1].selected);
+    state.care_apply();
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert_eq!(state.library.entries.len(), 1, "{}", state.care.status);
+    assert_eq!(state.library.entries[0].path, tracks[1]);
+    assert!(tracks.iter().all(|path| path.is_file()));
+
+    state.care_audit();
+    state.finish_library_save();
+    assert!(!state.care.auditing);
+    assert!(
+        state.care.status.contains("stopped"),
+        "{}",
+        state.care.status
+    );
+}
+
+#[test]
+fn backup_page_lists_backups_and_refuses_a_damaged_one() {
+    let dir = TempDir::new("backup-page");
+    let mut state = State::with_library(Some(dir.0.join("library.db")));
+    let page = crate::ui::settings::SettingsTab::Backup;
+    let listed = |state: &State| state.care.backups.as_ref().map(Vec::len);
+    state.open_settings(page);
+    poll_until(&mut state, |state| listed(state) == Some(0));
+
+    // A finished backup shows up while the page stays open.
+    let place = dir.0.join("place");
+    std::fs::create_dir(&place).unwrap();
+    state.settings.backup_folders = vec![place.clone()];
+    state
+        .start_library_backup(place.clone(), false, |_, result| drop(result.unwrap()))
+        .unwrap();
+    poll_until(&mut state, |state| listed(state) == Some(1));
+    let backup = state.care.backups.as_ref().unwrap()[0].path.clone();
+
+    state.preview_care_restore(backup.clone());
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert!(state.care_review().is_some_and(|review| review.enabled));
+    state.close_editor();
+
+    std::fs::write(backup.join("library.db"), b"damaged").unwrap();
+    state.preview_care_restore(backup);
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert!(state.care.failed && state.care_review().is_none());
+
+    // Its drive goes away. The page forgets the backup, but SLKTR does not forget the folder.
+    state.close_settings();
+    std::fs::rename(&place, dir.0.join("away")).unwrap();
+    state.poll_library_io();
+    state.open_settings(page);
+    poll_until(&mut state, |state| listed(state) == Some(0));
+    assert_eq!(state.settings.backup_folders, std::slice::from_ref(&place));
+
+    // Restored settings can be older than that folder.
+    let older = AppSettings {
+        backup_folders: vec![dir.0.join("older")],
+        ..AppSettings::default()
+    };
+    state.adopt_restored_settings(older);
+    assert_eq!(state.settings.backup_folders, [dir.0.join("older"), place]);
+}
+
+#[test]
+fn bulk_drop_does_not_apply_when_the_pre_import_flush_fails() {
+    let dir = TempDir::new("bulk-drop-backup-failure");
+    let file = dir.0.join("library.db");
+    let tracks = [dir.wav("a.wav", 1), dir.wav("b.wav", 1)];
+    let mut state = State::with_library(Some(file));
+    add_crate(&mut state, "Pending edit");
+    state.persistence.crash_next_saves(1);
+    state.handle_file_drop(DropTarget::LibraryTable, &tracks);
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert!(
+        state.status.starts_with("Track import cancelled:"),
+        "{}",
+        state.status
+    );
+    assert!(state.library.entries.is_empty());
+    assert!(state.persistence.save.is_unsaved());
+    assert!(!dir.0.join("backups").exists());
+}
+
+#[test]
 fn library_saves_survive_crashes_and_shutdown() {
     // Save states follow edits and the worker.
     {

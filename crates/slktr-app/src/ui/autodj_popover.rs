@@ -11,11 +11,11 @@ use super::controls::{
 use super::theme::{HARDWARE_RADIUS, Palette, label, mono};
 use super::tooltip::TooltipExt;
 use crate::HeaderPopover;
-use crate::State;
 use crate::autodj::{
     AutomixType, BpmMatchWindow, TRIM_SILENCE_THRESHOLD_DB, TransitionLength, TransitionStyle,
 };
 use crate::overlays::Popover;
+use crate::{PendingModal, State};
 use rune::{Color, Cursor, El, col, el, row};
 use slktr_core::tooltips::TooltipId;
 
@@ -164,7 +164,7 @@ fn auto_card(state: &State, p: &Palette) -> El {
         "CLEAR",
         false,
         p.amber,
-        |state: &mut State| state.clear_played(),
+        |state: &mut State| state.ask(PendingModal::ClearPlayed),
     )
     .min_w(44.0);
     let clear_played = if played == 0 {

@@ -26,6 +26,7 @@ mod held_tests;
 mod ipc_host;
 #[cfg(test)]
 mod ipc_tests;
+mod library_care;
 #[cfg(test)]
 mod library_controls_tests;
 mod library_io;
@@ -950,6 +951,10 @@ pub enum PendingModal {
     SourceSwitch(PendingSourceSwitch),
     /// SAVE would replace the User sound preset.
     ReplaceUserPreset,
+    /// CLEAR PLAYED in Settings.
+    ClearPlayed,
+    ResetLibrary,
+    RemoveFolder(PathBuf),
 }
 
 /// The header's settings popovers.
@@ -1222,6 +1227,7 @@ pub struct State {
     pub(crate) source_override: bool,
 
     pub status: String,
+    pub(crate) care: library_care::Care,
     pub(crate) settings_ui: ui::settings::SettingsState,
     /// The Audio Routing draft. It outlives the popup.
     pub(crate) audio_routing_ui: ui::audio_settings::AudioRoutingUiState,
@@ -1810,6 +1816,7 @@ impl State {
             library_new_crate_edit: TextEdit::default(),
             library_visible: true,
             master_side_mode: [initial_side_mode; 2],
+            care: library_care::Care::new(),
             settings_ui: Default::default(),
             audio_routing_ui,
             tooltip: Default::default(),
@@ -3052,6 +3059,9 @@ impl State {
     }
 
     pub(crate) fn save_smart_crate_modal(&mut self) {
+        if self.library_writes_paused() {
+            return;
+        }
         let Some(modal) = self.smart_crate_editor() else {
             return;
         };
@@ -3156,6 +3166,9 @@ impl State {
         riddim: String,
         tags: Vec<String>,
     ) {
+        if self.library_writes_paused() {
+            return;
+        }
         self.analysis_cache.set_track_tags(
             &path,
             track_meta::normalize_tag_text(&genre),
@@ -3269,6 +3282,9 @@ impl State {
     }
 
     fn library_action(&mut self, action: LibraryAction) {
+        if self.library_writes_paused() {
+            return;
+        }
         use LibraryAction::*;
         use track_meta::LibrarySidebarSelection as Source;
         self.close_library_menu();
@@ -3578,6 +3594,9 @@ impl State {
 
     #[cfg(test)]
     pub fn queue_move(&mut self, index: usize, delta: isize) {
+        if self.library_writes_paused() {
+            return;
+        }
         if self.library.move_prepare(index, delta) {
             self.rebuild_library_cache();
             self.schedule_library_save();
@@ -3585,6 +3604,9 @@ impl State {
     }
 
     pub fn queue_remove(&mut self, index: usize) {
+        if self.library_writes_paused() {
+            return;
+        }
         if self.library.remove_prepare_at(index) {
             self.rebuild_library_cache();
             self.schedule_library_save();
@@ -3592,6 +3614,9 @@ impl State {
     }
 
     pub fn queue_clear(&mut self) {
+        if self.library_writes_paused() {
+            return;
+        }
         if self.library.clear_prepare() {
             self.status = "Cleared Prepare queue.".into();
             self.rebuild_library_cache();
@@ -3626,6 +3651,9 @@ impl State {
 
     pub fn handle_track_drop(&mut self, payload: TrackDragPayload, target: TrackDropTarget) {
         self.track_drag_hover = None;
+        if self.library_writes_paused() {
+            return;
+        }
         match target {
             TrackDropTarget::Queue { insert_index } => {
                 let changed = match payload {
@@ -3767,9 +3795,56 @@ impl State {
         changed
     }
 
+    pub(crate) fn resolve_clear_played(&mut self, confirmed: bool) {
+        let asked = self.take_confirmation(|ask| *ask == PendingModal::ClearPlayed);
+        if asked.is_some() && confirmed {
+            self.clear_played();
+        }
+    }
+
+    pub(crate) fn resolve_library_reset(&mut self, confirmed: bool) {
+        let asked = self.take_confirmation(|ask| *ask == PendingModal::ResetLibrary);
+        if asked.is_some() && confirmed {
+            self.reset_library();
+        }
+    }
+
+    pub(crate) fn resolve_remove_folder(&mut self, confirmed: bool) {
+        let asked = self.take_confirmation(|ask| matches!(ask, PendingModal::RemoveFolder(_)));
+        if let Some(PendingModal::RemoveFolder(folder)) = asked
+            && confirmed
+        {
+            self.library_action(LibraryAction::RemoveFolder(folder));
+        }
+    }
+
     pub fn reset_library(&mut self) {
+        let started = self.start_library_mutation(
+            "Backing up and resetting library",
+            LibraryDb::reset_library,
+            |state, result| match result {
+                Ok(()) => state.finish_library_reset(),
+                Err(error) => {
+                    state.status = state.log_library_fault("Library reset failed", &error);
+                }
+            },
+        );
+        if let Err(error) = started {
+            self.status = self.log_library_fault("Library reset cancelled", &error);
+        }
+    }
+
+    fn discard_stale_library_work(&mut self) {
         self.cancel_bulk_analysis();
+        self.analysis_worker = AnalysisWorker::new();
         self.analysis_seen.clear();
+        self.analysis_backlog.clear();
+        self.manual_analysis_edits.clear();
+        self.art_worker = None;
+        self.art_pending.clear();
+        self.art_negative.clear();
+        self.file_check = None;
+        self.file_check_again = false;
         for deck in 0..2 {
             self.crate_scan[deck] = None;
             self.crate_scan_queue[deck].clear();
@@ -3779,11 +3854,15 @@ impl State {
         self.import_rx = None;
         self.import_busy = false;
         self.relink_job = None;
-        self.library.reset();
-        self.crate_a = CrateList::default();
-        self.crate_b = CrateList::default();
-        self.analysis_cache = track_meta::TrackAnalysisCache::default();
+    }
+
+    fn finish_library_reset(&mut self) {
+        self.care.forget_results();
+        self.library.clear_played();
+        self.library.missing_files.clear();
+        self.library.expanded_nodes.clear();
         self.library_selection = track_meta::LibrarySidebarSelection::AllTracks;
+        self.clear_library_selection();
         self.library_search_edit = rune::TextEdit::new("");
         self.library_key_match_only = false;
         self.library_bpm_window_active = false;
@@ -3791,11 +3870,7 @@ impl State {
         self.close_editor();
         self.smart_crate_counts.clear();
         self.rebuild_library_cache();
-        if self.flush_library_save_now() {
-            self.status = "Library reset.".into();
-        } else {
-            self.status.insert_str(0, "Library reset. ");
-        }
+        self.status = "Library reset.".into();
     }
 
     fn library_window_width(&self) -> f32 {
@@ -6965,6 +7040,10 @@ impl State {
 
     /// RELINK: looks below `root` for every missing track, from folders and from imported crates.
     pub fn relink_missing(&mut self, root: PathBuf) {
+        if self.library_job_busy() || self.library_writes_paused() {
+            self.status = "Wait for the library job to finish.".into();
+            return;
+        }
         if self.relink_job.is_some() {
             self.status = "Wait for the current relink to finish.".into();
             return;
@@ -7281,6 +7360,10 @@ impl State {
     /// Imports a Rekordbox XML, Serato crate or M3U on a worker thread. The file dialog and
     /// parser stay outside the hot-reloaded UI; only the result is applied on the UI thread.
     pub fn import_crate_file(&mut self, path: PathBuf) {
+        if self.library_job_busy() {
+            self.status = "Wait for the library job to finish.".into();
+            return;
+        }
         if self.import_busy {
             self.status = "Wait for the current crate import to finish.".into();
             return;
@@ -7564,6 +7647,9 @@ impl State {
     }
 
     fn poll_import(&mut self) -> bool {
+        if self.library_job_busy() {
+            return false;
+        }
         let event = self
             .import_rx
             .as_ref()
@@ -7578,52 +7664,68 @@ impl State {
             return false;
         };
         self.import_rx = None;
-        self.import_busy = false;
         let deck = self.pending_import_deck.min(1);
         match result {
             Ok(imported) => {
-                let warning_count = imported.warnings.len();
-                let first_warning = imported.warnings.first().cloned();
-                self.prepare_imported_analysis(&imported);
-                let summary = self.crate_for_mut(deck).add_imported_crate(imported);
-                self.library_visible = true;
-                self.crate_deck = deck;
-                self.save_crate();
-                let mut status = if summary.tracks == 0 {
-                    format!("Imported {}: no supported tracks.", summary.name)
-                } else {
-                    format!(
-                        "Imported {}: {} track(s), {} playlist(s).",
-                        summary.name, summary.tracks, summary.playlists
-                    )
-                };
-                if summary.missing > 0 {
-                    status.push_str(&format!(
-                        " {} missing file(s); use RELINK in the library to restore them.",
-                        summary.missing
-                    ));
+                let started = self.snapshot_before_library_change(
+                    "Backing up before crate import",
+                    move |state, backed_up| {
+                        state.import_busy = false;
+                        match backed_up {
+                            Ok(()) => state.apply_imported_crate(deck, imported),
+                            Err(error) => state.status = format!("Crate import cancelled: {error}"),
+                        }
+                    },
+                );
+                if let Err(error) = started {
+                    self.import_busy = false;
+                    self.status = format!("Crate import cancelled: {error}");
                 }
-                if summary.skipped > 0 {
-                    status.push_str(&format!(" Skipped {} unsupported.", summary.skipped));
-                }
-                if summary.replaced {
-                    status.push_str(" Replaced the previous import.");
-                }
-                if warning_count > 0 {
-                    status.push_str(&format!(" {warning_count} warning(s)."));
-                    if let Some(warning) = first_warning {
-                        status.push(' ');
-                        status.push_str(&warning);
-                    }
-                }
-                self.status = status;
-                true
             }
             Err(error) => {
+                self.import_busy = false;
                 self.status = format!("Crate import failed: {error}");
-                true
             }
         }
+        true
+    }
+
+    fn apply_imported_crate(&mut self, deck: usize, imported: ImportedCrate) {
+        let warning_count = imported.warnings.len();
+        let first_warning = imported.warnings.first().cloned();
+        self.prepare_imported_analysis(&imported);
+        let summary = self.crate_for_mut(deck).add_imported_crate(imported);
+        self.library_visible = true;
+        self.crate_deck = deck;
+        self.save_crate();
+        let mut status = if summary.tracks == 0 {
+            format!("Imported {}: no supported tracks.", summary.name)
+        } else {
+            format!(
+                "Imported {}: {} track(s), {} playlist(s).",
+                summary.name, summary.tracks, summary.playlists
+            )
+        };
+        if summary.missing > 0 {
+            status.push_str(&format!(
+                " {} missing file(s); use RELINK in the library to restore them.",
+                summary.missing
+            ));
+        }
+        if summary.skipped > 0 {
+            status.push_str(&format!(" Skipped {} unsupported.", summary.skipped));
+        }
+        if summary.replaced {
+            status.push_str(" Replaced the previous import.");
+        }
+        if warning_count > 0 {
+            status.push_str(&format!(" {warning_count} warning(s)."));
+            if let Some(warning) = first_warning {
+                status.push(' ');
+                status.push_str(&warning);
+            }
+        }
+        self.status = status;
     }
 
     /// Explicit fingerprint validation for cached tracks inside a scanned folder. Only cached
@@ -7700,6 +7802,11 @@ impl State {
                 self.finish_relink(result);
                 true
             }
+            LibraryResult::DurationFailed(error) => {
+                self.schedule_library_save();
+                self.status = format!("Could not save track duration: {error}");
+                true
+            }
             LibraryResult::Saved(version, result) => {
                 self.library_save_finished(version, result.as_ref().copied().map_err(|e| &**e))
             }
@@ -7713,6 +7820,18 @@ impl State {
                 self.library_save_finished(version, saved) | self.ipc_reload_finished(token, result)
             }
             LibraryResult::Barrier => false,
+            LibraryResult::Backups(found) => {
+                self.care.backups = Some(found);
+                true
+            }
+            LibraryResult::MaintenanceReady => {
+                self.dispatch_library_maintenance();
+                true
+            }
+            LibraryResult::Maintenance(result) => {
+                self.finish_library_maintenance(result);
+                true
+            }
         }
     }
 
@@ -8092,13 +8211,59 @@ impl State {
             self.handle_rejected_drop(target, paths);
             return;
         }
-        match plan_drop(target, paths) {
+        let action = match plan_drop(target, paths) {
+            DropAction::LibraryTable { batch } => match &self.library_selection {
+                track_meta::LibrarySidebarSelection::CustomCrate(name) => DropAction::UserCrate {
+                    name: name.clone(),
+                    batch,
+                },
+                _ => DropAction::LibraryTable { batch },
+            },
+            DropAction::Crate { deck, batch } => DropAction::Crate {
+                deck: self.crate_deck_target(deck),
+                batch,
+            },
+            action => action,
+        };
+        let active_deck = self.active_crate_deck();
+        let batch = match &action {
+            DropAction::Deck { batch, .. }
+            | DropAction::Crate { batch, .. }
+            | DropAction::LibraryTable { batch }
+            | DropAction::UserCrate { batch, .. }
+            | DropAction::Queue { batch }
+            | DropAction::Pad { batch, .. } => batch,
+        };
+        if self.library_writes_paused() {
+            self.status = "Wait for the library job to finish.".into();
+            return;
+        }
+        if batch.audio.len() > 1 {
+            let started = self.snapshot_before_library_change(
+                "Backing up before importing tracks",
+                move |state, result| match result {
+                    Ok(()) => state.apply_file_drop(action, active_deck),
+                    Err(error) => state.status = format!("Track import cancelled: {error}"),
+                },
+            );
+            if let Err(error) = started {
+                self.status = format!("Track import cancelled: {error}");
+            }
+        } else {
+            self.apply_file_drop(action, active_deck);
+        }
+    }
+
+    fn apply_file_drop(&mut self, action: DropAction, active_deck: usize) {
+        match action {
             DropAction::Deck { deck, batch } => self.drop_batch_on_deck(deck, batch),
             DropAction::Crate { deck, batch } => self.drop_batch_on_crate(deck, batch),
-            DropAction::LibraryTable { batch } => self.drop_batch_on_library_table(batch),
-            DropAction::UserCrate { name, batch } => self.drop_batch_on_user_crate(name, batch),
-            DropAction::Queue { batch } => self.drop_batch_on_queue(batch),
-            DropAction::Pad { pad, batch } => self.drop_batch_on_pad(pad, batch),
+            DropAction::LibraryTable { batch } => self.import_batch_to_library(active_deck, batch),
+            DropAction::UserCrate { name, batch } => {
+                self.drop_batch_on_user_crate(active_deck, name, batch)
+            }
+            DropAction::Queue { batch } => self.drop_batch_on_queue(active_deck, batch),
+            DropAction::Pad { pad, batch } => self.drop_batch_on_pad(pad, active_deck, batch),
         }
     }
 
@@ -8258,20 +8423,9 @@ impl State {
     }
 
     fn drop_batch_on_crate(&mut self, deck: usize, batch: DropBatch) {
-        let deck = self.crate_deck_target(deck);
         self.library_visible = true;
         self.crate_deck = deck;
         self.import_batch_to_library(deck, batch);
-    }
-
-    /// When the table shows a custom crate, the drop goes into that crate as well as the library.
-    fn drop_batch_on_library_table(&mut self, batch: DropBatch) {
-        if let track_meta::LibrarySidebarSelection::CustomCrate(name) = &self.library_selection {
-            let name = name.clone();
-            self.drop_batch_on_user_crate(name, batch);
-        } else {
-            self.import_batch_to_library(self.active_crate_deck(), batch);
-        }
     }
 
     fn import_batch_to_library(&mut self, deck: usize, batch: DropBatch) {
@@ -8299,8 +8453,7 @@ impl State {
         self.status = format!("Library: {}.", notes.join(" · "));
     }
 
-    fn drop_batch_on_user_crate(&mut self, name: String, batch: DropBatch) {
-        let deck = self.active_crate_deck();
+    fn drop_batch_on_user_crate(&mut self, deck: usize, name: String, batch: DropBatch) {
         let (files, missing) = present_files(batch.audio);
         let mut notes = Vec::new();
         if !files.is_empty() {
@@ -8332,8 +8485,7 @@ impl State {
     }
 
     /// Folders are indexed into the library but not queued: a whole folder could bury the set.
-    fn drop_batch_on_queue(&mut self, batch: DropBatch) {
-        let deck = self.active_crate_deck();
+    fn drop_batch_on_queue(&mut self, deck: usize, batch: DropBatch) {
         let (files, missing) = present_files(batch.audio);
         let mut notes = Vec::new();
         if !files.is_empty() {
@@ -8362,9 +8514,8 @@ impl State {
         self.status = format!("Queue: {}.", notes.join(" · "));
     }
 
-    fn drop_batch_on_pad(&mut self, pad: usize, batch: DropBatch) {
+    fn drop_batch_on_pad(&mut self, pad: usize, deck: usize, batch: DropBatch) {
         let pad = pad.min(PAD_COUNT - 1);
-        let deck = self.active_crate_deck();
         let (files, missing) = present_files(batch.audio);
         let mut notes = Vec::new();
         self.status.clear();
@@ -8431,7 +8582,7 @@ impl State {
 
     fn begin_next_crate_scan(&mut self, deck: usize) -> Option<PathBuf> {
         let deck = deck.min(1);
-        if self.crate_scan[deck].is_some() {
+        if self.crate_scan[deck].is_some() || self.scanning_root[deck].is_some() {
             return None;
         }
         let scan = self.crate_scan_queue[deck].pop_front()?;
@@ -8448,9 +8599,145 @@ impl State {
         Some(path)
     }
 
+    fn poll_folder_import(&mut self) -> bool {
+        if self.library_job_busy() {
+            return false;
+        }
+        for deck in 0..2 {
+            let event =
+                self.crate_scan[deck]
+                    .as_ref()
+                    .and_then(|receiver| match receiver.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(TryRecvError::Empty) => None,
+                        Err(TryRecvError::Disconnected) => {
+                            Some(Err("crate scan worker stopped unexpectedly".to_owned()))
+                        }
+                    });
+            let Some(result) = event else {
+                continue;
+            };
+            self.crate_scan[deck] = None;
+            match result {
+                Ok(scan) if scan.root_error.is_none() && !scan.entries.is_empty() => {
+                    let started = self.snapshot_before_library_change(
+                        "Backing up before folder import",
+                        move |state, backed_up| {
+                            match backed_up {
+                                Ok(()) => state.apply_folder_import(deck, scan),
+                                Err(error) => {
+                                    state.status = format!("Folder import cancelled: {error}")
+                                }
+                            }
+                            state.advance_folder_import(deck);
+                        },
+                    );
+                    if let Err(error) = started {
+                        self.status = format!("Folder import cancelled: {error}");
+                        self.advance_folder_import(deck);
+                    }
+                }
+                Ok(scan) => {
+                    self.apply_folder_import(deck, scan);
+                    self.advance_folder_import(deck);
+                }
+                Err(error) => {
+                    self.status = format!(
+                        "Crate {} scan failed: {error}",
+                        if deck == 0 { "A" } else { "B" }
+                    );
+                    self.advance_folder_import(deck);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn apply_folder_import(&mut self, deck: usize, scan: CrateScanResult) {
+        let user_crate = self.scanning_root[deck]
+            .take()
+            .and_then(|scan| scan.user_crate);
+        let crate_name = if deck == 0 { "A" } else { "B" };
+        let folder = scan.folder.clone();
+        let had_tracks = !scan.entries.is_empty();
+        let truncated = scan.truncated;
+        let skipped = scan.skipped;
+        let root_error = scan.root_error.clone();
+        if let Some(error) = root_error {
+            self.status = format!(
+                "Crate {crate_name} scan could not read {}: {error}",
+                folder.display()
+            );
+        } else {
+            self.validate_analysis_cache_under(&folder);
+            if had_tracks {
+                self.library.restore_folder(&folder);
+            }
+            let into_crate = user_crate.filter(|_| had_tracks).map(|name| {
+                let paths = scan.entries.iter().map(|e| e.path.clone()).collect();
+                let count = self.add_to_user_crate(&name, paths);
+                (name, count)
+            });
+            let added = self.crate_for_mut(deck).add_scan(scan);
+            self.save_crate();
+            self.start_file_check();
+            let mut status = if had_tracks {
+                format!("Crate {crate_name} scan complete: {added} new track(s).")
+            } else {
+                // An explicitly dropped empty folder must not add a dead
+                // `0 TRK` root; explain why the library stayed unchanged.
+                format!(
+                    "Crate {crate_name}: no supported audio in {}; nothing added ({SUPPORTED_AUDIO_LABEL}).",
+                    folder.display()
+                )
+            };
+            match into_crate {
+                Some((name, Some(count))) => {
+                    status.push_str(&format!(" Added {count} to crate '{name}'."));
+                }
+                Some((name, None)) => {
+                    status.push_str(&format!(" Crate '{name}' no longer exists."));
+                }
+                None => {}
+            }
+            if had_tracks && truncated {
+                status.push_str(" Folder is very large; results were capped.");
+            }
+            if skipped > 0 {
+                status.push_str(&format!(
+                    " Skipped {skipped} unreadable entr{}.",
+                    if skipped == 1 { "y" } else { "ies" }
+                ));
+            }
+            self.status = status;
+        }
+    }
+
+    fn advance_folder_import(&mut self, deck: usize) {
+        self.scanning_root[deck] = None;
+        if let Some(next) = self.begin_next_crate_scan(deck) {
+            self.status = format!(
+                "{} Next: {}",
+                self.status,
+                next.file_name().map_or_else(
+                    || next.display().to_string(),
+                    |name| { name.to_string_lossy().into_owned() }
+                )
+            );
+        }
+        self.crate_scanning[deck] =
+            self.crate_scan[deck].is_some() || !self.crate_scan_queue[deck].is_empty();
+    }
+
     pub fn clear_crate(&mut self) {
+        if self.library_job_busy() || self.library_writes_paused() {
+            self.status = "Wait for the library job to finish.".into();
+            return;
+        }
         let deck = self.active_crate_deck();
         self.crate_scan[deck] = None;
+        self.scanning_root[deck] = None;
         self.crate_scan_queue[deck].clear();
         self.crate_scanning[deck] = false;
         if self
@@ -8479,6 +8766,9 @@ impl State {
     }
 
     pub fn toggle_crate_auto_next(&mut self) {
+        if self.library_writes_paused() {
+            return;
+        }
         let deck = self.active_crate_deck();
         let list = self.crate_for_mut(deck);
         list.auto_next = !list.auto_next;
@@ -8773,9 +9063,13 @@ impl State {
         // 52 MB library snapshot on the UI thread, and only move the changed row when sorting by
         // TIME. If the in-place move is not possible, defer the rebuild to the next poll.
         if duration_changed {
-            let _ = self
+            if self
                 .persistence
-                .send(LibraryJob::SetDuration(path.clone(), duration));
+                .send(LibraryJob::SetDuration(path.clone(), duration))
+                .is_err()
+            {
+                self.schedule_library_save();
+            }
             if self.library_sort_column == crate::track_meta::LibrarySortColumn::Time
                 && !self.update_library_view_after_duration()
             {
@@ -8942,6 +9236,11 @@ impl State {
             }
         };
         tx.wake_after(CONTROL_STEP);
+        let library_changed = self.poll_library_io();
+        if self.library_writes_paused() {
+            // The audio engine keeps running while the worker owns the on-disk library.
+            return library_changed || std::mem::take(&mut self.view_dirty);
+        }
         // Before the gate so a wake from an IPC client is answered at once.
         let ipc_changed = self.drain_ipc();
         let controls_changed = self.poll_controls(time, tx);
@@ -8952,7 +9251,7 @@ impl State {
             tx.wake_after(Duration::from_secs_f64(
                 (view_step - since_view).clamp(0.0, view_step),
             ));
-            return ipc_changed;
+            return ipc_changed || library_changed;
         }
         let elapsed = if self.last_poll < 0.0 {
             0.0
@@ -8966,7 +9265,8 @@ impl State {
         if !(self.settings.performance.pause_hidden_previews && self.settings_open()) {
             self.poll_dvs_platter(elapsed);
         }
-        let mut changed = std::mem::take(&mut self.view_dirty) || ipc_changed || dvs_changed;
+        let mut changed =
+            std::mem::take(&mut self.view_dirty) || ipc_changed || dvs_changed || library_changed;
         if time - self.last_skin_check >= SKIN_CHECK_SECONDS
             && self.settings_showing(ui::settings::SettingsTab::Appearance)
         {
@@ -9010,7 +9310,6 @@ impl State {
             self.rebuild_library_cache();
             changed = true;
         }
-        changed |= self.poll_library_io();
         if let RecordingUi::Capturing(previous) = self.recording {
             let seconds = self.engine.recorded_seconds();
             if seconds >= audio::engine::RECORD_MAX_SECONDS {
@@ -9040,7 +9339,9 @@ impl State {
         changed |= self.poll_import();
         changed |= self.poll_update_checker();
         let analysis_now = Instant::now();
-        let analysis_changed = !self.ipc_reload_in_flight() && self.poll_analysis(analysis_now);
+        // Backups and scans only read, so new tracks are still analyzed while one runs.
+        let library_idle = !self.ipc_reload_in_flight();
+        let analysis_changed = library_idle && self.poll_analysis(analysis_now);
         changed |= analysis_changed;
         if analysis_changed {
             for deck in 0..2 {
@@ -9052,105 +9353,13 @@ impl State {
         }
         // poll() re-arms its 33 ms wake each time, so a pending recount runs once due.
         changed |= self.poll_smart_crate_counts(analysis_now);
-        changed |= self.poll_relink();
-        changed |= self.poll_file_check();
-        changed |= !self.ipc_reload_in_flight() && self.poll_art();
-
-        for deck in 0..2 {
-            let scan_event =
-                self.crate_scan[deck]
-                    .as_ref()
-                    .and_then(|receiver| match receiver.try_recv() {
-                        Ok(result) => Some(result),
-                        Err(TryRecvError::Empty) => None,
-                        Err(TryRecvError::Disconnected) => {
-                            Some(Err("crate scan worker stopped unexpectedly".to_owned()))
-                        }
-                    });
-            if let Some(result) = scan_event {
-                let user_crate = self.scanning_root[deck]
-                    .take()
-                    .and_then(|scan| scan.user_crate);
-                self.crate_scan[deck] = None;
-                match result {
-                    Ok(scan) => {
-                        let crate_name = if deck == 0 { "A" } else { "B" };
-                        let folder = scan.folder.clone();
-                        let had_tracks = !scan.entries.is_empty();
-                        let truncated = scan.truncated;
-                        let skipped = scan.skipped;
-                        let root_error = scan.root_error.clone();
-                        if let Some(error) = root_error {
-                            self.status = format!(
-                                "Crate {crate_name} scan could not read {}: {error}",
-                                folder.display()
-                            );
-                        } else {
-                            self.validate_analysis_cache_under(&folder);
-                            if had_tracks {
-                                self.library.restore_folder(&folder);
-                            }
-                            let into_crate = user_crate.filter(|_| had_tracks).map(|name| {
-                                let paths = scan.entries.iter().map(|e| e.path.clone()).collect();
-                                let count = self.add_to_user_crate(&name, paths);
-                                (name, count)
-                            });
-                            let added = self.crate_for_mut(deck).add_scan(scan);
-                            self.save_crate();
-                            self.start_file_check();
-                            let mut status = if had_tracks {
-                                format!("Crate {crate_name} scan complete: {added} new track(s).")
-                            } else {
-                                // An explicitly dropped empty folder must not add a dead
-                                // `0 TRK` root; explain why the library stayed unchanged.
-                                format!(
-                                    "Crate {crate_name}: no supported audio in {}; nothing added ({SUPPORTED_AUDIO_LABEL}).",
-                                    folder.display()
-                                )
-                            };
-                            match into_crate {
-                                Some((name, Some(count))) => {
-                                    status.push_str(&format!(" Added {count} to crate '{name}'."));
-                                }
-                                Some((name, None)) => {
-                                    status.push_str(&format!(" Crate '{name}' no longer exists."));
-                                }
-                                None => {}
-                            }
-                            if had_tracks && truncated {
-                                status.push_str(" Folder is very large; results were capped.");
-                            }
-                            if skipped > 0 {
-                                status.push_str(&format!(
-                                    " Skipped {skipped} unreadable entr{}.",
-                                    if skipped == 1 { "y" } else { "ies" }
-                                ));
-                            }
-                            self.status = status;
-                        }
-                    }
-                    Err(error) => {
-                        self.status = format!(
-                            "Crate {} scan failed: {error}",
-                            if deck == 0 { "A" } else { "B" }
-                        );
-                    }
-                }
-                if let Some(next) = self.begin_next_crate_scan(deck) {
-                    self.status = format!(
-                        "{} Next: {}",
-                        self.status,
-                        next.file_name().map_or_else(
-                            || next.display().to_string(),
-                            |name| { name.to_string_lossy().into_owned() }
-                        )
-                    );
-                }
-                self.crate_scanning[deck] =
-                    self.crate_scan[deck].is_some() || !self.crate_scan_queue[deck].is_empty();
-                changed = true;
-            }
+        if library_idle {
+            changed |= !self.library_job_busy() && self.poll_relink();
+            changed |= self.poll_file_check();
+            changed |= self.poll_art();
         }
+
+        changed |= self.poll_folder_import();
 
         changed |= self.poll_deck_waveform_caches();
         changed |= self.poll_asio_probe();
@@ -10721,6 +10930,9 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if is_close_chord(event) {
         return false;
     }
+    if state.library_writes_paused() && !state.show_exit_confirm() {
+        return true;
+    }
     if let Some(modal) = state.confirmation().cloned() {
         // Confirmation modals own the entire keyboard (including F11 and Ctrl+F):
         // Escape cancels; Tab, Enter, and Space pass through to Rune so whichever
@@ -10733,6 +10945,9 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                     PendingModal::DeckDrop(_) => state.cancel_pending_deck_drop(),
                     PendingModal::SourceSwitch(_) => state.cancel_pending_source_switch(),
                     PendingModal::ReplaceUserPreset => state.resolve_preset_save(false),
+                    PendingModal::ClearPlayed => state.resolve_clear_played(false),
+                    PendingModal::ResetLibrary => state.resolve_library_reset(false),
+                    PendingModal::RemoveFolder(_) => state.resolve_remove_folder(false),
                 }
                 return true;
             }
@@ -12756,6 +12971,7 @@ mod tests {
 
             // RESET LIBRARY wipes everything cleanly and persists across restart.
             state.reset_library();
+            wait_for_library_job(&mut state);
             assert!(state.library.entries.is_empty());
             assert!(state.library.folders.is_empty());
             assert!(state.library.custom_crates.is_empty());
@@ -13426,6 +13642,7 @@ mod tests {
                     files[2].clone(),
                 ],
             );
+            wait_for_library_job(&mut state);
             assert!(
                 state.status.contains("Loading")
                     && state.status.contains("added 2 more to library")
@@ -13502,12 +13719,14 @@ mod tests {
             use track_meta::LibrarySidebarSelection as Source;
             let (mut state, dir, files, text) = drop_test_state("drop-lists", 5);
             assert!(state.library.create_custom_crate("Set"));
+            state.schedule_library_save();
 
             // All Tracks: library only, with the new rows selected.
             state.handle_file_drop(
                 DropTarget::LibraryTable,
                 &[files[0].clone(), text.clone(), files[1].clone()],
             );
+            wait_for_library_job(&mut state);
             assert_eq!(state.library.entries.len(), 2);
             assert_eq!(state.library_selected_paths.len(), 2);
             assert!(state.library.custom_crates[0].tracks.is_empty());
@@ -13521,12 +13740,14 @@ mod tests {
 
             // A named crate gets its tracks, and so does the library.
             state.handle_file_drop(DropTarget::UserCrate("Set".into()), &files[1..3]);
+            wait_for_library_job(&mut state);
             assert_eq!(state.library.custom_crates[0].tracks, files[1..3]);
             assert_eq!(state.library.entries.len(), 3);
 
             // With that crate open, the table feeds it too.
             state.library_select_sidebar(Source::CustomCrate("Set".into()));
             state.handle_file_drop(DropTarget::LibraryTable, &files[2..4]);
+            wait_for_library_job(&mut state);
             assert_eq!(state.library.custom_crates[0].tracks, files[1..4]);
             assert!(
                 state.status.contains("added 1 track(s) · 1 already there"),
@@ -13536,7 +13757,9 @@ mod tests {
 
             // The queue appends in order, once.
             state.handle_file_drop(DropTarget::Queue, &files[3..5]);
+            wait_for_library_job(&mut state);
             state.handle_file_drop(DropTarget::Queue, &files[3..5]);
+            wait_for_library_job(&mut state);
             assert_eq!(state.library.prepare, files[3..5]);
             assert!(
                 state.status.contains("2 already queued"),
@@ -13661,6 +13884,9 @@ mod tests {
                 PendingModal::Exit,
                 PendingModal::Stop,
                 PendingModal::ReplaceUserPreset,
+                PendingModal::ClearPlayed,
+                PendingModal::ResetLibrary,
+                PendingModal::RemoveFolder(PathBuf::from("Music")),
                 PendingModal::DeckDrop(PendingDeckDrop {
                     deck: 0,
                     path: PathBuf::from("replacement.wav"),
@@ -13981,5 +14207,18 @@ mod tests {
             .entries
             .iter()
             .any(|entry| path_cache_key(&entry.path) == key)
+    }
+
+    fn wait_for_library_job(state: &mut State) {
+        let started = Instant::now();
+        while state.library_job_busy() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{}",
+                state.status
+            );
+            state.poll_library_io();
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

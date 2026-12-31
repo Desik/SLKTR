@@ -288,6 +288,23 @@ impl State {
         self.status = message;
     }
 
+    pub(crate) fn adopt_restored_settings(&mut self, mut settings: AppSettings) {
+        // The backup may be older than some of the folders that hold backups.
+        let restored = settings.backup_folders.len();
+        for folder in std::mem::take(&mut self.settings.backup_folders) {
+            crate::library_care::add_backup_folder(&mut settings.backup_folders, folder);
+        }
+        let changed = settings.backup_folders.len() > restored;
+        let audio = self.adopt_settings(settings);
+        self.reload_active_palette();
+        if let Some(routing) = audio.pending {
+            self.stage_imported_routing(routing);
+        }
+        if changed {
+            self.save_settings();
+        }
+    }
+
     fn write_portable_settings(&mut self, path: &Path) {
         // The export reads the files, so they must match what is on screen.
         let written = preset::save_settings(&self.settings).and_then(|()| {
@@ -319,7 +336,13 @@ impl State {
         let mut audio = ImportedAudio::default();
         if summary.settings {
             match preset::load_settings() {
-                Ok(Some(settings)) => audio = self.adopt_settings(settings),
+                Ok(Some(mut settings)) => {
+                    // The file can come from another computer, so keep the folders of this one.
+                    settings
+                        .backup_folders
+                        .clone_from(&self.settings.backup_folders);
+                    audio = self.adopt_settings(settings);
+                }
                 Ok(None) => {}
                 Err(error) => {
                     self.portable_failed(format!("Imported settings could not be read: {error}"));

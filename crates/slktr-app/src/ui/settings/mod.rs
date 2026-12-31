@@ -9,6 +9,7 @@
 mod about_tab;
 mod appearance_tab;
 pub(crate) mod audio_tab;
+mod backup_tab;
 mod deck_mixer_tab;
 mod diagnostics_tab;
 mod dvs_tab;
@@ -71,6 +72,7 @@ static ICON_APPEARANCE: Icon = tab_icon!(
 );
 static ICON_LAYOUT: Icon = tab_icon!("settings-layout", "M2 3h16v14H2zM2 8h16M8 8v9");
 static ICON_LIBRARY: Icon = tab_icon!("settings-library", "M4 3v14M8 3v14M12 4l5 13");
+static ICON_BACKUP: Icon = tab_icon!("settings-backup", "M2 4h16v4H2zM3 8v9h14V8M8 12h4");
 static ICON_PERFORMANCE: Icon = tab_icon!(
     "settings-performance",
     "M2 15a8 8 0 1 1 16 0M10 15l4-5M6 18h8"
@@ -98,6 +100,7 @@ pub(crate) enum SettingsTab {
     Appearance,
     Layout,
     Library,
+    Backup,
     Performance,
     Diagnostics,
     About,
@@ -109,7 +112,7 @@ const GROUPS: [(&str, &[SettingsTab]); 4] = {
     [
         ("ENGINE", &[Audio, Recording, Mixer, Dvs]),
         ("CONTROL", &[Midi, Keybinds]),
-        ("WORKSPACE", &[Appearance, Layout, Library]),
+        ("WORKSPACE", &[Appearance, Layout, Library, Backup]),
         ("SYSTEM", &[Performance, Diagnostics, About]),
     ]
 };
@@ -127,6 +130,7 @@ impl SettingsTab {
             Self::Appearance => "appearance",
             Self::Layout => "layout",
             Self::Library => "library",
+            Self::Backup => "backup",
             Self::Performance => "performance",
             Self::Diagnostics => "diagnostics",
             Self::About => "about",
@@ -152,6 +156,7 @@ impl SettingsTab {
             Self::Appearance => "Appearance",
             Self::Layout => "Layout",
             Self::Library => "Library",
+            Self::Backup => "Backup",
             Self::Performance => "Performance",
             Self::Diagnostics => "Diagnostics",
             Self::About => "About",
@@ -169,6 +174,7 @@ impl SettingsTab {
             Self::Appearance => "APPEARANCE",
             Self::Layout => "LAYOUT",
             Self::Library => "LIBRARY & ANALYSIS",
+            Self::Backup => "BACKUP",
             Self::Performance => "PERFORMANCE",
             Self::Diagnostics => "DIAGNOSTICS",
             Self::About => "ABOUT",
@@ -186,6 +192,7 @@ impl SettingsTab {
             Self::Appearance => &ICON_APPEARANCE,
             Self::Layout => &ICON_LAYOUT,
             Self::Library => &ICON_LIBRARY,
+            Self::Backup => &ICON_BACKUP,
             Self::Performance => &ICON_PERFORMANCE,
             Self::Diagnostics => &ICON_DIAGNOSTICS,
             Self::About => &ICON_ABOUT,
@@ -216,6 +223,7 @@ impl SettingsTab {
             Self::Appearance => appearance_tab::KEYWORDS,
             Self::Layout => layout_tab::KEYWORDS,
             Self::Library => library_tab::KEYWORDS,
+            Self::Backup => backup_tab::KEYWORDS,
             Self::Performance => &[
                 performance_tab::GRAPHICS_WORDS,
                 performance_tab::BUDGET_WORDS,
@@ -246,8 +254,6 @@ pub(crate) struct SettingsState {
     pub(crate) offset: [f32; 2],
     /// Where the popup was when the current drag started.
     drag_origin: [f32; 2],
-    /// RESET LIBRARY was pressed and asks for confirmation.
-    pub(crate) reset_library_armed: bool,
     pub(crate) diagnostics_page: DiagnosticsPage,
     /// Result of each deck's last Sticker Lock action.
     pub(crate) sticker_note: [Option<String>; 2],
@@ -263,7 +269,6 @@ pub(crate) struct SettingsState {
 impl SettingsState {
     /// Forgets what must not survive leaving a tab.
     fn leave_tab(&mut self) {
-        self.reset_library_armed = false;
         self.sticker_note = [None, None];
         self.wheel_rest = 0.0;
         self.midi.leave();
@@ -481,7 +486,6 @@ fn search_box(state: &State, p: &Palette) -> El {
                 .on_edit(|state: &mut State| &mut state.settings_ui.search)
                 .on_input_change(|state: &mut State, _| {
                     state.close_dropdown();
-                    state.settings_ui.reset_library_armed = false;
                 }),
         )
 }
@@ -626,6 +630,7 @@ fn pane_body(state: &State, p: &Palette, tab: SettingsTab) -> El {
         SettingsTab::Appearance => appearance_tab::view(state, p),
         SettingsTab::Layout => layout_tab::view(state, p),
         SettingsTab::Library => library_tab::view(state, p),
+        SettingsTab::Backup => backup_tab::view(state, p),
         SettingsTab::Performance => performance_tab::view(state, p),
         SettingsTab::Diagnostics => diagnostics_tab::view(state, p),
         SettingsTab::About => about_tab::view(state, p),

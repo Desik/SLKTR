@@ -643,6 +643,9 @@ impl State {
 
     /// Executes queued requests. Returns true when state the view reads changed.
     pub(crate) fn drain_ipc(&mut self) -> bool {
+        if self.library_writes_paused() {
+            return false;
+        }
         // The Settings popup shows this too, so it is sampled without a server as well.
         self.sample_ipc();
         let audio = self.audio_engine_state();
@@ -2142,7 +2145,7 @@ impl State {
     }
 
     fn dispatch_reload(&mut self) {
-        if self.ipc.flight.is_some() {
+        if self.ipc.flight.is_some() || self.library_job_busy() {
             return;
         }
         self.ipc.waiting.retain(Caller::waiting);
@@ -2244,7 +2247,7 @@ impl State {
     }
 
     /// Swaps in the persisted state from disk and keeps everything that only lives at runtime.
-    fn apply_reloaded(&mut self, snapshot: LibrarySnapshot) {
+    pub(crate) fn apply_reloaded(&mut self, snapshot: LibrarySnapshot) {
         let selected_row_path = self
             .library_selected_row
             .and_then(|row| self.library_path(row));

@@ -100,6 +100,34 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Ayuda / Manual",
             "Abre el manual de SLKTR en tu navegador.",
         )),
+        Id::CareScan => Some(tip(
+            "Analizar biblioteca",
+            "Comprueba los archivos, los enlaces y las carátulas guardadas.",
+        )),
+        Id::CareAudit => Some(tip(
+            "Análisis de audio detallado",
+            "Comprueba el ancho de banda sin cambiar los archivos.",
+        )),
+        Id::CareMerge => Some(tip(
+            "Combinar duplicados",
+            "Revisa las entradas duplicadas antes de combinar sus datos.",
+        )),
+        Id::CareRelink => Some(tip(
+            "Reconectar pistas",
+            "Busca las pistas que faltan en una carpeta y revisa las coincidencias.",
+        )),
+        Id::CareFormat => Some(tip(
+            "Formato de copia",
+            "Guarda las copias nuevas como un archivo ZIP o como una carpeta.",
+        )),
+        Id::CareBackup => Some(tip(
+            "Crear copia de seguridad",
+            "Guarda la biblioteca y los ajustes sin copiar la música.",
+        )),
+        Id::CareRestore => Some(tip(
+            "Restaurar copia",
+            "Revisa la copia antes de reemplazar la biblioteca y los ajustes.",
+        )),
         Id::ResetLibrary => Some(tip(
             "Restablecer biblioteca",
             "Quita todas las pistas y crates de la biblioteca, pero conserva tus archivos de música.",

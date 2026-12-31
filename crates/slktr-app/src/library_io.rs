@@ -3,8 +3,13 @@
 
 use super::*;
 use crate::importers::TrackMove;
+use slktr_core::backup::{BackupFile, recent};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
+
+mod maintenance;
+
+use maintenance::{Maintenance, MaintenanceJob, MaintenanceResult};
 
 /// Edits made close together share one save.
 const EDIT_DELAY: Duration = Duration::from_millis(200);
@@ -17,7 +22,7 @@ pub(crate) type ValidationBatch = Vec<(PathBuf, FileFingerprint)>;
 
 /// The open database plus the last snapshot known to be on disk.
 pub(crate) struct LibraryStore {
-    db: LibraryDb,
+    db: Option<LibraryDb>,
     baseline: LibrarySnapshot,
     /// How many of the next saves panic.
     #[cfg(test)]
@@ -27,7 +32,7 @@ pub(crate) struct LibraryStore {
 impl LibraryStore {
     pub(crate) fn new(db: LibraryDb, baseline: LibrarySnapshot) -> Self {
         Self {
-            db,
+            db: Some(db),
             baseline,
             #[cfg(test)]
             crashes: 0,
@@ -42,7 +47,10 @@ impl LibraryStore {
             self.crashes -= 1;
             panic!("simulated crash");
         }
-        self.db.sync(&self.baseline, &next)?;
+        self.db
+            .as_mut()
+            .ok_or_else(unavailable)?
+            .sync(&self.baseline, &next)?;
         self.baseline = next;
         Ok(())
     }
@@ -50,12 +58,20 @@ impl LibraryStore {
     /// Persists one track's duration directly on the worker thread and updates the baseline so
     /// future full saves stay in sync without cloning the whole library on the UI thread.
     fn set_duration(&mut self, path: &Path, seconds: f64) -> Result<(), String> {
-        let _ = self.db.set_duration(path, seconds)?;
+        let _ = self.db()?.set_duration(path, seconds)?;
         self.baseline.library.set_duration(path, seconds);
         self.baseline.decks[0].set_duration(path, seconds);
         self.baseline.decks[1].set_duration(path, seconds);
         Ok(())
     }
+
+    fn db(&mut self) -> Result<&mut LibraryDb, String> {
+        self.db.as_mut().ok_or_else(unavailable)
+    }
+}
+
+fn unavailable() -> String {
+    "library database is unavailable".to_owned()
 }
 
 /// Lent to the worker, but owned by the UI side so that it outlives a crashed one. The baseline
@@ -117,6 +133,10 @@ pub(crate) enum LibraryJob {
     },
     /// The UI applied that candidate.
     AdoptReload(u64),
+    /// Find the newest backups of this config folder, also in these folders.
+    ListBackups(PathBuf, Vec<PathBuf>),
+    MaintenanceReady,
+    Maintenance(MaintenanceJob),
     Barrier,
 }
 
@@ -124,12 +144,16 @@ pub(crate) enum LibraryResult {
     Loaded(usize, u64, PathBuf, Option<FileFingerprint>),
     Invalid(ValidationBatch),
     Moved(Result<Vec<TrackMove>, String>),
+    DurationFailed(String),
     Saved(u64, Result<(), String>),
     Reloaded {
         version: u64,
         token: u64,
         result: Result<Box<LibrarySnapshot>, String>,
     },
+    Backups(Vec<BackupFile>),
+    MaintenanceReady,
+    Maintenance(MaintenanceResult),
     Barrier,
 }
 
@@ -146,7 +170,6 @@ impl LibraryWorker {
         let handle = std::thread::Builder::new()
             .name("slktr-library".into())
             .spawn(move || {
-                let unavailable = || "library database is unavailable".to_owned();
                 let mut candidate: Option<(u64, LibrarySnapshot)> = None;
                 while let Ok(job) = incoming.recv() {
                     let result = match job {
@@ -155,15 +178,16 @@ impl LibraryWorker {
                             LibraryResult::Loaded(deck, id, path, fingerprint)
                         }
                         LibraryJob::SetDuration(path, seconds) => {
-                            if let Some(store) = store.as_ref()
-                                && let Err(error) = lock(store).set_duration(&path, seconds)
+                            match store
+                                .as_ref()
+                                .map(|store| lock(store).set_duration(&path, seconds))
                             {
-                                eprintln!(
-                                    "slktr library: could not save duration for {}: {error}",
+                                Some(Err(error)) => LibraryResult::DurationFailed(format!(
+                                    "{}: {error}",
                                     path.display()
-                                );
+                                )),
+                                _ => continue,
                             }
-                            continue;
                         }
                         LibraryJob::Validate(mut paths) => {
                             // A missing file is not a changed one: keep its analysis and hot cues
@@ -180,7 +204,7 @@ impl LibraryWorker {
                                 None => Err(unavailable()),
                                 Some(store) => {
                                     let mut store = lock(store);
-                                    match store.db.move_tracks(&moves) {
+                                    match store.db().and_then(|db| db.move_tracks(&moves)) {
                                         Ok(_) => {
                                             store.baseline.library.move_tracks(&moves);
                                             store.baseline.decks[0].move_tracks(&moves);
@@ -211,7 +235,7 @@ impl LibraryWorker {
                             let loaded = store.as_ref().ok_or_else(unavailable).and_then(|store| {
                                 let mut store = lock(store);
                                 store.save(*snapshot)?;
-                                store.db.load()
+                                store.db()?.load()
                             });
                             let result = loaded.map(|loaded| {
                                 candidate = Some((token, loaded.clone()));
@@ -230,6 +254,14 @@ impl LibraryWorker {
                                 lock(store).baseline = loaded;
                             }
                             continue;
+                        }
+                        LibraryJob::ListBackups(config, folders) => {
+                            LibraryResult::Backups(recent(&config, &folders, 5))
+                        }
+                        LibraryJob::MaintenanceReady => LibraryResult::MaintenanceReady,
+                        LibraryJob::Maintenance(job) => {
+                            candidate = None;
+                            LibraryResult::Maintenance(job.run(store.as_ref()))
                         }
                         LibraryJob::Barrier => LibraryResult::Barrier,
                     };
@@ -346,6 +378,9 @@ pub(crate) struct LibraryIo {
     failures: usize,
     /// Tells the next session that the final save failed. `None` for an in-memory library.
     failure_note: Option<PathBuf>,
+    file: Option<PathBuf>,
+    maintenance: Option<Maintenance>,
+    settings_reload_failed: bool,
 }
 
 impl LibraryIo {
@@ -361,6 +396,9 @@ impl LibraryIo {
             revision: 0,
             failures: 0,
             failure_note: file.map(|file| file.with_file_name("library-save-failed.txt")),
+            file: file.map(Path::to_owned),
+            maintenance: None,
+            settings_reload_failed: false,
         }
     }
 
@@ -380,6 +418,31 @@ impl LibraryIo {
     pub(crate) fn send(&mut self, job: LibraryJob) -> Result<(), String> {
         if self.save == SaveState::Closed {
             return Err("the library is closed".into());
+        }
+        if self.save == SaveState::Unavailable
+            && matches!(
+                job,
+                LibraryJob::Save(..)
+                    | LibraryJob::Reload { .. }
+                    | LibraryJob::MoveTracks(_)
+                    | LibraryJob::SetDuration(..)
+            )
+        {
+            return Err(unavailable());
+        }
+        if self
+            .maintenance
+            .as_ref()
+            .is_some_and(Maintenance::dispatched)
+            && matches!(
+                job,
+                LibraryJob::Save(..)
+                    | LibraryJob::Reload { .. }
+                    | LibraryJob::MoveTracks(_)
+                    | LibraryJob::SetDuration(..)
+            )
+        {
+            return Err("a library job is running".into());
         }
         let worker = match &mut self.worker {
             Some(worker) => worker,
@@ -493,9 +556,13 @@ impl State {
             };
         }
         // Memory still has the old paths until the answer to a RELINK arrives.
-        if self.persistence.save.is_due(Instant::now()) && !self.relink_saving() {
+        if self.persistence.save.is_due(Instant::now())
+            && !self.relink_saving()
+            && !self.library_job_busy()
+        {
             changed |= !self.start_library_save();
         }
+        self.refresh_recent_backups();
         changed
     }
 
@@ -550,6 +617,7 @@ impl State {
         };
         self.fail_ipc_reload("Library worker stopped");
         self.finish_relink(Err("the library worker stopped".into()));
+        self.fail_library_maintenance(fault);
         // It may have died before answering for a freshly loaded deck.
         for deck in 0..2 {
             if let Some(path) = self.deck_track_paths[deck].as_deref() {
@@ -560,7 +628,12 @@ impl State {
 
     /// Saves and waits for it. False when the library is not saved yet, with the reason in the
     /// status line.
+    #[cfg(test)]
     pub(crate) fn flush_library_save_now(&mut self) -> bool {
+        if self.library_job_busy() {
+            self.status = "Wait for the library job to finish.".into();
+            return false;
+        }
         if !self.persistence.save.can_save() {
             return true;
         }
@@ -596,6 +669,18 @@ impl State {
     pub(crate) fn finish_library_save(&mut self) {
         // Release IPC callers before the state they read is moved into the final save.
         self.stop_ipc();
+        // Long scans stop here, so closing never waits for a whole library.
+        self.cancel_library_care();
+        // A replacement result must be adopted before taking the final save snapshot.
+        while self.library_job_busy() {
+            match self.persistence.next_result(true) {
+                Some(Ok(result)) => {
+                    self.apply_library_result(result);
+                }
+                Some(Err(fault)) => self.library_worker_died(&fault),
+                None => self.fail_library_maintenance("the library worker stopped"),
+            }
+        }
         if !self.persistence.save.can_save() {
             return;
         }

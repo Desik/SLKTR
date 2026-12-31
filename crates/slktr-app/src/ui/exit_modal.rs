@@ -1,8 +1,9 @@
-//! Shared Stop, Exit and preset-replace confirmation dialog: dimmed full-window backdrop with a
+//! Shared confirmation dialog for Stop, Exit, preset replace, clear played, library reset and
+//! folder removal: dimmed full-window backdrop with a
 //! centered dark flat hardware card matching SLKTR's panel, border and typography language.
 
 use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE, label};
-use super::tooltip::TooltipExt;
+use super::tooltip::{TooltipExt, tr};
 use crate::{EXIT_CONFIRM_ACTIVE, EXIT_CONFIRM_TITLE, PendingModal, State};
 use rune::{Color, El, col, el, row};
 use slktr_core::tooltips::TooltipId;
@@ -18,6 +19,9 @@ enum ConfirmKind {
     Stop,
     Exit,
     ReplacePreset,
+    ClearPlayed,
+    ResetLibrary,
+    RemoveFolder,
 }
 
 impl ConfirmKind {
@@ -26,12 +30,20 @@ impl ConfirmKind {
             PendingModal::Stop => Some(Self::Stop),
             PendingModal::Exit => Some(Self::Exit),
             PendingModal::ReplaceUserPreset => Some(Self::ReplacePreset),
+            PendingModal::ClearPlayed => Some(Self::ClearPlayed),
+            PendingModal::ResetLibrary => Some(Self::ResetLibrary),
+            PendingModal::RemoveFolder(_) => Some(Self::RemoveFolder),
             _ => None,
         }
     }
 }
 
-fn modal_button(p: &Palette, key: &'static str, caption: &'static str, danger: bool) -> El {
+fn modal_button(
+    p: &Palette,
+    key: &'static str,
+    caption: &'static str,
+    accent: Option<Color>,
+) -> El {
     text_button(
         TextButton {
             width: Some(EXIT_BUTTON_W),
@@ -44,16 +56,12 @@ fn modal_button(p: &Palette, key: &'static str, caption: &'static str, danger: b
             ..TextButton::new(key, caption)
         },
         TextButtonColors {
-            fill: if danger { p.red } else { p.panel_hi },
-            border: Some(if danger { p.red } else { p.line }),
-            ink: if danger { p.bg } else { p.ink },
-            hover_fill: Some(if danger {
-                p.red.alpha(0.86)
-            } else {
-                p.control_hover
-            }),
-            hover_border: Some(if danger { p.red } else { p.muted }),
-            press_fill: Some(if danger { p.red.alpha(0.82) } else { p.well }),
+            fill: accent.unwrap_or(p.panel_hi),
+            border: Some(accent.unwrap_or(p.line)),
+            ink: if accent.is_some() { p.bg } else { p.ink },
+            hover_fill: Some(accent.map_or(p.control_hover, |accent| accent.alpha(0.86))),
+            hover_border: Some(accent.unwrap_or(p.muted)),
+            press_fill: Some(accent.map_or(p.well, |accent| accent.alpha(0.82))),
         },
     )
 }
@@ -91,8 +99,36 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             "The sound you saved before will be lost. To keep both, cancel and use Export."
                 .to_owned(),
         ),
+        ConfirmKind::ClearPlayed => (
+            "CLEAR PLAYED TRACKS?",
+            "All PLAYED marks will be removed, so AutoDJ can pick those tracks again. You cannot undo this."
+                .to_owned(),
+        ),
+        ConfirmKind::ResetLibrary => (
+            "RESET LIBRARY?",
+            "Folders, crates, cues, analysis and the queue will be cleared. Your music files stay on your disk. SLKTR saves a backup first."
+                .to_owned(),
+        ),
+        ConfirmKind::RemoveFolder => {
+            let folder = match state.confirmation() {
+                Some(PendingModal::RemoveFolder(folder)) => folder.display().to_string(),
+                _ => String::new(),
+            };
+            (
+                "REMOVE FOLDER?",
+                format!(
+                    "{folder}\nIts tracks leave the library, your crates and the queue. Your music files, hot cues and analysis stay."
+                ),
+            )
+        }
     };
     let warning = !reasons.is_empty();
+    // Removing a folder keeps the music, cues and analysis, so it warns instead of alarming.
+    let mark = if matches!(kind, ConfirmKind::RemoveFolder) {
+        p.amber
+    } else {
+        p.red
+    };
 
     let mut header = row()
         .w_full()
@@ -103,7 +139,7 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             row()
                 .items_center()
                 .gap(8.0)
-                .child(el().size(8.0, 8.0).shrink_by(0.0).radius(1.0).fill(p.red))
+                .child(el().size(8.0, 8.0).shrink_by(0.0).radius(1.0).fill(mark))
                 .child(label(title, TYPE_PANEL_TITLE, 800.0, p.ink)),
         );
     if warning {
@@ -143,19 +179,22 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         ConfirmKind::Stop => |state| state.resolve_stop(false),
         ConfirmKind::Exit => State::cancel_exit_confirmation,
         ConfirmKind::ReplacePreset => |state| state.resolve_preset_save(false),
+        ConfirmKind::ClearPlayed => |state| state.resolve_clear_played(false),
+        ConfirmKind::ResetLibrary => |state| state.resolve_library_reset(false),
+        ConfirmKind::RemoveFolder => |state| state.resolve_remove_folder(false),
     };
     let (cancel, confirm) = match kind {
         ConfirmKind::Stop => (
-            modal_button(p, "stop-cancel", "CANCEL", false).tooltip(TooltipId::ExitModalCancel),
-            modal_button(p, "stop-confirm", "STOP", true)
+            modal_button(p, "stop-cancel", "CANCEL", None).tooltip(TooltipId::ExitModalCancel),
+            modal_button(p, "stop-confirm", "STOP", Some(p.red))
                 .tooltip(TooltipId::FooterStopAll)
                 .on_press(|state: &mut State| state.resolve_stop(true)),
         ),
         ConfirmKind::Exit => {
-            let cancel = modal_button(p, "exit-confirm-cancel", "CANCEL", false)
+            let cancel = modal_button(p, "exit-confirm-cancel", "CANCEL", None)
                 .label("Cancel closing SLKTR (Esc)")
                 .tooltip(TooltipId::ExitModalCancel);
-            let exit = modal_button(p, "exit-confirm-exit", "EXIT", true)
+            let exit = modal_button(p, "exit-confirm-exit", "EXIT", Some(p.red))
                 .label("Exit SLKTR")
                 .tooltip(TooltipId::ExitModalConfirm)
                 .on_press(|state: &mut State, tx: &mut rune::Tx| {
@@ -165,16 +204,52 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             (cancel, exit)
         }
         ConfirmKind::ReplacePreset => (
-            modal_button(p, "preset-replace-cancel", "CANCEL", false)
+            modal_button(p, "preset-replace-cancel", "CANCEL", None)
                 .label("Cancel replacing the user preset")
                 .tooltip_with_note(
                     TooltipId::PresetReplace,
                     "Keeps the preset you saved before.",
                 ),
-            modal_button(p, "preset-replace-confirm", "REPLACE", true)
+            modal_button(p, "preset-replace-confirm", "REPLACE", Some(p.red))
                 .label("Replace the user preset")
                 .tooltip(TooltipId::PresetReplace)
                 .on_press(|state: &mut State| state.resolve_preset_save(true)),
+        ),
+        ConfirmKind::ClearPlayed => (
+            modal_button(p, "clear-played-cancel", "CANCEL", None)
+                .label("Cancel clearing played tracks")
+                .text_tooltip(tr("Keep the PLAYED marks", "Conservar las marcas"), None),
+            modal_button(p, "clear-played-confirm", "CLEAR", Some(p.red))
+                .label("Clear played tracks")
+                .tooltip(TooltipId::QueueClearPlayed)
+                .on_press(|state: &mut State| state.resolve_clear_played(true)),
+        ),
+        ConfirmKind::ResetLibrary => (
+            modal_button(p, "reset-library-cancel", "CANCEL", None)
+                .label("Cancel resetting the library")
+                .text_tooltip(tr("Keep the library", "Conservar la biblioteca"), None),
+            modal_button(p, "reset-library-confirm", "RESET", Some(p.red))
+                .label("Reset the library")
+                .tooltip(TooltipId::ResetLibrary)
+                .on_press(|state: &mut State| state.resolve_library_reset(true)),
+        ),
+        ConfirmKind::RemoveFolder => (
+            modal_button(p, "remove-folder-cancel", "CANCEL", None)
+                .label("Cancel removing the folder")
+                .text_tooltip(tr("Keep the folder", "Conservar la carpeta"), None),
+            modal_button(p, "remove-folder-confirm", "REMOVE", Some(p.amber))
+                .label("Remove the folder from the library")
+                .text_tooltip(
+                    tr(
+                        "Remove this folder from the library",
+                        "Quitar esta carpeta de la biblioteca",
+                    ),
+                    Some(tr(
+                        "The files stay on your disk.",
+                        "Los archivos siguen en tu disco.",
+                    )),
+                )
+                .on_press(|state: &mut State| state.resolve_remove_folder(true)),
         ),
     };
     let actions = row()
@@ -189,6 +264,9 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         ConfirmKind::Stop => ("stop-dialog", "stop-overlay"),
         ConfirmKind::Exit => ("exit-confirm-card", "exit-confirm-overlay"),
         ConfirmKind::ReplacePreset => ("preset-replace-dialog", "preset-replace-overlay"),
+        ConfirmKind::ClearPlayed => ("clear-played-dialog", "clear-played-overlay"),
+        ConfirmKind::ResetLibrary => ("reset-library-dialog", "reset-library-overlay"),
+        ConfirmKind::RemoveFolder => ("remove-folder-dialog", "remove-folder-overlay"),
     };
     let card = col()
         .key(card_key)

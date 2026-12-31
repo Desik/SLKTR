@@ -8,6 +8,7 @@ use super::*;
 /// An editor that takes over the window.
 #[derive(Clone, Debug)]
 pub(crate) enum Editor {
+    LibraryCare,
     SmartCrate(Box<SmartCrateModal>),
     TrackTags(Box<TrackTagModal>),
 }
@@ -98,13 +99,14 @@ impl State {
     }
 
     pub(crate) fn close_editor(&mut self) {
+        self.care.clear_review();
         match &mut self.modal {
             Some(Modal::Confirm { over, .. }) => *over = None,
             modal => *modal = None,
         }
     }
 
-    fn editor(&self) -> Option<&Editor> {
+    pub(crate) fn editor(&self) -> Option<&Editor> {
         match self.modal.as_ref()? {
             Modal::Editor(editor) => Some(editor),
             Modal::Confirm { over, .. } => over.as_ref(),
@@ -250,18 +252,37 @@ mod tests {
 
     #[test]
     fn overlays_stack_close_and_block_input_in_order() {
-        // An armed library reset is forgotten when its tab is left.
+        // Clear played and reset ask first; Escape keeps everything and leaves Settings open.
         {
+            let track = "played.wav".to_owned();
             let mut state = State::new();
-            for leave in [State::close_settings as fn(&mut State), |state| {
-                state.select_settings_tab(SettingsTab::About)
-            }] {
-                state.open_settings(SettingsTab::Library);
-                assert!(!state.settings_ui.reset_library_armed);
-                state.settings_ui.reset_library_armed = true;
-                leave(&mut state);
-                assert!(!state.settings_ui.reset_library_armed);
+            state.open_settings(SettingsTab::Library);
+            state.library.played_tracks.insert(track.clone());
+            let folder = PathBuf::from("Music");
+            state.library.folders.push(folder.clone());
+            for ask in [
+                PendingModal::ClearPlayed,
+                PendingModal::ResetLibrary,
+                PendingModal::RemoveFolder(folder.clone()),
+            ] {
+                state.ask(ask);
+                assert!(press(&mut state, Key::Escape));
+                assert!(state.confirmation().is_none());
+                assert!(state.settings_open());
+                assert!(state.library.played_tracks.contains(&track));
+                assert_eq!(state.library.folders, std::slice::from_ref(&folder));
             }
+            state.ask(PendingModal::RemoveFolder(folder));
+            state.resolve_remove_folder(true);
+            assert!(state.library.folders.is_empty());
+            // An answer counts only for the question that is showing.
+            state.resolve_clear_played(true);
+            assert_eq!(state.played_count(), 1);
+            state.ask(PendingModal::ClearPlayed);
+            state.resolve_library_reset(true);
+            assert_eq!(state.played_count(), 1);
+            state.resolve_clear_played(true);
+            assert_eq!(state.played_count(), 0);
         }
 
         // Runs the real app without a window: its view, key hooks and close hook.

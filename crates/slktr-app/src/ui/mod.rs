@@ -4,6 +4,7 @@
 pub(crate) mod actions;
 pub(crate) mod audio_settings;
 mod autodj_popover;
+mod care_review;
 mod controls;
 mod deck;
 pub(crate) mod dj_deck;
@@ -461,6 +462,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(modal) = smart_crate_modal::track_tag_modal(state, window_controls()) {
         root = root.child(modal);
     }
+    if let Some(review) = care_review::overlay(state) {
+        root = root.child(review);
+    }
+    if state.library_writes_paused() {
+        root = root.child(
+            el().key("library-write-guard")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::BLACK.alpha(0.18))
+                .modal(false, |_: &mut State| {}),
+        );
+    }
     if state.pending_source_switch().is_some()
         && let Some(modal) = dj_deck::pending_source_switch_modal(state)
     {
@@ -473,7 +485,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if matches!(
         state.confirmation(),
-        Some(PendingModal::Exit | PendingModal::Stop | PendingModal::ReplaceUserPreset)
+        Some(
+            PendingModal::Exit
+                | PendingModal::Stop
+                | PendingModal::ReplaceUserPreset
+                | PendingModal::ClearPlayed
+                | PendingModal::ResetLibrary
+                | PendingModal::RemoveFolder(_)
+        )
     ) && let Some(modal) = exit_modal::exit_confirm_modal(state)
     {
         root = root.child(modal);

@@ -15,7 +15,7 @@ use crate::track_meta::{
     BpmMultiplier, HarmonicMatch, LibrarySidebarSelection, LibrarySortColumn, LibraryTrackStatus,
     SortDirection,
 };
-use crate::{AnalysisScope, LibraryAction, LibraryMenu, State};
+use crate::{AnalysisScope, LibraryAction, LibraryMenu, PendingModal, State};
 use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
 use slktr_core::actions::ActionId;
 use slktr_core::tooltips::TooltipId;
@@ -733,7 +733,8 @@ fn folder_menu(p: &Palette, path: &std::path::Path, rows: &mut Vec<El>) {
         "Remove Folder",
         true,
         move |state, _| {
-            state.library_action(LibraryAction::RemoveFolder(remove.clone()));
+            state.close_library_menu();
+            state.ask(PendingModal::RemoveFolder(remove.clone()));
         },
     ));
 }

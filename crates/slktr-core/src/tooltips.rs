@@ -75,6 +75,7 @@ tooltip_ids! {
     ConsoleMaster, ThemeToggle, MidiLearn, KeybindModeToggle, AutoDjToggle, AutoDjSettings, MixToggle, MixNow, MixSettings,
     WindowMinimize, WindowMaximize, WindowClose, AudioMatrix, DvsScopeOpen,
     DvsEnableToggle, TooltipModeSelector, LanguageSelector, CheckUpdatesToggle, ResetLibrary,
+    CareScan, CareAudit, CareMerge, CareRelink, CareFormat, CareBackup, CareRestore,
     PresetMenu, SamplerToggle, HelpManual, WaveformMode, WaveformStyle, WaveformColorPreset,
     IsolatorMode, KeyNotation,
     // Decks
@@ -227,6 +228,34 @@ fn en_spec(id: TooltipId) -> TooltipSpec {
             "Look for a newer version of SLKTR once a day.",
         ),
         Id::HelpManual => tip("Help / Manual", "Open the SLKTR manual in your browser."),
+        Id::CareScan => tip(
+            "Scan library",
+            "Check files, library links and cached artwork.",
+        ),
+        Id::CareAudit => tip(
+            "Deep audio audit",
+            "Check audio bandwidth without changing your files.",
+        ),
+        Id::CareMerge => tip(
+            "Merge duplicates",
+            "Review duplicate entries before combining their data.",
+        ),
+        Id::CareRelink => tip(
+            "Smart relink",
+            "Search a folder for missing tracks and review matches.",
+        ),
+        Id::CareFormat => tip(
+            "Backup format",
+            "Save new backups as one ZIP archive or as a folder.",
+        ),
+        Id::CareBackup => tip(
+            "Create backup",
+            "Save the library and settings without copying music files.",
+        ),
+        Id::CareRestore => tip(
+            "Restore backup",
+            "Review a backup before replacing the library and settings.",
+        ),
         Id::ResetLibrary => tip(
             "Reset library",
             "Remove all tracks and crates from the library, but keep your music files.",

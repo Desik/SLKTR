@@ -398,6 +398,10 @@ pub(crate) fn apply_settings_stage_env(state: &mut State) {
         let (slug, page) = stage.split_once(':').unwrap_or((&stage, ""));
         if let Some(tab) = SettingsTab::from_slug(slug) {
             state.open_settings(tab);
+            #[cfg(debug_assertions)]
+            if matches!(tab, SettingsTab::Library | SettingsTab::Backup) {
+                state.stage_care(page);
+            }
             if tab == SettingsTab::Diagnostics {
                 if page == "assisted"
                     || std::env::var("SLKTR_STAGE_DIAGNOSTICS_PAGE")
