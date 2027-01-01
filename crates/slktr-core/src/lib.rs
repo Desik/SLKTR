@@ -28,4 +28,5 @@ pub mod smart_crate;
 pub mod tooltips;
 pub mod track_meta;
 pub mod update_check;
+pub mod usb_export;
 pub mod waveform;

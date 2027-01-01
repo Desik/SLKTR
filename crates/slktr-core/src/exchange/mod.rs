@@ -26,6 +26,7 @@ mod apply;
 mod details;
 pub mod detect;
 pub mod engine_dj;
+pub(crate) mod engine_dj_write;
 mod export;
 mod file;
 mod file_marks;
@@ -54,7 +55,9 @@ mod xml;
 
 pub use apply::{apply_import, import_with_backup};
 pub use details::Field;
+pub(crate) use detect::{mounts_in, output};
 pub use export::{ExportPlan, ExportTarget, plan_export, run_export};
+pub(crate) use export::{Lists, crates_for_drive, playlists_for_drive};
 pub(crate) use file::replace_checked;
 pub use file_marks::{MarkJob, MarkOutcome, MarkPlan, MarkResult, plan_marks, write_file_marks};
 pub(crate) use legacy::imported_crate;
@@ -72,6 +75,7 @@ pub use plan::{
 };
 pub use recognize::recognize;
 pub use state::{RecordedSource, SourceStatus, recorded_sources};
+pub(crate) use volume::{Drive, drive_at};
 pub use volume::{Volume, source_key};
 pub use warning::{Warning, WarningKind, Warnings};
 

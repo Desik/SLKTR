@@ -189,7 +189,7 @@ pub fn smart_crates(ctx: &Context, command: &SmartCratesCommand) -> CliResult {
 }
 
 /// `--db`, unless blank, otherwise the app's database.
-fn db_path(ctx: &Context) -> PathBuf {
+pub(super) fn db_path(ctx: &Context) -> PathBuf {
     ctx.global
         .db
         .clone()

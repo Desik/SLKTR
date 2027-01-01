@@ -8,6 +8,7 @@ use slktr_core::ops::report::{
     SmartCrateReport, TagReport, TrackInfo,
 };
 use slktr_core::ops::transfer::{ExportReport, ImportReport};
+use slktr_core::ops::usb::{DriveInfo, UsbExportReport};
 use slktr_core::smart_crate::{MatchMode, SmartCrateRule, TextMatchOp};
 use slktr_core::track_meta::MusicalKey;
 use slktr_ipc::Redactor;
@@ -723,6 +724,202 @@ impl Render for ExportReport {
             table(out, &[whole("NOT CHANGED"), whole("PATH")], failed)?;
         }
         lines(out, "left out", &self.left_out)
+    }
+}
+
+/// The USB drives for `usb export --list-drives`.
+#[derive(Debug, Serialize)]
+pub struct Drives {
+    pub drives: Vec<DriveInfo>,
+}
+
+impl Render for Drives {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        if self.drives.is_empty() {
+            return writeln!(out, "No USB drives found");
+        }
+        let rows = self
+            .drives
+            .iter()
+            .map(|drive| {
+                vec![
+                    drive.root.clone(),
+                    if drive.label.is_empty() {
+                        "-".into()
+                    } else {
+                        drive.label.clone()
+                    },
+                    drive.format.clone(),
+                    format!("{} free", size(drive.free)),
+                    size(drive.size),
+                    if drive.removable {
+                        "removable".into()
+                    } else {
+                        "fixed".into()
+                    },
+                ]
+            })
+            .collect();
+        table(
+            out,
+            &[
+                whole("DRIVE"),
+                left("LABEL", NAME_WIDTH),
+                whole("FORMAT"),
+                right("FREE"),
+                right("SIZE"),
+                whole("KIND"),
+            ],
+            rows,
+        )?;
+        writeln!(out, "{}", count(self.drives.len(), "drive"))
+    }
+}
+
+impl Render for UsbExportReport {
+    fn render(&self, out: &mut dyn Write) -> io::Result<()> {
+        let drive = &self.drive;
+        let label = if drive.label.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", drive.label)
+        };
+        let exported = if !self.applied {
+            "no, dry run".to_owned()
+        } else if self.stopped.is_some() {
+            "no (stopped before the end)".to_owned()
+        } else {
+            "yes".to_owned()
+        };
+        record(
+            out,
+            "",
+            &[
+                ("exported", exported),
+                (
+                    "drive",
+                    format!(
+                        "{}{label}, {}, {} free of {}",
+                        drive.root,
+                        drive.format,
+                        size(drive.free),
+                        size(drive.size)
+                    ),
+                ),
+                (
+                    "needed",
+                    format!(
+                        "{} ({})",
+                        size(self.needed),
+                        if self.fits {
+                            "fits"
+                        } else {
+                            "not enough free space"
+                        }
+                    ),
+                ),
+            ],
+        )?;
+        if self.has_pioneer {
+            writeln!(
+                out,
+                "The drive has a PIONEER folder; SLKTR does not touch it"
+            )?;
+        }
+        if self.earlier > 0 {
+            writeln!(
+                out,
+                "{} from earlier exports stay on the drive",
+                count(self.earlier, "track")
+            )?;
+        }
+        let track_counts = &self.counts;
+        counts(
+            out,
+            &[
+                ("new", track_counts.new),
+                ("update", track_counts.update),
+                ("unchanged", track_counts.unchanged),
+                ("changed on drive", track_counts.changed_on_drive),
+                ("missing", track_counts.skipped_missing),
+                ("too large", track_counts.skipped_too_large),
+                ("renamed", track_counts.renamed),
+            ],
+        )?;
+        if !self.changed_lists.is_empty() {
+            if self.applied {
+                let kept = |path: &String| {
+                    let lower = path.to_lowercase();
+                    self.kept_lists
+                        .iter()
+                        .any(|list| list.to_lowercase() == lower)
+                };
+                if !self.replaced_lists.is_empty() {
+                    lines(
+                        out,
+                        "replaced lists (copies saved on the computer)",
+                        &self.replaced_lists,
+                    )?;
+                }
+                let stayed: Vec<String> = self
+                    .changed_lists
+                    .iter()
+                    .filter(|path| kept(path))
+                    .cloned()
+                    .collect();
+                lines(
+                    out,
+                    "kept lists another program changed (replace with --replace-lists)",
+                    &stayed,
+                )?;
+            } else {
+                lines(
+                    out,
+                    "changed lists; replaced only with --apply --replace-lists",
+                    &self.changed_lists,
+                )?;
+            }
+        }
+        if self.applied {
+            record(
+                out,
+                "",
+                &[
+                    ("copied", self.copied.to_string()),
+                    ("unchanged", self.unchanged.to_string()),
+                    ("kept", self.kept.to_string()),
+                    ("failed", self.failed.len().to_string()),
+                    ("not reached", self.remaining.to_string()),
+                    ("lists", self.lists.to_string()),
+                ],
+            )?;
+            if let Some(copies) = &self.copies {
+                record(out, "", &[("copies of replaced lists", copies.clone())])?;
+            }
+            let kept_lists: Vec<String> = self
+                .kept_lists
+                .iter()
+                .filter(|path| {
+                    let lower = path.to_lowercase();
+                    !self
+                        .changed_lists
+                        .iter()
+                        .any(|list| list.to_lowercase() == lower)
+                })
+                .cloned()
+                .collect();
+            lines(out, "kept lists that could not be written", &kept_lists)?;
+            let failed: Vec<Vec<String>> = self
+                .failed
+                .iter()
+                .map(|track| vec![track.reason.clone(), track.title.clone()])
+                .collect();
+            table(out, &[whole("NOT COPIED"), whole("TRACK")], failed)?;
+            if let Some(stop) = &self.stopped {
+                writeln!(out, "stopped: {}", clean(&stop.message))?;
+            }
+        }
+        lines(out, "notes", &self.warnings)
     }
 }
 
@@ -1875,5 +2072,73 @@ mod tests {
             );
             assert_eq!(escape_c1("\"\u{9b}é\""), r#""\u009bé""#);
         }
+    }
+    #[test]
+    fn usb_export_output_reports_only_lists_that_were_replaced() {
+        use slktr_core::ops::usb::{DriveInfo, StopReport, UsbCounts, UsbExportReport};
+        let base = || UsbExportReport {
+            applied: true,
+            dry_run: false,
+            drive: DriveInfo {
+                root: r"E:\".into(),
+                label: "STICK".into(),
+                format: "exFAT".into(),
+                free: 1_000_000_000,
+                size: 2_000_000_000,
+                removable: true,
+                file_system: "exfat",
+            },
+            counts: UsbCounts::default(),
+            changed_lists: vec!["SLKTR/rekordbox.xml".into()],
+            left_out: Vec::new(),
+            has_pioneer: false,
+            earlier: 0,
+            needed: 0,
+            fits: true,
+            warnings: Vec::new(),
+            copied: 0,
+            unchanged: 0,
+            kept: 0,
+            failed: Vec::new(),
+            remaining: 0,
+            lists: 0,
+            replaced_lists: Vec::new(),
+            kept_lists: Vec::new(),
+            copies: None,
+            stopped: None,
+        };
+        let render = |report: &UsbExportReport| {
+            let mut bytes = Vec::new();
+            report.render(&mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        // Stopped before any list was replaced, for example when the backup fails.
+        let mut stopped = base();
+        stopped.stopped = Some(StopReport {
+            kind: "failed",
+            message: "Could not copy the list.".into(),
+        });
+        let text = render(&stopped);
+        assert!(
+            text.contains("exported  no (stopped before the end)"),
+            "{text}"
+        );
+        assert!(!text.contains("replaced lists"), "{text}");
+        assert!(
+            !text.contains("kept lists another program changed"),
+            "the list was neither replaced nor kept: {text}"
+        );
+        assert!(text.contains("stopped: Could not copy the list."), "{text}");
+        // One list replaced for real.
+        let mut replaced = base();
+        replaced.replaced_lists = vec!["SLKTR/rekordbox.xml".into()];
+        replaced.copies = Some(r"D:\backups\crates".into());
+        let text = render(&replaced);
+        assert!(text.contains("exported  yes"), "{text}");
+        assert!(
+            text.contains("replaced lists (copies saved on the computer)"),
+            "{text}"
+        );
+        assert!(text.contains(r"D:\backups\crates"), "{text}");
     }
 }

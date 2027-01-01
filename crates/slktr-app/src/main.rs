@@ -948,6 +948,10 @@ pub enum PendingModal {
     LargeRemoval,
     /// An export that writes cues into music files.
     ChangeMusicFiles,
+    /// Replace lists on a USB drive that SLKTR did not write, or another program changed.
+    ReplaceUsbLists,
+    /// Replace copies on a USB drive that another program changed.
+    ReplaceUsbTracks,
 }
 
 /// The header's settings popovers.
@@ -10606,6 +10610,8 @@ fn on_key_capture(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                     PendingModal::DiscardRecording(_) => state.resolve_discard_take(false),
                     PendingModal::LargeRemoval => state.resolve_large_removal(false),
                     PendingModal::ChangeMusicFiles => state.resolve_change_music_files(false),
+                    PendingModal::ReplaceUsbLists => state.resolve_usb_replace_lists(false),
+                    PendingModal::ReplaceUsbTracks => state.resolve_usb_replace_tracks(false),
                 }
                 return true;
             }
@@ -13483,6 +13489,8 @@ mod tests {
                 PendingModal::DiscardRecording(1),
                 PendingModal::LargeRemoval,
                 PendingModal::ChangeMusicFiles,
+                PendingModal::ReplaceUsbLists,
+                PendingModal::ReplaceUsbTracks,
                 PendingModal::DeckDrop(PendingDeckDrop {
                     deck: 0,
                     path: PathBuf::from("replacement.wav"),

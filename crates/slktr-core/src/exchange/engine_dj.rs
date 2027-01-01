@@ -106,6 +106,43 @@ pub fn read(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<LibraryExchange
     read_in(path, &std::env::temp_dir(), cancelled)
 }
 
+/// The UUID that an Engine DJ database gives itself. Reads a private copy, like [`read`], so the
+/// file and its folder are never touched.
+pub fn database_id(path: &Path) -> Result<String, String> {
+    database_id_in(path, &std::env::temp_dir())
+}
+
+pub(super) fn database_id_in(path: &Path, temp: &Path) -> Result<String, String> {
+    let copy = VENDOR.open(path, temp, &|| false)?;
+    let connection = &copy.connection;
+    const CHOOSE: &str = "Choose m.db in the folder Engine Library/Database2.";
+    VENDOR.check_schema(connection, &[INFORMATION], CHOOSE)?;
+    let fail = |error| VENDOR.sql_error(error);
+    let mut statement = connection
+        .prepare("SELECT uuid FROM Information")
+        .map_err(fail)?;
+    let mut rows = statement.query([]).map_err(fail)?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next().map_err(fail)? {
+        if found.len() >= 16 {
+            return Err("This Engine DJ database has too many rows in Information.".into());
+        }
+        let value = row.get_ref(0).map_err(fail)?;
+        let uuid = match value {
+            ValueRef::Text(bytes) if bytes.len() <= 128 => std::str::from_utf8(bytes)
+                .ok()
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty()),
+            _ => None,
+        };
+        found.push(uuid);
+    }
+    match found.as_slice() {
+        [Some(uuid)] => Ok(uuid.clone()),
+        _ => Err("This Engine DJ database does not say which one it is.".into()),
+    }
+}
+
 /// [`read`] with its private copy inside `temp`.
 pub(super) fn read_in(
     path: &Path,

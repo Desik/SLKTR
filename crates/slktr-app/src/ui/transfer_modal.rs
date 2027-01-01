@@ -30,6 +30,11 @@ use slktr_ui::scrollbar::{ScrollBarState, with_scroll_bar_keyed};
 use std::borrow::Cow;
 use std::path::Path;
 
+#[path = "transfer_usb.rs"]
+mod usb_ui;
+
+use crate::transfer::usb::ExportTo;
+
 const SOURCE_H: f32 = 43.0;
 const TRACK_H: f32 = 37.0;
 const TRACKS_SHOWN: f32 = 8.0;
@@ -1689,11 +1694,37 @@ fn crate_list(state: &State, look: Look, setup: &Setup) -> El {
         )
 }
 
+/// COMPUTER or USB DRIVE, over the rest of the export page.
+fn export_to_line(state: &State, look: Look) -> El {
+    let p = look.p;
+    let to = state.transfer.export.to;
+    let option = |caption: &str, value: ExportTo, key: &str| {
+        choice(
+            p,
+            format!("transfer-to-{key}"),
+            caption,
+            look.t("Export to", "Exportar a"),
+            to == value,
+            false,
+        )
+        .on_press(move |state: &mut State| state.set_export_to(value))
+    };
+    line(
+        p,
+        look.t("Export to", "Exportar a"),
+        choices([
+            option(look.t("COMPUTER", "EQUIPO"), ExportTo::Computer, "computer"),
+            option(look.t("USB DRIVE", "UNIDAD USB"), ExportTo::Usb, "usb"),
+        ]),
+        None,
+    )
+}
+
 fn export_page(state: &State, look: Look) -> El {
     let p = look.p;
     let setup = &state.transfer.export;
     let planned = setup.planned();
-    let mut height = 210.0;
+    let mut height = 242.0;
     let what = |caption, everything: bool| {
         choice(
             p,
@@ -1730,16 +1761,21 @@ fn export_page(state: &State, look: Look) -> El {
             format!("{chosen} de {}", look.n(all)),
         )
     };
-    let mut page = col().w_full().shrink_by(0.0).pt(4.0).child(line(
-        p,
-        look.t("What to export", "Qué exportar"),
-        choices([
-            what(look.t("EVERYTHING", "TODO"), true),
-            what(look.t("CHOOSE CRATES", "ELEGIR CRATES"), false),
-        ])
-        .tooltip(TooltipId::TransferWhat),
-        Some((&amount, p.muted)),
-    ));
+    let mut page = col()
+        .w_full()
+        .shrink_by(0.0)
+        .pt(4.0)
+        .child(export_to_line(state, look))
+        .child(line(
+            p,
+            look.t("What to export", "Qué exportar"),
+            choices([
+                what(look.t("EVERYTHING", "TODO"), true),
+                what(look.t("CHOOSE CRATES", "ELEGIR CRATES"), false),
+            ])
+            .tooltip(TooltipId::TransferWhat),
+            Some((&amount, p.muted)),
+        ));
     if !setup.everything {
         height += 26.0 + (all as f32).min(CRATES_SHOWN) * CRATE_H;
         page = page.child(crate_list(state, look, setup));
@@ -2129,6 +2165,44 @@ pub(super) fn cues_question(state: &State) -> (String, String, String) {
     )
 }
 
+/// Title, text and button of the question before replacing lists on a USB drive.
+pub(super) fn usb_lists_question(state: &State) -> (String, String, String) {
+    let locale = state.settings.locale;
+    let Some(ready) = state.transfer.usb.ready() else {
+        return (String::new(), String::new(), String::new());
+    };
+    words::replace_lists_question(locale, &ready.shown.changed_lists)
+}
+
+/// Title, text and button of the question before replacing copies on a USB drive.
+pub(super) fn usb_tracks_question(state: &State) -> (String, String, String) {
+    let locale = state.settings.locale;
+    let count = state
+        .transfer
+        .usb
+        .ready()
+        .map_or(0, |ready| ready.shown.changed);
+    let s = if count == 1 { "" } else { "S" };
+    let title = pick(
+        locale,
+        format!("REPLACE {count} TRACK{s} ON THE DRIVE?"),
+        format!("¿REEMPLAZAR {count} PISTA{s} EN LA UNIDAD?"),
+    );
+    let detail = pick(
+        locale,
+        "Changes another program made to these copies are lost. The music on this computer stays as it is."
+            .to_owned(),
+        "Se pierden los cambios que otro programa hizo en estas copias. La música de este equipo sigue igual."
+            .to_owned(),
+    );
+    let caption = pick(
+        locale,
+        format!("REPLACE {count} TRACK{s}"),
+        format!("REEMPLAZAR {count} PISTA{s}"),
+    );
+    (title, detail, caption)
+}
+
 // ── Bottom line ───────────────────────────────────────────────────────────────────────────
 
 /// A run, or a result that waits, while the window is hidden. A click opens the window.
@@ -2152,9 +2226,24 @@ pub(super) fn footer_chip(state: &State) -> Option<El> {
         View::Failed(_) => (look.t("IMPORT STOPPED", "IMPORTACIÓN DETENIDA"), p.amber),
         View::Imported(_) => (look.t("IMPORT DONE", "IMPORTACIÓN LISTA"), p.green),
         View::Exported(_) => (look.t("EXPORT DONE", "EXPORTACIÓN LISTA"), p.green),
+        View::UsbCopying => (look.t("COPYING", "COPIANDO"), p.green),
+        View::UsbDone(_) => (look.t("COPY COMPLETE", "COPIA COMPLETA"), p.green),
+        View::UsbStopped(_) => (look.t("COPY STOPPED", "COPIA DETENIDA"), p.amber),
+        View::UsbList(_) => (look.t("USB EXPORT", "EXPORTAR A USB"), p.amber),
         _ => (look.t("REVIEW IMPORT", "REVISAR IMPORTACIÓN"), p.amber),
     };
-    let percent = transfer.percent().filter(|_| transfer.running());
+    let percent = if matches!(transfer.view, View::UsbCopying) {
+        let progress = &transfer.usb.progress;
+        match progress.step {
+            slktr_core::usb_export::UsbStep::Music if progress.all_bytes > 0 => {
+                Some((progress.bytes.min(progress.all_bytes) * 100 / progress.all_bytes) as usize)
+            }
+            slktr_core::usb_export::UsbStep::Lists => Some(100),
+            _ => None,
+        }
+    } else {
+        transfer.percent().filter(|_| transfer.running())
+    };
     let text = match percent {
         Some(percent) => format!("{text} {percent}%"),
         None => text.to_owned(),
@@ -2275,18 +2364,23 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
     };
     let empty = || (String::new(), String::new(), el(), el());
     let (title, about, body, footer) = match &transfer.view {
-        View::Page => (
-            look.t("IMPORT AND EXPORT", "IMPORTAR Y EXPORTAR").into(),
-            String::new(),
-            match transfer.tab {
-                Tab::Import => import_page(state, look),
-                Tab::Export => export_page(state, look),
-            },
-            match transfer.tab {
-                Tab::Import => import_page_footer(look),
-                Tab::Export => export_footer(look, &transfer.export),
-            },
-        ),
+        View::Page => {
+            let to_usb = transfer.tab == Tab::Export && transfer.export.to == ExportTo::Usb;
+            (
+                look.t("IMPORT AND EXPORT", "IMPORTAR Y EXPORTAR").into(),
+                String::new(),
+                match transfer.tab {
+                    Tab::Import => import_page(state, look),
+                    Tab::Export if to_usb => usb_ui::export_page(state, look),
+                    Tab::Export => export_page(state, look),
+                },
+                match transfer.tab {
+                    Tab::Import => import_page_footer(look),
+                    Tab::Export if to_usb => usb_ui::export_footer(state, look),
+                    Tab::Export => export_footer(look, &transfer.export),
+                },
+            )
+        }
         View::Reading => (
             look.t("READING", "LEYENDO").into(),
             source(false),
@@ -2364,6 +2458,46 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
                 )
                 .child(spacer())
                 .child(done_button(look)),
+        ),
+        View::UsbList(page) => {
+            let ready = transfer.usb.ready();
+            let about = ready.map_or(String::new(), |ready| {
+                usb_ui::list_note(look, *page, &ready.shown)
+            });
+            (
+                usb_ui::list_title(look, *page),
+                about,
+                usb_ui::list_page(state, look, *page),
+                usb_ui::list_footer(look, *page),
+            )
+        }
+        View::UsbCopying => {
+            let ready = transfer.usb.ready();
+            let (title, about) = match ready {
+                Some(ready) => (
+                    usb_ui::copying_title(look, &ready.shown.drive),
+                    usb_ui::copying_about(look, &ready.shown),
+                ),
+                None => (look.t("COPYING", "COPIANDO").to_owned(), String::new()),
+            };
+            (
+                title,
+                about,
+                usb_ui::copying_page(state, look),
+                usb_ui::copying_footer(state, look),
+            )
+        }
+        View::UsbDone(done) => (
+            usb_ui::done_title(look),
+            usb_ui::done_about(look, done),
+            usb_ui::done_page(state, look, done),
+            usb_ui::done_footer(look),
+        ),
+        View::UsbStopped(stopped) => (
+            usb_ui::stopped_title(look),
+            words::drive_title(&stopped.drive),
+            usb_ui::stopped_page(look, stopped),
+            usb_ui::stopped_footer(look),
         ),
         View::Failed(failure) => (
             match failure.tab {

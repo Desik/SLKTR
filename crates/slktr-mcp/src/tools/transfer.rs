@@ -13,6 +13,8 @@ use slktr_core::art_cache::ArtCache;
 use slktr_core::exchange::ExchangeFormat;
 use slktr_core::ops::care;
 use slktr_core::ops::transfer::{self, EXPORT_FORMATS, Session};
+use slktr_core::ops::usb::{self, RealEngine, USB_LISTS, UsbEngine};
+use slktr_core::usb_export::UsbList;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -83,6 +85,38 @@ struct ExportArgs {
     accept_file_changes: Option<usize>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UsbExportArgs {
+    drive: String,
+    #[serde(default)]
+    crates: Vec<String>,
+    #[serde(default)]
+    lists: Vec<UsbListArg>,
+    #[serde(default)]
+    apply: bool,
+    #[serde(default)]
+    replace_lists: bool,
+    #[serde(default)]
+    replace_tracks: bool,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum UsbListArg {
+    Rekordbox,
+    Serato,
+}
+
+impl UsbListArg {
+    fn list(self) -> UsbList {
+        match self {
+            Self::Rekordbox => UsbList::Rekordbox,
+            Self::Serato => UsbList::Serato,
+        }
+    }
+}
+
 /// The server has a working directory of its own, which the client does not know.
 fn absolute(name: &str, path: String) -> Result<PathBuf, ToolError> {
     if Path::new(&path).is_absolute() {
@@ -137,6 +171,37 @@ fn export(ctx: &Context, args: ExportArgs) -> Result<Value, ToolError> {
     written(ctx, report, changed)
 }
 
+fn usb_export(ctx: &Context, args: UsbExportArgs) -> Result<Value, ToolError> {
+    let started = Instant::now();
+    usb_export_with(ctx, args, &RealEngine, &|| started.elapsed() > BUDGET)
+        .map_err(|error| too_slow(started, error))
+}
+
+/// [`usb_export`] with the engine given by the caller, so tests put a made-up drive in place.
+pub(super) fn usb_export_with(
+    ctx: &Context,
+    args: UsbExportArgs,
+    engine: &dyn UsbEngine,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value, ToolError> {
+    let args = usb::UsbExportArgs {
+        drive: absolute("drive", args.drive)?,
+        crates: args.crates,
+        lists: args.lists.into_iter().map(UsbListArg::list).collect(),
+        apply: args.apply,
+        replace_lists: args.replace_lists,
+        replace_tracks: args.replace_tracks,
+    };
+    let session = Session {
+        cancelled,
+        // Only the drive is written, so SLKTR does not have to be closed.
+        app_open: false,
+        note: &mut |_| {},
+    };
+    let report = usb::export_with(&ctx.db, &args, session, engine)?;
+    to_value(&report)
+}
+
 /// A stopped read says "cancelled", but nobody here cancelled anything.
 fn too_slow(started: Instant, error: ToolError) -> ToolError {
     match error {
@@ -186,6 +251,7 @@ pub(super) fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value,
         }
         "slktr_library_import" => import(ctx, args::decode(arguments)?),
         "slktr_library_export" => export(ctx, args::decode(arguments)?),
+        "slktr_usb_export" => usb_export(ctx, args::decode(arguments)?),
         _ => Err(ToolError::UnknownTool),
     }
 }
@@ -198,6 +264,11 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
         |description: &str| json!({"type": "integer", "minimum": 0, "description": description});
     let apply = || flag("Do it. Without this the call only tells what would happen.");
     let formats: Vec<&str> = EXPORT_FORMATS.iter().map(|(name, _)| *name).collect();
+    let list_names: Vec<&str> = USB_LISTS
+        .iter()
+        .filter(|(_, list)| *list != UsbList::EngineDj)
+        .map(|(name, _)| *name)
+        .collect();
     vec![
         tool(
             "slktr_library_health",
@@ -305,6 +376,37 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                     "accept_file_changes": number("`cues.files` of the call without `apply`, after the user agreed."),
                 }),
                 &["format", "path"],
+            ),
+        ),
+        tool(
+            "slktr_usb_export",
+            "Copy crates to a USB drive",
+            Effect::Overwrite,
+            false,
+            "Copies the library, or some crates, with their music to a USB drive, with M3U8 \
+             playlists and optionally lists for Rekordbox or Serato. Only reads the \
+             library, and SLKTR deletes nothing on the drive. Call it without `apply` first and \
+             show the user `counts`, `changed_lists` and `left_out`. `changed_lists` exist with \
+             contents SLKTR did not write: they stay as they are unless `replace_lists` is set, \
+             and copies of replaced lists are saved on the computer first (`copies`). Tracks \
+             that another program changed on the drive stay unless `replace_tracks` is set, \
+             which loses what that program wrote into them. Set `apply`, `replace_lists` or \
+             `replace_tracks` only after the user agreed. If `stopped` is set, the export did not finish; another call goes on from \
+             there.",
+            object(
+                json!({
+                    "drive": text("Absolute path of the drive root, such as E:/ or /media/name/USB, or a folder on it. Must be one of the USB drives the system lists."),
+                    "crates": texts("Names of crates and imported libraries. Without this, everything."),
+                    "lists": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": list_names},
+                        "description": "More lists beside M3U8, which is always written.",
+                    },
+                    "apply": apply(),
+                    "replace_lists": flag("The user agreed to replace the lists in `changed_lists`; copies are saved on the computer first."),
+                    "replace_tracks": flag("The user agreed to replace copies on the drive that another program changed; what it wrote into them is lost."),
+                }),
+                &["drive"],
             ),
         ),
     ]

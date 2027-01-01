@@ -725,6 +725,7 @@ fn handshake_and_catalog() {
             "slktr_test_wait",
             "slktr_update_check",
             "slktr_update_status",
+            "slktr_usb_export",
         ]
     );
     // Member names on the wire; the schemas themselves are checked next to the tools.

@@ -1750,3 +1750,42 @@ fn import_restore_and_export_change_nothing_without_the_matching_confirmation() 
         assert!(!sandbox.run(args).ok().stdout.is_empty(), "{args:?}");
     }
 }
+
+#[test]
+fn usb_export_needs_a_drive_and_writes_nothing_without_apply() {
+    let sandbox = Sandbox::new();
+    // Without a drive it is a usage error, and --list-drives is the way to look.
+    let error = sandbox.run(&["usb", "export", "--json"]).json_error(2);
+    assert!(
+        error["message"].as_str().unwrap().contains("DRIVE"),
+        "{error}"
+    );
+    // There is no --dry-run: nothing is written unless --apply is given.
+    let error = sandbox
+        .run(&["usb", "export", "E:\\", "--dry-run", "--json"])
+        .json_error(2);
+    assert!(
+        error["message"].as_str().unwrap().contains("--dry-run"),
+        "{error}"
+    );
+    let help = sandbox.run(&["usb", "export", "--help"]).ok();
+    for part in [
+        "Only reads the library",
+        "SLKTR deletes nothing on the drive",
+        "saved on the computer",
+        "Engine DJ is untested by a real player",
+        "--apply",
+        "--replace-lists",
+        "--replace-tracks",
+        "--rekordbox",
+        "--serato",
+        "--engine-dj",
+        "--list-drives",
+    ] {
+        assert!(
+            help.stdout.contains(part),
+            "missing {part:?}: {}",
+            help.stdout
+        );
+    }
+}

@@ -27,7 +27,11 @@ use std::sync::{Mutex, PoisonError};
 
 #[cfg(debug_assertions)]
 mod staging;
+pub(crate) mod usb;
 pub(crate) mod words;
+
+use slktr_core::usb_export::{UsbDrive, UsbReport, UsbStop};
+use usb::{DriveList, ExportTo, Identity, UsbDone, UsbLive, UsbPlanState, UsbSetup, UsbStopped};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
@@ -48,6 +52,11 @@ pub(crate) enum View {
     Imported(Box<Imported>),
     Exporting,
     Exported(Box<Exported>),
+    /// A list behind a number of CHECK on the USB page.
+    UsbList(usb::UsbPage),
+    UsbCopying,
+    UsbDone(Box<UsbDone>),
+    UsbStopped(Box<UsbStopped>),
     Failed(Failure),
 }
 
@@ -177,6 +186,8 @@ pub(crate) enum CrateId {
 }
 
 pub(crate) struct Setup {
+    /// COMPUTER or USB DRIVE.
+    pub to: ExportTo,
     pub everything: bool,
     pub chosen: BTreeSet<CrateId>,
     pub format: ExchangeFormat,
@@ -264,6 +275,7 @@ impl Exported {
 impl Setup {
     fn new() -> Self {
         Self {
+            to: ExportTo::Computer,
             everything: true,
             chosen: BTreeSet::new(),
             format: ExchangeFormat::Rekordbox,
@@ -456,7 +468,16 @@ pub(crate) struct Transfer {
     pub notice: Option<Notice>,
     pub import: Option<Import>,
     pub export: Setup,
+    /// The USB DRIVE page of the EXPORT tab.
+    pub usb: UsbSetup,
     pub progress: Arc<Progress>,
+    pub usb_live: Arc<UsbLive>,
+    /// Made-up drives and drive IDs for tests and snapshots. `None` in the app.
+    pub usb_drives: Option<Result<Vec<UsbDrive>, String>>,
+    pub usb_identity: Option<Identity>,
+    usb_drives_rx: Option<Receiver<Result<Vec<UsbDrive>, String>>>,
+    usb_plan_rx: Option<Receiver<usb::UsbPlanned>>,
+    usb_run_rx: Option<Receiver<UsbReport>>,
     pub page_scroll: ScrollBarState,
     pub list_scroll: ScrollBarState,
     pub crate_scroll: ScrollBarState,
@@ -466,7 +487,7 @@ pub(crate) struct Transfer {
     pub calling: bool,
     drawn: Shown,
     wants: Vec<Want>,
-    cancel: Arc<AtomicBool>,
+    pub(crate) cancel: Arc<AtomicBool>,
     /// Counts the runs, so that a late answer of a cancelled one is known.
     run: u64,
     messages: Option<Receiver<Message>>,
@@ -488,7 +509,14 @@ impl Transfer {
             notice: None,
             import: None,
             export: Setup::new(),
+            usb: UsbSetup::new(),
             progress: Arc::default(),
+            usb_live: Arc::default(),
+            usb_drives: None,
+            usb_identity: None,
+            usb_drives_rx: None,
+            usb_plan_rx: None,
+            usb_run_rx: None,
             page_scroll: ScrollBarState::new(),
             list_scroll: ScrollBarState::new(),
             crate_scroll: ScrollBarState::new(),
@@ -507,7 +535,10 @@ impl Transfer {
 
     /// Whether an import or export is under way. A review waits for the user and does not count.
     pub fn running(&self) -> bool {
-        matches!(self.view, View::Reading | View::Importing | View::Exporting)
+        matches!(
+            self.view,
+            View::Reading | View::Importing | View::Exporting | View::UsbCopying
+        )
     }
 
     /// The bottom line shows a run, or a result that nobody has seen yet.
@@ -606,7 +637,13 @@ impl State {
             Tab::Import => self.search_libraries(),
             Tab::Export => {
                 transfer.export.notice = None;
-                self.plan_export_again();
+                transfer.usb.closed();
+                transfer.usb.page = usb::UsbPage::Main;
+                if transfer.export.to == ExportTo::Usb && !transfer.usb.searched {
+                    self.usb_refresh_drives();
+                } else {
+                    self.plan_export_again();
+                }
             }
         }
     }
@@ -629,8 +666,13 @@ impl State {
             self.transfer_open() && matches!(self.transfer.view, View::Tracks(_) | View::Notes);
         if inside {
             self.transfer.view = View::Review;
+            return true;
         }
-        inside
+        let in_list = self.transfer_open() && matches!(self.transfer.view, View::UsbList(_));
+        if in_list {
+            self.usb_back();
+        }
+        in_list
     }
 
     /// CANCEL of a review, and DONE.
@@ -645,7 +687,9 @@ impl State {
         match self.transfer.view {
             View::Reading => self.leave_transfer_view(),
             // The thread finishes the file it is at and answers.
-            View::Exporting => self.transfer.cancel.store(true, Ordering::Relaxed),
+            View::Exporting | View::UsbCopying => {
+                self.transfer.cancel.store(true, Ordering::Relaxed)
+            }
             _ => {}
         }
         self.view_dirty = true;
@@ -700,7 +744,20 @@ impl State {
                     import.checking = false;
                 }
                 if self.transfer.tab == Tab::Export {
-                    self.transfer.export.plan = Plan::Failed(error);
+                    if self.transfer.export.to == ExportTo::Usb {
+                        self.transfer.usb.plan = UsbPlanState::Waiting;
+                        if error == "wait for the current library job to finish" {
+                            self.transfer.usb.notice =
+                                Some("Wait for the current library job to finish.".into());
+                            self.transfer.usb.retry_plan = true;
+                        } else if self.transfer.usb.resume {
+                            self.usb_stop_resume(slktr_core::usb_export::UsbStop::Failed(error));
+                        } else {
+                            self.transfer.usb.plan = UsbPlanState::Failed(error);
+                        }
+                    } else {
+                        self.transfer.export.plan = Plan::Failed(error);
+                    }
                 } else {
                     self.transfer.notice = Some(Notice::Text(error));
                 }
@@ -752,6 +809,76 @@ impl State {
                 Want::Plan => self.start_plan(),
                 Want::Export => self.start_export_run(),
             }
+        }
+        if self.transfer.usb.retry_plan
+            && !self.library_worker_busy()
+            && self.transfer.usb_plan_rx.is_none()
+        {
+            self.usb_plan_again();
+            changed = true;
+        }
+        if let Some(receive) = &self.transfer.usb_drives_rx {
+            match receive.try_recv() {
+                Ok(result) => {
+                    self.transfer.usb_drives_rx = None;
+                    self.usb_drives_result(result);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.transfer.usb_drives_rx = None;
+                    self.transfer.usb.drives =
+                        DriveList::Failed("Could not ask the system for its drives.".into());
+                    changed = true;
+                }
+            }
+        }
+        if let Some(receive) = &self.transfer.usb_plan_rx {
+            match receive.try_recv() {
+                Ok((revision, lists, result)) => {
+                    self.transfer.usb_plan_rx = None;
+                    self.usb_plan_arrived(revision, lists, result);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.transfer.usb_plan_rx = None;
+                    if matches!(self.transfer.usb.plan, UsbPlanState::Waiting) {
+                        self.transfer.usb.plan =
+                            UsbPlanState::Failed("SLKTR had a problem. Try again.".into());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(receive) = &self.transfer.usb_run_rx {
+            match receive.try_recv() {
+                Ok(report) => {
+                    self.transfer.usb_run_rx = None;
+                    self.usb_run_ended(report);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.transfer.usb_run_rx = None;
+                    if matches!(self.transfer.view, View::UsbCopying) {
+                        let report = UsbReport {
+                            stopped: Some(UsbStop::Failed(
+                                "SLKTR had a problem. Try again.".into(),
+                            )),
+                            ..UsbReport::default()
+                        };
+                        self.usb_run_ended(report);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let live = self.transfer.usb_live.snapshot();
+        if self.transfer.usb.progress != live {
+            let copying = matches!(self.transfer.view, View::UsbCopying);
+            self.transfer.usb.progress = live;
+            changed |= copying;
         }
         let shown = self.transfer.progress.shown();
         if self.transfer.running() && shown != self.transfer.drawn {
@@ -1324,6 +1451,9 @@ impl State {
     pub(crate) fn change_export(&mut self, change: impl FnOnce(&mut Setup)) {
         change(&mut self.transfer.export);
         self.transfer.export.notice = None;
+        self.transfer.usb.replace_lists = false;
+        self.transfer.usb.replace_tracks = false;
+        self.transfer.usb.expected_id = None;
         self.plan_export_again();
     }
 
@@ -1343,6 +1473,10 @@ impl State {
             CrateId::Crate(name) => crates.iter().any(|found| found.name == *name),
             CrateId::Imported(id) => imported.iter().any(|found| found.id == *id),
         });
+        if export.to == ExportTo::Usb {
+            self.usb_plan_again();
+            return;
+        }
         if export.path().is_some() && !export.nothing_chosen() {
             transfer.want(Want::Plan);
         }

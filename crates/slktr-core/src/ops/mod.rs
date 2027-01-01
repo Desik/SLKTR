@@ -13,6 +13,7 @@ pub mod scan;
 pub mod search;
 pub mod tag;
 pub mod transfer;
+pub mod usb;
 
 use crate::db::{LibraryDb, LibrarySnapshot};
 use std::path::Path;

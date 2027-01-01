@@ -114,6 +114,9 @@ pub enum Command {
     /// Scan, analyze, search and tag the library; works without the app
     #[command(subcommand)]
     Library(LibraryCommand),
+    /// Copy crates and their music to a USB drive; works without the app
+    #[command(subcommand)]
+    Usb(UsbCommand),
     /// Show static crates
     #[command(subcommand)]
     Crates(CratesCommand),
@@ -1074,6 +1077,49 @@ fn import_about() -> String {
     )
 }
 
+#[derive(Debug, Subcommand)]
+pub enum UsbCommand {
+    /// Copy the library, or some crates, to a USB drive
+    ///
+    /// Only reads the library. SLKTR deletes nothing on the drive. Without --apply it only shows
+    /// what would be copied and replaced. Lists that another program changed stay as they are
+    /// unless --replace-lists is given; a copy of each replaced list is saved on the computer
+    /// first. Copies on the drive that another program changed stay unless --replace-tracks is
+    /// given. M3U8 playlists are always written. Engine DJ is untested by a real player.
+    Export(Box<UsbExportArgs>),
+}
+
+#[derive(Args, Debug)]
+pub struct UsbExportArgs {
+    /// Root of the drive, such as `E:\`, or a folder on it
+    #[arg(value_name = "DRIVE", required_unless_present = "list_drives")]
+    pub drive: Option<PathBuf>,
+    /// List the USB drives that SLKTR can write to, then stop
+    #[arg(long)]
+    pub list_drives: bool,
+    /// Really copy to the drive; without this nothing is written
+    #[arg(long)]
+    pub apply: bool,
+    /// Only this crate or imported library; can be repeated [default: everything]
+    #[arg(long = "crate", value_name = "NAME")]
+    pub crates: Vec<String>,
+    /// Also write a Rekordbox XML list; only read by Rekordbox on a computer
+    #[arg(long)]
+    pub rekordbox: bool,
+    /// Also write Serato crates
+    #[arg(long)]
+    pub serato: bool,
+    /// Also write an Engine DJ database; untested by a real player
+    #[arg(long = "engine-dj")]
+    pub engine_dj: bool,
+    /// With --apply, replace lists another program changed; copies are saved on the computer first
+    #[arg(long)]
+    pub replace_lists: bool,
+    /// With --apply, replace copies on the drive another program changed; what it wrote is lost
+    #[arg(long)]
+    pub replace_tracks: bool,
+}
+
 #[derive(Args, Debug)]
 pub struct ImportArgs {
     pub source: PathBuf,
@@ -1246,6 +1292,75 @@ mod tests {
             same::<TooltipModeArg, TooltipMode>();
             same::<IsolatorModeArg, IsolatorMode>();
             same::<LocaleArg, Locale>();
+        }
+    }
+
+    #[test]
+    fn usb_export_is_a_dry_run_until_apply_and_wires_each_flag() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        let export = |command: Command| match command {
+            Command::Usb(UsbCommand::Export(args)) => *args,
+            other => panic!("expected usb export, got {other:?}"),
+        };
+
+        let dry = export(parse(&["slktr-cli", "usb", "export", "E:\\"]).unwrap());
+        assert_eq!(dry.drive.as_deref(), Some(std::path::Path::new("E:\\")));
+        assert!(!dry.apply, "without --apply it is a dry run");
+        assert!(!dry.replace_lists && !dry.replace_tracks);
+        assert!(!dry.list_drives);
+        assert!(dry.crates.is_empty());
+        assert!(!dry.rekordbox && !dry.serato && !dry.engine_dj);
+
+        let full = export(
+            parse(&[
+                "slktr-cli",
+                "usb",
+                "export",
+                "/media/usb",
+                "--apply",
+                "--crate",
+                "Set",
+                "--crate",
+                "Roots",
+                "--rekordbox",
+                "--serato",
+                "--engine-dj",
+                "--replace-lists",
+                "--replace-tracks",
+            ])
+            .unwrap(),
+        );
+        assert!(full.apply && full.replace_lists && full.replace_tracks);
+        assert_eq!(full.crates, ["Set", "Roots"]);
+        assert!(full.rekordbox && full.serato && full.engine_dj);
+
+        let listed = export(parse(&["slktr-cli", "usb", "export", "--list-drives"]).unwrap());
+        assert!(listed.list_drives && listed.drive.is_none());
+
+        let error = parse(&["slktr-cli", "usb", "export"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let error = parse(&["slktr-cli", "usb", "export", "E:\\", "--dry-run"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+
+        use clap::CommandFactory;
+        let usb = Cli::command()
+            .find_subcommand("usb")
+            .expect("usb")
+            .find_subcommand("export")
+            .expect("usb export")
+            .get_long_about()
+            .map(|about| about.to_string())
+            .unwrap_or_default();
+        for part in [
+            "Only reads the library",
+            "SLKTR deletes nothing on the drive",
+            "saved on the computer",
+            "Engine DJ is untested by a real player",
+        ] {
+            assert!(usb.contains(part), "missing {part:?} in {usb:?}");
         }
     }
 }

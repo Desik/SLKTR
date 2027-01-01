@@ -602,3 +602,208 @@ fn sentence(locale: Locale, warning: &Warning, shown: usize) -> String {
         }
     }
 }
+
+// ── USB drive ─────────────────────────────────────────────────────────────────────────────
+
+use slktr_core::usb_export::{LeftOut, Missing, PlayerNote, RenameReason, UsbDrive, UsbList};
+
+/// `3.1 GB`, `480 MB`; a comma for the decimal in Spanish.
+pub(crate) fn bytes(locale: Locale, bytes: u64) -> String {
+    let (div, unit) = if bytes >= 1_000_000_000 {
+        (1_000_000_000.0, "GB")
+    } else {
+        (1_000_000.0, "MB")
+    };
+    let value = bytes as f64 / div;
+    let text = if value >= 100.0 || value < 0.05 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    };
+    let text = if locale == Locale::Es {
+        text.replace('.', ",")
+    } else {
+        text
+    };
+    format!("{text} {unit}")
+}
+
+/// `E:`, or the folder where the drive is mounted.
+pub(crate) fn drive_place(drive: &UsbDrive) -> String {
+    drive
+        .root
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_owned()
+}
+
+/// `E: DJ STICK`.
+pub(crate) fn drive_title(drive: &UsbDrive) -> String {
+    let place = drive_place(drive);
+    let label = drive.label.trim();
+    let same = place
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|last| last.eq_ignore_ascii_case(label));
+    if label.is_empty() || same {
+        place
+    } else {
+        format!("{place} {label}")
+    }
+}
+
+pub(crate) fn list_name(locale: Locale, list: UsbList) -> &'static str {
+    match list {
+        UsbList::Rekordbox => "Rekordbox XML",
+        UsbList::Serato => pick(locale, "Serato crates", "crates de Serato"),
+        UsbList::EngineDj => "",
+    }
+}
+
+/// Why a kind of list stays off the drive.
+pub(crate) fn left_out(locale: Locale, list: UsbList, reason: LeftOut) -> String {
+    match (list, reason) {
+        (UsbList::Serato, LeftOut::OtherLibrary) => pick(
+            locale,
+            "Serato left out: this drive has its own _Serato_ folder.".to_owned(),
+            "Sin Serato: la unidad ya tiene su propia carpeta _Serato_.".to_owned(),
+        ),
+        (UsbList::Rekordbox, _) => String::new(),
+        (list, _) => {
+            let name = list_name(locale, list);
+            pick(
+                locale,
+                format!("{name} left out: SLKTR cannot be sure the drive is its own."),
+                format!("Sin {name}: SLKTR no puede estar seguro de que la unidad sea suya."),
+            )
+        }
+    }
+}
+
+/// The reason a copy got another name, on every row of the list.
+pub(crate) fn rename_reason(locale: Locale, reason: RenameReason) -> &'static str {
+    match reason {
+        RenameReason::Characters => pick(
+            locale,
+            "Characters not allowed in a file name",
+            "Caracteres no permitidos en un nombre",
+        ),
+        RenameReason::ReservedName => pick(
+            locale,
+            "Reserved name on Windows",
+            "Nombre reservado en Windows",
+        ),
+        RenameReason::Duplicate => pick(
+            locale,
+            "Another file has this name",
+            "Otro archivo tiene este nombre",
+        ),
+        RenameReason::TooLong => pick(
+            locale,
+            "Too long for the drive",
+            "Demasiado largo para la unidad",
+        ),
+    }
+}
+
+/// Why older players may not play a file.
+pub(crate) fn player_note(locale: Locale, note: &PlayerNote) -> String {
+    let mut parts = Vec::new();
+    let few = matches!(note.format, Some("Opus" | "Ogg" | "rare format"));
+    if let Some(format) = note.format {
+        parts.push(match format {
+            "rare format" => pick(locale, "rare format", "formato poco común").to_owned(),
+            other => other.to_owned(),
+        });
+    }
+    if let Some(rate) = note.sample_rate {
+        let text = format!("{} kHz", f64::from(rate) / 1000.0);
+        parts.push(if locale == Locale::Es {
+            text.replace('.', ",")
+        } else {
+            text
+        });
+    }
+    if let Some(bits) = note.bits {
+        parts.push(pick(locale, format!("{bits}-bit"), format!("{bits} bits")));
+    }
+    let mut text = parts.join(", ");
+    if few {
+        text.push_str(pick(
+            locale,
+            ": few players read it",
+            ": pocos equipos lo leen",
+        ));
+    }
+    text
+}
+
+pub(crate) fn missing_reason(locale: Locale, reason: Missing) -> &'static str {
+    match reason {
+        Missing::NotFound => pick(locale, "Not on this computer", "No está en este equipo"),
+        Missing::TooLarge => pick(
+            locale,
+            "4 GB or more: too large for FAT32",
+            "4 GB o más: demasiado grande para FAT32",
+        ),
+    }
+}
+
+/// Title, text and button of the question before replacing lists on a USB drive.
+pub(crate) fn replace_lists_question(
+    locale: Locale,
+    changed: &[String],
+) -> (String, String, String) {
+    let crates = changed
+        .iter()
+        .filter(|path| path.to_ascii_lowercase().starts_with("_serato_/"))
+        .count();
+    let all = changed.len();
+    let only_crates = crates == all && crates > 0;
+    let s = |n: usize| if n == 1 { "" } else { "S" };
+    let (title, caption) = if only_crates {
+        (
+            pick(
+                locale,
+                format!("REPLACE {crates} SERATO CRATE{}?", s(crates)),
+                format!("¿REEMPLAZAR {crates} CRATE{} DE SERATO?", s(crates)),
+            ),
+            pick(
+                locale,
+                format!("REPLACE {crates} CRATE{}", s(crates)),
+                format!("REEMPLAZAR {crates} CRATE{}", s(crates)),
+            ),
+        )
+    } else {
+        (
+            pick(
+                locale,
+                format!("REPLACE {all} LIST{} ON THE DRIVE?", s(all)),
+                format!("¿REEMPLAZAR {all} LISTA{} EN LA UNIDAD?", s(all)),
+            ),
+            pick(
+                locale,
+                format!("REPLACE {all} LIST{}", s(all)),
+                format!("REEMPLAZAR {all} LISTA{}", s(all)),
+            ),
+        )
+    };
+    let detail = if only_crates {
+        pick(
+            locale,
+            "Changes made in Serato are lost on the drive. SLKTR saves a copy on this computer first."
+                .to_owned(),
+            "Los cambios hechos en Serato se pierden en la unidad. SLKTR guarda antes una copia en este equipo."
+                .to_owned(),
+        )
+    } else {
+        pick(
+            locale,
+            "Changes other programs made to these lists on the drive are lost. SLKTR saves a copy on this computer first."
+                .to_owned(),
+            "Los cambios que otros programas hicieron en estas listas de la unidad se pierden. SLKTR guarda antes una copia en este equipo."
+                .to_owned(),
+        )
+    };
+    (title, detail, caption)
+}

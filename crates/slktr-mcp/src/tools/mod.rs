@@ -113,6 +113,8 @@ pub fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value, ToolEr
         || name == "slktr_status"
     {
         live::call(ctx, name, arguments)
+    } else if name == "slktr_usb_export" {
+        transfer::call(ctx, name, arguments)
     } else {
         library::call(ctx, name, arguments)
     }

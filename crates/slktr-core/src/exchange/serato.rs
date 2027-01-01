@@ -13,7 +13,7 @@ use super::file_marks::has_marks;
 use super::location::{LocationError, is_stream, parse_location};
 use super::model::{ExchangeFormat, ExchangePlaylist, ExchangeTrack, LibraryExchange, file_title};
 use super::warning::{WarningKind, Warnings};
-use super::{ExportReport, check_unchanged, source_info};
+use super::{ExportReport, Lists, check_unchanged, source_info};
 use crate::track_meta::{MusicalKey, is_valid_bpm, path_cache_key};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -887,7 +887,8 @@ pub(super) struct CrateJob {
     pub new: bool,
 }
 
-fn prepare(exchange: &LibraryExchange, folder: &Path) -> Result<Prepared, String> {
+/// Works out the crates. Looks at no file.
+fn crates<'a>(exchange: &'a LibraryExchange, folder: &Path) -> Result<Plan<'a>, String> {
     let serato = absolute(folder);
     let root = drive_root(&serato);
     let paths = exchange
@@ -917,7 +918,25 @@ fn prepare(exchange: &LibraryExchange, folder: &Path) -> Result<Prepared, String
         plan.add(playlist, "", 0)?;
     }
     plan.count_losses();
+    Ok(plan)
+}
 
+/// Every crate as it would be written into a `_Serato_` folder that has none, with its file name.
+pub(super) fn render(exchange: &LibraryExchange, folder: &Path) -> Result<Lists, String> {
+    let plan = crates(exchange, folder)?;
+    let mut files = Vec::new();
+    for list in &plan.crates {
+        let bytes = crate_bytes(&list.entries);
+        if bytes.len() as u64 > MAX_CRATE {
+            return Err(format!("The crate \"{}\" is too large.", list.stem));
+        }
+        files.push((format!("{}.crate", list.stem), bytes));
+    }
+    Ok((files, plan.warnings))
+}
+
+fn prepare(exchange: &LibraryExchange, folder: &Path) -> Result<Prepared, String> {
+    let plan = crates(exchange, folder)?;
     // Every file is checked before the first one is written.
     let subcrates = folder.join("Subcrates");
     let present = existing(&subcrates)?;

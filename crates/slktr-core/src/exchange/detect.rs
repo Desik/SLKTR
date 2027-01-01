@@ -692,7 +692,7 @@ impl Places {
 }
 
 /// The device, folder and file system of each line.
-fn mounts_in(mounts: &str) -> impl Iterator<Item = (&str, String, &str)> {
+pub(crate) fn mounts_in(mounts: &str) -> impl Iterator<Item = (&str, String, &str)> {
     mounts.lines().filter_map(|line| {
         let mut fields = line.split(' ');
         let (device, folder, kind) = (fields.next()?, fields.next()?, fields.next()?);
@@ -714,7 +714,7 @@ pub(super) fn mounted_device(mounts: &str, folder: &Path) -> Option<String> {
 }
 
 /// What a program of the system writes, or `None` when it fails or takes too long.
-pub(super) fn output(program: &Path, arguments: &[&str], limit: Duration) -> Option<Vec<u8>> {
+pub(crate) fn output(program: &Path, arguments: &[&str], limit: Duration) -> Option<Vec<u8>> {
     let mut command = Command::new(program);
     command
         .args(arguments)

@@ -25,7 +25,7 @@ use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use cli::{Cli, Command};
-use commands::{Context, audio, dvs, library, live, midi, settings, test};
+use commands::{Context, audio, dvs, library, live, midi, settings, test, usb};
 use error::{CliError, CliResult, EXIT_ERROR, EXIT_USAGE};
 use output::Output;
 use slktr_ipc::{ENDPOINT_ENV, Redactor, TCP_ENV, TOKEN_ENV, TargetError, TargetSettings};
@@ -114,6 +114,7 @@ fn run(cli: Cli, matches: &ArgMatches, out: Output) -> CliResult {
         Command::Record(command) => live::record(&ctx, command),
         Command::Test(args) => test::test(&ctx, args),
         Command::Library(command) => library::library(&ctx, command),
+        Command::Usb(command) => usb::usb(&ctx, command),
         Command::Crates(command) => library::crates(&ctx, command),
         Command::SmartCrates(command) => library::smart_crates(&ctx, command),
     }

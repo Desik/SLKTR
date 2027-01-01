@@ -4,9 +4,11 @@ use super::transfer::words::{self, pick};
 use super::transfer::{ListKind, Notice, Tab, View};
 use super::*;
 use crate::deck_load_tests::TempDir;
+use crate::transfer::usb::{DriveList, ExportTo, UsbPlanState};
 use crate::ui::settings::SettingsTab;
 use slktr_core::exchange::detect::{Places, System};
 use slktr_core::exchange::{ExchangeFormat, ImportMode, MarkResult, SourceStatus, WarningKind};
+use slktr_core::usb_export::{UsbDrive, UsbList, UsbStop};
 use std::fs;
 
 fn places(root: &Path) -> Places {
@@ -398,6 +400,231 @@ fn a_line_of_left_out_loses_no_name() {
     }
 }
 
+/// A made-up drive for USB export tests. Nothing here asks the real computer for a drive.
+fn made_up_drive(
+    dir: &TempDir,
+    id: &str,
+) -> (
+    PathBuf,
+    UsbDrive,
+    impl Fn(&Path) -> Option<String> + Send + Sync + 'static,
+) {
+    let root = dir.0.join("usb-drive");
+    fs::create_dir_all(&root).unwrap();
+    let drive = UsbDrive {
+        root: root.clone(),
+        id: id.to_owned(),
+        label: "MADE UP".into(),
+        format: "exFAT".into(),
+        free: 2_000_000_000,
+        size: 4_000_000_000,
+        removable: true,
+    };
+    let id = id.to_owned();
+    (root, drive, move |_path: &Path| Some(id.clone()))
+}
+
+/// USB export: check writes nothing, copy writes the drive, a second check skips, and replacing
+/// lists another program changed needs the question and keeps a copy on the computer.
+#[test]
+fn usb_export_checks_first_copies_then_skips_and_asks_before_replacing_lists() {
+    let dir = TempDir::new("transfer-usb");
+    let mut state = open(&dir);
+    let icons = dir.0.join("home/Music");
+    let wav = dir.wav("home/Music/one.wav", 1);
+    let xml = dir.0.join("rekordbox.xml");
+    rekordbox(&xml, &[(wav.clone(), None)]);
+    state.open_transfer(Tab::Import);
+    state.import_path(xml);
+    until(&mut state, "review", ready);
+    state.confirm_import();
+    until(&mut state, "import", imported);
+    state.close_editor();
+    assert!(icons.join("one.wav").is_file());
+
+    let (root, drive, identity) = made_up_drive(&dir, "drive-a");
+    state.transfer.usb_drives = Some(Ok(vec![drive]));
+    state.transfer.usb_identity = Some(Arc::new(identity));
+    state.open_transfer(Tab::Export);
+    state.set_export_to(ExportTo::Usb);
+    let planned = |state: &State| matches!(state.transfer.usb.ready().map(|ready| &ready.shown), Some(shown) if shown.new == 1);
+    until(&mut state, "usb plan", planned);
+    assert!(!root.join("SLKTR").exists(), "a check writes nothing");
+    assert!(!root.join("_Serato_").exists());
+    let before = fs::read(&wav).unwrap();
+
+    // COPY writes the music, M3U8, Rekordbox XML and the manifest.
+    state.confirm_usb_copy();
+    assert!(matches!(state.transfer.view, View::UsbCopying));
+    until(&mut state, "usb done", |state| {
+        matches!(state.transfer.view, View::UsbDone(_))
+    });
+    let View::UsbDone(done) = &state.transfer.view else {
+        panic!()
+    };
+    assert_eq!((done.copied, done.unchanged), (1, 0));
+    assert!(root.join("SLKTR/slktr-usb.json").is_file());
+    assert!(root.join("SLKTR/Playlists").is_dir());
+    assert!(root.join("SLKTR/rekordbox.xml").is_file());
+    assert_eq!(fs::read(&wav).unwrap(), before, "the original is only read");
+    let copied: Vec<_> = fs::read_dir(root.join("SLKTR/Music"))
+        .unwrap()
+        .flat_map(|folder| fs::read_dir(folder.unwrap().path()).unwrap())
+        .map(|file| file.unwrap().path())
+        .collect();
+    assert_eq!(copied.len(), 1);
+    assert_eq!(fs::read(&copied[0]).unwrap(), before);
+
+    // A second check finds it unchanged and copies nothing.
+    state.close_editor();
+    state.open_transfer(Tab::Export);
+    let unchanged = |state: &State| matches!(state.transfer.usb.ready().map(|ready| &ready.shown), Some(shown) if shown.unchanged == 1 && shown.new == 0);
+    until(&mut state, "usb unchanged", unchanged);
+    state.confirm_usb_copy();
+    until(&mut state, "usb done", |state| {
+        matches!(state.transfer.view, View::UsbDone(_))
+    });
+    let View::UsbDone(done) = &state.transfer.view else {
+        panic!()
+    };
+    assert_eq!((done.copied, done.unchanged), (0, 1));
+
+    // Even with Serato initially off, a foreign library blocks selection.
+    state.close_editor();
+    fs::create_dir(root.join("_Serato_")).unwrap();
+    state.open_transfer(Tab::Export);
+    until(&mut state, "usb foreign library", unchanged);
+    assert!(state.transfer.usb.ready().unwrap().shown.serato_blocked());
+    state.toggle_usb_list(UsbList::Serato);
+    assert!(!state.transfer.usb.lists.serato);
+    fs::remove_dir(root.join("_Serato_")).unwrap();
+
+    // Serato crates are written only when asked. Then Serato changes one on the drive.
+    state.close_editor();
+    state.open_transfer(Tab::Export);
+    until(&mut state, "usb plan", unchanged);
+    state.toggle_usb_list(UsbList::Serato);
+    let serato = |state: &State| matches!(state.transfer.usb.ready().map(|ready| &ready.shown), Some(shown) if shown.lists.serato);
+    until(&mut state, "usb serato plan", serato);
+    assert!(state.transfer.usb.ready().unwrap().shown.lists.rekordbox);
+    state.confirm_usb_copy();
+    until(&mut state, "usb done", |state| {
+        matches!(state.transfer.view, View::UsbDone(_))
+    });
+    let crates = root.join("_Serato_/Subcrates");
+    let crate_file = fs::read_dir(&crates)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .next()
+        .expect("a crate");
+    fs::write(&crate_file, b"changed in Serato").unwrap();
+    state.close_editor();
+    state.open_transfer(Tab::Export);
+    let changed = |state: &State| matches!(state.transfer.usb.ready().map(|ready| &ready.shown), Some(shown) if shown.changed_lists.len() == 1);
+    until(&mut state, "usb changed list", changed);
+    // COPY without REPLACE keeps Serato's version and says so.
+    state.confirm_usb_copy();
+    until(&mut state, "usb done", |state| {
+        matches!(state.transfer.view, View::UsbDone(_))
+    });
+    let View::UsbDone(done) = &state.transfer.view else {
+        panic!()
+    };
+    assert_eq!(done.kept_lists.len(), 1);
+    assert_eq!(fs::read(&crate_file).unwrap(), b"changed in Serato");
+
+    // REPLACE asks first. CANCEL keeps it. The second time a copy is saved on the computer.
+    state.close_editor();
+    state.open_transfer(Tab::Export);
+    until(&mut state, "usb changed list", changed);
+    state.ask_usb_replace_lists();
+    assert_eq!(state.confirmation(), Some(&PendingModal::ReplaceUsbLists));
+    state.resolve_usb_replace_lists(false);
+    assert!(!state.transfer.usb.replace_lists);
+    assert_eq!(fs::read(&crate_file).unwrap(), b"changed in Serato");
+    state.ask_usb_replace_lists();
+    state.resolve_usb_replace_lists(true);
+    assert!(state.transfer.usb.replace_lists);
+    until(&mut state, "usb replace plan", |state| {
+        matches!(state.transfer.usb.plan, UsbPlanState::Waiting)
+            || state.transfer.usb.ready().is_some()
+    });
+    until(&mut state, "usb plan", |state| {
+        state.transfer.usb.ready().is_some()
+    });
+    state.confirm_usb_copy();
+    until(&mut state, "usb done", |state| {
+        matches!(state.transfer.view, View::UsbDone(_))
+    });
+    let View::UsbDone(done) = &state.transfer.view else {
+        panic!()
+    };
+    assert_ne!(fs::read(&crate_file).unwrap(), b"changed in Serato");
+    let copies = done.copies.clone().expect("copies of the replaced crate");
+    assert!(
+        copies.starts_with(dir.0.join("config/backups")),
+        "{copies:?}"
+    );
+}
+
+/// GO ON never copies to another drive that took the letter of the stopped one.
+#[test]
+fn usb_go_on_refuses_another_drive_at_the_letter() {
+    let dir = TempDir::new("transfer-usb-other");
+    let mut state = open(&dir);
+    state.transfer.export.to = ExportTo::Usb;
+    let (root, drive, identity) = made_up_drive(&dir, "drive-b");
+    let usb = &mut state.transfer.usb;
+    usb.searched = true;
+    usb.drives = DriveList::Ready(vec![drive.clone()]);
+    usb.drive = Some(drive.root.clone());
+    usb.expected_id = Some("drive-a".into());
+    usb.stopped = Some(crate::transfer::usb::UsbStopped {
+        drive: drive.clone(),
+        stop: UsbStop::Cancelled,
+        copied: 3,
+        total: 5,
+    });
+    state.transfer.view = View::UsbStopped(Box::new(crate::transfer::usb::UsbStopped {
+        drive,
+        stop: UsbStop::Cancelled,
+        copied: 3,
+        total: 5,
+    }));
+    state.transfer.usb_identity = Some(Arc::new(identity));
+    // One track in the library, so the check has something to plan.
+    let wav = dir.wav("home/Music/two.wav", 1);
+    let xml = dir.0.join("rekordbox.xml");
+    rekordbox(&xml, &[(wav, None)]);
+    state.open_transfer(Tab::Import);
+    state.import_path(xml);
+    until(&mut state, "review", ready);
+    state.confirm_import();
+    until(&mut state, "import", imported);
+    state.close_editor();
+    // Back on the stopped view with the other drive at the same place.
+    let usb = &mut state.transfer.usb;
+    usb.expected_id = Some("drive-a".into());
+    usb.stopped = Some(crate::transfer::usb::UsbStopped {
+        drive: usb.selected_drive().cloned().unwrap(),
+        stop: UsbStop::Cancelled,
+        copied: 3,
+        total: 5,
+    });
+    let stopped = usb.stopped.clone().unwrap();
+    state.transfer.view = View::UsbStopped(Box::new(stopped));
+    state.go_on_usb();
+    until(
+        &mut state,
+        "other drive",
+        |state| matches!(&state.transfer.view, View::UsbStopped(stopped) if stopped.stop == UsbStop::OtherDrive),
+    );
+    assert!(
+        !root.join("SLKTR").exists(),
+        "nothing was written to the other drive"
+    );
+}
+
 /// A library that SLKTR cannot read is listed with the reason and without a button.
 #[test]
 fn a_blocked_library_has_a_reason_and_no_button() {
@@ -444,6 +671,21 @@ fn every_view_draws_in_both_languages() {
         "replace",
         "exporting",
         "exported",
+        "usb",
+        "usb-other",
+        "usb-both",
+        "usb-changed",
+        "usb-changed-ask",
+        "usb-nospace",
+        "usb-nodrive",
+        "usb-newer",
+        "usb-names",
+        "usb-copying",
+        "usb-done",
+        "usb-cancelled",
+        "usb-removed",
+        "usb-otherdrive",
+        "usb-full",
     ];
     for locale in [Locale::En, Locale::Es] {
         for stage in stages {
@@ -468,6 +710,7 @@ fn every_view_draws_in_both_languages() {
             let question = match stage {
                 "large-ask" => Some("large-removal-confirm"),
                 "cues-ask" => Some("change-files-confirm"),
+                "usb-changed-ask" => Some("usb-replace-lists-confirm"),
                 _ => None,
             };
             if let Some(key) = question {
@@ -483,4 +726,119 @@ fn every_view_draws_in_both_languages() {
             );
         }
     }
+}
+
+/// GO ON after CANCEL starts the check with a clear cancel flag, and a failed check frees GO ON.
+#[test]
+fn usb_go_on_resumes_after_cancel_and_is_not_stuck_by_a_failed_check() {
+    let dir = TempDir::new("transfer-usb-goon");
+    let mut state = open(&dir);
+    let wav = dir.wav("home/Music/one.wav", 1);
+    let xml = dir.0.join("rekordbox.xml");
+    rekordbox(&xml, &[(wav, None)]);
+    state.open_transfer(Tab::Import);
+    state.import_path(xml);
+    until(&mut state, "review", ready);
+    state.confirm_import();
+    until(&mut state, "import", imported);
+    state.close_editor();
+
+    let (root, drive, identity) = made_up_drive(&dir, "drive-a");
+    state.transfer.usb_drives = Some(Ok(vec![drive.clone()]));
+    state.transfer.usb_identity = Some(Arc::new(identity));
+    state.open_transfer(Tab::Export);
+    state.set_export_to(ExportTo::Usb);
+    until(&mut state, "usb plan", |state| {
+        state.transfer.usb.ready().is_some()
+    });
+    state.confirm_usb_copy();
+    until(&mut state, "usb done", |state| {
+        matches!(state.transfer.view, View::UsbDone(_))
+    });
+
+    // A stopped copy after CANCEL: the cancel flag is still set, the way CANCEL leaves it.
+    state.transfer.cancel.store(true, Ordering::Relaxed);
+    let stopped = crate::transfer::usb::UsbStopped {
+        drive: drive.clone(),
+        stop: UsbStop::Cancelled,
+        copied: 0,
+        total: 0,
+    };
+    state.transfer.usb.expected_id = Some("drive-a".into());
+    state.transfer.usb.stopped = Some(stopped.clone());
+    state.transfer.usb.plan = UsbPlanState::Waiting;
+    state.transfer.view = View::UsbStopped(Box::new(stopped));
+    state.go_on_usb();
+    assert!(state.transfer.usb.resume);
+    until(&mut state, "usb resumed", |state| {
+        matches!(state.transfer.view, View::UsbDone(_))
+    });
+    assert!(root.join("SLKTR/slktr-usb.json").is_file());
+
+    // A check that cannot run clears GO ON, so it can be pressed again.
+    let stopped = crate::transfer::usb::UsbStopped {
+        drive: drive.clone(),
+        stop: UsbStop::Cancelled,
+        copied: 0,
+        total: 0,
+    };
+    state.transfer.usb.expected_id = Some("drive-a".into());
+    state.transfer.usb.stopped = Some(stopped.clone());
+    state.transfer.usb.plan = UsbPlanState::Waiting;
+    state.transfer.view = View::UsbStopped(Box::new(stopped));
+    state.transfer.export.everything = false;
+    state.transfer.export.chosen.clear();
+    state.go_on_usb();
+    assert!(!state.transfer.usb.resume, "GO ON must be free again");
+    assert!(matches!(state.transfer.view, View::UsbStopped(_)));
+    assert!(matches!(
+        state
+            .transfer
+            .usb
+            .stopped
+            .as_ref()
+            .map(|stopped| &stopped.stop),
+        Some(UsbStop::Failed(_))
+    ));
+}
+
+/// A snapshot without the ID of a real drive cannot GO ON, so it never starts a real copy.
+#[test]
+fn usb_go_on_does_nothing_without_the_drive_id_of_a_real_run() {
+    let mut state = State::with_library(None);
+    state.settings.locale = Locale::En;
+    state.stage_transfer("usb-cancelled");
+    assert!(matches!(state.transfer.view, View::UsbStopped(_)));
+    assert!(state.transfer.usb.expected_id.is_none());
+    state.go_on_usb();
+    assert!(!state.transfer.usb.resume);
+    assert!(matches!(state.transfer.view, View::UsbStopped(_)));
+    let ready = state
+        .transfer
+        .usb
+        .ready()
+        .expect("the made-up check is still there");
+    assert!(ready.plan.is_none());
+}
+
+/// The question before replacing lists names Serato only when the lists are Serato crates.
+#[test]
+fn the_replace_lists_question_names_the_right_program() {
+    let crates = vec![
+        "_Serato_/Subcrates/A.crate".to_owned(),
+        "_Serato_/Subcrates/B.crate".to_owned(),
+    ];
+    let (title, detail, caption) = words::replace_lists_question(Locale::En, &crates);
+    assert_eq!(title, "REPLACE 2 SERATO CRATES?");
+    assert!(detail.contains("Serato"), "{detail}");
+    assert_eq!(caption, "REPLACE 2 CRATES");
+    let other = vec!["SLKTR/rekordbox.xml".to_owned()];
+    let (title, detail, caption) = words::replace_lists_question(Locale::En, &other);
+    assert_eq!(title, "REPLACE 1 LIST ON THE DRIVE?");
+    assert!(!detail.contains("Serato"), "{detail}");
+    assert!(detail.contains("other programs"), "{detail}");
+    assert_eq!(caption, "REPLACE 1 LIST");
+    let (title, detail, _) = words::replace_lists_question(Locale::Es, &other);
+    assert!(title.contains("LISTA"), "{title}");
+    assert!(detail.contains("otros programas"), "{detail}");
 }

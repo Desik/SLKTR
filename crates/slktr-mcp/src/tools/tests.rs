@@ -19,7 +19,7 @@ fn samples(name: &str, schema: &Value) -> Vec<Value> {
     vec![match (name, schema["type"].as_str()) {
         ("key", _) => json!("8A"),
         ("paths", _) => json!([absolute]),
-        ("source" | "path" | "backup" | "folder", _) => json!(absolute),
+        ("source" | "path" | "backup" | "folder" | "drive", _) => json!(absolute),
         ("folders", _) => json!([absolute]),
         ("rules", _) => json!([{ "field": "bpm", "min": 90 }]),
         ("hpf_hz", _) => json!(90.0),
@@ -40,6 +40,167 @@ fn samples(name: &str, schema: &Value) -> Vec<Value> {
         },
         _ => json!("x"),
     }]
+}
+
+/// A temporary library with two tracks in the crate `Set`, and a made-up drive folder.
+struct UsbLab {
+    root: std::path::PathBuf,
+    library: std::path::PathBuf,
+    db: std::path::PathBuf,
+    drive_root: std::path::PathBuf,
+}
+
+impl Drop for UsbLab {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl UsbLab {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "slktr-mcp-usb-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let library = root.join("library");
+        let music = root.join("music");
+        let drive_root = root.join("drive");
+        for folder in [&library, &music, &drive_root] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(music.join("a.mp3"), b"aaaa").unwrap();
+        std::fs::write(music.join("b.mp3"), b"bbbb").unwrap();
+        let db = library.join("library.db");
+        slktr_core::ops::scan::run(&db, std::slice::from_ref(&music), &mut |_| {}).unwrap();
+        let mut handle = slktr_core::db::LibraryDb::open(&db).unwrap();
+        handle
+            .set_crate_tracks("Set", &[music.join("a.mp3"), music.join("b.mp3")])
+            .unwrap();
+        drop(handle);
+        Self {
+            root,
+            library,
+            db,
+            drive_root,
+        }
+    }
+
+    fn engine(&self) -> UsbTestEngine {
+        UsbTestEngine {
+            drive: slktr_core::usb_export::UsbDrive {
+                root: self.drive_root.clone(),
+                id: String::new(),
+                label: "TEST".into(),
+                format: "exFAT".into(),
+                free: 100_000_000,
+                size: 200_000_000,
+                removable: true,
+            },
+        }
+    }
+}
+
+/// The real USB engine with a made-up drive and identity, never the system's drives.
+struct UsbTestEngine {
+    drive: slktr_core::usb_export::UsbDrive,
+}
+
+impl slktr_core::ops::usb::UsbEngine for UsbTestEngine {
+    fn drives(&self) -> Result<Vec<slktr_core::usb_export::UsbDrive>, String> {
+        Ok(vec![self.drive.clone()])
+    }
+
+    fn plan(
+        &self,
+        exchange: slktr_core::exchange::LibraryExchange,
+        chosen: &[String],
+        drive: &slktr_core::usb_export::UsbDrive,
+        options: &slktr_core::usb_export::UsbOptions,
+        progress: &mut dyn FnMut(slktr_core::usb_export::UsbProgress),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<slktr_core::usb_export::UsbPlan, slktr_core::usb_export::UsbStop> {
+        let identity = |_: &std::path::Path| Some("made-up".to_owned());
+        slktr_core::usb_export::plan_with(
+            exchange, chosen, drive, options, progress, cancelled, &identity,
+        )
+    }
+
+    fn run(
+        &self,
+        plan: &slktr_core::usb_export::UsbPlan,
+        backups: &std::path::Path,
+        progress: &mut dyn FnMut(slktr_core::usb_export::UsbProgress),
+        cancelled: &dyn Fn() -> bool,
+    ) -> slktr_core::usb_export::UsbReport {
+        let identity = |_: &std::path::Path| Some("made-up".to_owned());
+        slktr_core::usb_export::run_with(plan, backups, progress, cancelled, &identity)
+    }
+}
+
+#[test]
+fn usb_export_is_a_dry_run_by_default_and_applies_only_when_asked() {
+    let lab = UsbLab::new();
+    let ctx = Context {
+        db: lab.db.clone(),
+        target: Err("broken".into()),
+        no_reload: true,
+    };
+    let engine = lab.engine();
+    let drive = lab.drive_root.display().to_string();
+    let call = |more: Value| {
+        let mut args = json!({"drive": drive});
+        args.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let args: transfer::UsbExportArgs = args::decode(args).unwrap();
+        transfer::usb_export_with(&ctx, args, &engine, &|| false).unwrap()
+    };
+
+    // The dry run tells everything and writes nothing.
+    let told = call(json!({"crates": ["Set"], "lists": []}));
+    assert_eq!(
+        (&told["applied"], &told["dry_run"], &told["counts"]["new"]),
+        (&json!(false), &json!(true), &json!(2))
+    );
+    assert_eq!((&told["copied"], &told["lists"]), (&json!(0), &json!(0)));
+    assert!(told["changed_lists"].as_array().unwrap().is_empty());
+    assert_eq!(told["drive"]["file_system"], "exfat");
+    assert!(std::fs::read_dir(&lab.drive_root).unwrap().next().is_none());
+
+    // Apply copies the music and writes the M3U8 playlist.
+    let done = call(json!({"crates": ["Set"], "apply": true}));
+    assert_eq!(
+        (&done["applied"], &done["dry_run"], &done["copied"]),
+        (&json!(true), &json!(false), &json!(2))
+    );
+    assert_eq!(done["counts"]["new"], 2);
+    assert!(done["failed"].as_array().unwrap().is_empty());
+    assert!(done["stopped"].is_null());
+    let playlists: Vec<_> = std::fs::read_dir(lab.drive_root.join("SLKTR/Playlists"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(playlists.len(), 1, "{playlists:?} {done}");
+    assert_eq!(playlists[0].extension().unwrap().to_string_lossy(), "m3u8");
+    assert!(
+        !lab.library.join("backups").exists(),
+        "no list was replaced, so no copy was saved"
+    );
+
+    // Routing sends the tool name to the USB handler, which needs an absolute drive.
+    let error = super::call(
+        &ctx,
+        "slktr_usb_export",
+        json!({"drive": "drive", "apply": true}),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, ToolError::InvalidParams(message) if message.contains("must be absolute")),
+        "{error:?}"
+    );
 }
 
 /// A handler that accepts its arguments goes on to `Failed`, as there is nothing to work on.
@@ -240,4 +401,9 @@ fn bad_arguments_and_rules_are_refused_before_anything_happens() {
             );
         }
     }
+}
+
+#[test]
+fn experimental_usb_format_is_cli_only() {
+    assert!(serde_json::from_value::<transfer::UsbListArg>(json!("engine_dj")).is_err());
 }

@@ -22,7 +22,7 @@ pub struct Volume {
 
 /// What a folder with a library is.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Drive {
+pub(crate) enum Drive {
     /// Not the root of a drive, for example a copy on the hard disk. Its path is its identity.
     Folder,
     Known(Volume),
@@ -66,7 +66,7 @@ pub(super) fn below<'a>(key: &'a str, folder: &str) -> Option<&'a str> {
 }
 
 /// Asks the system. Waits for the drive, for some seconds at most.
-pub(super) fn drive_at(root: &Path) -> Drive {
+pub(crate) fn drive_at(root: &Path) -> Drive {
     let id = if cfg!(windows) {
         match windows_letter(root) {
             Some(letter) => windows_id(letter),

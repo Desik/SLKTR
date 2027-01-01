@@ -32,12 +32,12 @@ fn failed(message: impl Into<String>) -> OpError {
     OpError::Failed(message.into())
 }
 
-fn open(db: &Path) -> OpResult<(LibraryDb, &Path)> {
+pub(super) fn open(db: &Path) -> OpResult<(LibraryDb, &Path)> {
     let config = config_dir(db)?;
     Ok((LibraryDb::open(db)?, config))
 }
 
-fn texts(warnings: &Warnings) -> Vec<String> {
+pub(super) fn texts(warnings: &Warnings) -> Vec<String> {
     warnings.iter().map(|warning| warning.text()).collect()
 }
 
@@ -272,7 +272,7 @@ pub struct NotChanged {
     pub reason: String,
 }
 
-fn selection(db: &LibraryDb, wanted: &[String]) -> OpResult<ExportSelection> {
+pub(super) fn selection(db: &LibraryDb, wanted: &[String]) -> OpResult<ExportSelection> {
     if wanted.is_empty() {
         return Ok(ExportSelection::Everything);
     }

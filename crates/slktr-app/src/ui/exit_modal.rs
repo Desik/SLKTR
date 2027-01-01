@@ -28,6 +28,8 @@ enum ConfirmKind {
     DiscardRecording,
     LargeRemoval,
     ChangeMusicFiles,
+    ReplaceUsbLists,
+    ReplaceUsbTracks,
 }
 
 impl ConfirmKind {
@@ -42,6 +44,8 @@ impl ConfirmKind {
             PendingModal::DiscardRecording(_) => Some(Self::DiscardRecording),
             PendingModal::LargeRemoval => Some(Self::LargeRemoval),
             PendingModal::ChangeMusicFiles => Some(Self::ChangeMusicFiles),
+            PendingModal::ReplaceUsbLists => Some(Self::ReplaceUsbLists),
+            PendingModal::ReplaceUsbTracks => Some(Self::ReplaceUsbTracks),
             _ => None,
         }
     }
@@ -82,11 +86,15 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
     let asked;
     let mut confirm_caption = String::new();
     let (title, detail) = match kind {
-        ConfirmKind::LargeRemoval | ConfirmKind::ChangeMusicFiles => {
-            let (title, detail, caption) = if matches!(kind, ConfirmKind::LargeRemoval) {
-                transfer_modal::removal_question(state)
-            } else {
-                transfer_modal::cues_question(state)
+        ConfirmKind::LargeRemoval
+        | ConfirmKind::ChangeMusicFiles
+        | ConfirmKind::ReplaceUsbLists
+        | ConfirmKind::ReplaceUsbTracks => {
+            let (title, detail, caption) = match kind {
+                ConfirmKind::LargeRemoval => transfer_modal::removal_question(state),
+                ConfirmKind::ChangeMusicFiles => transfer_modal::cues_question(state),
+                ConfirmKind::ReplaceUsbLists => transfer_modal::usb_lists_question(state),
+                _ => transfer_modal::usb_tracks_question(state),
             };
             (asked, confirm_caption) = (title, caption);
             (asked.as_str(), detail)
@@ -212,6 +220,8 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         ConfirmKind::DiscardRecording => |state| state.resolve_discard_take(false),
         ConfirmKind::LargeRemoval => |state| state.resolve_large_removal(false),
         ConfirmKind::ChangeMusicFiles => |state| state.resolve_change_music_files(false),
+        ConfirmKind::ReplaceUsbLists => |state| state.resolve_usb_replace_lists(false),
+        ConfirmKind::ReplaceUsbTracks => |state| state.resolve_usb_replace_tracks(false),
     };
     let (cancel, confirm) = match kind {
         ConfirmKind::Stop => (
@@ -286,6 +296,52 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 .tooltip(TooltipId::TransferCues)
                 .on_press(|state: &mut State| state.resolve_change_music_files(true)),
         ),
+        ConfirmKind::ReplaceUsbLists => (
+            modal_button(p, "usb-replace-lists-cancel", cancel_caption(state), None).text_tooltip(
+                tr("Keep them on the drive", "Conservarlas en la unidad"),
+                Some(tr(
+                    "The lists on the drive stay as they are.",
+                    "Las listas de la unidad siguen igual.",
+                )),
+            ),
+            modal_button(
+                p,
+                "usb-replace-lists-confirm",
+                &confirm_caption,
+                Some(p.red),
+            )
+            .text_tooltip(
+                tr("Replace the lists", "Reemplazar las listas"),
+                Some(tr(
+                    "SLKTR saves a copy on this computer first.",
+                    "SLKTR guarda antes una copia en este equipo.",
+                )),
+            )
+            .on_press(|state: &mut State| state.resolve_usb_replace_lists(true)),
+        ),
+        ConfirmKind::ReplaceUsbTracks => (
+            modal_button(p, "usb-replace-tracks-cancel", cancel_caption(state), None).text_tooltip(
+                tr("Keep them on the drive", "Conservarlas en la unidad"),
+                Some(tr(
+                    "The copies on the drive stay as they are.",
+                    "Las copias de la unidad siguen igual.",
+                )),
+            ),
+            modal_button(
+                p,
+                "usb-replace-tracks-confirm",
+                &confirm_caption,
+                Some(p.red),
+            )
+            .text_tooltip(
+                tr("Replace the copies", "Reemplazar las copias"),
+                Some(tr(
+                    "The music on this computer stays as it is.",
+                    "La música de este equipo sigue igual.",
+                )),
+            )
+            .on_press(|state: &mut State| state.resolve_usb_replace_tracks(true)),
+        ),
         ConfirmKind::RemoveFolder => (
             modal_button(p, "remove-folder-cancel", "CANCEL", None)
                 .label("Cancel removing the folder")
@@ -323,6 +379,10 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         ConfirmKind::DiscardRecording => ("discard-recording-dialog", "discard-recording-overlay"),
         ConfirmKind::LargeRemoval => ("large-removal-dialog", "large-removal-overlay"),
         ConfirmKind::ChangeMusicFiles => ("change-files-dialog", "change-files-overlay"),
+        ConfirmKind::ReplaceUsbLists => ("usb-replace-lists-dialog", "usb-replace-lists-overlay"),
+        ConfirmKind::ReplaceUsbTracks => {
+            ("usb-replace-tracks-dialog", "usb-replace-tracks-overlay")
+        }
     };
     let card = col()
         .key(card_key)

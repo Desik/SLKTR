@@ -3,6 +3,7 @@
 mod apple_music;
 mod detect;
 mod engine_dj;
+mod engine_dj_write;
 mod export;
 mod formats;
 mod import;

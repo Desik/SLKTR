@@ -4,7 +4,7 @@ use super::file::read_limited;
 use super::file_marks::MarkPlan;
 use super::m3u8::{self, PathMode, Rendered};
 use super::model::{ExchangeFormat, ExchangePlaylist, LibraryExchange};
-use super::warning::WarningKind;
+use super::warning::{WarningKind, Warnings};
 use super::{ExportReport, rekordbox, serato, traktor};
 use std::collections::HashSet;
 use std::fs;
@@ -78,7 +78,7 @@ pub fn plan_export(
         ExchangeFormat::Rekordbox => (rekordbox::plan(exchange, path)?, existing(path)),
         ExchangeFormat::Traktor => (traktor::plan(exchange, path)?, existing(path)),
         ExchangeFormat::M3u8 => {
-            let (report, files) = playlists(exchange, target)?;
+            let (report, files) = playlists(exchange, target, true)?;
             let taken = files.iter().filter(|file| file.state == FileState::Other);
             (report, taken.map(|file| name_of(&file.path)).collect())
         }
@@ -124,7 +124,7 @@ pub fn run_export(
             traktor::write(exchange, path)
         }
         ExchangeFormat::M3u8 => {
-            let (report, files) = playlists(exchange, target)?;
+            let (report, files) = playlists(exchange, target, true)?;
             let taken = files.iter().filter(|file| file.state == FileState::Other);
             refuse(&taken.map(|file| name_of(&file.path)).collect::<Vec<_>>())?;
             create_folder(path)?;
@@ -180,6 +180,7 @@ struct PlaylistFile {
 fn playlists(
     exchange: &LibraryExchange,
     target: &ExportTarget,
+    probe_existing: bool,
 ) -> Result<(ExportReport, Vec<PlaylistFile>), String> {
     let mut warnings = exchange.warnings.clone();
     let mut files: Vec<PlaylistFile> = Vec::new();
@@ -222,14 +223,19 @@ fn playlists(
         let list = m3u8::render(exchange, &alone, &path, mode)?;
         warnings.extend(&list.warnings);
         written.extend(list.written.iter().cloned());
-        let state = match path.symlink_metadata() {
-            Err(_) => FileState::New,
-            Ok(_) => {
-                let limit = list.text.len() as u64;
-                if read_limited(&path, limit).is_ok_and(|old| old == list.text.as_bytes()) {
-                    FileState::Same
-                } else {
-                    FileState::Other
+        // On a USB drive the caller checks the lists itself and never follows a link there.
+        let state = if !probe_existing {
+            FileState::New
+        } else {
+            match path.symlink_metadata() {
+                Err(_) => FileState::New,
+                Ok(_) => {
+                    let limit = list.text.len() as u64;
+                    if read_limited(&path, limit).is_ok_and(|old| old == list.text.as_bytes()) {
+                        FileState::Same
+                    } else {
+                        FileState::Other
+                    }
                 }
             }
         };
@@ -250,6 +256,32 @@ fn playlists(
     Ok((report, files))
 }
 
+/// The lists of a USB drive, with the file name and contents of each. `exchange` has the paths on
+/// the drive already.
+pub(crate) type Lists = (Vec<(String, Vec<u8>)>, Warnings);
+
+/// M3U8 playlists for the folder `folder`, with paths that start there. Writes nothing.
+pub(crate) fn playlists_for_drive(
+    exchange: &LibraryExchange,
+    folder: &Path,
+) -> Result<Lists, String> {
+    let target = ExportTarget {
+        format: ExchangeFormat::M3u8,
+        path: folder.to_owned(),
+        relative: true,
+    };
+    let (report, files) = playlists(exchange, &target, false)?;
+    let files = files
+        .into_iter()
+        .map(|file| (name_of(&file.path), file.list.text.into_bytes()));
+    Ok((files.collect(), report.warnings))
+}
+
+/// Serato crates for a `_Serato_` folder. Writes nothing.
+pub(crate) fn crates_for_drive(exchange: &LibraryExchange, folder: &Path) -> Result<Lists, String> {
+    serato::render(exchange, folder)
+}
+
 /// A failure removes the new files written so far.
 fn save_playlists(files: &[PlaylistFile]) -> Result<(), String> {
     for (done, file) in files.iter().enumerate() {
@@ -266,4 +298,55 @@ fn save_playlists(files: &[PlaylistFile]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::model::ExchangeTrack;
+    use super::*;
+
+    /// The lists of a USB drive never look at what is on the drive, so a link there is not read.
+    #[test]
+    fn the_drive_lists_are_never_probed_on_disk() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp = std::env::temp_dir().join(format!(
+            "slktr-playlists-probe-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let song = temp.join("song.mp3");
+        fs::write(&song, b"bytes").unwrap();
+        let mut exchange = LibraryExchange::new(ExchangeFormat::Slktr, "Test");
+        exchange.tracks = vec![ExchangeTrack {
+            path: song,
+            title: Some("Song".into()),
+            ..ExchangeTrack::default()
+        }];
+        exchange.playlists = vec![ExchangePlaylist {
+            tracks: vec![0],
+            ..ExchangePlaylist::new("Set")
+        }];
+        let target = ExportTarget {
+            format: ExchangeFormat::M3u8,
+            path: temp.join("lists"),
+            relative: true,
+        };
+        // A normal export looks at what is there.
+        let (_, files) = playlists(&exchange, &target, true).unwrap();
+        fs::create_dir_all(&target.path).unwrap();
+        for file in &files {
+            fs::write(&file.path, &file.list.text).unwrap();
+        }
+        let (_, probed) = playlists(&exchange, &target, true).unwrap();
+        assert!(probed[0].state == FileState::Same);
+        // The USB drive path never does.
+        let (_, unprobed) = playlists(&exchange, &target, false).unwrap();
+        assert!(unprobed.iter().all(|file| file.state == FileState::New));
+        let (lists, _) = playlists_for_drive(&exchange, &target.path).unwrap();
+        assert_eq!(lists.len(), 1);
+        assert!(lists[0].0.ends_with(".m3u8"));
+        let _ = fs::remove_dir_all(&temp);
+    }
 }
