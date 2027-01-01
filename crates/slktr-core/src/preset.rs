@@ -13,7 +13,7 @@ use crate::audio::routing::{
 use crate::midi::mapping::{MappingProfile, MappingTable, RelativeEncoding};
 use crate::midi::presets::validate_preset_name;
 use crate::params::{IsolatorMode, ParamId, ParamStore};
-use crate::recording::export::ExportChoices;
+use crate::recording::export::{ExportChoices, Mp3Encoder};
 pub use crate::tooltips::{Locale, TooltipMode};
 use crate::track_meta::KeyNotation;
 use serde::de::DeserializeOwned;
@@ -891,6 +891,9 @@ pub struct AppSettings {
     /// The choices of the last export.
     #[serde(default)]
     pub record_export: ExportChoices,
+    /// The program that makes MP3 files. Older files load as the built-in encoder.
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub mp3_encoder: Mp3Encoder,
     /// MIDI ports, LED feedback and soft-takeover. Older files load with the defaults.
     #[serde(default)]
     pub midi: MidiSettings,
@@ -981,6 +984,7 @@ impl Default for AppSettings {
             record_track_seconds: default_track_seconds(),
             record_quick_save: false,
             record_export: ExportChoices::default(),
+            mp3_encoder: Mp3Encoder::default(),
             midi: MidiSettings::default(),
             key_notation: KeyNotation::Standard,
             library_sidebar_width: SIDEBAR_WIDTH_DEFAULT,

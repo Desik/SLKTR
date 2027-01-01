@@ -25,7 +25,7 @@ If **Audio Routing** has changes that you have not applied, Settings does not cl
 | Section | What it holds |
 | --- | --- |
 | **Audio Routing** | Speakers, headphones, booth and inputs. See [Audio Setup](audio-setup.md). |
-| **Recording** | Multitrack, Quick Save, the save folder and the tracklist. See [Record your mix](mic-effects-and-sampler.md#record-your-mix). |
+| **Recording** | Multitrack, Quick Save, the save folder, the MP3 encoder and the tracklist. See [Record your mix](mic-effects-and-sampler.md#record-your-mix). |
 | **Decks & Mixer** | Isolators, pitch range, crossfader and vinyl ramps. See [Set how the decks and mixer feel](decks-and-mixing.md#set-how-the-decks-and-mixer-feel). |
 | **DVS** | Timecode vinyl. See [Timecode Vinyl](timecode-vinyl.md). |
 | **MIDI** | Controllers. See [MIDI Controllers](midi-controllers.md). |

@@ -312,6 +312,20 @@ Turn on **Quick Save** in Settings > **Recording** to skip the export window. **
 - It never replaces a file. If the name exists, it uses a new one.
 - It deletes the original only after every file is checked. If anything fails, the original stays.
 
+### Use your own MP3 encoder
+
+SLKTR makes MP3 files with its built-in encoder, and you do not need to install anything. If you prefer LAME or FFmpeg, you can use it instead. SLKTR does not include or download these programs.
+
+1. Install LAME, or an FFmpeg that can make MP3 files.
+2. Open Settings > **Recording** and choose **LAME** or **FFmpeg** beside **MP3 encoder**.
+3. SLKTR looks for the program and shows where it is. If it says **Not found**, click **CHOOSE FILE** and choose the program yourself.
+
+The program makes only the MP3 files. SLKTR still makes WAV and FLAC files, and still checks every file.
+
+If the program is missing or stops working, SLKTR makes the MP3 with the built-in encoder. The export window tells you before you start and again when the export is finished.
+
+If you import settings from a file or restore a backup, SLKTR keeps the program files that you chose on this computer.
+
 ### How long you can record
 
 A recording can be as long as your drive has room for. One hour needs about 1.4 GB at 48 kHz, or 4.1 GB with **Multitrack**. The **Recording** page in Settings shows the space left.

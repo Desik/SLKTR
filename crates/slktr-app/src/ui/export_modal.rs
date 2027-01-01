@@ -191,7 +191,8 @@ fn one_of<T: Copy + PartialEq + 'static>(
         )
 }
 
-fn files_page(locale: Locale, p: &Palette, take: &TakeExport) -> El {
+fn files_page(state: &State, p: &Palette, take: &TakeExport) -> El {
+    let locale = state.settings.locale;
     let choices = &take.choices;
     let name = text_field(
         p,
@@ -362,6 +363,8 @@ fn files_page(locale: Locale, p: &Palette, take: &TakeExport) -> El {
             .with(locale),
             p.amber,
         )
+    } else if let Some(problem) = choices.mp3.and_then(|_| state.encoder_problem(locale)) {
+        (problem, p.amber)
     } else {
         (
             TextKey::RecordingExportV0Note.text(locale).to_owned(),
@@ -1127,7 +1130,7 @@ pub(crate) fn export_modal(state: &State, window_controls: El) -> Option<El> {
         );
     }
     let body = match &take.view {
-        ExportView::Setup if take.page == ExportPage::Files => files_page(locale, p, take),
+        ExportView::Setup if take.page == ExportPage::Files => files_page(state, p, take),
         ExportView::Setup => list_page(locale, p, take),
         ExportView::Running => running_body(locale, p, take),
         ExportView::Failed(error) => failed_body(locale, p, take, error),

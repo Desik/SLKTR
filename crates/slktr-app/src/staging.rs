@@ -402,6 +402,19 @@ pub(crate) fn apply_settings_stage_env(state: &mut State) {
     if flag("SLKTR_STAGE_QUICK_SAVE") {
         state.settings.record_quick_save = true;
     }
+    // `SLKTR_STAGE_MP3=missing`, `wrong` or a path that FFmpeg was found at.
+    #[cfg(debug_assertions)]
+    if let Ok(found) = std::env::var("SLKTR_STAGE_MP3") {
+        use slktr_core::recording::export::{EncoderState, Mp3Program};
+        let (program, answer) = match &*found {
+            "missing" => (Mp3Program::Lame, EncoderState::Missing),
+            "wrong" => (Mp3Program::Lame, EncoderState::Wrong("encoder.exe".into())),
+            path => (Mp3Program::Ffmpeg, EncoderState::Ready(path.into())),
+        };
+        state.settings.mp3_encoder.program = program;
+        state.encoder_check =
+            crate::recording::export::EncoderCheck::stage(&state.settings.mp3_encoder, answer);
+    }
     if flag("SLKTR_STAGE_MULTITRACK") {
         state.settings.record_multitrack = true;
     }

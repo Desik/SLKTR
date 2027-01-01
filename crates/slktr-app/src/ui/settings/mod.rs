@@ -239,7 +239,7 @@ impl SettingsTab {
                 "live mic inputs deck a deck b channel",
             ],
             Self::Recording => &[
-                "recording record wav flac mp3 take folder multitrack separate music mic full mix quick save export tracklist songs marker",
+                "recording record wav flac mp3 take folder multitrack separate music mic full mix quick save export tracklist songs marker encoder lame ffmpeg",
             ],
             Self::Mixer => deck_mixer_tab::KEYWORDS,
             Self::Dvs => dvs_tab::KEYWORDS,

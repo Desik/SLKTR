@@ -2,9 +2,10 @@
 
 use super::{ExportChoices, ExportError, ExportRequest, MainFormat, Mp3Preset, Stem, failed};
 use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_NAME: &str = "SLKTR recording";
 /// Leaves room for the stem and the extension in a 255 byte file name.
@@ -228,8 +229,15 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         for file in &self.files {
-            // A renamed file is no longer here.
-            let _ = fs::remove_file(&file.temp);
+            // A renamed file is no longer here. A stopped program can hold its file a moment longer.
+            for _ in 0..20 {
+                match fs::remove_file(&file.temp) {
+                    Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    _ => break,
+                }
+            }
         }
     }
 }

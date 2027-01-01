@@ -459,6 +459,7 @@ fn tracklist_goes_with_the_take_and_an_export_leaves_the_take_waiting() {
         folder,
         name: "set".into(),
         choices: ExportChoices::default(),
+        encoder: Default::default(),
         replace: false,
     };
     assert!(
@@ -508,6 +509,7 @@ fn a_running_export_refuses_everything_else_and_closing_cancels_it() {
             mp3: Some(Mp3Preset::V0),
             ..ExportChoices::default()
         },
+        encoder: Default::default(),
         replace: true,
     };
     recorder.export(id, request(), TakeLog::default()).unwrap();

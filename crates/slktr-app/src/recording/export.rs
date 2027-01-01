@@ -8,8 +8,9 @@ use slktr_core::i18n::reason;
 use slktr_core::i18n::{Text, TextKey, say};
 use slktr_core::recording::TakeFormat;
 use slktr_core::recording::export::{
-    ExportChoices, ExportControl, ExportError, ExportReport, ExportRequest, FileStage, MainFormat,
-    Mp3Preset, Stem, TakeSource, estimated_bytes, mp3_problem, planned_files, unused_name,
+    EncoderFallback, EncoderState, ExportChoices, ExportControl, ExportError, ExportReport,
+    ExportRequest, FileStage, MainFormat, Mp3Encoder, Mp3Preset, Mp3Program, Stem, TakeSource,
+    estimated_bytes, mp3_problem, planned_files, unused_name,
 };
 use slktr_core::recording::tracklist::TakeLog;
 use slktr_core::tooltips::Locale;
@@ -17,6 +18,7 @@ use slktr_ui::scrollbar::ScrollBarState;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 
 const STEMS: [Stem; 3] = [Stem::Master, Stem::MusicOnly, Stem::Mic];
 
@@ -306,6 +308,7 @@ impl TakeExport {
             folder: self.folder.clone(),
             name: self.name.text.clone(),
             choices: self.usable_choices(),
+            encoder: Mp3Encoder::default(),
             replace: !self.replace.is_empty(),
         }
     }
@@ -417,6 +420,15 @@ impl TakeExport {
     }
 }
 
+fn fallback_note(fallback: EncoderFallback) -> Text {
+    let program = fallback.program.name();
+    if fallback.missing {
+        say::RecordingEncoderAfterMissing { program }.say()
+    } else {
+        say::RecordingEncoderAfterFailed { program }.say()
+    }
+}
+
 /// The lines under the files: what changed on the way, so that nothing passes in silence.
 pub(crate) fn report_notes(locale: Locale, report: &ExportReport, sample_rate: u32) -> Vec<String> {
     let mut notes = Vec::new();
@@ -432,6 +444,9 @@ pub(crate) fn report_notes(locale: Locale, report: &ExportReport, sample_rate: u
     }
     if let Some(db) = lowered(report.mp3_gain_db) {
         notes.push(say::RecordingExportMp3LevelNote { db: &db }.with(locale));
+    }
+    if let Some(fallback) = report.mp3_fallback {
+        notes.push(fallback_note(fallback).get(locale).to_owned());
     }
     let cut = |frames: u64| clock((frames / u64::from(sample_rate.max(1))) as usize);
     if report.trimmed_start + report.trimmed_end > 0 {
@@ -458,7 +473,106 @@ pub(crate) fn show_folder(folder: &Path) -> std::io::Result<()> {
     Command::new(program).arg(folder).spawn().map(drop)
 }
 
+/// What SLKTR knows about the chosen MP3 program. Asking it takes a moment, so a thread does it.
+#[derive(Default)]
+pub(crate) struct EncoderCheck {
+    asked: Option<Mp3Encoder>,
+    answer: Option<Receiver<Option<EncoderState>>>,
+    /// `None` until the answer is there.
+    pub state: Option<EncoderState>,
+}
+
+impl EncoderCheck {
+    /// For snapshots and tests, which do not look at the real computer.
+    #[cfg(debug_assertions)]
+    pub fn stage(encoder: &Mp3Encoder, state: EncoderState) -> Self {
+        Self {
+            asked: Some(encoder.clone()),
+            answer: None,
+            state: Some(state),
+        }
+    }
+}
+
 impl State {
+    /// Looks for the chosen MP3 program while `shown`, and again each time a window shows it.
+    pub(crate) fn poll_mp3_encoder(&mut self, shown: bool) -> bool {
+        let wanted = &self.settings.mp3_encoder;
+        let check = &mut self.encoder_check;
+        if !shown {
+            if !(cfg!(test) || rune::is_headless()) {
+                *check = EncoderCheck::default();
+            }
+            return false;
+        }
+        if check.asked.as_ref() != Some(wanted) {
+            *check = EncoderCheck {
+                asked: Some(wanted.clone()),
+                ..EncoderCheck::default()
+            };
+            if wanted.program != Mp3Program::BuiltIn && !cfg!(test) && !rune::is_headless() {
+                let (send, answer) = mpsc::channel();
+                let encoder = wanted.clone();
+                let started = std::thread::Builder::new()
+                    .name("mp3-encoder-check".into())
+                    .spawn(move || send.send(encoder.find()));
+                check.answer = started.is_ok().then_some(answer);
+            }
+            return true;
+        }
+        let Some(answer) = check.answer.as_ref().and_then(|it| it.try_recv().ok()) else {
+            return false;
+        };
+        check.answer = None;
+        check.state = answer;
+        true
+    }
+
+    /// Why the built-in encoder will make the MP3, although another program is chosen.
+    pub(crate) fn encoder_problem(&self, locale: Locale) -> Option<String> {
+        let program = self.settings.mp3_encoder.program.name();
+        match self.encoder_check.state.as_ref()? {
+            EncoderState::Ready(_) => None,
+            EncoderState::Missing => {
+                Some(say::RecordingEncoderBeforeMissing { program }.with(locale))
+            }
+            EncoderState::Wrong(_) | EncoderState::NoMp3(_) => {
+                Some(say::RecordingEncoderBeforeWrong { program }.with(locale))
+            }
+        }
+    }
+
+    pub(crate) fn choose_mp3_program(&mut self, tx: &mut Tx) {
+        let encoder = &self.settings.mp3_encoder;
+        let asked = encoder.program;
+        let options = rune::FileDialogOptions {
+            title: say::RecordingEncoderChooseTitle {
+                program: asked.name(),
+            }
+            .with(self.settings.locale),
+            directory: encoder
+                .chosen()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+            ..Default::default()
+        };
+        tx.open_file(options, move |state: &mut State, result, _| match result {
+            // The choice of program may have changed behind the dialog.
+            Ok(Some(file)) if state.settings.mp3_encoder.program == asked => {
+                state.settings.mp3_encoder.choose(file);
+                state.encoder_check = EncoderCheck::default();
+                state.save_settings();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                state.status = say::RecordingEncoderChooseError {
+                    error: error.to_string(),
+                }
+                .say();
+            }
+        });
+    }
+
     pub(crate) fn take_export_mut(&mut self) -> Option<&mut TakeExport> {
         self.take_export.as_deref_mut()
     }
@@ -570,7 +684,8 @@ impl State {
         self.run_export(id, request, true);
     }
 
-    fn run_export(&mut self, id: u64, request: ExportRequest, quick: bool) {
+    fn run_export(&mut self, id: u64, mut request: ExportRequest, quick: bool) {
+        request.encoder = self.settings.mp3_encoder.clone();
         let Some(take) = self.take_export.as_deref_mut() else {
             return;
         };
@@ -585,6 +700,7 @@ impl State {
                 folder: request.folder.clone(),
                 name: request.name.clone(),
                 choices: only_audio,
+                encoder: Mp3Encoder::default(),
                 replace: false,
             };
             planned_files(&request, take.source.format.channels)
@@ -654,20 +770,24 @@ impl State {
                 take.remember(&report);
                 let count = report.files.len();
                 let folder = take.folder.display().to_string();
-                let silent = if report.silent {
+                let mut notes = if report.silent {
                     TextKey::RecordingExportSilentStatus.into()
                 } else {
                     Text::default()
                 };
+                if let Some(fallback) = report.mp3_fallback {
+                    notes.push(" ");
+                    notes.push(fallback_note(fallback));
+                }
                 take.view = ExportView::Done(Box::new(report));
                 self.status = say::RecordingExportFinishedStatus {
                     count,
                     folder: &folder,
-                    notes: &silent,
+                    notes: &notes,
                 }
                 .say();
                 if quick {
-                    self.finish_quick_save(id, count, &folder, &silent);
+                    self.finish_quick_save(id, count, &folder, &notes);
                 } else if hidden {
                     self.status.push(TextKey::RecordingExportKeepOrDeleteStatus);
                 }
@@ -700,7 +820,7 @@ impl State {
     }
 
     /// Every file passed its check. The original goes only if they are all still there.
-    fn finish_quick_save(&mut self, id: u64, count: usize, folder: &str, silent: &Text) {
+    fn finish_quick_save(&mut self, id: u64, count: usize, folder: &str, notes: &Text) {
         let locale = self.settings.locale;
         let Some(take) = self.take_export_mut() else {
             return;
@@ -719,7 +839,7 @@ impl State {
                 self.status = say::RecordingExportQuickDoneStatus {
                     count,
                     folder,
-                    notes: silent,
+                    notes,
                 }
                 .say();
             }
@@ -961,6 +1081,7 @@ pub(crate) fn stage(state: &mut State, stage: &str, multitrack: bool, sample_rat
                 master_gain_db: None,
                 stem_gain_db: multitrack.then_some(-2.3),
                 mp3_gain_db: Some(-0.8),
+                mp3_fallback: None,
                 log,
                 files,
             };
@@ -1227,6 +1348,32 @@ mod tests {
             assert_eq!(made.iter().filter(|name| name.ends_with(end)).count(), 3);
         }
         assert!(test.state.status.en().contains("The original is deleted"));
+    }
+
+    #[test]
+    fn a_missing_mp3_program_is_named_before_and_after_the_export() {
+        let mut test = Waiting::new("no-lame", 2);
+        let encoder = Mp3Encoder {
+            program: Mp3Program::Lame,
+            lame: Some(test.root.join("no-lame")),
+            ffmpeg: None,
+        };
+        test.state.encoder_check = EncoderCheck::stage(&encoder, EncoderState::Missing);
+        test.state.settings.mp3_encoder = encoder;
+        assert!(!test.state.poll_mp3_encoder(true), "nothing to ask again");
+        assert_eq!(
+            test.state.encoder_problem(Locale::En).unwrap(),
+            "LAME not found. Using the built-in encoder."
+        );
+        test.state.settings.record_quick_save = true;
+        test.state.settings.record_export.mp3 = Some(Mp3Preset::V0);
+        test.state.toggle_recording();
+        test.finish();
+        let status = test.state.status.clone();
+        let note = "LAME was not found. The built-in encoder made the MP3.";
+        assert!(status.en().ends_with(note), "{}", status.en());
+        assert!(status.get(Locale::Es).contains("El codificador integrado"));
+        assert!(test.files("out").iter().any(|name| name.ends_with(".mp3")));
     }
 
     #[test]

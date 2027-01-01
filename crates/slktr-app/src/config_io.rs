@@ -325,12 +325,13 @@ impl State {
     }
 
     pub(crate) fn adopt_restored_settings(&mut self, mut settings: AppSettings) {
+        let other_program = self.keep_own_mp3_programs(&mut settings);
         // The backup may be older than some of the folders that hold backups.
         let restored = settings.backup_folders.len();
         for folder in std::mem::take(&mut self.settings.backup_folders) {
             crate::library_care::add_backup_folder(&mut settings.backup_folders, folder);
         }
-        let changed = settings.backup_folders.len() > restored;
+        let changed = other_program || settings.backup_folders.len() > restored;
         let audio = self.adopt_settings(settings);
         self.reload_active_palette();
         if let Some(routing) = audio.pending {
@@ -339,6 +340,16 @@ impl State {
         if changed {
             self.save_settings();
         }
+    }
+
+    /// SLKTR starts these files, so a settings file from someone else must not name them. Returns
+    /// whether it named others.
+    fn keep_own_mp3_programs(&self, settings: &mut AppSettings) -> bool {
+        let (own, other) = (&self.settings.mp3_encoder, &mut settings.mp3_encoder);
+        let differs = own.lame != other.lame || own.ffmpeg != other.ffmpeg;
+        other.lame.clone_from(&own.lame);
+        other.ffmpeg.clone_from(&own.ffmpeg);
+        differs
     }
 
     fn write_portable_settings(&mut self, path: &Path) {
@@ -399,7 +410,11 @@ impl State {
                     settings
                         .backup_folders
                         .clone_from(&self.settings.backup_folders);
+                    let other_program = self.keep_own_mp3_programs(&mut settings);
                     audio = self.adopt_settings(settings);
+                    if other_program {
+                        self.save_settings();
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -588,6 +603,7 @@ impl State {
 mod tests {
     use super::*;
     use slktr_core::audio::routing::ChannelPair;
+    use slktr_core::recording::export::{Mp3Encoder, Mp3Program};
 
     #[test]
     fn a_user_skin_loads_by_id_and_a_broken_one_falls_back_to_matte() {
@@ -650,6 +666,21 @@ mod tests {
         assert!(saved.layout_config.mirrored_decks);
         assert!(saved.layout_config.show_fx_rack && saved.layout_config.show_library);
         assert!(!saved.layout_config.show_sampler);
+
+        // A settings file from someone else cannot make SLKTR start a program.
+        let own = std::env::temp_dir().join("own-lame");
+        state.settings.mp3_encoder.lame = Some(own.clone());
+        let mut foreign = state.settings.clone();
+        foreign.mp3_encoder = Mp3Encoder {
+            program: Mp3Program::Lame,
+            lame: Some("other".into()),
+            ffmpeg: Some("other".into()),
+        };
+        assert!(state.keep_own_mp3_programs(&mut foreign));
+        assert_eq!(foreign.mp3_encoder.program, Mp3Program::Lame);
+        assert_eq!(foreign.mp3_encoder.lame, Some(own));
+        assert_eq!(foreign.mp3_encoder.ffmpeg, None);
+        assert!(!state.keep_own_mp3_programs(&mut foreign));
 
         // An imported output must stay different from the running one until APPLY.
         let running = state.settings.audio_routing.master.clone();

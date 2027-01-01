@@ -637,6 +637,7 @@ mod tests {
                 main: MainFormat::Wav32Float,
                 ..ExportChoices::default()
             },
+            encoder: Default::default(),
             replace: false,
         };
         export(&take.source(), &request, &ExportControl::new()).unwrap();

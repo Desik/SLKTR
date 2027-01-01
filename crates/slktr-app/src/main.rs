@@ -1242,6 +1242,7 @@ pub struct State {
     exit_confirmed: bool,
     recording: RecordingUi,
     recording_view: recording::RecordingView,
+    encoder_check: recording::export::EncoderCheck,
     pub(crate) take_export: Option<Box<recording::export::TakeExport>>,
     pub(crate) transfer: transfer::Transfer,
     /// A take from an earlier run was offered, so the next one follows its result.
@@ -1952,6 +1953,7 @@ impl State {
             held: HeldControls::default(),
             recording: RecordingUi::Idle,
             recording_view: Default::default(),
+            encoder_check: Default::default(),
             take_export: None,
             transfer: transfer::Transfer::new(),
             recovered_offered: false,
@@ -9544,10 +9546,11 @@ impl State {
             changed = true;
         }
         changed |= self.poll_recording();
-        if self.export_window_open()
+        let recording_shown = self.export_window_open()
             || (self.settings_ui.open
-                && self.settings_ui.tab == ui::settings::SettingsTab::Recording)
-        {
+                && self.settings_ui.tab == ui::settings::SettingsTab::Recording);
+        changed |= self.poll_mp3_encoder(recording_shown);
+        if recording_shown {
             changed |= self.poll_recording_space();
         }
 

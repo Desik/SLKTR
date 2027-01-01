@@ -13,8 +13,10 @@ use crate::ui::tooltip::TooltipExt;
 use crate::{RecordingUi, State};
 use rune::{El, col, row};
 use slktr_core::i18n::{TextKey, say};
+use slktr_core::recording::export::{EncoderState, Mp3Program};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::settings::{ToggleSwitchSpec, segmented_control, toggle_switch};
+use std::path::Path;
 
 const TRACK_SECONDS: [u32; 3] = [10, 12, 15];
 
@@ -170,6 +172,90 @@ fn folder_controls(state: &State, p: &Palette) -> El {
         ))
 }
 
+/// Which program makes MP3 files, and where it is.
+fn mp3_encoder(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
+    let program = state.settings.mp3_encoder.program;
+    let active = Mp3Program::ALL.iter().position(|one| *one == program);
+    let choices = setting_line(
+        p,
+        TextKey::RecordingEncoderLabel.text(locale),
+        segmented_control(
+            p,
+            "recording-mp3-encoder",
+            &[
+                TextKey::RecordingEncoderBuiltIn.text(locale),
+                Mp3Program::Lame.name(),
+                Mp3Program::Ffmpeg.name(),
+            ],
+            active.unwrap_or_default(),
+            |state: &mut State, index| {
+                state.settings.mp3_encoder.program = Mp3Program::ALL[index];
+                state.save_settings();
+            },
+        )
+        .tooltip(TooltipId::RecordMp3Encoder),
+    );
+    let section = col().w_full().shrink_by(0.0).child(choices);
+    if program == Mp3Program::BuiltIn {
+        return section;
+    }
+    let name = program.name();
+    let file_name = |path: &Path| {
+        let file = path.file_name().unwrap_or_default();
+        file.to_string_lossy().into_owned()
+    };
+    let (found, color) = match &state.encoder_check.state {
+        None => (
+            TextKey::RecordingExportChecking.text(locale).to_owned(),
+            p.muted,
+        ),
+        Some(EncoderState::Ready(path)) => (path.display().to_string(), p.muted),
+        Some(EncoderState::Missing) => (
+            TextKey::RecordingEncoderMissing.text(locale).to_owned(),
+            p.amber,
+        ),
+        Some(EncoderState::Wrong(path)) => (
+            say::RecordingEncoderWrong {
+                file: file_name(path),
+                program: name,
+            }
+            .with(locale),
+            p.red,
+        ),
+        Some(EncoderState::NoMp3(path)) => (
+            say::RecordingEncoderNoMp3 {
+                file: file_name(path),
+            }
+            .with(locale),
+            p.red,
+        ),
+    };
+    let choose = tiny_button_tx(
+        p,
+        "recording-mp3-program",
+        TextKey::RecordingEncoderChooseFile.text(locale),
+        false,
+        p.green,
+        |state: &mut State, tx| state.choose_mp3_program(tx),
+    );
+    section
+        .child(
+            setting_line(
+                p,
+                &say::RecordingEncoderProgram { program: name }.with(locale),
+                choose,
+            )
+            .mt(6.0),
+        )
+        .child(
+            label(&found, TYPE_META, 500.0, color)
+                .key("recording-mp3-program-state")
+                .w_full()
+                .truncate(),
+        )
+}
+
 fn switch(
     p: &Palette,
     key: &str,
@@ -284,6 +370,7 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
         .child(
             section(TextKey::RecordingAfterRecording.text(locale))
                 .child(quick_save(state, p))
-                .child(folder_controls(state, p).mt(6.0)),
+                .child(folder_controls(state, p).mt(6.0))
+                .child(mp3_encoder(state, p).mt(12.0)),
         )
 }

@@ -59,6 +59,7 @@ impl Folder {
             folder: self.out(),
             name: "x".into(),
             choices,
+            encoder: Mp3Encoder::default(),
             replace: false,
         }
     }
@@ -491,6 +492,231 @@ fn names_are_safe_on_every_system() {
     assert_eq!(files::clean_name("Dub: a/b. . "), "Dub_ a_b");
     assert_eq!(files::clean_name(" .. "), "SLKTR recording");
     assert_eq!(files::clean_name("Séance 1.2"), "Séance 1.2");
+}
+
+std::thread_local! {
+    /// How the fake encoder behaves for the test on this thread.
+    static FAKE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+const FAKE_MODE: &str = "SLKTR_FAKE_ENCODER";
+
+/// This test program stands in for LAME and FFmpeg, so that no test needs the real ones. Nothing
+/// else uses this path, and every other path starts as it is.
+pub(super) fn fake_command(program: &Path) -> Option<std::process::Command> {
+    let this = std::env::current_exe().ok()?;
+    if program != this || FAKE.get().is_empty() {
+        return None;
+    }
+    let mut command = std::process::Command::new(this);
+    command.env(FAKE_MODE, FAKE.get()).args([
+        "--nocapture",
+        "--ignored",
+        "--exact",
+        "recording::export::tests::fake_encoder",
+        // What follows only names tests that do not exist.
+        "--",
+    ]);
+    Some(command)
+}
+
+#[test]
+#[ignore = "only the tests of external encoders start it"]
+fn fake_encoder() {
+    use std::io::Read;
+    let Ok(mode) = std::env::var(FAKE_MODE) else {
+        return;
+    };
+    let words: Vec<String> = std::env::args().skip_while(|word| word != "--").collect();
+    let is = |word: &str| words.iter().any(|other| other == word);
+    if is("--version") {
+        println!("LAME 64bits version 3.100 (fake)");
+        return;
+    }
+    if is("-encoders") {
+        println!("Encoders:\n A....D libmp3lame");
+        return;
+    }
+    let after = |word: &str| {
+        let at = words.iter().position(|other| other == word)?;
+        words.get(at + 1).cloned()
+    };
+    let rate = after("-ar").map_or_else(
+        || (after("-s").unwrap().parse::<f64>().unwrap() * 1000.0).round() as u32,
+        |rate| rate.parse().unwrap(),
+    );
+    let target = words.last().unwrap();
+    let target = target.strip_prefix("file:").unwrap_or(target);
+    let mut input = std::io::stdin().lock();
+    let mut bytes = Vec::new();
+    match &*mode {
+        "hangs" => loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        },
+        "stops" => {
+            input.take(20_000).read_to_end(&mut bytes).unwrap();
+            fs::write(target, "half a file").unwrap();
+            std::process::exit(1);
+        }
+        _ => {
+            input.read_to_end(&mut bytes).unwrap();
+        }
+    }
+    if mode == "garbage" {
+        fs::write(target, "not an MP3").unwrap();
+        return;
+    }
+    let sound: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| (f64::from(i32::from_le_bytes(*b)) / 2_147_483_648.0) as f32)
+        .collect();
+    let mut encoder = rusty_mp3::Mp3Encoder::new(rusty_mp3::Mp3EncoderConfig {
+        // Not a rate that SLKTR offers, so a test can tell who made the file.
+        bitrate_kbps: 256,
+        vbr_quality: None,
+    });
+    encoder.push_pcm_f32(&sound, 2, rate).unwrap();
+    encoder.finish();
+    let mut made = Vec::new();
+    while let Ok(packet) = encoder.next_packet() {
+        made.extend(packet);
+    }
+    fs::write(target, made).unwrap();
+}
+
+fn fake(mode: &'static str, program: Mp3Program) -> Mp3Encoder {
+    FAKE.set(mode);
+    let mut encoder = Mp3Encoder {
+        program,
+        ..Mp3Encoder::default()
+    };
+    encoder.choose(std::env::current_exe().unwrap());
+    encoder
+}
+
+#[test]
+fn an_external_program_makes_every_mp3() {
+    for (program, rate) in [(Mp3Program::Lame, 44_100), (Mp3Program::Ffmpeg, 48_000)] {
+        let folder = Folder::new();
+        let samples = chirp(rate, rate as usize);
+        let six: Vec<f32> = samples
+            .chunks(2)
+            .flat_map(|pair| [pair[0], pair[1], pair[0], pair[1], pair[0], pair[1]])
+            .collect();
+        let source = folder.take(rate, 6, &six);
+        let mut request = folder.request(choices(MainFormat::Wav24, Some(Mp3Preset::Kbps320)));
+        request.encoder = fake("good", program);
+        let report = export(&source, &request, &ExportControl::new()).unwrap();
+        assert_eq!(report.mp3_fallback, None);
+        assert_eq!(folder.files().len(), 6);
+        for name in ["x - Master.mp3", "x - Music Only.mp3", "x - Mic.mp3"] {
+            let path = folder.out().join(name);
+            // One second at the 256 kbps of the fake.
+            let size = fs::metadata(&path).unwrap().len();
+            assert!((32_000..36_000).contains(&size), "{size}");
+            assert!(mp3_snr(&samples, &mp3_floats(&path)) > 20.0);
+        }
+    }
+}
+
+#[test]
+fn a_program_that_fails_leaves_the_work_to_the_built_in_encoder() {
+    for mode in ["stops", "garbage", "hangs", "missing"] {
+        let folder = Folder::new();
+        let samples = chirp(48_000, 96_000);
+        let source = folder.take(48_000, 2, &samples);
+        let mut request = folder.request(choices(MainFormat::Off, Some(Mp3Preset::Kbps320)));
+        request.encoder = fake(mode, Mp3Program::Lame);
+        if mode == "missing" {
+            request.encoder.choose(folder.0.join("no-lame"));
+        }
+        let control = ExportControl::new();
+        let report = export(&source, &request, &control).unwrap();
+        let fallback = EncoderFallback {
+            program: Mp3Program::Lame,
+            missing: mode == "missing",
+        };
+        assert_eq!(report.mp3_fallback, Some(fallback), "{mode}");
+        assert_eq!(control.file_stage(0), FileStage::Checked);
+        assert_eq!(folder.files(), ["x.mp3"], "{mode}");
+        let path = folder.out().join("x.mp3");
+        assert!(mp3_snr(&samples, &mp3_floats(&path)) > 20.0, "{mode}");
+    }
+}
+
+#[test]
+fn a_loud_mp3_of_a_program_is_made_again_at_a_lower_level() {
+    let folder = Folder::new();
+    let samples: Vec<f32> = chirp(48_000, 48_000)
+        .iter()
+        .map(|v| (v * 8.0).clamp(-1.0, 1.0))
+        .collect();
+    let source = folder.take(48_000, 2, &samples);
+    let mut request = folder.request(choices(MainFormat::Off, Some(Mp3Preset::V0)));
+    request.encoder = fake("good", Mp3Program::Ffmpeg);
+    let report = export(&source, &request, &ExportControl::new()).unwrap();
+    assert_eq!(report.mp3_fallback, None);
+    assert!(report.mp3_gain_db.unwrap() < 0.0);
+    assert!(peak(&mp3_floats(&folder.out().join("x.mp3"))) <= 1.0);
+}
+
+#[test]
+fn cancel_stops_the_program_and_keeps_the_old_file() {
+    let folder = Folder::new();
+    // Much more than a pipe holds, so the export waits for a program that reads nothing.
+    let source = folder.take(48_000, 2, &chirp(48_000, 480_000));
+    fs::write(folder.out().join("x.mp3"), "mine").unwrap();
+    let mut request = folder.request(choices(MainFormat::Off, Some(Mp3Preset::Kbps320)));
+    request.replace = true;
+    request.encoder = fake("hangs", Mp3Program::Lame);
+    let control = ExportControl::new();
+    let started = Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while control.file_stage(0) != FileStage::Writing {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            control.cancel();
+        });
+        export(&source, &request, &control)
+    });
+    assert_eq!(result.unwrap_err(), ExportError::Cancelled);
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    assert_eq!(folder.files(), ["x.mp3"]);
+    assert_eq!(fs::read(folder.out().join("x.mp3")).unwrap(), b"mine");
+}
+
+/// `SLKTR_REAL_ENCODER=lame` or `ffmpeg` tries the program that is on this computer.
+#[test]
+#[ignore = "needs a real program"]
+fn a_real_program_makes_good_files() {
+    let program = match std::env::var("SLKTR_REAL_ENCODER").as_deref() {
+        Ok("lame") => Mp3Program::Lame,
+        Ok("ffmpeg") => Mp3Program::Ffmpeg,
+        _ => return,
+    };
+    for rate in [32_000, 44_100, 48_000] {
+        for preset in [Mp3Preset::Kbps320, Mp3Preset::V0] {
+            let folder = Folder::new();
+            let samples = hard_music(rate);
+            let source = folder.take(rate, 2, &samples);
+            let mut request = folder.request(choices(MainFormat::Off, Some(preset)));
+            request.name = "Séance 1.2 %d".into();
+            request.encoder.program = program;
+            println!("{:?}", request.encoder.find());
+            let report = export(&source, &request, &ExportControl::new()).unwrap();
+            assert_eq!(report.mp3_fallback, None);
+            let path = &report.files[0];
+            println!(
+                "{rate} {preset:?}: {:.0} kbit/s, signal to noise {:.1} dB, gain {:?}",
+                fs::metadata(path).unwrap().len() as f64 * 8.0 / 30.0 / 1_000.0,
+                mp3_snr(&samples, &mp3_floats(path)),
+                report.mp3_gain_db
+            );
+        }
+    }
 }
 
 /// Writes 10 minutes of kick, bass, chords and hiss without holding them in memory.

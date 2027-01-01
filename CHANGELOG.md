@@ -26,6 +26,7 @@
 - **Markers.** Press `Shift` + `M` or **MARK** to mark a moment, for example a song on vinyl.
 - **Multitrack.** Also record the music and the mic separately, beside the full mix.
 - **Quick Save.** Export with your last choices in one click. It always saves full quality before it deletes the original.
+- **Use your own MP3 encoder.** Choose LAME or FFmpeg in **Settings > Recording** if you have one of them. SLKTR uses its built-in encoder if the program is missing or stops working, and tells you.
 - **Keep mixing during an export.** Hide the window and follow the progress in the bottom bar.
 - **Control it from outside.** Start, stop, mark and check a recording from the command line or an AI assistant.
 - Recordings close to 4 GB become RF64 files, which some older programs cannot open.

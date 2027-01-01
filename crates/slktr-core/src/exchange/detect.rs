@@ -716,8 +716,13 @@ pub(super) fn mounted_device(mounts: &str, folder: &Path) -> Option<String> {
 /// What a program of the system writes, or `None` when it fails or takes too long.
 pub(crate) fn output(program: &Path, arguments: &[&str], limit: Duration) -> Option<Vec<u8>> {
     let mut command = Command::new(program);
+    command.args(arguments);
+    output_of(command, limit)
+}
+
+/// The same for a command that is ready to start.
+pub(crate) fn output_of(mut command: Command, limit: Duration) -> Option<Vec<u8>> {
     command
-        .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

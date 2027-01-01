@@ -3,6 +3,7 @@
 //! The take is read in blocks. Every file is written under a temporary name and read back, and
 //! only when all of them are right do they get their real names.
 
+mod encoder;
 mod files;
 mod flac_file;
 mod mp3_file;
@@ -14,6 +15,7 @@ mod wave;
 use super::TakeFormat;
 use super::session;
 use super::tracklist::{self, CueKind, TakeLog};
+pub use encoder::{EncoderFallback, EncoderState, Mp3Encoder, Mp3Program};
 use files::{Depth, Kind, Output, Staging};
 use pcm::{Blocks, Scan};
 use serde::{Deserialize, Serialize};
@@ -125,6 +127,8 @@ pub struct ExportRequest {
     /// The file name without an extension.
     pub name: String,
     pub choices: ExportChoices,
+    /// Makes the MP3 files. The built-in encoder takes over if it is missing or does not work.
+    pub encoder: Mp3Encoder,
     /// Replace files with the same names. Ask the user first.
     pub replace: bool,
 }
@@ -222,6 +226,11 @@ impl ExportControl {
         self.checked.fetch_or(1 << index, Ordering::Relaxed);
     }
 
+    /// The file is made again.
+    fn redo_file(&self, index: usize) {
+        self.checked.fetch_and(!(1 << index), Ordering::Relaxed);
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -299,6 +308,8 @@ pub struct ExportReport {
     pub stem_gain_db: Option<f32>,
     /// The most that any MP3 was lowered to prevent clipping.
     pub mp3_gain_db: Option<f32>,
+    /// The chosen MP3 program could not make the files, so the built-in encoder did.
+    pub mp3_fallback: Option<EncoderFallback>,
     /// The tracklist of the exported range.
     pub log: TakeLog,
 }
@@ -363,6 +374,7 @@ pub fn unused_name(request: &ExportRequest, channels: u16) -> String {
             folder: request.folder.clone(),
             name: name.to_owned(),
             choices: request.choices.clone(),
+            encoder: Mp3Encoder::default(),
             replace: false,
         };
         planned_files(&request, channels)
@@ -479,6 +491,7 @@ impl Job<'_> {
     fn mp3_files(
         &self,
         files: &[(usize, Stem, Mp3Preset, &Path)],
+        program: Option<(Mp3Program, &Path)>,
         meter: &mut Meter,
     ) -> Result<f64, ExportError> {
         let Some(&(_, first, ..)) = files.first() else {
@@ -492,7 +505,12 @@ impl Job<'_> {
             for &(index, stem, preset, temp) in files {
                 self.control.start_file(index);
                 let mut blocks = self.blocks(stem)?;
-                mp3_file::write(temp, preset, rate, gain, &mut blocks, self.control, meter)?;
+                let settings = encoder::Settings {
+                    preset,
+                    sample_rate: rate,
+                    gain,
+                };
+                encoder::write_with(program, temp, &settings, &mut blocks, self.control, meter)?;
                 // -48 dBFS, the level that counts as sound.
                 let heard = self.scan.peaks[stem as usize] >= 0.004;
                 let peak = mp3_file::check(temp, rate, self.frames(), heard, self.control, meter)?;
@@ -511,6 +529,35 @@ impl Job<'_> {
         Err(ExportError::Failed(
             "The MP3 could not be made without clipping. Choose -1 dBFS or no MP3.".into(),
         ))
+    }
+
+    /// Writes all MP3 files with one encoder, and returns the most that any was lowered, in dB.
+    fn all_mp3_files(
+        &self,
+        outputs: &[Output],
+        temps: &[PathBuf],
+        program: Option<(Mp3Program, &Path)>,
+        meter: &mut Meter,
+    ) -> Result<f64, ExportError> {
+        let mut lowered = 0.0_f64;
+        for wanted in 0..2 {
+            let files: Vec<(usize, Stem, Mp3Preset, &Path)> = outputs
+                .iter()
+                .zip(temps)
+                .enumerate()
+                .filter_map(|(index, (output, temp))| match output.kind {
+                    Kind::Mp3(preset) if group(output.stem) == wanted => {
+                        Some((index, output.stem, preset, temp.as_path()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (index, ..) in &files {
+                self.control.redo_file(*index);
+            }
+            lowered = lowered.min(self.mp3_files(&files, program, meter)?);
+        }
+        Ok(lowered)
     }
 }
 
@@ -626,21 +673,28 @@ pub fn export(
             control.finish_file(index);
         }
     }
-    let mut mp3_db = 0.0_f64;
-    for wanted in 0..2 {
-        let files: Vec<(usize, Stem, Mp3Preset, &Path)> = outputs
-            .iter()
-            .zip(&temps)
-            .enumerate()
-            .filter_map(|(index, (output, temp))| match output.kind {
-                Kind::Mp3(preset) if group(output.stem) == wanted => {
-                    Some((index, output.stem, preset, temp.as_path()))
-                }
-                _ => None,
-            })
-            .collect();
-        mp3_db = mp3_db.min(job.mp3_files(&files, &mut meter)?);
+    let mut mp3_fallback = None;
+    let mut mp3_db = None;
+    let chosen = request.encoder.program;
+    let found = request.choices.mp3.and_then(|_| request.encoder.find());
+    if let Some(EncoderState::Ready(program)) = &found {
+        match job.all_mp3_files(&outputs, &temps, Some((chosen, program)), &mut meter) {
+            Ok(db) => mp3_db = Some(db),
+            Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
+            // A full drive stops the built-in encoder too, and that one says why.
+            Err(_) => {}
+        }
     }
+    let mp3_db = match mp3_db {
+        Some(db) => db,
+        None => {
+            mp3_fallback = found.map(|state| EncoderFallback {
+                program: chosen,
+                missing: state == EncoderState::Missing,
+            });
+            job.all_mp3_files(&outputs, &temps, None, &mut meter)?
+        }
+    };
 
     let frames = job.frames();
     let rate = source.format.sample_rate;
@@ -694,6 +748,7 @@ pub fn export(
         master_gain_db: reported(main_db[0]),
         stem_gain_db: reported(main_db[1]),
         mp3_gain_db: reported(mp3_db),
+        mp3_fallback,
         log,
     })
 }
