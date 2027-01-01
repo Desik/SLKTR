@@ -4,7 +4,7 @@
 
 Record your sets, take your library anywhere and use SLKTR in Spanish.
 
-This version passed its automated tests on Windows, macOS and Linux. They use made-up music, libraries and drives. No export was opened in another DJ program yet, and recordings, real Mixxx libraries and real Rekordbox USB drives were not tested on real equipment. LAME and FFmpeg were tried on Windows only. Keep a backup of your library, and try your own setup before a gig.
+Automated tests use made-up music, libraries and drives. No export was opened in another DJ program yet, and recordings, real Mixxx libraries and real Rekordbox USB drives were not tested on real equipment. LAME and FFmpeg were tried on Windows only. Keep a backup of your library, and try your own setup before a gig.
 
 ### Before you update
 
