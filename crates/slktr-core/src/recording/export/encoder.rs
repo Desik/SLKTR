@@ -239,6 +239,9 @@ fn arguments(
         "32",
         "--signed",
         "--little-endian",
+        // Its manual asks for the number of channels with raw sound. This is joint stereo.
+        "-m",
+        "j",
     ]);
     all.extend(words(match preset {
         Mp3Preset::Kbps320 => &["-b", "320"],
@@ -434,7 +437,7 @@ mod tests {
         };
         assert_eq!(
             words(Mp3Program::Lame, Mp3Preset::Kbps320, 44_100),
-            "--silent|-r|-s|44.1|--bitwidth|32|--signed|--little-endian|-b|320|-|a b.tmp"
+            "--silent|-r|-s|44.1|--bitwidth|32|--signed|--little-endian|-m|j|-b|320|-|a b.tmp"
         );
         assert!(words(Mp3Program::Lame, Mp3Preset::V0, 48_000).contains("-s|48|"));
         let ffmpeg = words(Mp3Program::Ffmpeg, Mp3Preset::V0, 48_000);

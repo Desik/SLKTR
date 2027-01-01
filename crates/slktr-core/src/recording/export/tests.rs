@@ -688,35 +688,93 @@ fn cancel_stops_the_program_and_keeps_the_old_file() {
     assert_eq!(fs::read(folder.out().join("x.mp3")).unwrap(), b"mine");
 }
 
-/// `SLKTR_REAL_ENCODER=lame` or `ffmpeg` tries the program that is on this computer.
+/// `SLKTR_REAL_ENCODER=lame` or `ffmpeg` tries the program that is on this computer, or the one at
+/// `SLKTR_REAL_ENCODER_FILE`.
 #[test]
 #[ignore = "needs a real program"]
 fn a_real_program_makes_good_files() {
-    let program = match std::env::var("SLKTR_REAL_ENCODER").as_deref() {
-        Ok("lame") => Mp3Program::Lame,
-        Ok("ffmpeg") => Mp3Program::Ffmpeg,
-        _ => return,
+    let mut encoder = Mp3Encoder {
+        program: match std::env::var("SLKTR_REAL_ENCODER").as_deref() {
+            Ok("lame") => Mp3Program::Lame,
+            Ok("ffmpeg") => Mp3Program::Ffmpeg,
+            _ => return,
+        },
+        ..Mp3Encoder::default()
+    };
+    if let Some(file) = std::env::var_os("SLKTR_REAL_ENCODER_FILE") {
+        encoder.choose(file.into());
+    }
+    println!("{:?}", encoder.find());
+    assert!(matches!(encoder.find(), Some(EncoderState::Ready(_))));
+    let make = |source: &TakeSource, folder: &Folder, preset| {
+        let mut request = folder.request(choices(MainFormat::Off, Some(preset)));
+        request.name = "Séance 1.2 %d".into();
+        request.encoder = encoder.clone();
+        let report = export(source, &request, &ExportControl::new()).unwrap();
+        assert_eq!(report.mp3_fallback, None);
+        report
     };
     for rate in [32_000, 44_100, 48_000] {
         for preset in [Mp3Preset::Kbps320, Mp3Preset::V0] {
             let folder = Folder::new();
             let samples = hard_music(rate);
             let source = folder.take(rate, 2, &samples);
-            let mut request = folder.request(choices(MainFormat::Off, Some(preset)));
-            request.name = "Séance 1.2 %d".into();
-            request.encoder.program = program;
-            println!("{:?}", request.encoder.find());
-            let report = export(&source, &request, &ExportControl::new()).unwrap();
-            assert_eq!(report.mp3_fallback, None);
+            let report = make(&source, &folder, preset);
             let path = &report.files[0];
+            let bytes = fs::read(path).unwrap();
+            let tag: &[u8] = match preset {
+                Mp3Preset::Kbps320 => b"Info",
+                Mp3Preset::V0 => b"Xing",
+            };
+            assert!(bytes[..200].windows(4).any(|word| word == tag));
+            let mut decoder = rusty_mp3::Mp3Decoder::new();
+            decoder.push(&bytes);
+            let frame = decoder.next_frame().unwrap();
+            assert_eq!((frame.sample_rate, frame.channels), (rate, 2));
+            let sound = mp3_floats(path);
+            let noise = mp3_snr(&samples, &sound);
+            assert!(noise > 20.0, "{noise}");
             println!(
-                "{rate} {preset:?}: {:.0} kbit/s, signal to noise {:.1} dB, gain {:?}",
-                fs::metadata(path).unwrap().len() as f64 * 8.0 / 30.0 / 1_000.0,
-                mp3_snr(&samples, &mp3_floats(path)),
+                "{rate} {preset:?}: {:.2} s, {:.0} kbit/s, signal to noise {noise:.1} dB, gain {:?}",
+                sound.len() as f64 / 2.0 / f64::from(rate),
+                bytes.len() as f64 * 8.0 / 30.0 / 1_000.0,
                 report.mp3_gain_db
             );
+
+            // Left and right are very different here, so swapped sides cannot pass.
+            let folder = Folder::new();
+            let samples = chirp(rate, rate as usize);
+            let report = make(&folder.take(rate, 2, &samples), &folder, preset);
+            let sound = mp3_floats(&report.files[0]);
+            let swapped: Vec<f32> = samples.chunks(2).flat_map(|p| [p[1], p[0]]).collect();
+            assert!(mp3_snr(&samples, &sound) > 20.0);
+            assert!(mp3_snr(&swapped, &sound) < 3.0);
         }
     }
+
+    // A level that clips is lowered.
+    let folder = Folder::new();
+    let loud: Vec<f32> = chirp(48_000, 48_000)
+        .iter()
+        .map(|v| (v * 8.0).clamp(-1.0, 1.0))
+        .collect();
+    let report = make(&folder.take(48_000, 2, &loud), &folder, Mp3Preset::V0);
+    println!("loud: gain {:?}", report.mp3_gain_db);
+    assert!(peak(&mp3_floats(&report.files[0])) <= 1.0);
+
+    // Cancel in the middle of ten minutes.
+    let folder = Folder::new();
+    let source = music_take(&folder);
+    let mut request = folder.request(choices(MainFormat::Off, Some(Mp3Preset::Kbps320)));
+    request.encoder = encoder;
+    let control = ExportControl::new();
+    control.cancel_at.store(300, Ordering::Relaxed);
+    let started = Instant::now();
+    let result = export(&source, &request, &control);
+    assert_eq!(result.unwrap_err(), ExportError::Cancelled);
+    assert_eq!(control.stage(), ExportStage::Writing);
+    assert!(folder.files().is_empty());
+    println!("cancelled after {:?}, nothing left", started.elapsed());
 }
 
 /// Writes 10 minutes of kick, bass, chords and hiss without holding them in memory.
