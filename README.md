@@ -31,11 +31,7 @@
 - **Take your library anywhere.** Import from Rekordbox, Serato, Traktor, Engine DJ, VirtualDJ, Mixxx or Apple Music, and see what changes first. Export your crates for Rekordbox, Serato or Traktor, or copy them to a USB drive with the music.
 - **SLKTR in Spanish.** Choose **ES** in **Settings > Appearance**. The new **Backup** page saves and restores your library.
 
-> **Please read before a gig:** 0.2.5 was tested with made-up music, libraries and drives, not with real equipment yet. No export was opened in another DJ program yet. Keep a backup of your library and try your own setup first. The [changelog](CHANGELOG.md) has the details.
->
-> **Upgrading?** SLKTR changes your library to a new format and saves a copy of the old one first. Version 0.2.4 cannot open the new library.
->
-> **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
+> **SLKTR is in beta.** Anything can change before 1.0. Always back up your music, library and settings before using beta software.
 
 [Read the full changelog](CHANGELOG.md).
 
