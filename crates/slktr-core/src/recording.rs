@@ -4,6 +4,7 @@
 //! [`find_unfinished`] brings back the takes that an earlier run left behind.
 
 pub mod export;
+pub mod plays;
 mod session;
 pub mod tracklist;
 pub mod wav;

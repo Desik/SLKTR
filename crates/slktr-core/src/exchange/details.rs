@@ -1,6 +1,6 @@
 //! The details of a track as SLKTR stores them, and which side wins when two versions differ.
 
-use super::model::{ExchangeTrack, SavedLoop, SavedLoops, grid_from_markers};
+use super::model::{ExchangeTrack, PlayHistory, SavedLoop, SavedLoops, grid_from_markers};
 use super::warning::{WarningKind, Warnings};
 use crate::track_meta::{
     BeatGrid, BpmMultiplier, HOT_CUE_SLOTS, HotCue, MusicalKey, normalize_tag_text,
@@ -298,6 +298,7 @@ pub(super) struct StoredTrack {
     pub personal: bool,
     /// Which of them no export can hold.
     pub slktr_only: Vec<&'static str>,
+    pub plays: Option<PlayHistory>,
 }
 
 impl StoredTrack {
@@ -309,7 +310,7 @@ impl StoredTrack {
                         rating, track_color, saved_loops_json,
                         EXISTS (SELECT 1 FROM track_tags t WHERE t.path_key = tracks.path_key),
                         riddim IS NOT NULL,
-                        play_count != 0 OR last_played_at IS NOT NULL
+                        play_count, last_played_at
                  FROM tracks WHERE path_key = ?1",
             )
             .and_then(|mut statement| {
@@ -318,19 +319,25 @@ impl StoredTrack {
                         let loops: Option<String> = row.get(10)?;
                         let parsed = loops.as_deref().map(SavedLoops::parse);
                         let mut slktr_only = Vec::new();
-                        for (column, name) in [(11, "tags"), (12, "riddim"), (13, "play history")] {
+                        for (column, name) in [(11, "tags"), (12, "riddim")] {
                             if row.get(column)? {
                                 slktr_only.push(name);
                             }
                         }
+                        let (count, last): (i64, Option<i64>) = (row.get(13)?, row.get(14)?);
+                        let plays = (count != 0 || last.is_some()).then(|| PlayHistory {
+                            count: u32::try_from(count.max(0)).unwrap_or(u32::MAX),
+                            last,
+                        });
                         Ok(Self {
                             path: std::path::PathBuf::from(row.get::<_, String>(0)?),
                             in_library: row.get(1)?,
                             duration: row.get(7)?,
                             multiplier: BpmMultiplier::Normal,
                             foreign_loops: matches!(parsed, Some(None)),
-                            personal: !slktr_only.is_empty(),
+                            personal: !slktr_only.is_empty() || plays.is_some(),
                             slktr_only,
+                            plays,
                             details: Details {
                                 title: text(&row.get(2)?),
                                 artist: text(&row.get(3)?),

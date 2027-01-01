@@ -37,8 +37,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 /// exist only because a crate, deck or cached analysis (e.g. of an imported track) needs them.
 /// Collection order is `rowid` order. `bpm` is the measured tempo and `musical_key` is Camelot
 /// notation. `analysis_json` is NULL when no analysis is cached; it never repeats a value that has
-/// its own column. `album`, `last_played_at` and `play_count` have no writer yet, and upserts must
-/// leave them alone.
+/// its own column. Only [`LibraryDb::record_plays`] writes `last_played_at` and `play_count`.
+/// Upserts must leave them and `album` alone.
 ///
 /// `scope` is `library`, `excluded`, `deck_a` or `deck_b`; imported crates never use `excluded`.
 const SCHEMA_V1: &str = "
@@ -822,6 +822,24 @@ impl LibraryDb {
                 params![key, seconds, DURATION_TOLERANCE],
             )?;
             Ok(changed > 0)
+        })
+    }
+
+    /// Adds one play to each track, by `path_cache_key`. `at` is in Unix seconds. A track without a
+    /// row was removed in the meantime and stays out.
+    pub fn record_plays(&mut self, plays: &[(String, i64)]) -> Result<usize, String> {
+        self.write(|tx| {
+            let mut changed = 0;
+            for (key, at) in plays {
+                changed += exec(
+                    tx,
+                    "UPDATE tracks SET play_count = play_count + 1,
+                        last_played_at = max(coalesce(last_played_at, ?2), ?2)
+                     WHERE path_key = ?1",
+                    params![key, at],
+                )?;
+            }
+            Ok(changed)
         })
     }
 

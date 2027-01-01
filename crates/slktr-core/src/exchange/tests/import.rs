@@ -167,6 +167,7 @@ pub(super) fn full(path: PathBuf, title: &str) -> ExchangeTrack {
         grid_unread: false,
         details_unread: false,
         slktr_only: Vec::new(),
+        plays: None,
     }
 }
 
@@ -572,16 +573,19 @@ fn mirror_keeps_what_the_user_added_used_or_edited() {
         "INSERT INTO deck_tracks (deck, path_key) VALUES (0, '{}');
          UPDATE tracks SET rating = 5 WHERE path_key = '{}';
          INSERT INTO track_tags (path_key, tag, position) VALUES ('{}', 'x', 0);
-         UPDATE tracks SET play_count = 1 WHERE path_key = '{}';
          UPDATE tracks SET in_library = 0 WHERE path_key = '{}';
          UPDATE tracks SET in_library = 1 WHERE path_key = '{}';",
         key(2),
         key(3),
         key(4),
-        key(5),
         key(7),
         key(7)
     ));
+    // The library file holds the plays, so they still protect the track after a restart.
+    lab.db
+        .record_plays(&[(path_cache_key(&songs[5]), 1_700_000_000)])
+        .unwrap();
+    lab.db = LibraryDb::open(&lab.dir.0.join("config/library.db")).unwrap();
     lab.db
         .import_tracks(&[entry(songs[6].clone(), "By hand")])
         .unwrap();

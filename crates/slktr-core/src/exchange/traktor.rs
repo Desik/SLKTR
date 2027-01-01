@@ -939,6 +939,7 @@ impl Out {
         add("GENRE", track.genre.clone());
         add("COMMENT", track.comments.clone());
         add("KEY", track.key.map(MusicalKey::standard));
+        add("PLAYCOUNT", track.plays_to_write(&mut self.warnings));
         add(
             "PLAYTIME",
             track.duration.map(|seconds| format!("{seconds:.0}")),
@@ -968,7 +969,6 @@ impl Out {
             let value = key.tonic() + if key.is_minor() { 12 } else { 0 };
             self.empty(xml, "MUSICAL_KEY", vec![("VALUE", value.to_string())])?;
         }
-        track.warn_slktr_only(&mut self.warnings);
         self.grid(xml, track)?;
         self.marks(xml, track)?;
         close(xml, "ENTRY")

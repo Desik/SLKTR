@@ -194,6 +194,15 @@ impl TracklistLogger {
         TakeLog { tracks, markers }
     }
 
+    pub(super) fn set_threshold(&mut self, seconds: u32) {
+        self.threshold = self.sample_rate * u64::from(seconds);
+    }
+
+    /// The id of each entry so far, in the order of logging. An entry never leaves.
+    pub(super) fn ids(&self) -> impl Iterator<Item = Option<&str>> {
+        self.tracks.iter().map(|logged| logged.id.as_deref())
+    }
+
     /// Tracks and markers so far.
     pub fn counts(&self) -> (usize, usize) {
         (self.tracks.len(), self.markers.len())

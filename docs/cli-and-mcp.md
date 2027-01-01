@@ -362,7 +362,7 @@ Use `--dry-run` first. It shows what would change and changes nothing. Then run 
 
 - `import` takes the same files and folders as [the import window](library-and-autodj.md#bring-your-crates-from-another-app). `--open-network COMPUTER` lets it open music files on that computer.
 - `export` takes `rekordbox`, `serato`, `traktor` or `m3u8`. `--relative` is for `m3u8` only.
-- **`--mirror` does not protect tracks that you only played.** SLKTR forgets them when it closes. It still keeps tracks that you edited, or that are in a crate, on a deck or in a library folder.
+- **`--mirror` keeps your own work.** It keeps tracks that you edited or played, or that are in a crate, on a deck or in a library folder.
 - **`--write-cues` changes your music files and has no undo.** See [Save cues in your music files](library-and-autodj.md#save-cues-in-your-music-files).
 
 ## JSON-RPC IPC methods (42)
@@ -471,7 +471,7 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 - `slktr_deck_load` waits for decode completion and returns decode failures directly (`isError: true`) without replacing the active track, and exposes `load_error` in `slktr_deck_status`.
 - `slktr_library_analyze` never redoes the whole library at once; it only re-analyzes named tracks when `redo: true` is explicitly passed.
 - `slktr_library_backup`, `slktr_library_restore`, `slktr_library_import` and `slktr_library_export` change nothing without `apply: true`. The first call shows what would happen, so the assistant can ask you. Restoring, removing, replacing and changing music files each need their own confirmation. Restore, `mirror` and `write_cues` also need SLKTR to be closed.
-- `slktr_library_import` with `mirror` does not protect tracks that you only played, because SLKTR forgets them when it closes.
+- `slktr_library_import` with `mirror` keeps tracks that you edited or played, or that are in a crate, on a deck or in a library folder.
 - `slktr_mic_set` and `slktr_fx_set` validate all ranges atomically before applying changes and return the updated status.
 - `slktr_mic_set` takes `pitch_st` and `voice_filter`, and `slktr_fx_set` takes `echo_time_mode` (`tape` or `clean`). The status tools report them.
 - `slktr_audio_set` refuses routing changes that would interrupt a playing deck, including a deck on **LIVE**, in `THRU` or moved by timecode. `force: true` applies the change anyway, so use it only when the user agrees. A change to the booth gain alone always applies. Applying a change fades active outputs over 8 ms to prevent clicks. `sample_rate` accepts `44100` or `48000`; a rate change is refused while a recording is running. If the device does not support the chosen rate, SLKTR runs at the other rate and keeps the choice.

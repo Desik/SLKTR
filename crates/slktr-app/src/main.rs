@@ -103,6 +103,7 @@ use slktr_core::audio::dvs::DvsMode;
 use slktr_core::audio::routing::HotplugState;
 use slktr_core::i18n::reason;
 use slktr_core::i18n::{Text, TextKey, control_name, say};
+use slktr_core::recording::plays::PlayCounter;
 use slktr_core::tooltips::{Locale, TooltipMode};
 use slktr_core::update_check::{
     UpdateChecker, UpdateSnapshot, open_local_manual, open_release_url, resolve_manual_path,
@@ -1071,6 +1072,9 @@ pub struct State {
     /// Destination for library keyboard and MIDI loads.
     /// The track last marked PLAYED on each deck, so a playing deck is marked once.
     played_on_deck: [Option<PathBuf>; 2],
+    /// Finds the plays that the library keeps.
+    play_counter: PlayCounter,
+    plays_clock: f64,
     pub crate_deck: usize,
     pub crate_scanning: [bool; 2],
     scanning_root: [Option<FolderScan>; 2],
@@ -1664,6 +1668,7 @@ impl State {
         });
         let deck_durations = std::array::from_fn(|deck| engine.duration_deck_seconds(deck));
         let deck_generations = std::array::from_fn(|deck| engine.deck_load_generation(deck));
+        let play_seconds = settings.record_track_seconds.clamp(1, 60);
         let deck_positions = std::array::from_fn(|deck| engine.position_deck_seconds(deck));
         let deck_visual_playhead = std::array::from_fn(|deck| {
             slktr_core::waveform::VisualPlayhead::new(deck_positions[deck])
@@ -1784,6 +1789,8 @@ impl State {
             user_preset_name,
             preset_file_name: None,
             played_on_deck: [None, None],
+            play_counter: PlayCounter::new(play_seconds),
+            plays_clock: 0.0,
             sound_preset_active: None,
             deck_playing,
             pitch_repeat: [None; 2],
@@ -8022,6 +8029,10 @@ impl State {
                 .say();
                 true
             }
+            LibraryResult::PlaysFailed(plays, error) => {
+                self.persistence.retry_plays(plays, &error);
+                false
+            }
             LibraryResult::Saved(version, result) => {
                 self.library_save_finished(version, result.as_ref().copied().map_err(|e| &**e))
             }
@@ -9425,6 +9436,7 @@ impl State {
 
         changed |= self.adopt_deck_loads();
         changed |= self.mark_playing_tracks();
+        self.count_plays();
         for deck in 0..2 {
             let playing = self.engine.is_playing_deck(deck);
             changed |= playing != self.deck_playing[deck];

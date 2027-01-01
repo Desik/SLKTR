@@ -497,3 +497,74 @@ fn missing_files_are_reported_and_keep_their_data() {
         assert_eq!(missing, vec![gone]);
     }
 }
+
+/// Renders what the audience hears, without a sound device, and looks at it like the app does.
+fn listen(state: &mut State, seconds: f64) {
+    let mut output = vec![0.0; 2_048];
+    let end = state.engine.rendered_seconds() + seconds;
+    while state.engine.rendered_seconds() < end {
+        state.engine.render_stopped(&mut output);
+        state.count_plays();
+    }
+}
+
+#[test]
+fn a_heard_track_is_saved_once_and_clearing_the_marks_keeps_it() {
+    let dir = TempDir::new("library-plays");
+    let file = dir.0.join("library.db");
+    let songs = [dir.tone("one.wav", 20), dir.tone("two.wav", 20)];
+    let history = |song: &Path| {
+        use slktr_core::exchange::{ExportSelection, export_library};
+        let db = LibraryDb::open(&file).unwrap();
+        let library = export_library(&db, "Test", &ExportSelection::Everything, &|| false);
+        let tracks = library.unwrap().tracks;
+        let track = tracks.iter().find(|track| track.path == song).unwrap();
+        track.plays.map(|plays| (plays.count, plays.last))
+    };
+    let mut state = State::with_library(Some(file.clone()));
+    state.settings.layout = LayoutMode::DualDeck;
+    state.params.set_bool(ParamId::SINGLE_DECK_MODE, false);
+    state.settings.record_track_seconds = 2;
+    state.add_crate_files_for(0, songs.to_vec());
+    poll_until(&mut state, |state| {
+        state.persistence.save == SaveState::Clean
+    });
+    let load = |state: &mut State, song: &Path| {
+        // A playing deck refuses a load.
+        state.engine.pause_deck(0);
+        state.load_track(0, song.to_owned());
+        state.wait_for_deck_loads();
+        assert_eq!(state.deck_track_paths[0].as_deref(), Some(song));
+        state.engine.play_deck(0);
+    };
+
+    load(&mut state, &songs[0]);
+    listen(&mut state, 1.0);
+    state.engine.pause_deck(0);
+    listen(&mut state, 3.0);
+    poll_until(&mut state, |state| !state.library_job_busy());
+    assert_eq!(history(&songs[0]), None, "one second is no play");
+
+    state.engine.play_deck(0);
+    listen(&mut state, 4.0);
+    state.mark_playing_tracks();
+    assert!(state.library.is_played(&songs[0]));
+    // The same song again, with no other song between, is still the same play.
+    load(&mut state, &songs[0]);
+    listen(&mut state, 4.0);
+    load(&mut state, &songs[1]);
+    state.clear_played();
+    assert!(!state.library.is_played(&songs[0]), "AutoDJ can pick it");
+    drop(state);
+
+    let (count, last) = history(&songs[0]).unwrap();
+    assert_eq!(count, 1);
+    assert!(last > Some(1_700_000_000));
+    assert_eq!(history(&songs[1]), None, "loaded, not heard");
+
+    // The marks end with the session, so old plays never hold AutoDJ back.
+    let state = State::with_library(Some(file.clone()));
+    assert_eq!(state.played_count(), 0);
+    drop(state);
+    assert_eq!(history(&songs[0]), Some((1, last)));
+}

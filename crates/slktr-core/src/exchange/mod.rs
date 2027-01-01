@@ -66,8 +66,8 @@ pub(crate) use location::network_host;
 pub use location::{LocationError, parse_location};
 pub use model::{
     Blocked, CueKind, ExchangeCue, ExchangeFormat, ExchangePlaylist, ExchangeTrack,
-    LibraryExchange, SavedLoop, SavedLoops, SourceInfo, TempoMarker, grid_from_markers,
-    markers_from_grid,
+    LibraryExchange, PlayHistory, SavedLoop, SavedLoops, SourceInfo, TempoMarker,
+    grid_from_markers, markers_from_grid,
 };
 pub use plan::{
     ImportMode, ImportOptions, ImportPreview, ImportSummary, KeepReason, RemovalBlock, TrackAction,

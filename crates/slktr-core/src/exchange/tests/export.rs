@@ -212,14 +212,14 @@ fn an_export_names_everything_that_it_leaves_out() {
     assert_eq!(names(&plan), "", "nothing is named that is not there");
 
     lab.run(
-        "UPDATE tracks SET riddim = 'Stalag', play_count = 3;
+        "UPDATE tracks SET riddim = 'Stalag', play_count = 3, last_played_at = 1700000000;
          INSERT INTO track_tags (path_key, tag, position) SELECT path_key, 'heavy', 0 FROM tracks;",
     );
     for (format, expected) in [
-        (ExchangeFormat::Rekordbox, "tags, riddim, play history"),
+        (ExchangeFormat::Rekordbox, "tags, riddim, last played date"),
         (
             ExchangeFormat::Traktor,
-            "tags, riddim, play history, exact track color",
+            "tags, riddim, last played date, exact track color",
         ),
         (
             ExchangeFormat::M3u8,
@@ -262,4 +262,44 @@ fn an_export_names_everything_that_it_leaves_out() {
         text.collect::<String>()
             .contains("32 music file(s): 9 M4A, 20 WAV, 2 on a deck, 1 not found.")
     );
+}
+
+/// The programs that count plays get the count. An export that comes back must not add to it.
+#[test]
+fn a_play_count_goes_out_and_never_comes_back() {
+    let mut lab = Lab::new();
+    lab.merge(&lab.songs("a.xml", &["one.mp3", "two.mp3"]));
+    let key = crate::track_meta::path_cache_key(&lab.song("one.mp3"));
+    let plays = [(key.clone(), 1_700_000_000), (key, 1_700_000_900)];
+    assert_eq!(lab.db.record_plays(&plays).unwrap(), 2);
+    let history = "SELECT group_concat(play_count || ':' || coalesce(last_played_at, '-')) \
+                   FROM (SELECT * FROM tracks ORDER BY path_key)";
+    assert_eq!(lab.value::<String>(history), "2:1700000900,0:-");
+
+    for (format, file, attribute) in [
+        (ExchangeFormat::Rekordbox, "out.xml", "PlayCount=\"2\""),
+        (ExchangeFormat::Traktor, "out.nml", "PLAYCOUNT=\"2\""),
+    ] {
+        let everything = ExportSelection::Everything;
+        let exchange = export_library(&lab.db, "SLKTR", &everything, &|| false).unwrap();
+        let path = lab.dir.0.join(file);
+        let target = target(format, path.clone());
+        run_export(&exchange, &target, &[], &lab.dir.0.join("backups")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(attribute).count(), 1, "{format:?}");
+        assert_eq!(
+            text.to_lowercase().matches("playcount=").count(),
+            1,
+            "a track that was never played has no count"
+        );
+        let back = match format {
+            ExchangeFormat::Rekordbox => rekordbox::read(&path),
+            _ => traktor::read(&path),
+        };
+        let back = back.unwrap();
+        for mode in [ImportMode::Merge, ImportMode::Merge, ImportMode::Mirror] {
+            lab.import(&back, mode);
+            assert_eq!(lab.value::<String>(history), "2:1700000900,0:-");
+        }
+    }
 }

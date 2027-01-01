@@ -298,14 +298,42 @@ pub struct ExchangeTrack {
     /// For an export: what SLKTR knows about the track and no other program has a place for.
     #[serde(skip)]
     pub slktr_only: Vec<&'static str>,
+    /// For an export: how often SLKTR played the track. An import never brings it, so that an
+    /// export that comes back cannot change the history.
+    #[serde(skip)]
+    pub plays: Option<PlayHistory>,
+}
+
+/// What SLKTR saved about the plays of a track.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayHistory {
+    pub count: u32,
+    /// Unix seconds.
+    pub last: Option<i64>,
 }
 
 impl ExchangeTrack {
-    /// Reports what no export can hold. Every format calls this for each track that it writes.
+    /// Reports what no export can hold. A format without a place for plays calls this for each
+    /// track that it writes.
     pub(super) fn warn_slktr_only(&self, warnings: &mut Warnings) {
         for name in &self.slktr_only {
             warnings.add(WarningKind::NotInFormat, *name);
         }
+        if self.plays.is_some() {
+            warnings.add(WarningKind::NotInFormat, "play history");
+        }
+    }
+
+    /// The same for a format that holds the number of plays. Returns that number.
+    pub(super) fn plays_to_write(&self, warnings: &mut Warnings) -> Option<String> {
+        for name in &self.slktr_only {
+            warnings.add(WarningKind::NotInFormat, *name);
+        }
+        let plays = self.plays?;
+        if plays.last.is_some() {
+            warnings.add(WarningKind::NotInFormat, "last played date");
+        }
+        (plays.count > 0).then(|| plays.count.to_string())
     }
 
     /// Counts a cue, loop or tempo marker that is in the source but cannot be used. The DJ did not

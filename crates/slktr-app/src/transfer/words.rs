@@ -290,6 +290,7 @@ fn left_name(locale: Locale, name: &str) -> String {
         "rating" => TextKey::TransferFieldRating,
         "tags" => TextKey::TransferFieldTags,
         "play history" => TextKey::TransferFieldPlayHistory,
+        "last played date" => TextKey::TransferFieldLastPlayedDate,
         "comments" => TextKey::TransferFieldComments,
         "genre" => TextKey::TransferFieldGenre,
         "album" => TextKey::TransferFieldAlbum,

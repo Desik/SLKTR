@@ -354,7 +354,7 @@ fn an_export_asks_before_it_replaces_or_changes_music_files() {
 fn a_line_of_left_out_loses_no_name() {
     let mut state = State::with_library(None);
     for (stage, shown) in [
-        ("rekordbox", "Tags, riddim, play history."),
+        ("rekordbox", "Tags, riddim, last played date."),
         (
             "crates",
             "Cues, loops, beat grid, BPM, key, rating, color, tags, ",

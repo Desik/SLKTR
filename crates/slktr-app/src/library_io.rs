@@ -6,6 +6,7 @@ use crate::importers::TrackMove;
 use slktr_core::backup::{BackupFile, recent};
 use slktr_core::i18n::Text;
 use slktr_core::i18n::{TextKey, say};
+use slktr_core::recording::plays::HeardDeck;
 use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -14,6 +15,8 @@ mod maintenance;
 pub(crate) use maintenance::Checked;
 use maintenance::{Maintenance, MaintenanceJob, MaintenanceResult};
 
+/// Seconds of audio between two looks at what the decks play.
+const PLAYS_STEP: f64 = 0.25;
 /// Edits made close together share one save.
 const EDIT_DELAY: Duration = Duration::from_millis(200);
 /// Analysis results arrive in long runs, so they wait longer while more are coming.
@@ -122,9 +125,14 @@ pub(crate) fn check_files(paths: Vec<PathBuf>) -> std::io::Result<Receiver<Vec<P
     Ok(receiver)
 }
 
+/// The `path_cache_key` of a track that was heard, and when in Unix seconds.
+pub(crate) type Play = (String, i64);
+
 pub(crate) enum LibraryJob {
     Loaded(usize, u64, PathBuf),
     SetDuration(PathBuf, f64),
+    /// Adds one play to each of these tracks.
+    Played(Vec<Play>),
     Validate(ValidationBatch),
     MoveTracks(Vec<TrackMove>),
     Save(u64, Box<LibrarySnapshot>),
@@ -148,6 +156,7 @@ pub(crate) enum LibraryResult {
     Invalid(ValidationBatch),
     Moved(Result<Vec<TrackMove>, String>),
     DurationFailed(String),
+    PlaysFailed(Vec<Play>, String),
     Saved(u64, Result<(), String>),
     Reloaded {
         version: u64,
@@ -189,6 +198,15 @@ impl LibraryWorker {
                                     "{}: {error}",
                                     path.display()
                                 )),
+                                _ => continue,
+                            }
+                        }
+                        LibraryJob::Played(plays) => {
+                            let saved = store
+                                .as_ref()
+                                .map(|store| lock(store).db()?.record_plays(&plays));
+                            match saved {
+                                Some(Err(error)) => LibraryResult::PlaysFailed(plays, error),
                                 _ => continue,
                             }
                         }
@@ -384,6 +402,9 @@ pub(crate) struct LibraryIo {
     file: Option<PathBuf>,
     maintenance: Option<Maintenance>,
     settings_reload_failed: bool,
+    /// Plays that are not with the worker yet.
+    plays: Vec<Play>,
+    plays_due: Instant,
 }
 
 impl LibraryIo {
@@ -402,6 +423,8 @@ impl LibraryIo {
             file: file.map(Path::to_owned),
             maintenance: None,
             settings_reload_failed: false,
+            plays: Vec::new(),
+            plays_due: Instant::now(),
         }
     }
 
@@ -429,6 +452,7 @@ impl LibraryIo {
                     | LibraryJob::Reload { .. }
                     | LibraryJob::MoveTracks(_)
                     | LibraryJob::SetDuration(..)
+                    | LibraryJob::Played(_)
             )
         {
             return Err(unavailable());
@@ -443,6 +467,7 @@ impl LibraryIo {
                     | LibraryJob::Reload { .. }
                     | LibraryJob::MoveTracks(_)
                     | LibraryJob::SetDuration(..)
+                    | LibraryJob::Played(_)
             )
         {
             return Err("a library job is running".into());
@@ -458,6 +483,20 @@ impl LibraryIo {
             .jobs
             .send(job)
             .map_err(|_| "the library worker stopped".into())
+    }
+
+    /// Hands the waiting plays to the worker, or keeps them when it cannot take them now.
+    fn send_plays(&mut self) {
+        if !self.plays.is_empty() && self.send(LibraryJob::Played(self.plays.clone())).is_ok() {
+            self.plays.clear();
+        }
+    }
+
+    /// A play that could not be saved waits for the next try.
+    pub(crate) fn retry_plays(&mut self, plays: Vec<Play>, error: &str) {
+        eprintln!("slktr library: could not save plays: {error}");
+        self.plays.extend(plays);
+        self.plays_due = Instant::now() + Duration::from_secs(RETRY_DELAYS[1]);
     }
 
     fn edited(&mut self, delay: Duration) {
@@ -544,6 +583,41 @@ impl State {
             decks: [self.crate_a.clone(), self.crate_b.clone()],
             analysis: self.analysis_cache.clone(),
         })
+    }
+
+    /// Saves a play for each track that the audience has now heard for long enough.
+    pub(crate) fn count_plays(&mut self) {
+        let clock = self.engine.rendered_seconds();
+        if (clock - self.plays_clock).abs() < PLAYS_STEP {
+            return;
+        }
+        self.plays_clock = clock;
+        let decks = std::array::from_fn(|deck| {
+            let [now, _] = self.engine.deck_audible(deck);
+            HeardDeck {
+                load: now.generation,
+                frames: now.frames,
+                key: self.deck_track_paths[deck]
+                    .as_deref()
+                    .filter(|_| now.is_generation(self.deck_generations[deck]))
+                    .map(slktr_core::track_meta::path_cache_key),
+            }
+        });
+        let plays = self.play_counter.observe(
+            self.settings.record_track_seconds.clamp(1, 60),
+            clock,
+            self.engine.sample_rate(),
+            decks,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs() as i64);
+        self.persistence
+            .plays
+            .extend(plays.into_iter().map(|key| (key, now)));
+        if Instant::now() >= self.persistence.plays_due {
+            self.persistence.send_plays();
+        }
     }
 
     /// Takes the worker's answers, notices when it died, and starts a save that is due.
@@ -691,6 +765,7 @@ impl State {
         if !self.persistence.save.can_save() {
             return;
         }
+        self.persistence.send_plays();
         // Finish outstanding validation before taking the final state.
         if self.persistence.worker.is_some() {
             let _ = self.persistence.send(LibraryJob::Barrier);

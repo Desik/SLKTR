@@ -6,7 +6,7 @@ const EXAMPLES: usize = 5;
 const NAMES: usize = 60;
 
 /// What an export can leave out, the most important first.
-const FIELDS: [&str; 16] = [
+const FIELDS: [&str; 17] = [
     "cues",
     "loops",
     "memory cues",
@@ -18,6 +18,7 @@ const FIELDS: [&str; 16] = [
     "tags",
     "riddim",
     "play history",
+    "last played date",
     "comments",
     "genre",
     "album",

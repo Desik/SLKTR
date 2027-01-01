@@ -62,9 +62,7 @@ Mirror keeps a track if you:
 - added its folder to your library
 - have it in a crate or the queue, or on a deck
 - edited it, for example its tags, cues or beat grid
-- played it since you opened SLKTR.
-
-SLKTR forgets which tracks you played when it closes. After that, playing a track does not protect it. To keep it, add it to a crate.
+- played it, now or in an earlier session. See [Play history](#play-history).
 
 Before a large removal, SLKTR asks a second time. If SLKTR could not read the whole source, or the source is empty, **MIRROR** is not available.
 
@@ -295,6 +293,8 @@ A track counts as played when it starts to play, not when it loads. The track th
 
 You can also clear the marks in Settings. Choose **Library**, click **CLEAR PLAYED** under **LIBRARY MAINTENANCE**, then **CLEAR** to confirm.
 
+The marks also end when you close SLKTR. Your [play history](#play-history) stays in both cases.
+
 | Type | What it does |
 | --- | --- |
 | **SMART** | Uses your **MIX** style when the tempos match, and a clean blend when they do not. This is the usual choice. |
@@ -312,6 +312,17 @@ The style and length come from the [mix settings](decks-and-mixing.md#choose-how
 | **AUTO: LOOP ACTIVE** | Turn off the loop. |
 | **AUTO: LIVE INPUT** | Switch both decks to **FILE**. |
 | **AUTO: NO NEXT TRACK** | Add tracks to the queue, open a crate with tracks you have not played, or [clear **PLAYED**](#choose-how-autodj-works). |
+
+## Play history
+
+SLKTR saves how often you played each track in your library, and when you last played it. A track counts once your audience has heard it for the time in **Add to tracklist after**, in Settings under **Recording**. You do not need to record. If you stop and continue the same track, or load it again right away, it still counts as one play.
+
+The history stays when you close SLKTR, when you clear the **PLAYED** marks and when you find a moved file with **RELINK**. **MERGE DUPLICATES** adds the plays together. An import does not change it. Restoring a backup brings back the history of that backup, and **RESET LIBRARY** clears it.
+
+The library does not show these numbers yet. SLKTR uses them in two places:
+
+- [**MIRROR**](#what-mirror-removes) keeps the tracks that you played.
+- Exports to **REKORDBOX XML** and **TRAKTOR NML** include the number of plays. They do not include the date. The other formats have no place for either.
 
 ## Start again with an empty library
 

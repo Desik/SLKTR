@@ -1718,3 +1718,39 @@ fn move_tracks_keeps_data_and_rolls_back_safely() {
         assert_same(&db.load().unwrap(), &moved_memory);
     }
 }
+
+#[test]
+fn plays_add_up_and_survive_every_save() {
+    let dir = TempDir::new("plays");
+    let mut db = open(&dir);
+    let empty = db.load().unwrap();
+    let mut next = empty.clone();
+    next.library.entries.push(entry("music/one.mp3", "One"));
+    db.sync(&empty, &next).unwrap();
+    let one = key("music/one.mp3");
+    let history = |dir: &TempDir| -> (i64, Option<i64>) {
+        raw(dir)
+            .query_row(
+                "SELECT play_count, last_played_at FROM tracks WHERE path_key = ?1",
+                [&one],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(history(&dir), (0, None));
+    assert_eq!(db.record_plays(&[(one.clone(), 2_000)]).unwrap(), 1);
+    assert_eq!(history(&dir), (1, Some(2_000)));
+    // A clock that was set back never makes the date older. An unknown track is left out.
+    let plays = [(one.clone(), 1_000), ("gone.mp3".to_owned(), 3_000)];
+    assert_eq!(db.record_plays(&plays).unwrap(), 1);
+    assert_eq!(history(&dir), (2, Some(2_000)));
+
+    // The app saves the whole library and knows nothing of the plays.
+    let prev = next.clone();
+    next.library.entries[0].title = "New title".into();
+    db.sync(&prev, &next).unwrap();
+    drop(db);
+    let db = open(&dir);
+    assert_eq!(db.load().unwrap().library.entries[0].title, "New title");
+    assert_eq!(history(&dir), (2, Some(2_000)));
+}

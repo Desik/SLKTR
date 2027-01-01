@@ -305,6 +305,7 @@ fn exchange_track(
         grid_unread: false,
         details_unread: false,
         slktr_only: stored.slktr_only,
+        plays: stored.plays,
     }
 }
 
