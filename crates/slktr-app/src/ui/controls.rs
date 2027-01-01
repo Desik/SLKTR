@@ -11,7 +11,7 @@ use super::theme::{
     DROPDOWN_MAX_ROWS, DROPDOWN_PAD, DROPDOWN_ROW_H, HARDWARE_RADIUS, ICON_SM, Palette, TYPE_KNOB,
     TYPE_VALUE,
 };
-use super::tooltip::{Text, TooltipExt, tr};
+use super::tooltip::{Text, TooltipExt};
 use crate::State;
 use crate::autodj::CrossfadeDirection;
 use crate::midi::mapping::MidiAction;
@@ -31,8 +31,8 @@ use rune::{
 use slktr_core::actions::ActionId;
 use slktr_core::audio::dvs::{DvsMode, TimecodeId};
 use slktr_core::audio::routing::ChannelPair;
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::control_name;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId, tooltip_for};
 pub(crate) use slktr_ui::button::ChevronDirection;
 use slktr_ui::button::{chevron, power_button_face};
@@ -259,8 +259,8 @@ pub(super) fn power_button(
 
 /// A tooltip that names the current choice and explains it with `id`'s localized text.
 fn named_tooltip(element: El, title: Text, id: TooltipId) -> El {
-    let detail = |locale| tooltip_for(id, locale).detail;
-    element.text_tooltip(title, Some(tr(detail(Locale::En), detail(Locale::Es))))
+    let detail = Text::each(|locale| tooltip_for(id, locale).detail);
+    element.text_tooltip(title, Some(detail))
 }
 
 /// The tooltip for a control bound to `id`. Every knob, band fader and power switch goes
@@ -283,19 +283,19 @@ fn param_tooltip(element: El, id: ParamId) -> El {
         ParamId::MIC_ENABLED => Tip::MixerMicPower,
         ParamId::MIC_GAIN_DB => Tip::MixerMicGain,
         ParamId::MIC_HPF_HZ => {
-            return element.tooltip_with_note(Tip::MixerMicTone, tr("Low cut", "Corte de graves"));
+            return element.tooltip_with_note(Tip::MixerMicTone, TextKey::ControlsLowCut.say());
         }
         ParamId::MIC_EQ_LOW_DB => {
-            return element.tooltip_with_note(Tip::MixerMicTone, tr("Low tone", "Tono grave"));
+            return element.tooltip_with_note(Tip::MixerMicTone, TextKey::ControlsLowTone.say());
         }
         ParamId::MIC_EQ_HIGH_DB => {
-            return element.tooltip_with_note(Tip::MixerMicTone, tr("High tone", "Tono agudo"));
+            return element.tooltip_with_note(Tip::MixerMicTone, TextKey::ControlsHighTone.say());
         }
         ParamId::MIC_ECHO_SEND => {
-            return element.tooltip_with_note(Tip::MixerMicFxSend, tr("Echo", "Eco"));
+            return element.tooltip_with_note(Tip::MixerMicFxSend, TextKey::ControlsEcho.say());
         }
         ParamId::MIC_REVERB_SEND => {
-            return element.tooltip_with_note(Tip::MixerMicFxSend, tr("Reverb", "Reverb"));
+            return element.tooltip_with_note(Tip::MixerMicFxSend, TextKey::ControlsReverb.say());
         }
         ParamId::MIC_PITCH_ST => Tip::MixerMicPitch,
         ParamId::MIC_VOICE_FILTER => Tip::MixerMicVoice,
@@ -341,7 +341,7 @@ fn param_tooltip_in(element: El, state: &State, id: ParamId) -> El {
             return element.tooltip(BANDS[band.min(3)]);
         }
         let band = mode.band_label(band);
-        let note = tr(format!("Band: {band}"), format!("Banda: {band}"));
+        let note = say::ControlsBand { band }.say();
         return element.tooltip_with_note(Tip::MixerIsoBand, note);
     }
     param_tooltip(element, id)
@@ -856,10 +856,13 @@ pub(crate) fn band_fader(state: &State, deck: usize, index: usize) -> El {
     let fader = el()
         .key(format!("fader-{deck}-{index}"))
         .role("slider")
-        .label(TextKey::UiDeckGain.with(
-            state.settings.locale,
-            &[(if deck == 0 { "A" } else { "B" }), mode.band_label(index)],
-        ))
+        .label(
+            say::ControlsDeckGain {
+                deck: (if deck == 0 { "A" } else { "B" }),
+                band: mode.band_label(index),
+            }
+            .with(state.settings.locale),
+        )
         .focusable(true)
         .w(64.0)
         .grow(1.0)
@@ -917,9 +920,9 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
     let p = &state.active_palette;
     let clip = state.clip_hold_lr[ch];
     let clip_label = if ch == 0 {
-        TextKey::UiResetLeftMasterClipHold.text(state.settings.locale)
+        TextKey::ControlsResetLeftMasterClipHold.text(state.settings.locale)
     } else {
-        TextKey::UiResetRightMasterClipHold.text(state.settings.locale)
+        TextKey::ControlsResetRightMasterClipHold.text(state.settings.locale)
     };
     let caption = if ch == 0 { "L" } else { "R" };
     let clip_pill_w = 22.0;
@@ -935,18 +938,13 @@ pub(super) fn master_channel_meter(state: &State, channel: usize, width: f32) ->
         .role("button")
         .label(clip_label)
         .text_tooltip(
-            tr(
-                clip_label,
-                if ch == 0 {
-                    "Borrar el aviso de saturación izquierdo del máster"
-                } else {
-                    "Borrar el aviso de saturación derecho del máster"
-                },
-            ),
-            Some(tr(
-                "Clear the clip warning light.",
-                "Apaga la luz de saturación.",
-            )),
+            if ch == 0 {
+                TextKey::ControlsResetLeftClipHoldTip
+            } else {
+                TextKey::ControlsResetRightClipHoldTip
+            }
+            .say(),
+            Some(TextKey::ControlsClearTheClipWarningLight.say()),
         )
         .focusable(true)
         .size(clip_pill_w, 14.0)
@@ -1174,7 +1172,7 @@ impl State {
 #[allow(clippy::too_many_arguments)]
 fn crossfader_side_button(
     p: &Palette,
-    locale: Locale,
+    tip: TextKey,
     key: &'static str,
     letter: &'static str,
     label: &'static str,
@@ -1183,17 +1181,14 @@ fn crossfader_side_button(
     hidden_fader: Option<f32>,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let note = match (hidden_fader, locale) {
-        (None, Locale::En) => label.to_owned(),
-        (None, Locale::Es) => format!("Auto-crossfade al deck {letter}"),
-        (Some(db), Locale::En) => format!(
-            "{label}. {letter} VOL is at {}. That fader is not on screen now.",
-            format_gain_db(db)
-        ),
-        (Some(db), Locale::Es) => format!(
-            "Auto-crossfade al deck {letter}. {letter} VOL está a {}. Ese fader no está ahora en pantalla.",
-            format_gain_db(db)
-        ),
+    let note = match hidden_fader {
+        None => tip.say(),
+        Some(db) => say::ControlsCrossfadeHiddenFader {
+            label: tip,
+            letter,
+            level: format_gain_db(db),
+        }
+        .say(),
     };
     crossfader_side_button_face(
         p,
@@ -1239,7 +1234,7 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         .learn_area(super::learn::selection(state, ParamId::CROSSFADER))
         .key("crossfader")
         .role("slider")
-        .label(TextKey::UiCrossfaderMinusOneDeckATo.text(locale))
+        .label(TextKey::ControlsCrossfaderMinusOneDeckATo.text(locale))
         .focusable(true)
         .size(travel, slider_h)
         .shrink_by(0.0)
@@ -1302,10 +1297,10 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         .gap(CROSSFADER_GAP)
         .child(crossfader_side_button(
             p,
-            locale,
+            TextKey::ControlsAutoCrossfadeA,
             "crossfader-a",
             "A",
-            TextKey::UiAutoCrossfadeA.text(locale),
+            TextKey::ControlsAutoCrossfadeA.text(locale),
             a_active,
             p.deck_a,
             a_hidden,
@@ -1319,10 +1314,10 @@ pub(super) fn crossfader_widget(state: &State) -> El {
         .child(center)
         .child(crossfader_side_button(
             p,
-            locale,
+            TextKey::ControlsAutoCrossfadeB,
             "crossfader-b",
             "B",
-            TextKey::UiAutoCrossfadeB.text(locale),
+            TextKey::ControlsAutoCrossfadeB.text(locale),
             b_active,
             p.deck_b,
             b_hidden,
@@ -1435,76 +1430,43 @@ fn dropdown_accent(p: &Palette, id: DropdownId) -> Color {
 }
 
 fn dropdown_label(id: DropdownId) -> Text {
-    tr(dropdown_name(id), dropdown_name_es(id))
+    dropdown_name(id).say()
 }
 
-fn dropdown_name(id: DropdownId) -> &'static str {
+fn dropdown_name(id: DropdownId) -> TextKey {
     match id {
-        DropdownId::Output => "Master output",
-        DropdownId::PhonesOutput => "Phones output",
-        DropdownId::Skin => "Skin",
-        DropdownId::SoundPreset => "Sound preset",
-        DropdownId::SampleKit => "Sample preset",
-        DropdownId::DeckInput(0) => "Deck A input",
-        DropdownId::DeckInput(_) => "Deck B input",
-        DropdownId::MicInput => "Mic input",
-        DropdownId::ModulePreset(ModuleKind::Siren) => "Dub siren preset",
-        DropdownId::ModulePreset(ModuleKind::Echo) => "Tape echo preset",
-        DropdownId::ModulePreset(ModuleKind::Reverb) => "Reverb preset",
-        DropdownId::ModulePreset(ModuleKind::Filter) => "Dub filter preset",
-        DropdownId::ModulePreset(ModuleKind::Mic) => "Microphone preset",
-        DropdownId::DvsMode(0) => "Deck A DVS mode",
-        DropdownId::DvsMode(_) => "Deck B DVS mode",
-        DropdownId::MidiPreset => "MIDI preset",
-        DropdownId::AudioMatrix(slot) => slot.caption(),
-        DropdownId::AudioRate => "Sample rate",
-        DropdownId::AudioBuffer => "Buffer size",
-        DropdownId::AudioPair(AudioMatrixSlot::Master) => "Master channel pair",
-        DropdownId::AudioPair(AudioMatrixSlot::Cue) => "Phones channel pair",
-        DropdownId::AudioPair(AudioMatrixSlot::Booth) => "Booth channel pair",
-        DropdownId::AudioPair(AudioMatrixSlot::DeckA) => "Deck A input channels",
-        DropdownId::AudioPair(AudioMatrixSlot::DeckB) => "Deck B input channels",
-        DropdownId::AudioPair(AudioMatrixSlot::Mic) => "Mic input channels",
-        DropdownId::DvsFormat(0) => "Deck A timecode vinyl",
-        DropdownId::DvsFormat(_) => "Deck B timecode vinyl",
-    }
-}
-
-/// The Spanish of [`dropdown_name`].
-fn dropdown_name_es(id: DropdownId) -> &'static str {
-    match id {
-        DropdownId::Output => "Salida máster",
-        DropdownId::PhonesOutput => "Salida de auriculares",
-        DropdownId::Skin => "Tema",
-        DropdownId::SoundPreset => "Preset de sonido",
-        DropdownId::SampleKit => "Preset de samples",
-        DropdownId::DeckInput(0) => "Entrada del deck A",
-        DropdownId::DeckInput(_) => "Entrada del deck B",
-        DropdownId::MicInput => "Entrada de micrófono",
-        DropdownId::ModulePreset(ModuleKind::Siren) => "Preset de dub siren",
-        DropdownId::ModulePreset(ModuleKind::Echo) => "Preset de eco de cinta",
-        DropdownId::ModulePreset(ModuleKind::Reverb) => "Preset de reverb",
-        DropdownId::ModulePreset(ModuleKind::Filter) => "Preset de filtro dub",
-        DropdownId::ModulePreset(ModuleKind::Mic) => "Preset de micrófono",
-        DropdownId::DvsMode(0) => "Modo DVS del deck A",
-        DropdownId::DvsMode(_) => "Modo DVS del deck B",
-        DropdownId::MidiPreset => "Preset MIDI",
-        DropdownId::AudioMatrix(AudioMatrixSlot::Master) => "Máster",
-        DropdownId::AudioMatrix(AudioMatrixSlot::Cue) => "Auriculares",
-        DropdownId::AudioMatrix(AudioMatrixSlot::Booth) => "Cabina",
-        DropdownId::AudioMatrix(AudioMatrixSlot::DeckA) => "Entrada del deck A",
-        DropdownId::AudioMatrix(AudioMatrixSlot::DeckB) => "Entrada del deck B",
-        DropdownId::AudioMatrix(AudioMatrixSlot::Mic) => "Entrada de micrófono",
-        DropdownId::AudioRate => "Frecuencia de muestreo",
-        DropdownId::AudioBuffer => "Tamaño del búfer",
-        DropdownId::AudioPair(AudioMatrixSlot::Master) => "Par de canales del máster",
-        DropdownId::AudioPair(AudioMatrixSlot::Cue) => "Par de canales de auriculares",
-        DropdownId::AudioPair(AudioMatrixSlot::Booth) => "Par de canales de cabina",
-        DropdownId::AudioPair(AudioMatrixSlot::DeckA) => "Canales de entrada del deck A",
-        DropdownId::AudioPair(AudioMatrixSlot::DeckB) => "Canales de entrada del deck B",
-        DropdownId::AudioPair(AudioMatrixSlot::Mic) => "Canales de entrada del micrófono",
-        DropdownId::DvsFormat(0) => "Vinilo de timecode del deck A",
-        DropdownId::DvsFormat(_) => "Vinilo de timecode del deck B",
+        DropdownId::Output => TextKey::ControlsListMasterOutput,
+        DropdownId::PhonesOutput => TextKey::ControlsListPhonesOutput,
+        DropdownId::Skin => TextKey::ControlsListSkin,
+        DropdownId::SoundPreset => TextKey::ControlsListSoundPreset,
+        DropdownId::SampleKit => TextKey::ControlsListSamplePreset,
+        DropdownId::DeckInput(0) => TextKey::ControlsListDeckAInput,
+        DropdownId::DeckInput(_) => TextKey::ControlsListDeckBInput,
+        DropdownId::MicInput => TextKey::ControlsListMicInput,
+        DropdownId::ModulePreset(ModuleKind::Siren) => TextKey::ControlsListDubSirenPreset,
+        DropdownId::ModulePreset(ModuleKind::Echo) => TextKey::ControlsListTapeEchoPreset,
+        DropdownId::ModulePreset(ModuleKind::Reverb) => TextKey::ControlsListReverbPreset,
+        DropdownId::ModulePreset(ModuleKind::Filter) => TextKey::ControlsListDubFilterPreset,
+        DropdownId::ModulePreset(ModuleKind::Mic) => TextKey::ControlsListMicrophonePreset,
+        DropdownId::DvsMode(0) => TextKey::ControlsListDeckADvsMode,
+        DropdownId::DvsMode(_) => TextKey::ControlsListDeckBDvsMode,
+        DropdownId::MidiPreset => TextKey::ControlsListMidiPreset,
+        DropdownId::AudioMatrix(AudioMatrixSlot::Master) => TextKey::ControlsListRouteMaster,
+        DropdownId::AudioMatrix(AudioMatrixSlot::Cue) => TextKey::ControlsListRouteCue,
+        DropdownId::AudioMatrix(AudioMatrixSlot::Booth) => TextKey::ControlsListRouteBooth,
+        DropdownId::AudioMatrix(AudioMatrixSlot::DeckA) => TextKey::ControlsListRouteDeckA,
+        DropdownId::AudioMatrix(AudioMatrixSlot::DeckB) => TextKey::ControlsListRouteDeckB,
+        DropdownId::AudioMatrix(AudioMatrixSlot::Mic) => TextKey::ControlsListRouteMic,
+        DropdownId::AudioRate => TextKey::ControlsListSampleRate,
+        DropdownId::AudioBuffer => TextKey::ControlsListBufferSize,
+        DropdownId::AudioPair(AudioMatrixSlot::Master) => TextKey::ControlsListMasterChannelPair,
+        DropdownId::AudioPair(AudioMatrixSlot::Cue) => TextKey::ControlsListPhonesChannelPair,
+        DropdownId::AudioPair(AudioMatrixSlot::Booth) => TextKey::ControlsListBoothChannelPair,
+        DropdownId::AudioPair(AudioMatrixSlot::DeckA) => TextKey::ControlsListDeckAInputChannels,
+        DropdownId::AudioPair(AudioMatrixSlot::DeckB) => TextKey::ControlsListDeckBInputChannels,
+        DropdownId::AudioPair(AudioMatrixSlot::Mic) => TextKey::ControlsListMicInputChannels,
+        DropdownId::DvsFormat(0) => TextKey::ControlsListDeckATimecodeVinyl,
+        DropdownId::DvsFormat(_) => TextKey::ControlsListDeckBTimecodeVinyl,
     }
 }
 
@@ -1518,7 +1480,7 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
         DropdownId::SoundPreset => state.sound_preset_label(),
         DropdownId::SampleKit => {
             if state.sample_loads.kit_is_loading() {
-                TextKey::UiLoadingCaps
+                TextKey::CommonLoadingCaps
                     .text(state.settings.locale)
                     .to_owned()
             } else if let Some(index) = state.sample_kit {
@@ -1526,9 +1488,13 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
             } else if let Some(name) = state.custom_sample_kit_name.as_deref() {
                 name.to_owned()
             } else if state.sample_names.iter().any(|name| !name.is_empty()) {
-                TextKey::UiCustomCaps.text(state.settings.locale).to_owned()
+                TextKey::CommonCustomCaps
+                    .text(state.settings.locale)
+                    .to_owned()
             } else {
-                TextKey::UiPresetCaps.text(state.settings.locale).to_owned()
+                TextKey::CommonPresetCaps
+                    .text(state.settings.locale)
+                    .to_owned()
             }
         }
         DropdownId::ModulePreset(module) => state.module_preset_label(module),
@@ -1541,7 +1507,7 @@ fn dropdown_value(state: &State, id: DropdownId) -> String {
             .to_owned(),
         DropdownId::AudioRate => rate_label(state.audio_routing_ui.draft_rate()),
         DropdownId::AudioBuffer => state.audio_routing_ui.draft.buffer_frames.map_or_else(
-            || TextKey::UiAuto.text(state.settings.locale).to_owned(),
+            || TextKey::ControlsAuto.text(state.settings.locale).to_owned(),
             |frames| format!("{frames} smp"),
         ),
         DropdownId::AudioPair(slot) => {
@@ -1563,9 +1529,9 @@ pub(super) fn popover_shell(key: &'static str, p: &Palette, width: f32) -> El {
 
 fn pair_label(locale: Locale, slot: AudioMatrixSlot, pair: ChannelPair) -> String {
     let way = if slot.is_input() {
-        TextKey::UiIn.text(locale)
+        TextKey::ControlsIn.text(locale)
     } else {
-        TextKey::UiOut.text(locale)
+        TextKey::ControlsOut.text(locale)
     };
     format!("{way} {}/{}", pair.first + 1, pair.first + 2)
 }
@@ -1587,10 +1553,11 @@ fn dropdown_trigger_impl(state: &State, p: &Palette, id: crate::DropdownId, acce
         "{}: {full_value}",
         dropdown_label(id).get(state.settings.locale)
     );
-    let title = tr(
-        format!("{}: {full_value}", dropdown_name(id)),
-        format!("{}: {full_value}", dropdown_name_es(id)),
-    );
+    let title = say::ControlsNameAndValue {
+        name: dropdown_name(id),
+        value: &full_value,
+    }
+    .say();
     let (value, tweaked) = match full_value.strip_suffix(" *") {
         Some(value) => (value.to_owned(), true),
         None => (full_value, false),
@@ -1598,7 +1565,9 @@ fn dropdown_trigger_impl(state: &State, p: &Palette, id: crate::DropdownId, acce
     let input = matches!(id, DropdownId::DeckInput(_) | DropdownId::MicInput);
     let face = match id {
         DropdownId::SoundPreset => DropdownFace::Preset {
-            caption: TextKey::UiPresetCaps.text(state.settings.locale).to_owned(),
+            caption: TextKey::CommonPresetCaps
+                .text(state.settings.locale)
+                .to_owned(),
             compact: state.window_size()[0] < super::FULL_HEADER_WIDTH,
         },
         DropdownId::Skin => {
@@ -1638,10 +1607,7 @@ fn dropdown_trigger_impl(state: &State, p: &Palette, id: crate::DropdownId, acce
         DropdownId::SoundPreset => trigger.tooltip_with_note(TooltipId::PresetMenu, value.clone()),
         DropdownId::Skin => {
             let note = match state.settings.keybinds.format_label(ActionId::CycleSkin) {
-                Some(key) => tr(
-                    format!("{value}\n{key} switches to the next skin."),
-                    format!("{value}\n{key} cambia al siguiente tema."),
-                ),
+                Some(key) => say::ControlsSwitchesToTheNextSkin { value, key }.say(),
                 None => Text::from(value.clone()),
             };
             trigger.tooltip_with_note(TooltipId::ThemeToggle, note)
@@ -1674,7 +1640,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
         DropdownId::Output => {
             let current = state.settings.output_device.as_deref();
             options.push(MenuOption {
-                label: TextKey::UiSystemDefault
+                label: TextKey::CommonSystemDefault
                     .text(state.settings.locale)
                     .to_owned(),
                 action: DropdownAction::SelectOutput(0),
@@ -1697,14 +1663,18 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
         DropdownId::PhonesOutput => {
             let current = &state.settings.phones_output;
             options.push(MenuOption {
-                label: TextKey::UiOffSplit.text(state.settings.locale).to_owned(),
+                label: TextKey::ControlsOffSplit
+                    .text(state.settings.locale)
+                    .to_owned(),
                 action: DropdownAction::SelectPhonesOutput(PhonesMenuChoice::Off),
                 active: current.is_off(),
                 swatches: None,
             });
             if state.main_ch34_available {
                 options.push(MenuOption {
-                    label: TextKey::UiPhonesMain.text(state.settings.locale).to_owned(),
+                    label: TextKey::ControlsPhonesMain
+                        .text(state.settings.locale)
+                        .to_owned(),
                     action: DropdownAction::SelectPhonesOutput(PhonesMenuChoice::MainCh34),
                     active: matches!(current, crate::preset::PhonesOutput::MainCh34),
                     swatches: None,
@@ -1726,7 +1696,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
                 state.settings.deck_b_input_device.as_deref()
             };
             options.push(MenuOption {
-                label: TextKey::UiSystemDefault
+                label: TextKey::CommonSystemDefault
                     .text(state.settings.locale)
                     .to_owned(),
                 action: DropdownAction::SelectDeckInput { deck, index: 0 },
@@ -1752,7 +1722,7 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
         DropdownId::MicInput => {
             let saved = state.settings.mic_input_device.as_deref();
             options.push(MenuOption {
-                label: TextKey::UiSystemDefault
+                label: TextKey::CommonSystemDefault
                     .text(state.settings.locale)
                     .to_owned(),
                 action: DropdownAction::SelectMicInput(0),
@@ -1819,9 +1789,9 @@ fn dropdown_options(state: &State, id: DropdownId) -> Vec<MenuOption> {
             if let Some(name) = &state.user_preset_name {
                 options.push(MenuOption {
                     label: if name == "User" {
-                        TextKey::UiUser.text(state.settings.locale).to_owned()
+                        TextKey::ControlsUser.text(state.settings.locale).to_owned()
                     } else {
-                        TextKey::UiUser2.with(state.settings.locale, &[&name.to_string()])
+                        say::ControlsUser2 { name }.with(state.settings.locale)
                     },
                     action: DropdownAction::SelectSoundPreset(SoundPresetChoice::User),
                     active: state.sound_preset_active == Some(SoundPresetChoice::User),
@@ -1983,7 +1953,10 @@ fn dropdown_row(
         None => format!("dropdown-row-{}-{index}", id.index()),
     };
     let accessible = match dvs {
-        Some((_, mode)) => TextKey::UiDvsMode.with(state.settings.locale, &[dvs_mode_label(mode)]),
+        Some((_, mode)) => say::ControlsDvsMode {
+            mode: dvs_mode_label(mode),
+        }
+        .with(state.settings.locale),
         None => label.clone(),
     };
     let marker = match swatches {
@@ -2026,12 +1999,12 @@ fn dropdown_row(
     let starred = favorite_slot.is_some();
     let max_favs = module.max_favorites();
     let can_star = starred || favorites.len() < max_favs;
-    let (star_title, star_spanish) = if starred {
-        ("Remove favorite", "Quitar de favoritos")
+    let star_title = if starred {
+        TextKey::ControlsRemoveFavorite
     } else if can_star {
-        ("Favorite", "Favorito")
+        TextKey::ControlsFavorite
     } else {
-        ("Favorites full", "Favoritos llenos")
+        TextKey::ControlsFavoritesFull
     };
     let mark = match favorite_slot {
         Some(slot) => FavoriteMark::Number(slot + 1),
@@ -2042,11 +2015,11 @@ fn dropdown_row(
     let star_btn = favorite_toggle(
         p,
         format!("dropdown-star-{}-{preset_index}", module.key()),
-        tr(star_title, star_spanish).get(state.settings.locale),
+        star_title.text(state.settings.locale),
         mark,
         accent,
     )
-    .text_tooltip(tr(star_title, star_spanish), None)
+    .text_tooltip(star_title.say(), None)
     .on_press(move |state: &mut State| {
         state.toggle_fx_preset_favorite(module, preset_index);
     });

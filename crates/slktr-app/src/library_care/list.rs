@@ -1,10 +1,8 @@
 //! The tracks behind each scan and audit result.
 use super::*;
 use slktr_core::health::HealthIssue;
-use slktr_core::i18n::{TextKey, tr};
+use slktr_core::i18n::{Text, TextKey, say};
 use slktr_core::relink::DuplicateGroup;
-use slktr_core::say;
-use slktr_core::tooltips::Locale;
 use slktr_core::track_meta::path_cache_key;
 use std::collections::HashMap;
 
@@ -59,38 +57,40 @@ impl ScanResults {
                             .entry(root)
                             .or_insert_with_key(|root: &PathBuf| root.exists());
                     let reason = if connected {
-                        TextKey::SayFileNotFound
+                        TextKey::MessageFileNotFound
                     } else {
-                        TextKey::SayDriveIsNotConnected
+                        TextKey::MessageDriveIsNotConnected
                     };
                     (ListKind::Missing, path, reason)
                 }
                 HealthIssue::EmptyFile(path) => {
-                    (ListKind::Unreadable, path, TextKey::SayFileIsEmpty)
+                    (ListKind::Unreadable, path, TextKey::MessageFileIsEmpty)
                 }
                 HealthIssue::UnreadableHeader(path) => {
-                    (ListKind::Unreadable, path, TextKey::SayFileCannotBeRead)
+                    (ListKind::Unreadable, path, TextKey::MessageFileCannotBeRead)
                 }
                 HealthIssue::OrphanedReference {
                     table, path_key, ..
                 } => {
                     let reason = match table.as_str() {
-                        "track_tags" => TextKey::SayTagsWithoutALibraryTrack,
-                        "crate_tracks" => TextKey::SayCrateEntryWithoutALibraryTrack,
-                        "prepare_tracks" => TextKey::SayQueueEntryWithoutALibraryTrack,
-                        "deck_tracks" => TextKey::SayDeckListEntryWithoutALibrary,
-                        _ => TextKey::SayDeckTrackThatIsNotIn,
+                        "track_tags" => TextKey::MessageTagsWithoutALibraryTrack,
+                        "crate_tracks" => TextKey::MessageCrateEntryWithoutALibraryTrack,
+                        "prepare_tracks" => TextKey::MessageQueueEntryWithoutALibraryTrack,
+                        "deck_tracks" => TextKey::MessageDeckListEntryWithoutALibrary,
+                        _ => TextKey::MessageDeckTrackThatIsNotIn,
                     };
                     (ListKind::Orphans, path_key.into(), reason)
                 }
-                HealthIssue::DeadArtEntry(path) => {
-                    (ListKind::Artwork, path, TextKey::SayPictureIsEmptyOrDamaged)
-                }
+                HealthIssue::DeadArtEntry(path) => (
+                    ListKind::Artwork,
+                    path,
+                    TextKey::MessagePictureIsEmptyOrDamaged,
+                ),
             };
             results.findings[kind as usize].push(Finding::new(path, reason));
         }
         for (index, group) in groups.into_iter().enumerate() {
-            let reason = say!(TextKey::SayIdenticalFilesGroup, index + 1);
+            let reason = say::MessageIdenticalFilesGroup { number: index + 1 }.say();
             results.findings[ListKind::Duplicates as usize].extend(
                 group
                     .paths
@@ -118,7 +118,7 @@ pub(super) fn cutoff_reason(cutoff_hz: u32) -> Text {
         0 => (tenths / 10).to_string(),
         rest => format!("{}.{rest}", tenths / 10),
     };
-    say!(TextKey::SayLittleSoundAboveKhz, &khz)
+    say::MessageLittleSoundAboveKhz { khz: &khz }.say()
 }
 
 impl State {
@@ -198,47 +198,44 @@ impl State {
     fn list_review(&self, kind: ListKind, rows: Vec<ReviewRow>) -> Review {
         let count = rows.len();
         let last_scan = || {
-            say!(
-                TextKey::CareLastScan,
-                tr(
-                    day_and_time(Locale::En, &self.care.last_scan),
-                    day_and_time(Locale::Es, &self.care.last_scan)
-                )
-            )
+            say::LibraryHealthLastScan {
+                time: Text::each(|locale| day_and_time(locale, &self.care.last_scan)),
+            }
+            .say()
         };
         let (title, subtitle, footer, apply) = match kind {
             ListKind::Missing => (
                 TextKey::TransferMissingFiles3,
                 match count {
-                    0 => TextKey::SayTracksThatPointToAFile.into(),
-                    1 => TextKey::Say1TrackPointsToAFile.into(),
-                    _ => say!(TextKey::SayTracksPointToAFileSlktr, &count),
+                    0 => TextKey::MessageTracksThatPointToAFile.into(),
+                    1 => TextKey::Message1TrackPointsToAFile.into(),
+                    _ => say::MessageTracksPointToAFileSlktr { count: &count }.say(),
                 },
-                TextKey::SayTagsCratesAndHotCuesAre.into(),
+                TextKey::MessageTagsCratesAndHotCuesAre.into(),
                 Some(TextKey::LibrarySmartRelink),
             ),
             ListKind::Unreadable => (
-                TextKey::SayEmptyOrUnreadableFiles,
-                TextKey::SaySlktrCannotReadTheAudioIn.into(),
-                TextKey::SayTryThemInAnotherPlayerOr.into(),
+                TextKey::MessageEmptyOrUnreadableFiles,
+                TextKey::MessageSlktrCannotReadTheAudioIn.into(),
+                TextKey::MessageTryThemInAnotherPlayerOr.into(),
                 None,
             ),
             ListKind::Duplicates => (
-                TextKey::SayDuplicateFiles,
-                TextKey::SayLibraryEntriesWhoseFilesAreIdentical.into(),
-                TextKey::SayYouReviewEachGroupBeforeAnything.into(),
+                TextKey::MessageDuplicateFiles,
+                TextKey::MessageLibraryEntriesWhoseFilesAreIdentical.into(),
+                TextKey::MessageYouReviewEachGroupBeforeAnything.into(),
                 Some(TextKey::LibraryMergeDuplicates),
             ),
             ListKind::Orphans => (
-                TextKey::SayOrphanedRecords,
-                TextKey::SayLibraryRecordsThatHaveLostTheir.into(),
+                TextKey::MessageOrphanedRecords,
+                TextKey::MessageLibraryRecordsThatHaveLostTheir.into(),
                 last_scan(),
                 None,
             ),
             ListKind::Artwork => (
-                TextKey::SayStaleArtworkEntries,
-                TextKey::SaySavedCoverPicturesThatSlktrCannot.into(),
-                TextKey::SayYourMusicFilesAreNotAffected.into(),
+                TextKey::MessageStaleArtworkEntries,
+                TextKey::MessageSavedCoverPicturesThatSlktrCannot.into(),
+                TextKey::MessageYourMusicFilesAreNotAffected.into(),
                 None,
             ),
             ListKind::Audio => {
@@ -248,9 +245,13 @@ impl State {
                     .as_ref()
                     .map_or((0, 0), |audit| (audit.checked, audit.total));
                 (
-                    TextKey::SayPossibleBandwidthLimits,
-                    TextKey::SayTheseTracksHaveLittleSoundAbove.into(),
-                    say!(TextKey::SayCheckedOfTracks, &checked, &total),
+                    TextKey::MessagePossibleBandwidthLimits,
+                    TextKey::MessageTheseTracksHaveLittleSoundAbove.into(),
+                    say::MessageCheckedOfTracks {
+                        checked: &checked,
+                        total: &total,
+                    }
+                    .say(),
                     None,
                 )
             }
@@ -261,7 +262,7 @@ impl State {
             title: title.into(),
             subtitle,
             summary: match kind {
-                ListKind::Audio if !empty => TextKey::SayThisCanBeNormalForOld.into(),
+                ListKind::Audio if !empty => TextKey::MessageThisCanBeNormalForOld.into(),
                 _ => Text::default(),
             },
             footer: if empty && kind != ListKind::Audio {

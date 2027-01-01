@@ -5,14 +5,13 @@ use crate::overlays::Editor;
 use crate::{RecordingUi, State};
 use rune::{TextEdit, Tx};
 use slktr_core::i18n::reason;
-use slktr_core::i18n::{Text, TextKey};
+use slktr_core::i18n::{Text, TextKey, say};
 use slktr_core::recording::TakeFormat;
 use slktr_core::recording::export::{
     ExportChoices, ExportControl, ExportError, ExportReport, ExportRequest, FileStage, MainFormat,
     Mp3Preset, Stem, TakeSource, estimated_bytes, mp3_problem, planned_files, unused_name,
 };
 use slktr_core::recording::tracklist::TakeLog;
-use slktr_core::say;
 use slktr_core::tooltips::Locale;
 use slktr_ui::scrollbar::ScrollBarState;
 use std::path::{Path, PathBuf};
@@ -96,17 +95,17 @@ pub(crate) struct TakeExport {
 
 pub(crate) fn stem_name(stem: Stem) -> TextKey {
     match stem {
-        Stem::Master => TextKey::UiStemMaster,
-        Stem::MusicOnly => TextKey::UiStemMusicOnly,
-        Stem::Mic => TextKey::UiStemMic,
+        Stem::Master => TextKey::CommonStemMaster,
+        Stem::MusicOnly => TextKey::ExportStemMusicOnly,
+        Stem::Mic => TextKey::CommonStemMic,
     }
 }
 
 pub(crate) const fn main_name(locale: Locale, main: MainFormat) -> &'static str {
     match main {
-        MainFormat::Wav16 => TextKey::UiWav16.text(locale),
-        MainFormat::Wav24 => TextKey::UiWav24.text(locale),
-        MainFormat::Wav32Float => TextKey::UiWav32.text(locale),
+        MainFormat::Wav16 => TextKey::ExportWav16.text(locale),
+        MainFormat::Wav24 => TextKey::ExportWav24.text(locale),
+        MainFormat::Wav32Float => TextKey::ExportWav32.text(locale),
         MainFormat::Flac => "FLAC",
         MainFormat::Off => "Off",
     }
@@ -116,7 +115,11 @@ fn list_names(locale: Locale, names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [one] => (*one).to_owned(),
-        [first @ .., last] => TextKey::ExportListAnd.with(locale, &[&first.join(", "), last]),
+        [first @ .., last] => say::RecordingExportListAnd {
+            list: first.join(", "),
+            last,
+        }
+        .with(locale),
     }
 }
 
@@ -132,7 +135,7 @@ pub(crate) fn loss_warning(
         .iter()
         .filter(|stem| !saved.iter().any(|file| file.full_quality == Some(**stem)))
         .map(|stem| match stem {
-            Stem::MusicOnly => TextKey::ExportMusicStem.text(locale),
+            Stem::MusicOnly => TextKey::RecordingExportMusicStem.text(locale),
             Stem::Master | Stem::Mic => stem_name(*stem).text(locale),
         })
         .collect();
@@ -140,17 +143,13 @@ pub(crate) fn loss_warning(
         return None;
     }
     if missing.len() < recorded.len() {
-        let key = if missing.len() == 1 {
-            TextKey::ExportLostOneStem
-        } else {
-            TextKey::ExportLostMultipleStems
-        };
-        return Some(key.with(locale, &[&list_names(locale, &missing)]));
+        let (count, stems) = (missing.len(), list_names(locale, &missing));
+        return Some(say::RecordingExportLostStems { count, stems }.with(locale));
     }
     let key = if saved.len() == 1 {
-        TextKey::ExportMp3OnlyOne
+        TextKey::RecordingExportMp3OnlyOne
     } else {
-        TextKey::ExportMp3OnlyMultiple
+        TextKey::RecordingExportMp3OnlyMultiple
     };
     Some(key.text(locale).to_owned())
 }
@@ -181,9 +180,9 @@ pub(crate) fn describe(locale: Locale, choices: &ExportChoices, multitrack: bool
     }
     let mut parts = vec![audio.join(", ")];
     let saved = if multitrack {
-        TextKey::RecordStemSummary.text(locale)
+        TextKey::RecordingStemSummary.text(locale)
     } else {
-        TextKey::RecordFullMix.text(locale)
+        TextKey::RecordingFullMix.text(locale)
     };
     parts.push(saved.to_owned());
     let lists = choices.tracklist;
@@ -422,24 +421,27 @@ impl TakeExport {
 pub(crate) fn report_notes(locale: Locale, report: &ExportReport, sample_rate: u32) -> Vec<String> {
     let mut notes = Vec::new();
     if report.silent {
-        notes.push(TextKey::ExportSilentNote.text(locale).into());
+        notes.push(TextKey::RecordingExportSilentNote.text(locale).into());
     }
     let lowered = |db: Option<f32>| db.map(|db| format!("{:.1} dB", (-db).max(0.1)));
     if let Some(db) = lowered(report.master_gain_db) {
-        notes.push(TextKey::ExportMasterLevelNote.with(locale, &[&db]));
+        notes.push(say::RecordingExportMasterLevelNote { db: &db }.with(locale));
     }
     if let Some(db) = lowered(report.stem_gain_db) {
-        notes.push(TextKey::ExportStemLevelNote.with(locale, &[&db]));
+        notes.push(say::RecordingExportStemLevelNote { db: &db }.with(locale));
     }
     if let Some(db) = lowered(report.mp3_gain_db) {
-        notes.push(TextKey::ExportMp3LevelNote.with(locale, &[&db]));
+        notes.push(say::RecordingExportMp3LevelNote { db: &db }.with(locale));
     }
     let cut = |frames: u64| clock((frames / u64::from(sample_rate.max(1))) as usize);
     if report.trimmed_start + report.trimmed_end > 0 {
-        notes.push(TextKey::ExportTrimmedNote.with(
-            locale,
-            &[&cut(report.trimmed_start), &cut(report.trimmed_end)],
-        ));
+        notes.push(
+            say::RecordingExportTrimmedNote {
+                start: cut(report.trimmed_start),
+                end: cut(report.trimmed_end),
+            }
+            .with(locale),
+        );
     }
     notes
 }
@@ -504,7 +506,7 @@ impl State {
             .editor()
             .is_some_and(|editor| !matches!(editor, Editor::Export))
         {
-            self.status = TextKey::ExportCloseFirst.into();
+            self.status = TextKey::RecordingExportCloseFirst.into();
         } else if self.prepare_export(id) {
             self.open_editor(Editor::Export);
         }
@@ -596,13 +598,16 @@ impl State {
                 take.replace.clear();
                 self.recording = RecordingUi::Exporting(id);
                 self.status = if quick {
-                    TextKey::ExportQuickRunningStatus.into()
+                    TextKey::RecordingExportQuickRunningStatus.into()
                 } else {
-                    TextKey::ExportRunningStatus.into()
+                    TextKey::RecordingExportRunningStatus.into()
                 };
             }
             Err(error) => {
-                self.status = say!(TextKey::ExportErrorStatus, &sentence(&error));
+                self.status = say::RecordingExportErrorStatus {
+                    error: sentence(&error),
+                }
+                .say();
                 take.notice = Some(self.status.clone());
             }
         }
@@ -650,35 +655,35 @@ impl State {
                 let count = report.files.len();
                 let folder = take.folder.display().to_string();
                 let silent = if report.silent {
-                    TextKey::ExportSilentStatus.into()
+                    TextKey::RecordingExportSilentStatus.into()
                 } else {
                     Text::default()
                 };
                 take.view = ExportView::Done(Box::new(report));
-                self.status = say!(
-                    TextKey::ExportFinishedStatus,
-                    &count.to_string(),
-                    &folder,
-                    &silent
-                );
+                self.status = say::RecordingExportFinishedStatus {
+                    count,
+                    folder: &folder,
+                    notes: &silent,
+                }
+                .say();
                 if quick {
                     self.finish_quick_save(id, count, &folder, &silent);
                 } else if hidden {
-                    self.status.push(TextKey::ExportKeepOrDeleteStatus);
+                    self.status.push(TextKey::RecordingExportKeepOrDeleteStatus);
                 }
             }
             Err(ExportError::Cancelled) => {
                 take.view = ExportView::Setup;
-                self.status = TextKey::ExportCancelledStatus.into();
+                self.status = TextKey::RecordingExportCancelledStatus.into();
                 take.notice = Some(self.status.clone());
             }
             Err(ExportError::Exists(files)) => {
                 take.view = ExportView::Setup;
                 take.replace = files;
-                self.status = TextKey::ExportExistsStatus.into();
+                self.status = TextKey::RecordingExportExistsStatus.into();
             }
             Err(ExportError::Failed(error)) => {
-                self.status = say!(TextKey::ExportStoppedStatus, &error);
+                self.status = say::RecordingExportStoppedStatus { error: &error }.say();
                 take.view = ExportView::Failed(error);
             }
         }
@@ -690,7 +695,7 @@ impl State {
             if self.export_window_open() {
                 self.close_editor();
             }
-            self.status = TextKey::ExportUnexpectedStatus.into();
+            self.status = TextKey::RecordingExportUnexpectedStatus.into();
         }
     }
 
@@ -702,18 +707,21 @@ impl State {
         };
         let gone = take.drop_missing();
         if !gone.is_empty() || take.warning(locale).is_some() {
-            self.status = say!(TextKey::ExportQuickKeptStatus, gone.join(", "));
+            self.status = say::RecordingExportQuickKeptStatus {
+                files: gone.join(", "),
+            }
+            .say();
             return;
         }
         match self.engine.discard_recording(id) {
             Ok(()) => {
                 self.forget_take();
-                self.status = say!(
-                    TextKey::ExportQuickDoneStatus,
-                    count.to_string(),
+                self.status = say::RecordingExportQuickDoneStatus {
+                    count,
                     folder,
-                    silent
-                );
+                    notes: silent,
+                }
+                .say();
             }
             Err(error) => self.discard_failed(&error),
         }
@@ -732,15 +740,8 @@ impl State {
         }
         let gone = take.drop_missing();
         if !gone.is_empty() {
-            let one = gone.len() == 1;
-            let notice = say!(
-                if one {
-                    TextKey::ExportOriginalKeptOne
-                } else {
-                    TextKey::ExportOriginalKeptMany
-                },
-                gone.join(", ")
-            );
+            let (count, files) = (gone.len(), gone.join(", "));
+            let notice = say::RecordingExportOriginalKeptFiles { count, files }.say();
             self.status.clone_from(&notice);
             take.notice = Some(notice);
             return;
@@ -749,7 +750,8 @@ impl State {
         match self.engine.discard_recording(id) {
             Ok(()) => {
                 self.forget_take();
-                self.status = say!(TextKey::SayOriginalRecordingDeletedYourFilesAre, &folder);
+                self.status =
+                    say::MessageOriginalRecordingDeletedYourFilesAre { folder: &folder }.say();
             }
             Err(error) => self.discard_failed(&error),
         }
@@ -766,7 +768,10 @@ impl State {
 
     pub(super) fn discard_failed(&mut self, error: &str) {
         self.forget_take();
-        self.status = say!(TextKey::SayCouldNotDeleteTheRecordingSlktr, sentence(error));
+        self.status = say::MessageCouldNotDeleteTheRecordingSlktr {
+            error: sentence(error),
+        }
+        .say();
     }
 
     pub(crate) fn choose_export_folder(&mut self, tx: &mut Tx) {
@@ -775,7 +780,7 @@ impl State {
         };
         let id = take.id;
         let options = rune::FileDialogOptions {
-            title: TextKey::ExportChooseFolder
+            title: TextKey::RecordingExportChooseFolder
                 .text(self.settings.locale)
                 .into(),
             directory: Some(take.folder.clone()),
@@ -793,7 +798,12 @@ impl State {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    take.notice = Some(say!(TextKey::RecordChooseFolderError, error.to_string()))
+                    take.notice = Some(
+                        say::RecordingChooseFolderError {
+                            error: error.to_string(),
+                        }
+                        .say(),
+                    )
                 }
             }
         });
@@ -804,7 +814,10 @@ impl State {
             return;
         };
         if let Err(error) = show_folder(&take.folder) {
-            self.status = say!(TextKey::SayCouldNotOpenTheFolder, reason(&error));
+            self.status = say::MessageCouldNotOpenTheFolder {
+                error: reason(&error),
+            }
+            .say();
         }
     }
 
@@ -813,12 +826,14 @@ impl State {
         let needed = take.estimated_bytes();
         let locale = self.settings.locale;
         let needed_text = file_size(needed);
-        let estimate = TextKey::ExportEstimate.with(locale, &[&needed_text]);
+        let estimate = say::RecordingExportEstimate { size: &needed_text }.with(locale);
         let free = self.recording_view.progress.free_bytes;
         let text = match free {
-            Some(free) => {
-                TextKey::ExportEstimateAndSpace.with(locale, &[&estimate, &file_size(free)])
+            Some(free) => say::RecordingExportEstimateAndSpace {
+                estimate: &estimate,
+                free: file_size(free),
             }
+            .with(locale),
             None => estimate,
         };
         (text, free.is_some_and(|free| free < needed))
@@ -926,7 +941,7 @@ pub(crate) fn stage(state: &mut State, stage: &str, multitrack: bool, sample_rat
             take.control = Some(Arc::new(ExportControl::staged(460, 2)));
             take.view = ExportView::Running;
             state.recording = RecordingUi::Exporting(1);
-            state.status = TextKey::ExportRunningStatus.into();
+            state.status = TextKey::RecordingExportRunningStatus.into();
             open = stage == "running";
         }
         "failed" => take.view = ExportView::Failed("The drive is full.".into()),
@@ -972,7 +987,12 @@ pub(crate) fn stage(state: &mut State, stage: &str, multitrack: bool, sample_rat
             }
             take.view = ExportView::Done(Box::new(report));
             open = stage != "exported";
-            state.status = say!(TextKey::ExportFinishedStatus, "8", r"D:\Recordings", "");
+            state.status = say::RecordingExportFinishedStatus {
+                count: "8",
+                folder: r"D:\Recordings",
+                notes: "",
+            }
+            .say();
             if !open {
                 state.status = "Exported and checked 4 files in D:\\Recordings. Press EXPORTED to \
                                 keep or delete the original."

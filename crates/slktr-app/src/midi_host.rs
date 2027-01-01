@@ -3,9 +3,9 @@
 
 use crate::{ParamId, RecordingUi, State, Tx, action_label};
 use slktr_core::i18n::Text;
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::control_name;
 use slktr_core::i18n::reason;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::midi::feedback::{FeedbackEngine, FeedbackSnapshot};
 use slktr_core::midi::mapping::{
     BindingKey, BindingKind, BindingMode, BindingResolution, BindingSource, Dispatch, LearnTarget,
@@ -16,7 +16,6 @@ use slktr_core::midi::presets::{builtin_presets, find_builtin_preset, validate_p
 use slktr_core::midi::{AssembledEvent, Cc14Assembler, MidiEvent, MidiHub};
 use slktr_core::params::{IsolatorMode, ParamKind};
 use slktr_core::preset::{self, MidiSettings};
-use slktr_core::say;
 use slktr_core::tooltips::Locale;
 use slktr_ipc::protocol::{
     INVALID_PARAMS, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
@@ -151,8 +150,11 @@ impl MidiActivity {
     pub(crate) fn control_label(&self, locale: Locale) -> String {
         match self.kind {
             BindingKind::Cc => format!("CC {}", self.number),
-            BindingKind::Note => TextKey::UiNoteNumber.with(locale, &[&self.number.to_string()]),
-            BindingKind::PitchBend => TextKey::UiPitchBend.text(locale).to_owned(),
+            BindingKind::Note => say::MidiHostNoteNumber {
+                number: self.number,
+            }
+            .with(locale),
+            BindingKind::PitchBend => TextKey::MidiHostPitchBend.text(locale).to_owned(),
         }
     }
 
@@ -566,7 +568,7 @@ impl State {
         }
         if self.learn.is_expired() {
             self.learn.clear_armed();
-            self.status = TextKey::SayMidiLearnTimedOut.into();
+            self.status = TextKey::MessageMidiLearnTimedOut.into();
             changed = true;
         }
         let learn_timeout_secs = self
@@ -629,8 +631,11 @@ impl State {
             });
             self.on_mapping_binding_changed(upgraded);
             self.status = match saved {
-                Ok(()) => TextKey::SayMidiBound14BitHighResolution.into(),
-                Err(error) => say!(TextKey::SayMidiBound14BitCouldNot, reason(&error)),
+                Ok(()) => TextKey::MessageMidiBound14BitHighResolution.into(),
+                Err(error) => say::MessageMidiBound14BitCouldNot {
+                    error: reason(&error),
+                }
+                .say(),
             };
             return true;
         }
@@ -653,10 +658,12 @@ impl State {
             let new_key = self.mapping.binding_key_for_target(target);
             self.on_mapping_binding_changed(new_key);
             self.status = match saved {
-                Ok(()) => say!(TextKey::SayMidiBoundTo, &name),
-                Err(error) => {
-                    say!(TextKey::SayMidiBoundToCouldNotSave, &name, reason(&error))
+                Ok(()) => say::MessageMidiBoundTo { name: &name }.say(),
+                Err(error) => say::MessageMidiBoundToCouldNotSave {
+                    name: &name,
+                    error: reason(&error),
                 }
+                .say(),
             };
             learned = true;
         }
@@ -1022,14 +1029,17 @@ impl State {
                 format!("{} cannot be MIDI learned", target.canonical_key()),
             ));
         }
-        self.status = say!(TextKey::SayMidiLearnArmedFor, target.canonical_key());
+        self.status = say::MessageMidiLearnArmedFor {
+            control: target.canonical_key(),
+        }
+        .say();
         *changed = true;
         Ok(self.ipc_midi_learn_status())
     }
 
     pub(crate) fn ipc_midi_learn_cancel(&mut self, changed: &mut bool) -> MidiLearnStatusResult {
         self.learn.exit();
-        self.status = TextKey::SayMidiLearnCancelled.into();
+        self.status = TextKey::MessageMidiLearnCancelled.into();
         *changed = true;
         self.ipc_midi_learn_status()
     }
@@ -1129,7 +1139,10 @@ impl State {
             },
         };
         self.learn.clear_armed();
-        self.status = say!(TextKey::SayMidiBoundTo, target.canonical_key());
+        self.status = say::MessageMidiBoundTo {
+            name: target.canonical_key(),
+        }
+        .say();
         *changed = true;
 
         Ok(MidiLearnStatusResult {
@@ -1195,7 +1208,7 @@ impl State {
             let _ = preset::save_default_mapping(&self.mapping);
         }
         self.sync_midi_feedback();
-        self.status = say!(TextKey::SayLoadedMidiPreset, &name);
+        self.status = say::MessageLoadedMidiPreset { name: &name }.say();
         *changed = true;
         Ok(self.ipc_midi_status())
     }

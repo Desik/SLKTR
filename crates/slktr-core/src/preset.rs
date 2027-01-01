@@ -3862,6 +3862,21 @@ mod tests {
             assert_eq!(loaded.layout, LayoutMode::SingleDeck);
             assert!(loaded.dvs_enabled);
             assert_eq!(loaded.locale, Locale::Es);
+
+            // A language of a newer SLKTR, or a damaged value, shows English.
+            let mut saved = serde_json::to_value(&loaded).unwrap();
+            for language in [json!("fr"), json!("ES"), json!(7), json!(null)] {
+                saved["locale"] = language;
+                let read: AppSettings = serde_json::from_value(saved.clone()).unwrap();
+                let expected = AppSettings {
+                    locale: Locale::En,
+                    ..loaded.clone()
+                };
+                assert_eq!(read, expected);
+            }
+            saved.as_object_mut().unwrap().remove("locale");
+            let read: AppSettings = serde_json::from_value(saved).unwrap();
+            assert_eq!(read.locale, Locale::En);
         }
         {
             // Waveform view and shape are kept and fall back to the defaults.

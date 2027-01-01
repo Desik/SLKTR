@@ -81,8 +81,8 @@ fn switch(
             key: key.to_owned(),
             label: name.to_owned(),
             on,
-            on_label: TextKey::SwitchOn.text(locale).to_owned(),
-            off_label: TextKey::SwitchOff.text(locale).to_owned(),
+            on_label: TextKey::CommonSwitchOn.text(locale).to_owned(),
+            off_label: TextKey::CommonSwitchOff.text(locale).to_owned(),
             disabled: false,
             accent: None,
         },
@@ -104,7 +104,7 @@ fn graphics(state: &State, p: &Palette) -> El {
             p,
             key,
             if cap == WaveformFpsCap::DisplayRate {
-                TextKey::PerformanceDisplayRate.text(locale)
+                TextKey::SettingsPerformanceDisplayRate.text(locale)
             } else {
                 cap.label()
             },
@@ -115,17 +115,17 @@ fn graphics(state: &State, p: &Palette) -> El {
             },
         )
     });
-    section(p, TextKey::PerformanceGraphics.text(locale))
+    section(p, TextKey::SettingsPerformanceGraphics.text(locale))
         .child(setting_line(
             p,
-            TextKey::PerformanceWaveRefresh.text(locale),
+            TextKey::SettingsPerformanceWaveRefresh.text(locale),
             row().gap(2.0).children(caps),
         ))
         .child(switch(
             state.settings.locale,
             p,
             "settings-performance-minimized",
-            TextKey::PerformanceMinimized.text(locale),
+            TextKey::SettingsPerformanceMinimized.text(locale),
             settings.reduce_when_minimized,
             |performance| performance.reduce_when_minimized ^= true,
         ))
@@ -133,7 +133,7 @@ fn graphics(state: &State, p: &Palette) -> El {
             state.settings.locale,
             p,
             "settings-performance-previews",
-            TextKey::PerformanceHiddenPreview.text(locale),
+            TextKey::SettingsPerformanceHiddenPreview.text(locale),
             settings.pause_hidden_previews,
             |performance| performance.pause_hidden_previews ^= true,
         ))
@@ -160,7 +160,7 @@ fn budget(state: &State, p: &Palette) -> El {
     } else {
         // No fixed budget, so the bar is scaled to a 60 Hz frame and never warns.
         (
-            TextKey::AppearanceDisplay.text(locale).to_owned(),
+            TextKey::SettingsAppearanceDisplay.text(locale).to_owned(),
             WaveformFpsCap::Fps60.frame_budget_ms(),
         )
     };
@@ -170,22 +170,22 @@ fn budget(state: &State, p: &Palette) -> El {
         Some(ms) if cap.target_fps().is_some() && ms > target * 1.05 => p.amber,
         _ => p.green,
     };
-    section(p, TextKey::PerformanceBudget.text(locale))
+    section(p, TextKey::SettingsPerformanceBudget.text(locale))
         .child(readout(
             p,
-            TextKey::PerformanceFrameTime.text(locale),
+            TextKey::SettingsPerformanceFrameTime.text(locale),
             average.map_or_else(|| "—".to_owned(), |ms| format!("{ms:.1} ms")),
         ))
         .child(readout(
             p,
-            TextKey::PerformanceFps.text(locale),
+            TextKey::SettingsPerformanceFps.text(locale),
             average
                 .filter(|ms| *ms > 0.0)
                 .map_or_else(|| "—".to_owned(), |ms| format!("{:.0}", 1_000.0 / ms)),
         ))
         .child(readout(
             p,
-            TextKey::PerformanceTarget.text(locale),
+            TextKey::SettingsPerformanceTarget.text(locale),
             target_text,
         ))
         .child(
@@ -199,7 +199,7 @@ fn budget(state: &State, p: &Palette) -> El {
         )
         .child(
             label(
-                TextKey::PerformanceFrameHint.text(locale),
+                TextKey::SettingsPerformanceFrameHint.text(locale),
                 TYPE_META,
                 500.0,
                 p.muted,

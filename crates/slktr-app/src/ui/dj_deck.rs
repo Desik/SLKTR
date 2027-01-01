@@ -13,7 +13,7 @@ use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE,
     TYPE_TRACK, label, panel_col,
 };
-use super::tooltip::{TooltipExt, tr};
+use super::tooltip::TooltipExt;
 use crate::audio::clock::ClockFrame;
 use crate::autodj::{HandoffDirection, NextArmState, SingleDeckMixState};
 use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
@@ -27,8 +27,7 @@ use rune::{
 use slktr_core::actions::ActionId;
 use slktr_core::audio::dvs::DvsMode;
 use slktr_core::i18n::Text;
-use slktr_core::i18n::TextKey;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_core::waveform::{WaveformCache, WaveformPeakCol};
 use slktr_ui::waveform::{
@@ -404,9 +403,9 @@ pub(crate) fn dj_deck_panel(state: &State, deck: usize) -> El {
             format!("dj-deck-{deck}-drop-highlight"),
             accent,
             Some(if deck == 0 {
-                TextKey::UiDropToLoadDeckACaps.text(state.settings.locale)
+                TextKey::DeckDropToLoadDeckACaps.text(state.settings.locale)
             } else {
-                TextKey::UiDropToLoadDeckBCaps.text(state.settings.locale)
+                TextKey::DeckDropToLoadDeckBCaps.text(state.settings.locale)
             }),
         ));
     }
@@ -537,9 +536,9 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
     let wide_label = (!compact).then(|| {
         row_text(
             if deck == 0 {
-                TextKey::UiDeckACaps.text(state.settings.locale)
+                TextKey::CommonDeckACaps.text(state.settings.locale)
             } else {
-                TextKey::UiDeckBCaps.text(state.settings.locale)
+                TextKey::CommonDeckBCaps.text(state.settings.locale)
             },
             14.0,
             900.0,
@@ -553,7 +552,7 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
     });
     let loading = state.deck_loading(deck).then(|| {
         slktr_ui::badge::deck_tag(
-            TextKey::UiLoadingCaps2.text(state.settings.locale),
+            TextKey::CommonLoadingCaps2.text(state.settings.locale),
             p.panel_hi,
             p.amber,
         )
@@ -561,7 +560,7 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
     });
     let up_next = up_next.then(|| {
         slktr_ui::badge::deck_tag(
-            TextKey::UiUpNextCaps.text(state.settings.locale),
+            TextKey::DeckUpNextCaps.text(state.settings.locale),
             p.green.alpha(0.18),
             p.green,
         )
@@ -573,7 +572,7 @@ fn dj_header_row(state: &State, p: &Palette, deck: usize, accent: Color, compact
         slktr_ui::deck::countdown_pill(
             p,
             format!("dj-deck-{deck}-countdown"),
-            TextKey::UiHandoffCountdown.with(state.settings.locale, &[&active_beat.to_string()]),
+            say::DeckHandoffCountdown { beats: active_beat }.with(state.settings.locale),
             active_beat,
         )
     });
@@ -645,11 +644,11 @@ fn single_deck_mix_badge(locale: Locale, p: &Palette, deck: usize, mix: &SingleD
     let title = mix
         .incoming_title
         .as_deref()
-        .unwrap_or(TextKey::UiNextTrack.text(locale));
+        .unwrap_or(TextKey::DeckNextTrack.text(locale));
     slktr_ui::deck::mix_badge(
         p,
         format!("dj-deck-{deck}-single-mix-badge"),
-        TextKey::UiMixingTo.with(locale, &[title]),
+        say::DeckMixingTo { title }.with(locale),
         mix.progress,
     )
 }
@@ -666,16 +665,19 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
     let dimmed = !interactive && !mixing;
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let handoff_note: Text = if mixing && single {
-        TextKey::UiHandingOffToNextTrack.into()
+        TextKey::DeckHandingOffToNextTrack.into()
     } else if handoff.arm_state == NextArmState::Idle && handoff.enabled {
         if single {
-            TextKey::UiHandoffToNextTrack.into()
+            TextKey::DeckHandoffToNextTrack.into()
         } else {
             let other = match handoff.direction {
                 HandoffDirection::ToRight => 1,
                 HandoffDirection::ToLeft => 0,
             };
-            say!(TextKey::UiHandoffTo, crate::deck_text(other))
+            say::CommonHandoffTo {
+                deck: crate::deck_text(other),
+            }
+            .say()
         }
     } else {
         handoff.tooltip(deck)
@@ -763,24 +765,16 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         .key_mode_press(state, ActionId::DeckHandoff(handoff_key));
 
     let swap_disabled = !handoff.can_swap_standby;
-    let (swap_tooltip, swap_spanish) = if swap_disabled {
-        ("Swap unavailable", "No se puede cambiar la pista")
+    let swap_tooltip = if swap_disabled {
+        TextKey::DeckSwapUnavailable
     } else if state.settings.layout == LayoutMode::SingleDeck {
-        (
-            "Swap UP NEXT shadow track",
-            "Cambiar la pista SIGUIENTE en espera",
-        )
+        TextKey::DeckSwapUpNext
     } else {
-        (
-            "Swap standby track for next candidate",
-            "Cambiar la pista en espera por la siguiente candidata",
-        )
+        TextKey::DeckSwapStandby
     };
     let mut swap_button = slktr_ui::toggle::icon_tile_face(slktr_ui::toggle::IconTileSpec {
         key: format!("dj-deck-{deck}-swap"),
-        accessible: tr(swap_tooltip, swap_spanish)
-            .get(state.settings.locale)
-            .to_owned(),
+        accessible: swap_tooltip.text(state.settings.locale).to_owned(),
         checked: None,
         focusable: true,
         width: HEADER_SWAP_W,
@@ -801,7 +795,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
         opacity: Some(if swap_disabled { 0.45 } else { 1.0 }),
         pulse: None,
     })
-    .tooltip_with_note(TooltipId::DeckSwap, tr(swap_tooltip, swap_spanish));
+    .tooltip_with_note(TooltipId::DeckSwap, swap_tooltip.say());
     if !swap_disabled {
         swap_button = swap_button.on_press(move |s: &mut State| {
             if handoff.can_swap_standby {
@@ -819,19 +813,17 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
 
     let can_double = state.deck_can_instant_double(deck);
     let double_active = state.instant_double_flash[deck] > 0.0;
-    let (double_tooltip, double_spanish) = if !can_double {
-        ("Instant Double unavailable", "Instant Double no disponible")
+    let double_tooltip = if !can_double {
+        TextKey::DeckInstantDoubleUnavailable
     } else if deck == 0 {
-        ("Instant Double -> Deck B", "Instant Double -> deck B")
+        TextKey::DeckInstantDoubleToB
     } else {
-        ("Instant Double -> Deck A", "Instant Double -> deck A")
+        TextKey::DeckInstantDoubleToA
     };
     let double_colors = deck_button_colors(p, target_accent, double_active, !can_double);
     let mut double_button = slktr_ui::toggle::icon_tile_face(slktr_ui::toggle::IconTileSpec {
         key: format!("dj-deck-{deck}-double"),
-        accessible: tr(double_tooltip, double_spanish)
-            .get(state.settings.locale)
-            .to_owned(),
+        accessible: double_tooltip.text(state.settings.locale).to_owned(),
         checked: Some(double_active),
         focusable: true,
         width: HEADER_DOUBLE_W,
@@ -848,10 +840,7 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
             None
         },
     })
-    .tooltip_with_note(
-        TooltipId::DeckInstantDoubles,
-        tr(double_tooltip, double_spanish),
-    );
+    .tooltip_with_note(TooltipId::DeckInstantDoubles, double_tooltip.say());
     if can_double {
         double_button = double_button.on_press(move |s: &mut State| {
             s.instant_double(deck);
@@ -985,43 +974,21 @@ impl DvsPill {
     }
 }
 
-fn dvs_pill_help(mode: DvsMode, pill: DvsPill, signal: DvsSignal) -> (&'static str, &'static str) {
+fn dvs_pill_help(mode: DvsMode, pill: DvsPill, signal: DvsSignal) -> TextKey {
     match (pill, signal) {
-        (_, DvsSignal::Coasting) if pill == DvsPill::Lost => (
-            "Signal lost · running at the last speed",
-            "Señal perdida · sigue a la última velocidad",
-        ),
-        (DvsPill::Lost, _) => (
-            "Signal lost · fallback to INT",
-            "Señal perdida · vuelve a INT",
-        ),
-        (DvsPill::Acquiring, _) => ("Acquiring timecode...", "Buscando el timecode..."),
-        (DvsPill::Stopped, _) => ("Record stopped, or no signal", "Disco parado, o sin señal"),
-        (DvsPill::SwitchedFrom, _) => (
-            "A cue jump switched to REL · Press to return to the needle",
-            "Un salto de cue cambió a REL · Pulsa para volver a la aguja",
-        ),
-        (DvsPill::SwitchedTo, _) => (
-            "In use since the last cue jump · Press to stay in REL",
-            "En uso desde el último salto de cue · Pulsa para quedarte en REL",
-        ),
+        (_, DvsSignal::Coasting) if pill == DvsPill::Lost => {
+            TextKey::DeckSignalLostRunningAtTheLast
+        }
+        (DvsPill::Lost, _) => TextKey::DeckSignalLostFallbackToInt,
+        (DvsPill::Acquiring, _) => TextKey::DeckAcquiringTimecode,
+        (DvsPill::Stopped, _) => TextKey::DeckRecordStoppedOrNoSignal,
+        (DvsPill::SwitchedFrom, _) => TextKey::DeckDvsHelpSwitchedToRel,
+        (DvsPill::SwitchedTo, _) => TextKey::DeckDvsHelpInUseSinceJump,
         (DvsPill::Off | DvsPill::Active, _) => match mode {
-            DvsMode::Int => (
-                "INT: SLKTR controls the deck",
-                "INT: SLKTR controla el deck",
-            ),
-            DvsMode::Abs => (
-                "ABS: the deck follows the needle position",
-                "ABS: el deck sigue la posición de la aguja",
-            ),
-            DvsMode::Rel => (
-                "REL: the deck follows the record speed",
-                "REL: el deck sigue la velocidad del disco",
-            ),
-            DvsMode::Thru => (
-                "THRU: pass the record straight to the mixer",
-                "THRU: el disco pasa directo al mezclador",
-            ),
+            DvsMode::Int => TextKey::DeckDvsHelpInt,
+            DvsMode::Abs => TextKey::DeckDvsHelpAbs,
+            DvsMode::Rel => TextKey::DeckDvsHelpRel,
+            DvsMode::Thru => TextKey::DeckDvsHelpThru,
         },
     }
 }
@@ -1043,7 +1010,7 @@ fn dvs_mode_dropdown(
     let effective = state.dvs_effective_mode(deck);
     let signal = DvsSignal::of(state, deck);
     let pill = DvsPill::classify(wanted, wanted, effective, signal);
-    let (help, ayuda) = dvs_pill_help(wanted, pill, signal);
+    let help = dvs_pill_help(wanted, pill, signal);
     let caption = super::dvs_transport::dvs_mode_caption(wanted);
     let tip = super::dvs_transport::mode_dropdown_tooltip();
     let id = DropdownId::DvsMode(deck);
@@ -1052,7 +1019,13 @@ fn dvs_mode_dropdown(
     let mut trigger = el()
         .key(format!("dj-deck-{deck}-dvs-mode"))
         .role("button")
-        .label(TextKey::UiDvsMode2.with(state.settings.locale, &[caption, help]))
+        .label(
+            say::DeckDvsMode2 {
+                mode: caption,
+                help,
+            }
+            .with(state.settings.locale),
+        )
         .focusable(true)
         .h(HEADER_BUTTON_H)
         .min_h(HEADER_BUTTON_H)
@@ -1081,7 +1054,7 @@ fn dvs_mode_dropdown(
     trigger = if matches!(pill, DvsPill::Off | DvsPill::Active) {
         trigger.tooltip(tip)
     } else {
-        trigger.tooltip_with_note(tip, tr(help, ayuda))
+        trigger.tooltip_with_note(tip, help.say())
     };
     Some(
         row()
@@ -1118,21 +1091,22 @@ fn dvs_signal_readout(state: &State, deck: usize, accent: Color) -> Option<El> {
     let signal = DvsSignal::of(state, deck);
     let lit_bars = signal_meter_lit_bars(slot_state, state.live_dvs_quality[deck].get());
     let accessible = match slot_state {
-        SignalSlotState::QualityBar => TextKey::UiTimecodeSignalLockedOfBarsLit.with(
-            state.settings.locale,
-            &[&lit_bars.to_string(), &SIGNAL_METER_BAR_COUNT.to_string()],
-        ),
+        SignalSlotState::QualityBar => say::DeckTimecodeSignalLockedOfBarsLit {
+            lit: lit_bars,
+            total: SIGNAL_METER_BAR_COUNT,
+        }
+        .with(state.settings.locale),
         SignalSlotState::UnlitBar => {
             if signal == DvsSignal::Fallback {
-                TextKey::UiTimecodeSignalMeterUnlitFallbackTo
+                TextKey::DeckTimecodeSignalMeterUnlitFallbackTo
                     .text(state.settings.locale)
                     .to_owned()
             } else if signal == DvsSignal::Stopped {
-                TextKey::UiTimecodeSignalMeterUnlitRecordStopped
+                TextKey::DeckTimecodeSignalMeterUnlitRecordStopped
                     .text(state.settings.locale)
                     .to_owned()
             } else {
-                TextKey::UiTimecodeSignalMeterUnlit
+                TextKey::DeckTimecodeSignalMeterUnlit
                     .text(state.settings.locale)
                     .to_owned()
             }
@@ -1146,8 +1120,8 @@ fn dvs_signal_readout(state: &State, deck: usize, accent: Color) -> Option<El> {
         el().key(format!("dj-deck-{deck}-dvs-signal"))
             .role("button")
             .label(
-                TextKey::UiOpenDvsScopeAndCalibration2
-                    .with(state.settings.locale, &[&accessible.to_string()]),
+                say::DeckOpenDvsScopeAndCalibration2 { state: accessible }
+                    .with(state.settings.locale),
             )
             .focusable(true)
             .h(HEADER_BUTTON_H)
@@ -1177,7 +1151,11 @@ fn dvs_signal_readout(state: &State, deck: usize, accent: Color) -> Option<El> {
 fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compact: bool) -> El {
     if state.deck_source_live(deck) {
         let name = state.live_preset_active[deck].map_or_else(
-            || TextKey::UiCustomCaps.text(state.settings.locale).to_owned(),
+            || {
+                TextKey::CommonCustomCaps
+                    .text(state.settings.locale)
+                    .to_owned()
+            },
             |slot| format!("{:02} {}", slot + 1, state.live_presets[deck][slot].label),
         );
         let values = crate::live_preset_values_text(
@@ -1205,7 +1183,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
             status.push(
                 el().key(format!("dj-deck-{deck}-standby"))
                     .role("status")
-                    .label(TextKey::UiLiveInputStandby.text(state.settings.locale))
+                    .label(TextKey::DeckLiveInputStandby.text(state.settings.locale))
                     .h(16.0)
                     .px(4.0)
                     .shrink_by(0.0)
@@ -1214,7 +1192,7 @@ fn dj_metadata_row(state: &State, p: &Palette, deck: usize, accent: Color, compa
                     .border(1.0, p.line)
                     .center()
                     .child(label(
-                        TextKey::UiStandbyCaps.text(state.settings.locale),
+                        TextKey::DeckStandbyCaps.text(state.settings.locale),
                         8.0,
                         800.0,
                         p.muted,
@@ -1481,13 +1459,10 @@ fn dj_row2_toggles(
         unavailable,
         pad,
     )
-    .label(TextKey::UiQuantizeCuesAndLoopsShiftSet.text(state.settings.locale))
+    .label(TextKey::DeckQuantizeCuesAndLoopsShiftSet.text(state.settings.locale))
     .tooltip_with_note(
         TooltipId::DeckQuantize,
-        tr(
-            "Shift: set the downbeat.",
-            "Shift: fija el primer tiempo del compás.",
-        ),
+        TextKey::DeckShiftSetTheDownbeat.say(),
     )
     .on_press(move |state: &mut State| {
         if state.shift_held {
@@ -1505,7 +1480,7 @@ fn dj_row2_toggles(
         unavailable || sync_overridden,
         pad,
     )
-    .label(TextKey::UiTempoAndPhaseSync.text(state.settings.locale))
+    .label(TextKey::DeckTempoAndPhaseSync.text(state.settings.locale))
     .on_press(move |state: &mut State| state.toggle_param(ParamId::DECK_SYNCS[deck]))
     .learn_press(state, ParamId::DECK_SYNCS[deck])
     .tooltip(TooltipId::DeckSync)
@@ -1524,15 +1499,12 @@ fn dj_row2_toggles(
         unavailable,
         pad,
     )
-    .label(TextKey::UiMasterClock.text(state.settings.locale))
+    .label(TextKey::DeckMasterClock.text(state.settings.locale))
     .on_press(move |state: &mut State| state.toggle_deck_master(deck))
     .learn_press(state, ParamId::DECK_MASTERS[deck])
     .text_tooltip(
-        tr("Tempo master", "Máster de tempo"),
-        Some(tr(
-            "Make this deck set the tempo that synced decks follow.",
-            "Este deck marca el tempo que siguen los decks sincronizados.",
-        )),
+        TextKey::DeckTempoMaster.say(),
+        Some(TextKey::DeckMakeThisDeckSetTheTempo.say()),
     );
     sided(
         row()
@@ -1579,11 +1551,11 @@ fn dj_beat_pulse_indicator(
         p.dim
     };
     let description = if locked {
-        TextKey::UiBeatPhaseLocked.text(state.settings.locale)
+        TextKey::DeckBeatPhaseLocked.text(state.settings.locale)
     } else if is_master {
-        TextKey::UiMasterBeatPhase.text(state.settings.locale)
+        TextKey::DeckMasterBeatPhase.text(state.settings.locale)
     } else {
-        TextKey::UiBeatPhase.text(state.settings.locale)
+        TextKey::DeckBeatPhase.text(state.settings.locale)
     };
     Some(slktr_ui::deck::beat_pulse_indicator(
         p,
@@ -1634,7 +1606,7 @@ fn dj_aligned_deck_body(
         let zoom = el()
             .key(format!("dj-deck-{deck}-zoom-wave"))
             .role("img")
-            .label(TextKey::UiDeckVinylPassthrough.with(state.settings.locale, &[letter]))
+            .label(say::DeckVinylPassthrough { deck: letter }.with(state.settings.locale))
             .w_full()
             .grow(1.0)
             .min_h(ZOOM_WAVE_H)
@@ -1666,8 +1638,8 @@ fn dj_aligned_deck_body(
                     )
                     .child(
                         label(
-                            &TextKey::UiPassthroughCaps
-                                .with(state.settings.locale, &[&detail.to_string()]),
+                            &say::DeckPassthroughCaps { channels: detail }
+                                .with(state.settings.locale),
                             TYPE_META,
                             650.0,
                             p.muted,
@@ -1679,7 +1651,7 @@ fn dj_aligned_deck_body(
         let overview = el()
             .key(format!("dj-deck-{deck}-overview"))
             .role("img")
-            .label(TextKey::UiDeckVinylPassthroughOverview.with(state.settings.locale, &[letter]))
+            .label(say::DeckVinylPassthroughOverview { deck: letter }.with(state.settings.locale))
             .w_full()
             .grow(1.0)
             .min_h(OVERVIEW_WAVE_H)
@@ -1691,7 +1663,7 @@ fn dj_aligned_deck_body(
             .center()
             .child(
                 label(
-                    TextKey::UiDirectToMixerDeckTransportBypassed.text(state.settings.locale),
+                    TextKey::DeckDirectToMixerDeckTransportBypassed.text(state.settings.locale),
                     9.0,
                     700.0,
                     p.muted,
@@ -1878,10 +1850,12 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
     let mut well = el()
         .key(format!("dj-deck-{deck}-zoom-wave"))
         .role("slider")
-        .label(TextKey::UiDeckZoomedWaveform.with(
-            state.settings.locale,
-            &[(if deck == 0 { "A" } else { "B" })],
-        ))
+        .label(
+            say::DeckZoomedWaveform {
+                deck: (if deck == 0 { "A" } else { "B" }),
+            }
+            .with(state.settings.locale),
+        )
         .focusable(true)
         .w_full()
         .grow(2.0)
@@ -1948,7 +1922,7 @@ fn dj_zoom_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> El {
                 .center()
                 .inert()
                 .child(el().px(10.0).py(3.0).fill(p.well).child(label(
-                    TextKey::UiDropAudioHereCaps.text(state.settings.locale),
+                    TextKey::DeckDropAudioHereCaps.text(state.settings.locale),
                     TYPE_META,
                     650.0,
                     p.dim,
@@ -2264,10 +2238,12 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
     let mut well = el()
         .key(format!("dj-deck-{deck}-overview"))
         .role("slider")
-        .label(TextKey::UiDeckOverviewPosition.with(
-            state.settings.locale,
-            &[(if deck == 0 { "A" } else { "B" })],
-        ))
+        .label(
+            say::DeckOverviewPosition {
+                deck: (if deck == 0 { "A" } else { "B" }),
+            }
+            .with(state.settings.locale),
+        )
         .focusable(true)
         .w_full()
         .grow(1.0)
@@ -2407,7 +2383,7 @@ fn dj_overview_wave(state: &State, p: &Palette, deck: usize, accent: Color) -> E
                 draw_overview_mix_out(width, height, position, color)
             })
             .role("img")
-            .label(TextKey::UiAutoDJMixOutPoint.text(state.settings.locale))
+            .label(TextKey::DeckAutoDJMixOutPoint.text(state.settings.locale))
             .key(format!("dj-deck-{deck}-overview-mixout"))
             .pin(
                 Some(OVERVIEW_CONTENT_INSET),
@@ -2486,13 +2462,13 @@ fn knob_mode_button(
         DeckKnobMode::Gain => (
             format!("dj-deck-{deck}-knob-mode-gain"),
             "GAIN",
-            TextKey::UiDeckKnobGainTrim.with(state.settings.locale, &[letter]),
+            say::DeckKnobGainTrim { deck: letter }.with(state.settings.locale),
             TooltipId::DeckKnobGain,
         ),
         DeckKnobMode::Vol => (
             format!("dj-deck-{deck}-knob-mode-vol"),
             "VOL",
-            TextKey::UiDeckKnobVolumeChannelFader.with(state.settings.locale, &[letter]),
+            say::DeckKnobVolumeChannelFader { deck: letter }.with(state.settings.locale),
             TooltipId::DeckKnobVol,
         ),
     };
@@ -2538,10 +2514,7 @@ fn knob_mode_button(
 fn hidden_fader_note(state: &State, deck: usize) -> String {
     let level = compact_fader_level(state.param(ParamId::DECK_FADERS[deck]));
     let letter = if deck == 0 { "A" } else { "B" };
-    match state.settings.locale {
-        Locale::En => format!("{letter} VOL {level}. Click to show it."),
-        Locale::Es => format!("{letter} VOL {level}. Haz clic para mostrarlo."),
-    }
+    say::DeckHiddenFaderNote { letter, level }.with(state.settings.locale)
 }
 
 /// The warning pulses while the deck plays. On a paused deck or during a mix, another control
@@ -2627,9 +2600,9 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
             p,
             format!("deck-{deck}-nudge-{direction}"),
             if up {
-                TextKey::UiIncreasePitch.text(state.settings.locale)
+                TextKey::DeckIncreasePitch.text(state.settings.locale)
             } else {
-                TextKey::UiDecreasePitch.text(state.settings.locale)
+                TextKey::DeckDecreasePitch.text(state.settings.locale)
             },
             if up {
                 &super::controls::PLUS_ICON
@@ -2647,10 +2620,7 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
             } else {
                 TooltipId::DeckNudgeBack
             },
-            tr(
-                "Click: step pitch 0.1% · Hold: repeat · Shift+hold: nudge",
-                "Clic: ajusta el pitch 0,1 % · Mantén: repite · Shift+mantén: empujón",
-            ),
+            TextKey::DeckClickStepPitch01Hold.say(),
         )
         .key_mode_press(
             state,
@@ -2693,7 +2663,7 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
         if s.param(id).abs() <= 8. {
             s.wide_pitch[deck] = !wide;
         } else {
-            s.status = TextKey::SayReturnPitchTo8BeforeNarrowing.into();
+            s.status = TextKey::MessageReturnPitchTo8BeforeNarrowing.into();
         }
     })
     .opacity(pitch_opacity);
@@ -2714,11 +2684,8 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
         move |s, f| s.set_deck_wave_zoom_fraction(deck, f),
     )
     .text_tooltip(
-        tr("Waveform zoom", "Zoom de la forma de onda"),
-        Some(tr(
-            "Set how much of the track the large waveform shows.",
-            "Elige cuánta pista muestra la forma de onda grande.",
-        )),
+        TextKey::DeckWaveformZoom.say(),
+        Some(TextKey::DeckSetHowMuchOfTheTrack.say()),
     )
     .shrink_by(0.0);
     let gain_container_h = HEADER_ROW_H + META_ROW_H + HEADER_STACK_GAP;
@@ -2729,19 +2696,19 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
             // Kept for the GAIN knob because existing tests and screenshots locate it by this key.
             format!("dj-deck-{deck}-gain"),
             accent,
-            TextKey::UiDeckGainTrim.with(
-                state.settings.locale,
-                &[(if deck == 0 { "A" } else { "B" })],
-            ),
+            say::DeckGainTrim {
+                deck: (if deck == 0 { "A" } else { "B" }),
+            }
+            .with(state.settings.locale),
         ),
         DeckKnobMode::Vol => (
             ParamId::DECK_FADERS[deck],
             format!("dj-deck-{deck}-vol"),
             accent,
-            TextKey::UiDeckVolume.with(
-                state.settings.locale,
-                &[(if deck == 0 { "A" } else { "B" })],
-            ),
+            say::DeckVolume {
+                deck: (if deck == 0 { "A" } else { "B" }),
+            }
+            .with(state.settings.locale),
         ),
     };
     let mode_switch = row()
@@ -2845,7 +2812,7 @@ fn dj_side_bands(state: &State, p: &Palette, deck: usize, accent: Color) -> (El,
                     .px(0.0)
                     .py(0.0)
                     .center()
-                    .label(TextKey::KeyActionKeyLock.text(state.settings.locale))
+                    .label(TextKey::ShortcutActionKeyLock.text(state.settings.locale))
                     .learn_press(state, ParamId::DECK_KEY_LOCKS[deck])
                     .tooltip(TooltipId::DeckKeyLock)
                     .key_mode_press(state, ActionId::DeckKeyLock(deck_key(state, deck))),
@@ -2882,7 +2849,7 @@ fn pitch_fader(state: &State, p: &Palette, deck: usize) -> El {
     let tick_left = if mirrored(state, deck) { 17.0 } else { 5.0 };
     el().key(format!("dj-deck-{deck}-pitch"))
         .role("slider")
-        .label(TextKey::UiPitchPercentage.text(state.settings.locale))
+        .label(TextKey::DeckPitchPercentage.text(state.settings.locale))
         .focusable(true)
         .w(26.0)
         .h_full()
@@ -2990,12 +2957,20 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
     let (title, question) = if pending.was_live {
         (
             TextKey::DeckSwitchFileLoad.text(locale),
-            TextKey::DeckLiveLoadQuestion.with(locale, &[deck_letter, &pending.title]),
+            say::DeckLiveLoadQuestion {
+                deck: deck_letter,
+                title: &pending.title,
+            }
+            .with(locale),
         )
     } else {
         (
             TextKey::DeckReplaceDuringPlay.text(locale),
-            TextKey::DeckLoadPlayingQuestion.with(locale, &[deck_letter, &pending.title]),
+            say::DeckLoadPlayingQuestion {
+                deck: deck_letter,
+                title: &pending.title,
+            }
+            .with(locale),
         )
     };
 
@@ -3020,18 +2995,12 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
     let cancel = deck_drop_button(
         p,
         "deck-drop-cancel",
-        TextKey::CancelButton.text(locale),
+        TextKey::CommonCancelButton.text(locale),
         accent,
         false,
     )
     .label(TextKey::DeckCancelReplacing.text(locale))
-    .text_tooltip(
-        tr(
-            "Keep the current track (Esc)",
-            "Conservar la pista actual (Esc)",
-        ),
-        None,
-    )
+    .text_tooltip(TextKey::DeckKeepTheCurrentTrackEsc.say(), None)
     .autofocus()
     .on_press(|state: &mut State| state.cancel_pending_deck_drop());
     let load = deck_drop_button(
@@ -3042,10 +3011,7 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
         true,
     )
     .label(TextKey::DeckLoadTrack.text(locale))
-    .text_tooltip(
-        tr("Replace the playing track", "Sustituir la pista que suena"),
-        None,
-    )
+    .text_tooltip(TextKey::DeckReplaceThePlayingTrack.say(), None)
     .on_press(|state: &mut State| state.confirm_pending_deck_drop());
     let actions = row()
         .w_full()
@@ -3100,13 +3066,13 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
     let (title, question, confirm_caption) = if pending.target_live {
         (
             TextKey::DeckSwitchLive.text(locale),
-            TextKey::DeckSwitchLiveQuestion.with(locale, &[deck_letter]),
+            say::DeckSwitchLiveQuestion { deck: deck_letter }.with(locale),
             TextKey::DeckSwitchAction.text(locale),
         )
     } else {
         (
             TextKey::DeckSwitchFile.text(locale),
-            TextKey::DeckSwitchFileQuestion.with(locale, &[deck_letter]),
+            say::DeckSwitchFileQuestion { deck: deck_letter }.with(locale),
             TextKey::DeckSwitchAction.text(locale),
         )
     };
@@ -3132,26 +3098,17 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
     let cancel = deck_drop_button(
         p,
         "source-switch-cancel",
-        TextKey::CancelButton.text(locale),
+        TextKey::CommonCancelButton.text(locale),
         accent,
         false,
     )
     .label(TextKey::DeckCancelSwitch.text(locale))
-    .text_tooltip(
-        tr(
-            "Keep the current deck source (Esc)",
-            "Conservar la fuente actual del deck (Esc)",
-        ),
-        None,
-    )
+    .text_tooltip(TextKey::DeckKeepTheCurrentDeckSourceEsc.say(), None)
     .autofocus()
     .on_press(|state: &mut State| state.cancel_pending_source_switch());
     let confirm = deck_drop_button(p, "source-switch-confirm", confirm_caption, accent, true)
         .label(TextKey::DeckConfirmSwitch.text(locale))
-        .text_tooltip(
-            tr("Switch the deck source", "Cambiar la fuente del deck"),
-            None,
-        )
+        .text_tooltip(TextKey::DeckSwitchTheDeckSource.say(), None)
         .on_press(|state: &mut State| state.confirm_pending_source_switch());
     let actions = row()
         .w_full()

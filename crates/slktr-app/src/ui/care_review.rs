@@ -5,7 +5,7 @@ use super::theme::{HARDWARE_RADIUS, Palette, label};
 use crate::State;
 use crate::library_care::{Kind, ListKind, Review, ReviewRow};
 use rune::{Anim, Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, icon, row};
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::Locale;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use slktr_ui::scrollbar::with_scroll_bar_keyed;
@@ -54,7 +54,7 @@ fn button(
 fn close_button(locale: Locale, p: &Palette) -> El {
     el().key("care-review-close")
         .role("button")
-        .label(TextKey::CareCloseReview.text(locale))
+        .label(TextKey::LibraryHealthCloseReview.text(locale))
         .focusable(true)
         .press_on_return()
         .size(24.0, 24.0)
@@ -121,7 +121,7 @@ fn relink_body(locale: Locale, p: &Palette, review: &Review, busy: bool, current
         .h(24.0)
         .items_center()
         .gap(8.0)
-        .child(heading(p, TextKey::CareSearchFolder.text(locale)).w(112.0))
+        .child(heading(p, TextKey::LibraryHealthSearchFolder.text(locale)).w(112.0))
         .child(
             label(&review.path, COPY, 500.0, p.ink)
                 .grow(1.0)
@@ -132,7 +132,7 @@ fn relink_body(locale: Locale, p: &Palette, review: &Review, busy: bool, current
             button(
                 p,
                 "care-review-change-folder",
-                TextKey::CareChangeFolder.text(locale),
+                TextKey::LibraryHealthChangeFolder.text(locale),
                 20.0,
                 None,
                 busy,
@@ -145,8 +145,8 @@ fn relink_body(locale: Locale, p: &Palette, review: &Review, busy: bool, current
         .items_center()
         .gap(8.0)
         .pl(22.0)
-        .child(heading(p, TextKey::CareCurrentFile.text(locale)).w(current_width))
-        .child(heading(p, TextKey::CareProposedFile.text(locale)));
+        .child(heading(p, TextKey::LibraryHealthCurrentFile.text(locale)).w(current_width))
+        .child(heading(p, TextKey::LibraryHealthProposedFile.text(locale)));
     let mut body = col().w_full().child(folder).child(columns).child(rule(p));
 
     for (index, item) in review.rows.iter().enumerate() {
@@ -229,14 +229,17 @@ fn merge_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El {
                 } else {
                     format!("{}  ·  ", review.detail)
                 },
-                TextKey::CareEntries.with(locale, &[&review.rows.len().to_string()])
+                say::LibraryHealthEntries {
+                    count: review.rows.len().to_string()
+                }
+                .with(locale)
             ),
         ));
     let mut entries = col()
         .w_full()
         .gap(3.0)
         .role("radiogroup")
-        .label(TextKey::CareKeepEntry.text(locale));
+        .label(TextKey::LibraryHealthKeepEntry.text(locale));
     for (index, item) in review.rows.iter().enumerate() {
         let outline = if item.selected {
             p.green
@@ -254,9 +257,9 @@ fn merge_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El {
                     .then(|| el().size(5.0, 5.0).radius(3.0).fill(p.green)),
             );
         let (status, color) = if item.selected {
-            (TextKey::CareKeep.text(locale), p.green)
+            (TextKey::LibraryHealthKeep.text(locale), p.green)
         } else {
-            (TextKey::CareMergeIntoEntry.text(locale), p.muted)
+            (TextKey::LibraryHealthMergeIntoEntry.text(locale), p.muted)
         };
         let face = row()
             .w_full()
@@ -316,7 +319,7 @@ fn restore_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El 
         if zipped {
             TextKey::BackupZip.text(locale).to_owned()
         } else {
-            TextKey::CareBackupFolder.text(locale).to_owned()
+            TextKey::LibraryHealthBackupFolder.text(locale).to_owned()
         }
     } else {
         review.summary.get(locale).to_uppercase()
@@ -354,12 +357,15 @@ fn restore_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El 
                 .h(29.0)
                 .items_center()
                 .justify_between()
-                .child(heading(p, TextKey::CareSelectedBackup.text(locale)))
+                .child(heading(
+                    p,
+                    TextKey::LibraryHealthSelectedBackup.text(locale),
+                ))
                 .child(
                     button(
                         p,
                         "care-review-choose-backup",
-                        TextKey::CareChooseBackup.text(locale),
+                        TextKey::LibraryHealthChooseBackup.text(locale),
                         20.0,
                         None,
                         busy,
@@ -371,7 +377,7 @@ fn restore_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El 
         )
         .child(backup)
         .child(
-            heading(p, TextKey::CareInBackup.text(locale))
+            heading(p, TextKey::LibraryHealthInBackup.text(locale))
                 .pt(12.0)
                 .pb(4.0),
         );
@@ -412,12 +418,12 @@ fn list_body(state: &State, p: &Palette, review: &Review, reason_x: f32) -> El {
     if review.rows.is_empty() {
         let (title, detail) = match review.kind {
             Kind::List(ListKind::Missing) => (
-                TextKey::CareNoMissing.text(locale),
-                TextKey::CareAllFound.text(locale),
+                TextKey::LibraryHealthNoMissing.text(locale),
+                TextKey::LibraryHealthAllFound.text(locale),
             ),
             _ => (
-                TextKey::CareEmpty.text(locale),
-                TextKey::CareTracksRemoved.text(locale),
+                TextKey::LibraryHealthEmpty.text(locale),
+                TextKey::LibraryHealthTracksRemoved.text(locale),
             ),
         };
         return col()
@@ -462,8 +468,8 @@ fn list_body(state: &State, p: &Palette, review: &Review, reason_x: f32) -> El {
                 .h(27.0)
                 .shrink_by(0.0)
                 .items_center()
-                .child(heading(p, TextKey::CareTrackHeading.text(locale)).w(reason_x))
-                .child(heading(p, TextKey::CareReasonHeading.text(locale))),
+                .child(heading(p, TextKey::LibraryHealthTrackHeading.text(locale)).w(reason_x))
+                .child(heading(p, TextKey::LibraryHealthReasonHeading.text(locale))),
         )
         .child(rule(p))
         .child(
@@ -476,7 +482,7 @@ fn list_body(state: &State, p: &Palette, review: &Review, reason_x: f32) -> El {
                     p,
                     &state.care.list_scroll,
                     "care-review-list",
-                    TextKey::CareTrackScrollbar.text(locale),
+                    TextKey::LibraryHealthTrackScrollbar.text(locale),
                     rows,
                 )),
         )
@@ -535,7 +541,7 @@ fn review_notes(locale: Locale, p: &Palette, review: &Review) -> El {
     let mut notes = col().w_full().pt(10.0).gap(6.0);
     if review.kind != Kind::Restore && !review.summary.is_empty() {
         if review.kind == Kind::Merge {
-            notes = notes.child(heading(p, TextKey::CareAfterMerge.text(locale)));
+            notes = notes.child(heading(p, TextKey::LibraryHealthAfterMerge.text(locale)));
         }
         notes = notes.child(
             label(review.summary.get(locale), COPY, 500.0, p.muted)
@@ -639,9 +645,9 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
                 p,
                 "care-review-cancel",
                 if review.apply.is_empty() {
-                    TextKey::ExportCloseButton.text(locale)
+                    TextKey::RecordingExportCloseButton.text(locale)
                 } else {
-                    TextKey::CancelButton.text(locale)
+                    TextKey::CommonCancelButton.text(locale)
                 },
                 24.0,
                 None,
@@ -671,7 +677,7 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
     } else {
         col()
             .key(format!("care-review-scroll-{kind_key}"))
-            .label(TextKey::CareReviewDetails.text(locale))
+            .label(TextKey::LibraryHealthReviewDetails.text(locale))
             .focusable(true)
             .focus_border(p.focus_ring)
             .w_full()

@@ -7,9 +7,8 @@ use crate::audio::engine::{
     RecorderEvent, RecordingOptions, RecordingProgress, StopReason, StoppedTake, minutes_left,
 };
 use crate::{PendingModal, RecordingUi, State};
-use slktr_core::i18n::{Text, TextKey, tr};
+use slktr_core::i18n::{Text, TextKey, say};
 use slktr_core::recording::tracklist::TrackName;
-use slktr_core::say;
 use slktr_core::tooltips::Locale;
 use std::time::{Duration, Instant};
 
@@ -69,13 +68,14 @@ pub(crate) fn file_size(bytes: u64) -> String {
 
 /// Recording time in words, for "about 3 hours".
 pub(crate) fn rough_time(locale: Locale, minutes: u64) -> String {
-    let (count, singular, plural) = if minutes < 120 {
-        (minutes, TextKey::RecordMinute, TextKey::RecordMinutes)
+    if minutes < 120 {
+        say::TimeMinutes { count: minutes }.with(locale)
     } else {
-        (minutes / 60, TextKey::RecordHour, TextKey::RecordHours)
-    };
-    let key = if count == 1 { singular } else { plural };
-    key.with(locale, &[&count.to_string()])
+        say::TimeHours {
+            count: minutes / 60,
+        }
+        .with(locale)
+    }
 }
 
 /// The warning that `minutes` calls for.
@@ -92,14 +92,14 @@ pub(crate) fn space_is_low(minutes: u64) -> bool {
 pub(crate) fn space_left(locale: Locale, free_bytes: u64, bytes_per_second: u64) -> (String, bool) {
     let minutes = minutes_left(free_bytes, bytes_per_second).unwrap_or(0);
     let time = if minutes == 0 {
-        TextKey::RecordUnderMinute.text(locale).to_owned()
+        TextKey::RecordingUnderMinute.text(locale).to_owned()
     } else {
-        let key = match minutes {
-            1 => TextKey::RecordAboutOne,
-            2..=119 => TextKey::RecordAboutMinutes,
-            _ => TextKey::RecordAboutTime,
-        };
-        key.with(locale, &[&rough_time(locale, minutes)])
+        let time = rough_time(locale, minutes);
+        match minutes {
+            1 => say::RecordingAboutOne { time }.with(locale),
+            2..=119 => say::RecordingAboutMinutes { time }.with(locale),
+            _ => say::RecordingAboutTime { time }.with(locale),
+        }
     };
     let text = format!("{}, {time}", file_size(free_bytes));
     (text, space_is_low(minutes))
@@ -107,15 +107,12 @@ pub(crate) fn space_left(locale: Locale, free_bytes: u64, bytes_per_second: u64)
 
 pub(crate) fn space_message(minutes: u64) -> Text {
     if minutes == 0 {
-        TextKey::RecordDriveFullSoon.into()
+        TextKey::RecordingDriveFullSoon.into()
     } else {
-        say!(
-            TextKey::RecordDriveLow,
-            tr(
-                rough_time(Locale::En, minutes),
-                rough_time(Locale::Es, minutes)
-            )
-        )
+        say::RecordingDriveLow {
+            minutes: Text::each(|locale| rough_time(locale, minutes)),
+        }
+        .say()
     }
 }
 
@@ -123,32 +120,37 @@ pub(crate) fn stop_message(stopped: &StoppedTake) -> Text {
     let length = clock(stopped.seconds as usize);
     let cause = match (&stopped.error, stopped.reason) {
         (Some(error), StopReason::User) => sentence(error).into(),
-        (Some(error), _) => say!(TextKey::RecordStoppedBecause, sentence(error)),
-        (None, StopReason::RateChanged) => TextKey::RecordRateChanged.into(),
-        (None, StopReason::TooSlow) => TextKey::RecordDriveSlow.into(),
-        (None, StopReason::DiskFull) => TextKey::RecordDriveFull.into(),
+        (Some(error), _) => say::RecordingStoppedBecause {
+            error: sentence(error),
+        }
+        .say(),
+        (None, StopReason::RateChanged) => TextKey::RecordingRateChanged.into(),
+        (None, StopReason::TooSlow) => TextKey::RecordingDriveSlow.into(),
+        (None, StopReason::DiskFull) => TextKey::RecordingDriveFull.into(),
         (None, _) => Text::default(),
     };
     if stopped.id.is_none() {
         return if cause.is_empty() {
-            TextKey::RecordStoppedEmpty.into()
+            TextKey::RecordingStoppedEmpty.into()
         } else {
-            say!(TextKey::RecordNothingCaptured, cause)
+            say::RecordingNothingCaptured { cause }.say()
         };
     }
     let mut message = if cause.is_empty() {
-        say!(TextKey::RecordStoppedTime, length)
+        say::RecordingStoppedTime { length }.say()
     } else {
-        say!(TextKey::RecordKeptTime, cause, length)
+        say::RecordingKeptTime { cause, length }.say()
     };
     if stopped.lost_seconds > 0.0 {
-        message.push(say!(
-            TextKey::RecordGap,
-            format!("{:.1}", stopped.lost_seconds.max(0.1))
-        ));
+        message.push(
+            say::RecordingGap {
+                seconds: format!("{:.1}", stopped.lost_seconds.max(0.1)),
+            }
+            .say(),
+        );
     }
     message.push(" ");
-    message.push(TextKey::RecordSaveOrDelete);
+    message.push(TextKey::RecordingSaveOrDelete);
     message
 }
 
@@ -157,9 +159,13 @@ pub(crate) fn waiting_message(seconds: f64, more: usize) -> Text {
     let more = if more == 0 {
         Text::default()
     } else {
-        say!(TextKey::RecordMoreWaiting, more.to_string())
+        say::RecordingMoreWaiting { count: more }.say()
     };
-    say!(TextKey::RecordWaiting, clock(seconds as usize), more)
+    say::RecordingWaiting {
+        length: clock(seconds as usize),
+        more,
+    }
+    .say()
 }
 
 /// Starts with a capital and ends with a full stop.
@@ -176,7 +182,7 @@ impl State {
         match self.recording {
             RecordingUi::Idle => {
                 if let Err(error) = self.record_start() {
-                    self.status = say!(TextKey::RecordStartError, &error);
+                    self.status = say::RecordingStartError { error: &error }.say();
                 }
             }
             RecordingUi::Capturing(_) => {
@@ -186,7 +192,7 @@ impl State {
             RecordingUi::Pending(id) => self.save_take(id),
             // A key or a controller must not put a window over a running mix.
             RecordingUi::Exporting(_) => {
-                self.status = TextKey::RecordBusyExporting.into();
+                self.status = TextKey::RecordingBusyExporting.into();
             }
             RecordingUi::Finishing => {}
         }
@@ -219,7 +225,7 @@ impl State {
         self.recording_view = RecordingView::default();
         self.name_recorded_decks();
         self.recording = RecordingUi::Capturing(0);
-        self.status = TextKey::RecordStarted.into();
+        self.status = TextKey::RecordingStarted.into();
         Ok(())
     }
 
@@ -238,11 +244,11 @@ impl State {
             .engine
             .mark_recording(title)
             .map_err(|error| sentence(&error))?;
-        self.status = say!(
-            TextKey::RecordMarkerStatus,
-            &number.to_string(),
-            &clock(seconds as usize)
-        );
+        self.status = say::RecordingMarkerStatus {
+            number,
+            time: clock(seconds as usize),
+        }
+        .say();
         Ok((u32::try_from(number).unwrap_or(u32::MAX), seconds))
     }
 
@@ -322,7 +328,7 @@ impl State {
                 self.ask(PendingModal::DiscardRecording(id));
             }
             RecordingUi::Exporting(_) => {
-                self.status = TextKey::RecordCancelExportFirst.into();
+                self.status = TextKey::RecordingCancelExportFirst.into();
             }
             _ => {}
         }
@@ -337,7 +343,7 @@ impl State {
             match self.engine.discard_recording(id) {
                 Ok(()) => {
                     self.forget_take();
-                    self.status = TextKey::RecordDeleted.into();
+                    self.status = TextKey::RecordingDeleted.into();
                 }
                 Err(error) => self.discard_failed(&error),
             }
@@ -415,7 +421,7 @@ impl State {
                 self.status = stop_message(&stopped);
             }
             RecorderEvent::DriveNotAnswering => {
-                self.status = TextKey::RecordDriveUnresponsive.into();
+                self.status = TextKey::RecordingDriveUnresponsive.into();
             }
             RecorderEvent::Exported(result) => self.export_finished(result),
         }
@@ -427,15 +433,15 @@ impl State {
         let progress = &view.progress;
         if progress.gaps > view.reported_gaps {
             view.reported_gaps = progress.gaps;
-            self.status = say!(
-                TextKey::RecordGapWarning,
-                &format!("{:.1}", progress.lost_seconds.max(0.1))
-            );
+            self.status = say::RecordingGapWarning {
+                seconds: format!("{:.1}", progress.lost_seconds.max(0.1)),
+            }
+            .say();
             return true;
         }
         if progress.own_folder && !view.reported_own_folder {
             view.reported_own_folder = true;
-            self.status = TextKey::RecordFallbackFolder.into();
+            self.status = TextKey::RecordingFallbackFolder.into();
             return true;
         }
         if let Some(minutes) = progress.minutes_left()

@@ -1,11 +1,10 @@
 //! Dates and failure reasons as a person would say them.
-use slktr_core::i18n::{Text, TextKey, reason};
-use slktr_core::say;
+use slktr_core::i18n::{Text, TextKey, reason, say};
 use slktr_core::tooltips::Locale;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-const SEE_LOG: TextKey = TextKey::SayOpenDiagnosticsToSeeTheDetails;
+const SEE_LOG: TextKey = TextKey::MessageOpenDiagnosticsToSeeTheDetails;
 
 thread_local! {
     /// Today's local date and when it was read. SLKTR can stay open past midnight.
@@ -51,20 +50,24 @@ fn relative_to(locale: Locale, saved: &str, today: &str) -> String {
 pub(super) fn plain_reason(error: &str) -> Text {
     // A failed rollback leaves the originals somewhere only this error knows.
     if let Some((_, folder)) = error.split_once("Recovery folder: ") {
-        return say!(TextKey::SayYourOriginalFilesAreIn, folder, SEE_LOG);
+        return say::MessageYourOriginalFilesAreIn {
+            folder,
+            next: SEE_LOG,
+        }
+        .say();
     }
     if let Some(known) = system_code(error).and_then(system_reason) {
         return known.into();
     }
     let lower = error.to_lowercase();
     if lower.contains("restart slktr") {
-        return TextKey::SayRestartSlktrBeforeYouMakeChanges.into();
+        return TextKey::MessageRestartSlktrBeforeYouMakeChanges.into();
     }
     if lower.contains("database is locked") || lower.contains("lock configuration") {
-        return TextKey::SayAnotherProgramIsUsingTheLibrary.into();
+        return TextKey::MessageAnotherProgramIsUsingTheLibrary.into();
     }
     if lower.contains("database or disk is full") {
-        return TextKey::SayTheDriveIsFull.into();
+        return TextKey::MessageTheDriveIsFull.into();
     }
     if [
         "integrity",
@@ -75,7 +78,7 @@ pub(super) fn plain_reason(error: &str) -> Text {
     .iter()
     .any(|sign| lower.contains(sign))
     {
-        return TextKey::SayTheLibraryFileIsDamagedOr.into();
+        return TextKey::MessageTheLibraryFileIsDamagedOr.into();
     }
     // Messages written for people have no "step: cause" chain and name no internals.
     let technical = error.is_empty()
@@ -97,12 +100,12 @@ fn system_code(error: &str) -> Option<i32> {
 
 fn system_reason(code: i32) -> Option<TextKey> {
     Some(match (cfg!(windows), code) {
-        (true, 2 | 3) | (false, 2) => TextKey::SayAFileOrFolderCouldNot,
-        (true, 5) | (false, 1 | 13) => TextKey::SaySlktrIsNotAllowedToUse,
-        (true, 19) | (false, 30) => TextKey::SayTheDriveIsWriteProtected,
-        (true, 21) => TextKey::SayTheDriveIsNotReady,
-        (true, 32 | 33) | (false, 16) => TextKey::SayAnotherProgramIsUsingTheFile,
-        (true, 39 | 112) | (false, 28) => TextKey::SayTheDriveIsFull,
+        (true, 2 | 3) | (false, 2) => TextKey::MessageAFileOrFolderCouldNot,
+        (true, 5) | (false, 1 | 13) => TextKey::MessageSlktrIsNotAllowedToUse,
+        (true, 19) | (false, 30) => TextKey::MessageTheDriveIsWriteProtected,
+        (true, 21) => TextKey::MessageTheDriveIsNotReady,
+        (true, 32 | 33) | (false, 16) => TextKey::MessageAnotherProgramIsUsingTheFile,
+        (true, 39 | 112) | (false, 28) => TextKey::MessageTheDriveIsFull,
         _ => return None,
     })
 }

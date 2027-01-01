@@ -11,10 +11,10 @@ use crate::State;
 use crate::library_care::{day_and_time, file_size};
 use crate::ui::controls::tiny_button_tx;
 use crate::ui::theme::{Palette, TYPE_BUTTON_SMALL, TYPE_META, label};
-use crate::ui::tooltip::{TooltipExt, tr};
+use crate::ui::tooltip::TooltipExt;
 use rune::{El, Tx, col, row};
 use slktr_core::backup::BackupFile;
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::popover::settings_segmented_button;
 
@@ -94,11 +94,18 @@ fn create_section(state: &State, p: &Palette, busy: bool) -> El {
 
 fn automatic_section(state: &State, p: &Palette) -> El {
     let locale = state.settings.locale;
-    let choices = [(2, "2"), (5, "5"), (10, "10"), (25, "25"), (0, TextKey::BackupAll.text(locale))].map(|(keep, caption)| {
+    let choices = [
+        (2, "2"),
+        (5, "5"),
+        (10, "10"),
+        (25, "25"),
+        (0, TextKey::BackupAll.text(locale)),
+    ]
+    .map(|(keep, caption)| {
         let name = if keep == 0 {
             TextKey::BackupKeepAll.text(locale).to_owned()
         } else {
-            TextKey::BackupKeepCount.with(locale, &[&keep.to_string()])
+            say::BackupKeepCount { count: keep }.with(locale)
         };
         disabled_during_job(
             settings_segmented_button(
@@ -116,11 +123,8 @@ fn automatic_section(state: &State, p: &Palette) -> El {
             state.library_writes_paused(),
         )
         .text_tooltip(
-            tr("Automatic backups to keep", "Copias automáticas que se conservan"),
-            Some(tr(
-                "SLKTR deletes the oldest ones after the next automatic backup. Your own backups stay.",
-                "SLKTR borra las más antiguas tras la próxima copia automática. Tus propias copias se conservan.",
-            )),
+            TextKey::SettingsBackupAutomaticBackupsToKeep.say(),
+            Some(TextKey::SettingsBackupSlktrDeletesTheOldestOnesAfter.say()),
         )
     });
     col()
@@ -220,7 +224,7 @@ fn backup_row(locale: Locale, p: &Palette, file: &BackupFile, busy: bool) -> El 
             p.amber,
             move |state: &mut State| state.preview_care_restore(source.clone()),
         )
-        .label(TextKey::BackupRestoreAt.with(locale, &[&when])),
+        .label(say::BackupRestoreAt { time: &when }.with(locale)),
         busy,
     )
     .tooltip(TooltipId::CareRestore);
@@ -260,7 +264,7 @@ fn backup_row(locale: Locale, p: &Palette, file: &BackupFile, busy: bool) -> El 
                 .truncate()
                 .key(format!("settings-backup-place-{}", file.path.display()))
                 .text_tooltip(
-                    tr("Backup location", "Ubicación de la copia"),
+                    TextKey::SettingsBackupBackupLocation.say(),
                     Some(file.path.display().to_string().into()),
                 ),
         );

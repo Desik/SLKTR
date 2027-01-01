@@ -4,9 +4,8 @@
 #![forbid(unsafe_code)]
 
 use slktr_core::i18n::Text;
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use std::path::{Path, PathBuf};
 
 use rune::{FileDialogOptions, Tx};
@@ -150,7 +149,10 @@ impl State {
     /// Saves the settings and reports a failure.
     pub(crate) fn save_settings(&mut self) {
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = say!(TextKey::StatusSettingsSaveFailed, reason(&error));
+            self.status = say::StatusSettingsSaveFailed {
+                error: reason(&error),
+            }
+            .say();
             self.diagnostics_log
                 .error(LogCategory::Config, self.status.en());
         }
@@ -207,9 +209,12 @@ impl State {
         let fell_back =
             builtin_theme(&wanted).is_none() && self.active_skin_name == Theme::Matte.label();
         self.status = if fell_back {
-            say!(TextKey::SayCouldNotLoadSkinShowingMatte, &wanted)
+            say::MessageCouldNotLoadSkinShowingMatte { skin: &wanted }.say()
         } else {
-            say!(TextKey::SaySkin, &self.active_skin_name)
+            say::MessageSkin {
+                skin: &self.active_skin_name,
+            }
+            .say()
         };
         self.save_settings();
     }
@@ -275,10 +280,13 @@ impl State {
         };
         tx.save_file(options, |state: &mut State, result, _| match result {
             Ok(Some(path)) => state.write_portable_settings(&path),
-            Ok(None) => state.status = TextKey::SaySettingsExportCancelled.into(),
-            Err(error) => {
-                state.portable_failed(say!(TextKey::SaySettingsExportError, reason(&error)))
-            }
+            Ok(None) => state.status = TextKey::MessageSettingsExportCancelled.into(),
+            Err(error) => state.portable_failed(
+                say::MessageSettingsExportError {
+                    error: reason(&error),
+                }
+                .say(),
+            ),
         });
     }
 
@@ -297,10 +305,13 @@ impl State {
         };
         tx.open_file(options, |state: &mut State, result, _| match result {
             Ok(Some(path)) => state.read_portable_settings(&path),
-            Ok(None) => state.status = TextKey::SaySettingsImportCancelled.into(),
-            Err(error) => {
-                state.portable_failed(say!(TextKey::SaySettingsImportError, reason(&error)))
-            }
+            Ok(None) => state.status = TextKey::MessageSettingsImportCancelled.into(),
+            Err(error) => state.portable_failed(
+                say::MessageSettingsImportError {
+                    error: reason(&error),
+                }
+                .say(),
+            ),
         });
     }
 
@@ -336,13 +347,16 @@ impl State {
         });
         match written {
             Ok(()) => {
-                self.status = TextKey::SaySettingsExported.into();
+                self.status = TextKey::MessageSettingsExported.into();
                 self.diagnostics_log
                     .info(LogCategory::Config, self.status.en());
             }
-            Err(error) => {
-                self.portable_failed(say!(TextKey::SayCouldNotExportTheSettings, reason(&error)))
-            }
+            Err(error) => self.portable_failed(
+                say::MessageCouldNotExportTheSettings {
+                    error: reason(&error),
+                }
+                .say(),
+            ),
         }
     }
 
@@ -351,9 +365,12 @@ impl State {
             .and_then(|bundle| import_into_config_dir(&config_dir(), &bundle));
         match imported {
             Ok(summary) => self.reload_imported_files(&summary),
-            Err(error) => {
-                self.portable_failed(say!(TextKey::SayCouldNotImportTheSettings, reason(&error)))
-            }
+            Err(error) => self.portable_failed(
+                say::MessageCouldNotImportTheSettings {
+                    error: reason(&error),
+                }
+                .say(),
+            ),
         }
     }
 
@@ -371,10 +388,12 @@ impl State {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.portable_failed(say!(
-                        TextKey::SayImportedSettingsCouldNotBeRead,
-                        reason(&error)
-                    ));
+                    self.portable_failed(
+                        say::MessageImportedSettingsCouldNotBeRead {
+                            error: reason(&error),
+                        }
+                        .say(),
+                    );
                     return;
                 }
             }
@@ -396,21 +415,24 @@ impl State {
         // A replaced skin file may be the selected one.
         self.reload_active_palette();
         self.report_broken_skins(&skins_dir());
-        let mut status = say!(
-            TextKey::SaySettingsImportedMidiPresetSSkin,
-            summary.midi_presets,
-            summary.skins,
-            summary.backup_dir.display().to_string()
-        );
+        let mut status = say::MessageSettingsImportedMidiPresetSSkin {
+            presets: summary.midi_presets,
+            skins: summary.skins,
+            folder: summary.backup_dir.display().to_string(),
+        }
+        .say();
         if let Some(routing) = audio.pending
             && self.stage_imported_routing(routing)
         {
             status.push(TextKey::StatusImportedAudioWaits);
         }
         for deck in (0..2).filter(|&deck| audio.held[deck]) {
-            let warning = say!(TextKey::SayIsPlayingSoItsInputAnd, deck_text(deck));
+            let warning = say::MessageIsPlayingSoItsInputAnd {
+                deck: deck_text(deck),
+            }
+            .say();
             self.diagnostics_log.warn(LogCategory::Config, warning.en());
-            status.push(' ');
+            status.push(" ");
             status.push(warning);
         }
         self.diagnostics_log.info(LogCategory::Config, status.en());
@@ -433,7 +455,7 @@ impl State {
         ui.set_backend(backend);
         let pending = ui.has_unapplied_edits();
         if pending {
-            ui.notice = Some(TextKey::UiImportedAudioSetup.into());
+            ui.notice = Some(TextKey::ConfigIoImportedAudioSetup.into());
         }
         pending
     }

@@ -15,8 +15,7 @@ use crate::track_meta::{
     path_cache_key,
 };
 use slktr_core::i18n::Text;
-use slktr_core::i18n::TextKey;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -37,10 +36,10 @@ pub enum AutomixType {
 impl AutomixType {
     pub fn label(self) -> TextKey {
         match self {
-            Self::Smart => TextKey::AutoTypeSmart,
-            Self::TrimIntroOutro => TextKey::AutoTypeTrim,
-            Self::FadeOutCutIn => TextKey::AutoTypeFade,
-            Self::BackToBack => TextKey::AutoTypeBackToBack,
+            Self::Smart => TextKey::AutodjTypeSmart,
+            Self::TrimIntroOutro => TextKey::AutodjTypeTrim,
+            Self::FadeOutCutIn => TextKey::AutodjTypeFade,
+            Self::BackToBack => TextKey::AutodjTypeBackToBack,
         }
     }
 }
@@ -225,15 +224,15 @@ impl DeckHandoffState {
     pub fn tooltip(&self, deck: DeckId) -> Text {
         let (this_deck, other_deck) = (crate::deck_text(deck), crate::deck_text(1 - deck.min(1)));
         match self.arm_state {
-            NextArmState::Mixing => say!(TextKey::UiHandingOffTo, other_deck),
+            NextArmState::Mixing => say::AutodjHandingOffTo { deck: other_deck }.say(),
             NextArmState::ArmedWaitingDownbeat | NextArmState::Decoding => {
-                TextKey::UiCancelArmedHandoff.into()
+                TextKey::AutodjCancelArmedHandoff.into()
             }
             NextArmState::Idle if self.is_standby => {
-                say!(TextKey::UiDeckIsOnStandby, this_deck)
+                say::AutodjDeckIsOnStandby { deck: this_deck }.say()
             }
-            NextArmState::Idle if !self.enabled => TextKey::UiHandoffUnavailable.into(),
-            NextArmState::Idle => say!(TextKey::UiHandoffTo, other_deck),
+            NextArmState::Idle if !self.enabled => TextKey::AutodjHandoffUnavailable.into(),
+            NextArmState::Idle => say::CommonHandoffTo { deck: other_deck }.say(),
         }
     }
 }
@@ -1345,8 +1344,8 @@ where
 fn format_next_label(candidate: &CandidateInfo) -> Text {
     let title = normalize_title(&candidate.title, &candidate.path);
     match candidate.origin {
-        CandidateOrigin::Prepare => say!(TextKey::AutoNextQueue, title),
-        CandidateOrigin::Library => say!(TextKey::AutoNext, title),
+        CandidateOrigin::Prepare => say::AutodjNextQueue { title }.say(),
+        CandidateOrigin::Library => say::AutodjNext { title }.say(),
     }
 }
 
@@ -1885,9 +1884,15 @@ impl AutoDjEngine {
         let db = params.get(ParamId::DECK_FADERS[target]);
         let deck = if target == 0 { "A" } else { "B" };
         if db <= GAIN_MIN_DB {
-            Some(say!(TextKey::AutoFaderSilent, deck))
+            Some(say::AutodjFaderSilent { deck }.say())
         } else {
-            (db <= -0.05).then(|| say!(TextKey::AutoFaderLow, deck, format!("{db:.0}")))
+            (db <= -0.05).then(|| {
+                say::AutodjFaderLow {
+                    deck,
+                    db: format!("{db:.0}"),
+                }
+                .say()
+            })
         }
     }
 
@@ -1961,18 +1966,18 @@ impl AutoDjEngine {
         let source_deck = self.active_auto_deck(state);
         let target_deck = 1 - source_deck;
         if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
-            return Some(TextKey::AutoLiveInput);
+            return Some(TextKey::AutodjLiveInput);
         }
         if state.params.get_bool(ParamId::DECK_LOOPS[source_deck])
             || state.params.get_bool(ParamId::DECK_LOOP_ABS[source_deck])
         {
-            return Some(TextKey::AutoLoopActive);
+            return Some(TextKey::AutodjLoopActive);
         }
         if !state.engine.is_playing_deck(source_deck) {
-            return Some(TextKey::AutoDeckPaused);
+            return Some(TextKey::AutodjDeckPaused);
         }
         if self.peek_next_candidate(state).is_none() {
-            return Some(TextKey::AutoNoNext);
+            return Some(TextKey::AutodjNoNext);
         }
         None
     }
@@ -1981,19 +1986,19 @@ impl AutoDjEngine {
     pub fn footer_status(&self, state: &State) -> Option<(Text, bool)> {
         if self.takeover_notice_secs > 0.0 && !(self.config.auto_enabled && !self.auto_enabled_last)
         {
-            return Some((TextKey::AutoTakeover.into(), true));
+            return Some((TextKey::AutodjTakeover.into(), true));
         }
         if let Some(reason) = self.block_reason(state) {
             return Some((reason.into(), true));
         }
         if let Some(preload) = self.preload.as_ref() {
             let title = normalize_title(&preload.candidate.title, &preload.candidate.path);
-            let prefix = if preload.trigger_immediately {
-                TextKey::AutoPreloadingNext
+            let text = if preload.trigger_immediately {
+                say::AutodjPreloadingNext { title }.say()
             } else {
-                TextKey::AutoPreloading
+                say::AutodjPreloading { title }.say()
             };
-            return Some((say!(prefix, title), false));
+            return Some((text, false));
         }
         None
     }
@@ -2358,27 +2363,27 @@ impl AutoDjEngine {
     /// MIX armed A/B trigger. Only valid while MIX is armed and for target Deck A (0) or B (1).
     pub fn trigger(&mut self, state: &mut State, target: usize) -> Result<(), TextKey> {
         if !self.config.mix_armed {
-            return Err(TextKey::UiMixNotArmed);
+            return Err(TextKey::AutodjMixNotArmed);
         }
         if target > 1 {
-            return Err(TextKey::UiMixBadDeck);
+            return Err(TextKey::AutodjMixBadDeck);
         }
         if self.is_busy() {
-            return Err(TextKey::UiMixBusy);
+            return Err(TextKey::AutodjMixBusy);
         }
         let target_deck = target;
         let source_deck = 1 - target_deck;
         if state.deck_loading(source_deck) || state.deck_loading(target_deck) {
-            return Err(TextKey::UiMixLoading);
+            return Err(TextKey::AutodjMixLoading);
         }
         if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
-            return Err(TextKey::UiMixLive);
+            return Err(TextKey::AutodjMixLive);
         }
         if state.engine.duration_deck_seconds(target_deck) <= 0.0 {
-            return Err(TextKey::UiMixTargetEmpty);
+            return Err(TextKey::AutodjMixTargetEmpty);
         }
         if state.engine.duration_deck_seconds(source_deck) <= 0.0 {
-            return Err(TextKey::UiMixSourceEmpty);
+            return Err(TextKey::AutodjMixSourceEmpty);
         }
         let candidate = self
             .preload
@@ -2455,7 +2460,7 @@ impl AutoDjEngine {
     /// preload onto the opposite deck and fires the instant decode completes.
     pub fn trigger_next_now(&mut self, state: &mut State) -> bool {
         if self.is_busy() {
-            state.status = TextKey::SayNextTransitionAlreadyInProgress.into();
+            state.status = TextKey::MessageNextTransitionAlreadyInProgress.into();
             return false;
         }
         self.armed_next = None;
@@ -2464,15 +2469,15 @@ impl AutoDjEngine {
         let source_deck = self.active_auto_deck(state);
         let target_deck = 1 - source_deck;
         if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
-            state.status = TextKey::SayNextLiveInput.into();
+            state.status = TextKey::MessageNextLiveInput.into();
             return false;
         }
         if state.engine.is_playing_deck(target_deck) {
-            state.status = TextKey::SayNextBothDecksPlaying.into();
+            state.status = TextKey::MessageNextBothDecksPlaying.into();
             return false;
         }
         if state.engine.duration_deck_seconds(source_deck) <= 0.0 {
-            state.status = TextKey::SayNextNoSourceTrack.into();
+            state.status = TextKey::MessageNextNoSourceTrack.into();
             return false;
         }
 
@@ -2501,7 +2506,7 @@ impl AutoDjEngine {
         let (candidate, consumed) = self.next_candidate(state);
         let Some(candidate) = candidate else {
             self.consume_prepare(state, consumed);
-            state.status = TextKey::SayNextNoNextTrack.into();
+            state.status = TextKey::MessageNextNoNextTrack.into();
             self.invalidate_label_cache();
             return false;
         };
@@ -2614,7 +2619,7 @@ impl AutoDjEngine {
         let (candidate, consumed) = self.next_candidate(state);
         let Some(candidate) = candidate else {
             self.consume_prepare(state, consumed);
-            state.status = TextKey::SayAutoNoNextTrack.into();
+            state.status = TextKey::MessageAutoNoNextTrack.into();
             self.invalidate_label_cache();
             return true;
         };
@@ -2773,7 +2778,7 @@ impl AutoDjEngine {
             return reason.into();
         }
         if !self.config.auto_enabled {
-            return TextKey::AutoIdle.into();
+            return TextKey::AutodjIdle.into();
         }
         let candidate = self
             .preload
@@ -2786,7 +2791,7 @@ impl AutoDjEngine {
             })
             .or_else(|| self.peek_next_candidate(state));
         let Some(candidate) = candidate else {
-            return TextKey::AutoIdle.into();
+            return TextKey::AutodjIdle.into();
         };
         let mut label = format_next_label(&candidate);
         if candidate.origin == CandidateOrigin::Prepare {
@@ -2794,7 +2799,7 @@ impl AutoDjEngine {
         }
         use crate::track_meta::LibrarySidebarSelection::*;
         let scope: Text = match &state.library_selection {
-            AllTracks | Prepare => TextKey::AutoAllTracks.into(),
+            AllTracks | Prepare => TextKey::AutodjAllTracks.into(),
             CustomCrate(name) => name.into(),
             SmartCrate(id) => state
                 .library
@@ -2926,7 +2931,7 @@ impl AutoDjEngine {
             let (candidate, consumed) = self.next_candidate(state);
             let Some(candidate) = candidate else {
                 self.consume_prepare(state, consumed);
-                state.status = TextKey::SayNextNoNextTrack.into();
+                state.status = TextKey::MessageNextNoNextTrack.into();
                 self.invalidate_label_cache();
                 return false;
             };
@@ -3041,7 +3046,7 @@ impl AutoDjEngine {
                 let (candidate, consumed) = self.next_candidate(state);
                 let Some(candidate) = candidate else {
                     self.consume_prepare(state, consumed);
-                    state.status = TextKey::SayNextNoNextTrack.into();
+                    state.status = TextKey::MessageNextNoNextTrack.into();
                     self.invalidate_label_cache();
                     return true;
                 };
@@ -3517,7 +3522,7 @@ impl AutoDjEngine {
             for key in newly_inserted {
                 self.failed_preloads.remove(&key);
             }
-            state.status = TextKey::SayNextNoNextTrack.into();
+            state.status = TextKey::MessageNextNoNextTrack.into();
             self.invalidate_label_cache();
             return false;
         };
@@ -4977,7 +4982,7 @@ mod tests {
             );
             assert!(!cached.matches(7, 2, true, 3, 2, None), "played set length");
             assert!(
-                !cached.matches(7, 2, true, 3, 1, Some(TextKey::AutoLoopActive)),
+                !cached.matches(7, 2, true, 3, 1, Some(TextKey::AutodjLoopActive)),
                 "block reason"
             );
 

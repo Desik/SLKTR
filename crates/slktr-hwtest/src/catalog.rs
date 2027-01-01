@@ -1,6 +1,7 @@
 //! The tests. This is their only source: the terminal, MCP and the documentation all read it.
 
-use crate::model::{Action, Audience, Check, Group, Need, Step, StepKind, TestDef, YesNo, t};
+use crate::model::{Action, Audience, Check, Group, Need, Step, StepKind, TestDef, YesNo};
+use slktr_core::i18n::TextKey;
 use slktr_ipc::protocol::{DeckId, DvsMode, IsolatorMode};
 
 pub static TESTS: &[TestDef] = &[
@@ -8,209 +9,101 @@ pub static TESTS: &[TestDef] = &[
         id: "A1",
         group: Group::Audio,
         audience: Audience::Windows,
-        title: t("Sound dropouts", "Cortes de audio"),
-        summary: t(
-            "Checks that ten minutes of playback has no new dropouts, then tries a small sound buffer to see the dropout count rise.",
-            "Comprueba que diez minutos de reproducción no dan cortes nuevos y luego prueba un búfer de audio pequeño para ver subir el contador de cortes.",
-        ),
+        title: TextKey::AssistedTestA1Title,
+        summary: TextKey::AssistedTestA1Summary,
         added_in: "0.2.2 Phase 1",
         minutes: 14,
         needs: &[Need::AsioOutput],
         steps: &[
             Step {
-                text: t(
-                    "Choose your ASIO driver in Settings -> Audio Routing.",
-                    "Elige tu driver ASIO en Ajustes -> Ruteo de audio.",
-                ),
-                expected: t("The ASIO driver is chosen.", "El driver ASIO está elegido."),
+                text: TextKey::AssistedTestA1Step1Do,
+                expected: TextKey::AssistedTestA1Step1Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Open Settings -> Audio Routing.",
-                        "Abre Ajustes -> Ruteo de audio.",
-                    ),
-                    t(
-                        "Choose your ASIO driver by its name.",
-                        "Elige tu driver ASIO por su nombre.",
-                    ),
-                    t("Click APPLY.", "Haz clic en APLICAR."),
+                    TextKey::AssistedSharedOpenSettingsAudioRouting,
+                    TextKey::AssistedTestA1Step1Help1,
+                    TextKey::AssistedSharedClickApply,
                 ],
             },
             Step {
-                text: t(
-                    "Play a track on Deck A.",
-                    "Reproduce una pista en el deck A.",
-                ),
-                expected: t("Deck A is playing.", "El deck A está sonando."),
+                text: TextKey::AssistedSharedPlayATrackOnDeckA,
+                expected: TextKey::AssistedSharedDeckAIsPlaying,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
-                    t(
-                        "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el deck A y pulsa PLAY.",
-                    ),
-                    t(
-                        "Check that the track is not paused.",
-                        "Comprueba que la pista no está en pausa.",
-                    ),
-                    t(
-                        "Stop waiting if the track does not play.",
-                        "Deja de esperar si la pista no suena.",
-                    ),
+                    TextKey::AssistedSharedLoadATrackOnDeckA,
+                    TextKey::AssistedTestA1Step2Help1,
+                    TextKey::AssistedSharedStopWaitingIfTheTrackDoes,
                 ],
             },
             Step {
-                text: t(
-                    "Leave the track playing for ten minutes. Do not use the computer for anything heavy.",
-                    "Deja la pista sonando diez minutos. No uses la computadora para nada pesado.",
-                ),
-                expected: t(
-                    "No new dropouts are counted in ten minutes.",
-                    "No se cuentan cortes nuevos en diez minutos.",
-                ),
+                text: TextKey::AssistedTestA1Step3Do,
+                expected: TextKey::AssistedSharedNoNewDropoutsAreCountedIn,
                 kind: StepKind::Check(Check::NoNewDropouts { minutes: 10 }),
                 help: &[
-                    t(
-                        "Keep Deck A playing the whole time.",
-                        "Mantén el deck A sonando todo el tiempo.",
-                    ),
-                    t(
-                        "Start this step again if the deck stops.",
-                        "Empieza este paso de nuevo si el deck se para.",
-                    ),
-                    t(
-                        "Stop waiting if you need to change something.",
-                        "Deja de esperar si necesitas cambiar algo.",
-                    ),
+                    TextKey::AssistedSharedKeepDeckAPlayingTheWhole,
+                    TextKey::AssistedSharedStartThisStepAgainIfThe,
+                    TextKey::AssistedSharedStopWaitingIfYouNeedTo,
                 ],
             },
             Step {
-                text: t(
-                    "Pause Deck A. SLKTR cannot change the sound buffer while a deck plays.",
-                    "Pon en pausa el deck A. SLKTR no puede cambiar el búfer de audio mientras suena un deck.",
-                ),
-                expected: t("Deck A is paused.", "El deck A está en pausa."),
+                text: TextKey::AssistedTestA1Step4Do,
+                expected: TextKey::AssistedSharedDeckAIsPaused,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Click PLAY on Deck A so it stops.",
-                        "Haz clic en PLAY en el deck A para que se pare.",
-                    ),
-                    t(
-                        "Set a LIVE deck to FILE.",
-                        "Pon en FILE el deck que esté en LIVE.",
-                    ),
+                    TextKey::AssistedSharedClickPlayOnDeckASo,
+                    TextKey::AssistedSharedSetALiveDeckToFile,
                 ],
             },
             Step {
-                text: t(
-                    "SLKTR will set the smallest sound buffer your interface supports. It puts your normal buffer back at the end of the test.",
-                    "SLKTR pondrá el búfer de audio más pequeño que admita tu interfaz. Al final de la prueba, vuelve a poner tu búfer normal.",
-                ),
-                expected: t(
-                    "SLKTR sets a small sound buffer, with your agreement.",
-                    "SLKTR pone un búfer de audio pequeño, con tu permiso.",
-                ),
+                text: TextKey::AssistedTestA1Step5Do,
+                expected: TextKey::AssistedTestA1Step5Expected,
                 kind: StepKind::Change(Action::SmallBuffer),
                 help: &[
-                    t(
-                        "Say yes only when nobody else is listening.",
-                        "Di que sí solo cuando nadie más esté escuchando.",
-                    ),
-                    t(
-                        "Pause both decks first.",
-                        "Primero pon en pausa los dos decks.",
-                    ),
-                    t(
-                        "Check the sound buffer size in Settings -> Audio Routing.",
-                        "Comprueba el tamaño del búfer de audio en Ajustes -> Ruteo de audio.",
-                    ),
+                    TextKey::AssistedTestA1Step5Help1,
+                    TextKey::AssistedSharedPauseBothDecksFirst,
+                    TextKey::AssistedSharedCheckTheSoundBufferSizeIn,
                 ],
             },
             Step {
-                text: t(
-                    "Play Deck A again. Then keep the computer busy until you hear a dropout or a gap. For example, start a video export.",
-                    "Reproduce el deck A de nuevo. Luego mantén ocupada la computadora hasta que oigas un corte o un hueco. Por ejemplo, empieza a exportar un vídeo.",
-                ),
-                expected: t(
-                    "The dropout count rises when you hear a dropout.",
-                    "El contador de cortes sube cuando oyes un corte.",
-                ),
+                text: TextKey::AssistedTestA1Step6Do,
+                expected: TextKey::AssistedSharedTheDropoutCountRisesWhenYou,
                 kind: StepKind::Check(Check::NewDropouts),
                 help: &[
-                    t("Keep Deck A playing.", "Mantén el deck A sonando."),
-                    t(
-                        "Start a video export or another heavy program.",
-                        "Empieza a exportar un vídeo o abre otro programa pesado.",
-                    ),
-                    t(
-                        "Stop waiting if the count does not rise.",
-                        "Deja de esperar si el contador no sube.",
-                    ),
+                    TextKey::AssistedSharedKeepDeckAPlaying,
+                    TextKey::AssistedSharedStartAVideoExportOrAnother,
+                    TextKey::AssistedSharedStopWaitingIfTheCountDoes,
                 ],
             },
             Step {
-                text: t("Think back to the last step.", "Piensa en el último paso."),
-                expected: t("You heard a dropout.", "Oíste un corte."),
+                text: TextKey::AssistedSharedThinkBackToTheLastStep,
+                expected: TextKey::AssistedSharedYouHeardADropout,
                 kind: StepKind::Ask {
-                    question: t("Did you hear a dropout?", "¿Oíste un corte?"),
+                    question: TextKey::AssistedSharedDidYouHearADropout,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Listen on speakers you can hear well.",
-                        "Escucha en altavoces que oigas bien.",
-                    ),
-                    t(
-                        "Turn the speakers up a little before you start.",
-                        "Sube un poco los altavoces antes de empezar.",
-                    ),
-                    t(
-                        "Try again if you are not sure.",
-                        "Vuelve a probar si no estás seguro.",
-                    ),
+                    TextKey::AssistedSharedListenOnSpeakersYouCanHear,
+                    TextKey::AssistedSharedTurnTheSpeakersUpALittle,
+                    TextKey::AssistedSharedTryAgainIfYouAreNot,
                 ],
             },
             Step {
-                text: t(
-                    "Pause Deck A again. SLKTR cannot change the sound buffer while a deck plays.",
-                    "Pon en pausa el deck A otra vez. SLKTR no puede cambiar el búfer de audio mientras suena un deck.",
-                ),
-                expected: t("Deck A is paused.", "El deck A está en pausa."),
+                text: TextKey::AssistedTestA1Step8Do,
+                expected: TextKey::AssistedSharedDeckAIsPaused,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Click PLAY on Deck A so it stops.",
-                        "Haz clic en PLAY en el deck A para que se pare.",
-                    ),
-                    t(
-                        "Set a LIVE deck to FILE.",
-                        "Pon en FILE el deck que esté en LIVE.",
-                    ),
+                    TextKey::AssistedSharedClickPlayOnDeckASo,
+                    TextKey::AssistedSharedSetALiveDeckToFile,
                 ],
             },
             Step {
-                text: t(
-                    "SLKTR will put your normal sound buffer back.",
-                    "SLKTR volverá a poner tu búfer de audio normal.",
-                ),
-                expected: t(
-                    "Your normal sound buffer is back.",
-                    "Tu búfer de audio normal ha vuelto.",
-                ),
+                text: TextKey::AssistedTestA1Step9Do,
+                expected: TextKey::AssistedTestA1Step9Expected,
                 kind: StepKind::Change(Action::NormalBuffer),
                 help: &[
-                    t(
-                        "Say yes so your normal buffer returns.",
-                        "Di que sí para que vuelva tu búfer normal.",
-                    ),
-                    t(
-                        "Check the sound buffer size in Settings -> Audio Routing.",
-                        "Comprueba el tamaño del búfer de audio en Ajustes -> Ruteo de audio.",
-                    ),
-                    t(
-                        "If it says no, put your buffer back in Settings -> Audio Routing.",
-                        "Si dice que no, vuelve a poner tu búfer en Ajustes -> Ruteo de audio.",
-                    ),
+                    TextKey::AssistedTestA1Step9Help1,
+                    TextKey::AssistedSharedCheckTheSoundBufferSizeIn,
+                    TextKey::AssistedTestA1Step9Help2,
                 ],
             },
         ],
@@ -219,287 +112,131 @@ pub static TESTS: &[TestDef] = &[
         id: "A2",
         group: Group::Audio,
         audience: Audience::Everyone,
-        title: t(
-            "Headphones with the volume down",
-            "Auriculares con el volumen bajado",
-        ),
-        summary: t(
-            "Checks that headphones still play a deck whose volume fader is at the bottom, while the speakers stay silent.",
-            "Comprueba que los auriculares siguen reproduciendo un deck con el fader de volumen abajo del todo, mientras los altavoces están en silencio.",
-        ),
+        title: TextKey::AssistedTestA2Title,
+        summary: TextKey::AssistedTestA2Summary,
         added_in: "0.2.2 Phase 1",
         minutes: 3,
         needs: &[Need::Headphones],
         steps: &[
             Step {
-                text: t(
-                    "Turn on Deck A's headphone button (the two headphone signs beside CUE MIX).",
-                    "Activa el botón de auriculares del deck A (los dos iconos de auriculares junto a CUE MIX).",
-                ),
-                expected: t(
-                    "Deck A is in the headphones.",
-                    "El deck A está en los auriculares.",
-                ),
+                text: TextKey::AssistedSharedTurnOnDeckAsHeadphoneButton,
+                expected: TextKey::AssistedSharedDeckAIsInTheHeadphones,
                 kind: StepKind::Check(Check::HeadphoneCueOn(DeckId::A)),
                 help: &[
-                    t(
-                        "Click the headphone sign on the left, beside CUE MIX.",
-                        "Haz clic en el icono de auriculares de la izquierda, junto a CUE MIX.",
-                    ),
-                    t(
-                        "Turn CUE MIX to the left to hear more of the deck.",
-                        "Gira CUE MIX a la izquierda para oír más el deck.",
-                    ),
-                    t(
-                        "Check that your headphone output is chosen in Settings -> Audio Routing.",
-                        "Comprueba que tu salida de auriculares está elegida en Ajustes -> Ruteo de audio.",
-                    ),
+                    TextKey::AssistedSharedClickTheHeadphoneSignOnThe,
+                    TextKey::AssistedTestA2Step1Help1,
+                    TextKey::AssistedTestA2Step1Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Play a track on Deck A.",
-                    "Reproduce una pista en el deck A.",
-                ),
-                expected: t("Deck A is playing.", "El deck A está sonando."),
+                text: TextKey::AssistedSharedPlayATrackOnDeckA,
+                expected: TextKey::AssistedSharedDeckAIsPlaying,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
-                    t(
-                        "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el deck A y pulsa PLAY.",
-                    ),
-                    t(
-                        "Check that Deck A is not paused.",
-                        "Comprueba que el deck A no está en pausa.",
-                    ),
-                    t(
-                        "Stop waiting if the track does not play.",
-                        "Deja de esperar si la pista no suena.",
-                    ),
+                    TextKey::AssistedSharedLoadATrackOnDeckA,
+                    TextKey::AssistedSharedCheckThatDeckAIsNot,
+                    TextKey::AssistedSharedStopWaitingIfTheTrackDoes,
                 ],
             },
             Step {
-                text: t(
-                    "Pull A VOL all the way down. It is a tall volume fader. Press Tab to close the library if you do not see it.",
-                    "Baja A VOL del todo. Es un fader de volumen largo. Pulsa Tab para cerrar la biblioteca si no lo ves.",
-                ),
-                expected: t(
-                    "A VOL is at the bottom, so Deck A is silent.",
-                    "A VOL está abajo del todo, así que el deck A está en silencio.",
-                ),
+                text: TextKey::AssistedTestA2Step3Do,
+                expected: TextKey::AssistedTestA2Step3Expected,
                 kind: StepKind::Check(Check::VolumeSilent(DeckId::A)),
                 help: &[
-                    t(
-                        "Press Tab to close the library and show the tall volume faders.",
-                        "Pulsa Tab para cerrar la biblioteca y ver los faders de volumen largos.",
-                    ),
-                    t(
-                        "Pull the A VOL fader to the bottom.",
-                        "Baja el fader A VOL hasta abajo del todo.",
-                    ),
-                    t(
-                        "Check that GAIN | VOL is not hiding the volume.",
-                        "Comprueba que GAIN | VOL no está ocultando el volumen.",
-                    ),
+                    TextKey::AssistedTestA2Step3Help1,
+                    TextKey::AssistedTestA2Step3Help2,
+                    TextKey::AssistedTestA2Step3Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Listen to the speakers while Deck A plays with A VOL at the bottom.",
-                    "Escucha los altavoces mientras suena el deck A con A VOL abajo del todo.",
-                ),
-                expected: t(
-                    "The speakers are silent.",
-                    "Los altavoces están en silencio.",
-                ),
+                text: TextKey::AssistedTestA2Step4Do,
+                expected: TextKey::AssistedTestA2Step4Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Are the speakers silent, with no new echo or reverb from Deck A?",
-                        "¿Están en silencio los altavoces, sin eco ni reverb nuevos del deck A?",
-                    ),
+                    question: TextKey::AssistedTestA2Step4Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Turn the speakers up a little to check for any sound.",
-                        "Sube un poco los altavoces para comprobar si se oye algo.",
-                    ),
-                    t(
-                        "Wait for old echo or reverb to fade away.",
-                        "Espera a que se apague el eco o la reverb de antes.",
-                    ),
-                    t(
-                        "Check that you pulled the right fader.",
-                        "Comprueba que bajaste el fader correcto.",
-                    ),
+                    TextKey::AssistedTestA2Step4Help1,
+                    TextKey::AssistedTestA2Step4Help2,
+                    TextKey::AssistedTestA2Step4Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Listen in the headphones while Deck A plays with A VOL at the bottom.",
-                    "Escucha en los auriculares mientras suena el deck A con A VOL abajo del todo.",
-                ),
-                expected: t(
-                    "Deck A plays in the headphones.",
-                    "El deck A suena en los auriculares.",
-                ),
+                text: TextKey::AssistedTestA2Step5Do,
+                expected: TextKey::AssistedTestA2Step5Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Do the headphones still play Deck A?",
-                        "¿Los auriculares siguen reproduciendo el deck A?",
-                    ),
+                    question: TextKey::AssistedTestA2Step5Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t("Turn PHONES up a little.", "Sube un poco PHONES."),
-                    t("Turn CUE MIX to the left.", "Gira CUE MIX a la izquierda."),
-                    t(
-                        "Check that Deck A's headphone button is on.",
-                        "Comprueba que el botón de auriculares del deck A está activado.",
-                    ),
+                    TextKey::AssistedSharedTurnPhonesUpALittle,
+                    TextKey::AssistedSharedTurnCueMixToTheLeft,
+                    TextKey::AssistedTestA2Step5Help1,
                 ],
             },
             Step {
-                text: t(
-                    "Turn the knob at the top right of Deck A. The GAIN | VOL switch under it must be on GAIN.",
-                    "Gira la perilla de arriba a la derecha del deck A. El interruptor GAIN | VOL que está debajo debe estar en GAIN.",
-                ),
-                expected: t(
-                    "GAIN moves by at least 3 dB while A VOL stays at the bottom.",
-                    "GAIN se mueve al menos 3 dB mientras A VOL sigue abajo del todo.",
-                ),
+                text: TextKey::AssistedTestA2Step6Do,
+                expected: TextKey::AssistedTestA2Step6Expected,
                 kind: StepKind::Check(Check::GainMoves(DeckId::A)),
                 help: &[
-                    t(
-                        "Click GAIN | VOL so it shows GAIN.",
-                        "Haz clic en GAIN | VOL para que muestre GAIN.",
-                    ),
-                    t(
-                        "Turn the knob slowly to the left or right.",
-                        "Gira la perilla despacio a la izquierda o a la derecha.",
-                    ),
-                    t("Keep A VOL at the bottom.", "Mantén A VOL abajo del todo."),
+                    TextKey::AssistedTestA2Step6Help1,
+                    TextKey::AssistedTestA2Step6Help2,
+                    TextKey::AssistedTestA2Step6Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Listen in the headphones while you move GAIN.",
-                    "Escucha en los auriculares mientras mueves GAIN.",
-                ),
-                expected: t(
-                    "The headphones get louder or quieter when GAIN moves.",
-                    "Los auriculares suenan más fuerte o más bajo cuando se mueve GAIN.",
-                ),
+                text: TextKey::AssistedTestA2Step7Do,
+                expected: TextKey::AssistedTestA2Step7Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Does the headphone level change when you move GAIN?",
-                        "¿Cambia el volumen de los auriculares cuando mueves GAIN?",
-                    ),
+                    question: TextKey::AssistedTestA2Step7Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t("Turn PHONES up a little.", "Sube un poco PHONES."),
-                    t(
-                        "Turn the GAIN knob by more than 3 dB.",
-                        "Gira la perilla GAIN más de 3 dB.",
-                    ),
-                    t(
-                        "Check that you turned the GAIN knob, not the volume.",
-                        "Comprueba que giraste la perilla GAIN, no la del volumen.",
-                    ),
+                    TextKey::AssistedSharedTurnPhonesUpALittle,
+                    TextKey::AssistedTestA2Step7Help1,
+                    TextKey::AssistedTestA2Step7Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Turn on Deck B's headphone button (the same signs beside CUE MIX) and play a track on Deck B.",
-                    "Activa el botón de auriculares del deck B (los mismos iconos junto a CUE MIX) y reproduce una pista en el deck B.",
-                ),
-                expected: t(
-                    "Deck B is playing in the headphones.",
-                    "El deck B está sonando en los auriculares.",
-                ),
+                text: TextKey::AssistedTestA2Step8Do,
+                expected: TextKey::AssistedTestA2Step8Expected,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::B)),
                 help: &[
-                    t(
-                        "Load a track on Deck B and press PLAY.",
-                        "Carga una pista en el deck B y pulsa PLAY.",
-                    ),
-                    t(
-                        "Click the headphone sign on the right, beside CUE MIX.",
-                        "Haz clic en el icono de auriculares de la derecha, junto a CUE MIX.",
-                    ),
-                    t(
-                        "Turn CUE MIX towards the middle to hear both decks.",
-                        "Gira CUE MIX hacia el centro para oír los dos decks.",
-                    ),
+                    TextKey::AssistedSharedLoadATrackOnDeckB,
+                    TextKey::AssistedTestA2Step8Help1,
+                    TextKey::AssistedTestA2Step8Help2,
                 ],
             },
             Step {
-                text: t("Pull B VOL all the way down.", "Baja B VOL del todo."),
-                expected: t(
-                    "B VOL is at the bottom, so Deck B is silent.",
-                    "B VOL está abajo del todo, así que el deck B está en silencio.",
-                ),
+                text: TextKey::AssistedTestA2Step9Do,
+                expected: TextKey::AssistedTestA2Step9Expected,
                 kind: StepKind::Check(Check::VolumeSilent(DeckId::B)),
                 help: &[
-                    t(
-                        "Press Tab to show the tall volume faders.",
-                        "Pulsa Tab para ver los faders de volumen largos.",
-                    ),
-                    t(
-                        "Pull the B VOL fader to the bottom.",
-                        "Baja el fader B VOL hasta abajo del todo.",
-                    ),
-                    t("Keep Deck B playing.", "Mantén el deck B sonando."),
+                    TextKey::AssistedSharedPressTabToShowTheTall,
+                    TextKey::AssistedTestA2Step9Help1,
+                    TextKey::AssistedTestA2Step9Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Listen to the speakers and the headphones with B VOL at the bottom.",
-                    "Escucha los altavoces y los auriculares con B VOL abajo del todo.",
-                ),
-                expected: t(
-                    "The speakers are silent and Deck B plays in the headphones.",
-                    "Los altavoces están en silencio y el deck B suena en los auriculares.",
-                ),
+                text: TextKey::AssistedTestA2Step10Do,
+                expected: TextKey::AssistedTestA2Step10Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Are the speakers silent, and do the headphones still play Deck B?",
-                        "¿Están en silencio los altavoces, y los auriculares siguen reproduciendo el deck B?",
-                    ),
+                    question: TextKey::AssistedTestA2Step10Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Check that B VOL is at the bottom.",
-                        "Comprueba que B VOL está abajo del todo.",
-                    ),
-                    t("Turn PHONES up a little.", "Sube un poco PHONES."),
-                    t(
-                        "Check that Deck B's headphone button is on.",
-                        "Comprueba que el botón de auriculares del deck B está activado.",
-                    ),
+                    TextKey::AssistedTestA2Step10Help1,
+                    TextKey::AssistedSharedTurnPhonesUpALittle,
+                    TextKey::AssistedTestA2Step10Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Double-click A VOL, B VOL and GAIN to put them back to 0 dB.",
-                    "Haz doble clic en A VOL, B VOL y GAIN para volver a ponerlos en 0 dB.",
-                ),
-                expected: t(
-                    "The volumes and GAIN are at 0 dB.",
-                    "Los volúmenes y GAIN están en 0 dB.",
-                ),
+                text: TextKey::AssistedTestA2Step11Do,
+                expected: TextKey::AssistedTestA2Step11Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Double-click each control once.",
-                        "Haz doble clic una vez en cada control.",
-                    ),
-                    t(
-                        "A yellow VOL on a deck means its volume is still down.",
-                        "Un VOL amarillo en un deck indica que su volumen sigue bajado.",
-                    ),
+                    TextKey::AssistedTestA2Step11Help1,
+                    TextKey::AssistedTestA2Step11Help2,
                 ],
             },
         ],
@@ -508,88 +245,43 @@ pub static TESTS: &[TestDef] = &[
         id: "A3",
         group: Group::Audio,
         audience: Audience::Everyone,
-        title: t("Changing the isolator mode", "Cambio del modo del aislador"),
-        summary: t(
-            "Changes the isolator mode while a track plays and asks whether you hear a click or a gap.",
-            "Cambia el modo del aislador mientras suena una pista y pregunta si oyes un clic o un hueco.",
-        ),
+        title: TextKey::AssistedTestA3Title,
+        summary: TextKey::AssistedTestA3Summary,
         added_in: "0.2.2 Phase 1",
         minutes: 2,
         needs: &[],
         steps: &[
             Step {
-                text: t(
-                    "Play a track with steady bass on Deck A. Keep the speakers low.",
-                    "Reproduce en el deck A una pista con un bajo constante. Mantén los altavoces bajos.",
-                ),
-                expected: t("Deck A is playing.", "El deck A está sonando."),
+                text: TextKey::AssistedTestA3Step1Do,
+                expected: TextKey::AssistedSharedDeckAIsPlaying,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
-                    t(
-                        "Choose a track with steady bass.",
-                        "Elige una pista con un bajo constante.",
-                    ),
-                    t(
-                        "Load it on Deck A and press PLAY.",
-                        "Cárgala en el deck A y pulsa PLAY.",
-                    ),
-                    t(
-                        "Turn your speakers down before you start.",
-                        "Baja los altavoces antes de empezar.",
-                    ),
+                    TextKey::AssistedTestA3Step1Help1,
+                    TextKey::AssistedTestA3Step1Help2,
+                    TextKey::AssistedTestA3Step1Help3,
                 ],
             },
             Step {
-                text: t(
-                    "SLKTR will change the isolator mode three times, two seconds apart. Listen for a click or a gap. Your own mode comes back afterwards.",
-                    "SLKTR cambiará el modo del aislador tres veces, cada dos segundos. Escucha si hay un clic o un hueco. Después vuelve tu modo.",
-                ),
-                expected: t(
-                    "The isolator switches between Club, Standard and Sound System, then returns to your mode.",
-                    "El aislador cambia entre Club, Standard y Sound System y luego vuelve a tu modo.",
-                ),
+                text: TextKey::AssistedTestA3Step2Do,
+                expected: TextKey::AssistedTestA3Step2Expected,
                 kind: StepKind::Change(Action::IsolatorSweep),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can change the mode.",
-                        "Di que sí para que SLKTR pueda cambiar el modo.",
-                    ),
-                    t("Keep the track playing.", "Mantén la pista sonando."),
-                    t(
-                        "Your own isolator mode comes back at the end.",
-                        "Tu propio modo del aislador vuelve al final.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanChange,
+                    TextKey::AssistedTestA3Step2Help1,
+                    TextKey::AssistedSharedYourOwnIsolatorModeComesBack,
                 ],
             },
             Step {
-                text: t(
-                    "Think of the changes you just heard. Choose again to hear them once more.",
-                    "Piensa en los cambios que acabas de oír. Elige de nuevo para oírlos otra vez.",
-                ),
-                expected: t(
-                    "No click or gap is heard.",
-                    "No se oye ningún clic ni hueco.",
-                ),
+                text: TextKey::AssistedTestA3Step3Do,
+                expected: TextKey::AssistedSharedNoClickOrGapIsHeard,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Did you hear a click or a gap when it changed?",
-                        "¿Oíste un clic o un hueco cuando cambió?",
-                    ),
+                    question: TextKey::AssistedTestA3Step3Question,
                     good: YesNo::No,
                 },
                 help: &[
-                    t(
-                        "Turn the speakers up a little and try again.",
-                        "Sube un poco los altavoces y vuelve a probar.",
-                    ),
-                    t(
-                        "Use a track with steady bass, not silence.",
-                        "Usa una pista con un bajo constante, no silencio.",
-                    ),
-                    t(
-                        "Check your cables for a loose connection.",
-                        "Comprueba que no haya ningún cable flojo.",
-                    ),
+                    TextKey::AssistedTestA3Step3Help1,
+                    TextKey::AssistedTestA3Step3Help2,
+                    TextKey::AssistedTestA3Step3Help3,
                 ],
             },
         ],
@@ -598,135 +290,63 @@ pub static TESTS: &[TestDef] = &[
         id: "A4",
         group: Group::Audio,
         audience: Audience::Everyone,
-        title: t("Double-click on VOL", "Doble clic en VOL"),
-        summary: t(
-            "Checks that a double-click on VOL brings a silent deck back to 0 dB, and asks if the jump is acceptable.",
-            "Comprueba que un doble clic en VOL devuelve a 0 dB un deck en silencio, y pregunta si el salto es aceptable.",
-        ),
+        title: TextKey::AssistedTestA4Title,
+        summary: TextKey::AssistedTestA4Summary,
         added_in: "0.2.2 Phase 1",
         minutes: 2,
         needs: &[],
         steps: &[
             Step {
-                text: t(
-                    "Play a track on Deck A.",
-                    "Reproduce una pista en el deck A.",
-                ),
-                expected: t("Deck A is playing.", "El deck A está sonando."),
+                text: TextKey::AssistedSharedPlayATrackOnDeckA,
+                expected: TextKey::AssistedSharedDeckAIsPlaying,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
-                    t(
-                        "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el deck A y pulsa PLAY.",
-                    ),
-                    t(
-                        "Check that Deck A is not paused.",
-                        "Comprueba que el deck A no está en pausa.",
-                    ),
-                    t(
-                        "Stop waiting if the track does not play.",
-                        "Deja de esperar si la pista no suena.",
-                    ),
+                    TextKey::AssistedSharedLoadATrackOnDeckA,
+                    TextKey::AssistedSharedCheckThatDeckAIsNot,
+                    TextKey::AssistedSharedStopWaitingIfTheTrackDoes,
                 ],
             },
             Step {
-                text: t(
-                    "Click GAIN | VOL (the switch under the knob at the top right of the deck) so it shows VOL.",
-                    "Haz clic en GAIN | VOL (el interruptor bajo la perilla de arriba a la derecha del deck) para que muestre VOL.",
-                ),
-                expected: t(
-                    "The deck shows VOL, not GAIN.",
-                    "El deck muestra VOL, no GAIN.",
-                ),
+                text: TextKey::AssistedTestA4Step2Do,
+                expected: TextKey::AssistedTestA4Step2Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Click GAIN | VOL at the top right of Deck A.",
-                        "Haz clic en GAIN | VOL, arriba a la derecha del deck A.",
-                    ),
-                    t("Check that it shows VOL.", "Comprueba que muestra VOL."),
-                    t(
-                        "Press Tab to see the volume fader if you prefer.",
-                        "Si lo prefieres, pulsa Tab para ver el fader de volumen.",
-                    ),
+                    TextKey::AssistedTestA4Step2Help1,
+                    TextKey::AssistedTestA4Step2Help2,
+                    TextKey::AssistedSharedPressTabToSeeTheVolume,
                 ],
             },
             Step {
-                text: t(
-                    "Turn the knob at the top right of the deck all the way left.",
-                    "Gira del todo a la izquierda la perilla de arriba a la derecha del deck.",
-                ),
-                expected: t(
-                    "The deck volume is at the bottom and silent.",
-                    "El volumen del deck está al mínimo y en silencio.",
-                ),
+                text: TextKey::AssistedTestA4Step3Do,
+                expected: TextKey::AssistedTestA4Step3Expected,
                 kind: StepKind::Check(Check::VolumeSilent(DeckId::A)),
                 help: &[
-                    t(
-                        "Turn the knob at the top right all the way left.",
-                        "Gira del todo a la izquierda la perilla de arriba a la derecha.",
-                    ),
-                    t(
-                        "Check that GAIN | VOL shows VOL.",
-                        "Comprueba que GAIN | VOL muestra VOL.",
-                    ),
-                    t(
-                        "Press Tab to see the volume fader if you prefer.",
-                        "Si lo prefieres, pulsa Tab para ver el fader de volumen.",
-                    ),
+                    TextKey::AssistedTestA4Step3Help1,
+                    TextKey::AssistedSharedCheckThatGainVolShowsVol,
+                    TextKey::AssistedSharedPressTabToSeeTheVolume,
                 ],
             },
             Step {
-                text: t(
-                    "Double-click VOL on the deck.",
-                    "Haz doble clic en VOL en el deck.",
-                ),
-                expected: t("The volume returns to 0 dB.", "El volumen vuelve a 0 dB."),
+                text: TextKey::AssistedTestA4Step4Do,
+                expected: TextKey::AssistedTestA4Step4Expected,
                 kind: StepKind::Check(Check::VolumeBackToNormal(DeckId::A)),
                 help: &[
-                    t(
-                        "Double-click the word VOL on the deck.",
-                        "Haz doble clic en la palabra VOL del deck.",
-                    ),
-                    t(
-                        "Check that GAIN | VOL shows VOL.",
-                        "Comprueba que GAIN | VOL muestra VOL.",
-                    ),
-                    t(
-                        "Try again if the volume does not return.",
-                        "Vuelve a probar si el volumen no vuelve.",
-                    ),
+                    TextKey::AssistedTestA4Step4Help1,
+                    TextKey::AssistedSharedCheckThatGainVolShowsVol,
+                    TextKey::AssistedTestA4Step4Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Listen to the jump in level when the volume returns to 0 dB.",
-                    "Escucha el salto de volumen cuando vuelve a 0 dB.",
-                ),
-                expected: t(
-                    "The jump in level is acceptable.",
-                    "El salto de volumen es aceptable.",
-                ),
+                text: TextKey::AssistedTestA4Step5Do,
+                expected: TextKey::AssistedTestA4Step5Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Is the jump in level acceptable on your speakers?",
-                        "¿Es aceptable el salto de volumen en tus altavoces?",
-                    ),
+                    question: TextKey::AssistedTestA4Step5Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Keep the speakers low for this test.",
-                        "Mantén los altavoces bajos durante esta prueba.",
-                    ),
-                    t(
-                        "Try it again to hear the jump once more.",
-                        "Vuelve a probar para oír el salto otra vez.",
-                    ),
-                    t(
-                        "Stop if the jump is too loud for your speakers.",
-                        "Para si el salto es demasiado fuerte para tus altavoces.",
-                    ),
+                    TextKey::AssistedTestA4Step5Help1,
+                    TextKey::AssistedTestA4Step5Help2,
+                    TextKey::AssistedTestA4Step5Help3,
                 ],
             },
         ],
@@ -735,167 +355,80 @@ pub static TESTS: &[TestDef] = &[
         id: "A5",
         group: Group::Audio,
         audience: Audience::Everyone,
-        title: t("Splitter cable", "Cable divisor"),
-        summary: t(
-            "Checks that a stereo splitter cable puts the main mix in one ear and the cued deck in the other.",
-            "Comprueba que un cable divisor estéreo pone la mezcla principal en un oído y el deck en preescucha en el otro.",
-        ),
+        title: TextKey::AssistedTestA5Title,
+        summary: TextKey::AssistedTestA5Summary,
         added_in: "0.2.0",
         minutes: 2,
         needs: &[Need::SplitterCable],
         steps: &[
             Step {
-                text: t(
-                    "Connect a splitter cable to one stereo output.",
-                    "Conecta un cable divisor a una salida estéreo.",
-                ),
-                expected: t(
-                    "The splitter cable is connected.",
-                    "El cable divisor está conectado.",
-                ),
+                text: TextKey::AssistedTestA5Step1Do,
+                expected: TextKey::AssistedTestA5Step1Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Use a stereo splitter cable from one output to two mono plugs.",
-                        "Usa un cable divisor estéreo que vaya de una salida a dos clavijas mono.",
-                    ),
-                    t(
-                        "Check that both plugs sit fully in the sockets.",
-                        "Comprueba que las dos clavijas están metidas hasta el fondo.",
-                    ),
-                    t(
-                        "Choose that output for your headphones in Settings -> Audio Routing.",
-                        "Elige esa salida para tus auriculares en Ajustes -> Ruteo de audio.",
-                    ),
+                    TextKey::AssistedTestA5Step1Help1,
+                    TextKey::AssistedTestA5Step1Help2,
+                    TextKey::AssistedTestA5Step1Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Turn on SPLIT (at the bottom of the mixer, under CUE MIX).",
-                    "Activa SPLIT (en la parte de abajo del mezclador, bajo CUE MIX).",
-                ),
-                expected: t("SPLIT is on.", "SPLIT está activado."),
+                text: TextKey::AssistedTestA5Step2Do,
+                expected: TextKey::AssistedTestA5Step2Expected,
                 kind: StepKind::Check(Check::SplitOn),
                 help: &[
-                    t(
-                        "Look at the bottom of the mixer, under CUE MIX.",
-                        "Mira la parte de abajo del mezclador, bajo CUE MIX.",
-                    ),
-                    t(
-                        "Click SPLIT so it lights up.",
-                        "Haz clic en SPLIT para que se ilumine.",
-                    ),
-                    t(
-                        "Choose OFF / SPLIT for your headphone outputs in Settings -> Audio Routing.",
-                        "Elige OFF / dividido para tus salidas de auriculares en Ajustes -> Ruteo de audio.",
-                    ),
+                    TextKey::AssistedTestA5Step2Help1,
+                    TextKey::AssistedTestA5Step2Help2,
+                    TextKey::AssistedTestA5Step2Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Turn on Deck A's headphone button (the two headphone signs beside CUE MIX).",
-                    "Activa el botón de auriculares del deck A (los dos iconos de auriculares junto a CUE MIX).",
-                ),
-                expected: t(
-                    "Deck A is in the headphones.",
-                    "El deck A está en los auriculares.",
-                ),
+                text: TextKey::AssistedSharedTurnOnDeckAsHeadphoneButton,
+                expected: TextKey::AssistedSharedDeckAIsInTheHeadphones,
                 kind: StepKind::Check(Check::HeadphoneCueOn(DeckId::A)),
                 help: &[
-                    t(
-                        "Click the headphone sign on the left, beside CUE MIX.",
-                        "Haz clic en el icono de auriculares de la izquierda, junto a CUE MIX.",
-                    ),
-                    t("Turn CUE MIX to the left.", "Gira CUE MIX a la izquierda."),
-                    t(
-                        "Check that your headphone output is chosen.",
-                        "Comprueba que tu salida de auriculares está elegida.",
-                    ),
+                    TextKey::AssistedSharedClickTheHeadphoneSignOnThe,
+                    TextKey::AssistedSharedTurnCueMixToTheLeft,
+                    TextKey::AssistedTestA5Step3Help1,
                 ],
             },
             Step {
-                text: t(
-                    "Play a track on Deck A.",
-                    "Reproduce una pista en el deck A.",
-                ),
-                expected: t("Deck A is playing.", "El deck A está sonando."),
+                text: TextKey::AssistedSharedPlayATrackOnDeckA,
+                expected: TextKey::AssistedSharedDeckAIsPlaying,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
-                    t(
-                        "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el deck A y pulsa PLAY.",
-                    ),
-                    t("Turn A VOL up on Deck A.", "Sube A VOL en el deck A."),
-                    t(
-                        "Check that the crossfader is not fully on Deck B.",
-                        "Comprueba que el crossfader no está del todo en el deck B.",
-                    ),
+                    TextKey::AssistedSharedLoadATrackOnDeckA,
+                    TextKey::AssistedTestA5Step4Help1,
+                    TextKey::AssistedTestA5Step4Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Play a track on Deck B.",
-                    "Reproduce una pista en el deck B.",
-                ),
-                expected: t("Deck B is playing.", "El deck B está sonando."),
+                text: TextKey::AssistedTestA5Step5Do,
+                expected: TextKey::AssistedTestA5Step5Expected,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::B)),
                 help: &[
-                    t(
-                        "Load a track on Deck B and press PLAY.",
-                        "Carga una pista en el deck B y pulsa PLAY.",
-                    ),
-                    t("Turn B VOL up on Deck B.", "Sube B VOL en el deck B."),
-                    t(
-                        "Check that the crossfader is not fully on Deck A.",
-                        "Comprueba que el crossfader no está del todo en el deck A.",
-                    ),
+                    TextKey::AssistedSharedLoadATrackOnDeckB,
+                    TextKey::AssistedTestA5Step5Help1,
+                    TextKey::AssistedTestA5Step5Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Listen in the left and right ears.",
-                    "Escucha con el oído izquierdo y el derecho.",
-                ),
-                expected: t(
-                    "The main mix is on the left and the cue is on the right.",
-                    "La mezcla principal está a la izquierda y la preescucha a la derecha.",
-                ),
+                text: TextKey::AssistedTestA5Step6Do,
+                expected: TextKey::AssistedTestA5Step6Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Is the main mix in the left ear and the cued deck in the right ear?",
-                        "¿Suena la mezcla principal en el oído izquierdo y el deck en preescucha en el derecho?",
-                    ),
+                    question: TextKey::AssistedTestA5Step6Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Check that SPLIT is on.",
-                        "Comprueba que SPLIT está activado.",
-                    ),
-                    t(
-                        "Check that only Deck A's headphone button is on.",
-                        "Comprueba que solo el botón de auriculares del deck A está activado.",
-                    ),
-                    t(
-                        "Try the plugs the other way round if the sides are swapped.",
-                        "Prueba a cambiar las clavijas entre sí si los lados están al revés.",
-                    ),
+                    TextKey::AssistedTestA5Step6Help1,
+                    TextKey::AssistedTestA5Step6Help2,
+                    TextKey::AssistedTestA5Step6Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Turn SPLIT off again, unless you always use a splitter cable.",
-                    "Vuelve a desactivar SPLIT, salvo que siempre uses un cable divisor.",
-                ),
-                expected: t(
-                    "SPLIT is the way you normally use it.",
-                    "SPLIT está como lo usas normalmente.",
-                ),
+                text: TextKey::AssistedTestA5Step7Do,
+                expected: TextKey::AssistedTestA5Step7Expected,
                 kind: StepKind::Do,
-                help: &[t(
-                    "SPLIT is at the bottom of the mixer, under CUE MIX.",
-                    "SPLIT está en la parte de abajo del mezclador, bajo CUE MIX.",
-                )],
+                help: &[TextKey::AssistedTestA5Step7Help1],
             },
         ],
     },
@@ -903,132 +436,63 @@ pub static TESTS: &[TestDef] = &[
         id: "A6",
         group: Group::Audio,
         audience: Audience::Windows,
-        title: t(
-            "Dropouts on a chosen output",
-            "Cortes de audio en una salida elegida",
-        ),
-        summary: t(
-            "Plays a track through a chosen Windows output for ten minutes, then makes the computer busy until the dropout count rises.",
-            "Reproduce una pista por una salida de Windows elegida durante diez minutos y luego mantiene ocupada la computadora hasta que suba el contador de cortes.",
-        ),
+        title: TextKey::AssistedTestA6Title,
+        summary: TextKey::AssistedTestA6Summary,
         added_in: "0.2.2 Phase 4",
         minutes: 14,
         needs: &[Need::ChosenOutput],
         steps: &[
             Step {
-                text: t(
-                    "Choose your normal Windows output by its name in Settings -> Audio Routing, not System Default.",
-                    "Elige tu salida normal de Windows por su nombre en Ajustes -> Ruteo de audio, no Predeterminado del sistema.",
-                ),
-                expected: t(
-                    "The chosen output is in use.",
-                    "La salida elegida está en uso.",
-                ),
+                text: TextKey::AssistedTestA6Step1Do,
+                expected: TextKey::AssistedTestA6Step1Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Open Settings -> Audio Routing.",
-                        "Abre Ajustes -> Ruteo de audio.",
-                    ),
-                    t(
-                        "Choose the output by its name, not System Default.",
-                        "Elige la salida por su nombre, no Predeterminado del sistema.",
-                    ),
-                    t("Click APPLY.", "Haz clic en APLICAR."),
+                    TextKey::AssistedSharedOpenSettingsAudioRouting,
+                    TextKey::AssistedTestA6Step1Help1,
+                    TextKey::AssistedSharedClickApply,
                 ],
             },
             Step {
-                text: t(
-                    "Play a track on Deck A.",
-                    "Reproduce una pista en el deck A.",
-                ),
-                expected: t(
-                    "Deck A is playing through the chosen output.",
-                    "El deck A está sonando por la salida elegida.",
-                ),
+                text: TextKey::AssistedSharedPlayATrackOnDeckA,
+                expected: TextKey::AssistedTestA6Step2Expected,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
-                    t(
-                        "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el deck A y pulsa PLAY.",
-                    ),
-                    t(
-                        "Check that the chosen output is in use.",
-                        "Comprueba que la salida elegida está en uso.",
-                    ),
-                    t(
-                        "Listen on speakers you can hear well.",
-                        "Escucha en altavoces que oigas bien.",
-                    ),
+                    TextKey::AssistedSharedLoadATrackOnDeckA,
+                    TextKey::AssistedTestA6Step2Help1,
+                    TextKey::AssistedSharedListenOnSpeakersYouCanHear,
                 ],
             },
             Step {
-                text: t(
-                    "Leave the track playing for ten minutes. Listen on speakers you can hear well.",
-                    "Deja la pista sonando diez minutos. Escucha en altavoces que oigas bien.",
-                ),
-                expected: t(
-                    "No new dropouts are counted in ten minutes.",
-                    "No se cuentan cortes nuevos en diez minutos.",
-                ),
+                text: TextKey::AssistedTestA6Step3Do,
+                expected: TextKey::AssistedSharedNoNewDropoutsAreCountedIn,
                 kind: StepKind::Check(Check::NoNewDropouts { minutes: 10 }),
                 help: &[
-                    t(
-                        "Keep Deck A playing the whole time.",
-                        "Mantén el deck A sonando todo el tiempo.",
-                    ),
-                    t(
-                        "Start this step again if the deck stops.",
-                        "Empieza este paso de nuevo si el deck se para.",
-                    ),
-                    t(
-                        "Stop waiting if you need to change something.",
-                        "Deja de esperar si necesitas cambiar algo.",
-                    ),
+                    TextKey::AssistedSharedKeepDeckAPlayingTheWhole,
+                    TextKey::AssistedSharedStartThisStepAgainIfThe,
+                    TextKey::AssistedSharedStopWaitingIfYouNeedTo,
                 ],
             },
             Step {
-                text: t(
-                    "Make the computer busy until you hear a dropout. For example, start a video export or open many programs.",
-                    "Mantén ocupada la computadora hasta que oigas un corte. Por ejemplo, empieza a exportar un vídeo o abre muchos programas.",
-                ),
-                expected: t(
-                    "The dropout count rises when you hear a dropout.",
-                    "El contador de cortes sube cuando oyes un corte.",
-                ),
+                text: TextKey::AssistedTestA6Step4Do,
+                expected: TextKey::AssistedSharedTheDropoutCountRisesWhenYou,
                 kind: StepKind::Check(Check::NewDropouts),
                 help: &[
-                    t("Keep Deck A playing.", "Mantén el deck A sonando."),
-                    t(
-                        "Start a video export or another heavy program.",
-                        "Empieza a exportar un vídeo o abre otro programa pesado.",
-                    ),
-                    t(
-                        "Stop waiting if the count does not rise.",
-                        "Deja de esperar si el contador no sube.",
-                    ),
+                    TextKey::AssistedSharedKeepDeckAPlaying,
+                    TextKey::AssistedSharedStartAVideoExportOrAnother,
+                    TextKey::AssistedSharedStopWaitingIfTheCountDoes,
                 ],
             },
             Step {
-                text: t("Think back to the last step.", "Piensa en el último paso."),
-                expected: t("You heard a dropout.", "Oíste un corte."),
+                text: TextKey::AssistedSharedThinkBackToTheLastStep,
+                expected: TextKey::AssistedSharedYouHeardADropout,
                 kind: StepKind::Ask {
-                    question: t("Did you hear a dropout?", "¿Oíste un corte?"),
+                    question: TextKey::AssistedSharedDidYouHearADropout,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Listen on speakers you can hear well.",
-                        "Escucha en altavoces que oigas bien.",
-                    ),
-                    t(
-                        "Turn the speakers up a little before you start.",
-                        "Sube un poco los altavoces antes de empezar.",
-                    ),
-                    t(
-                        "Try again if you are not sure.",
-                        "Vuelve a probar si no estás seguro.",
-                    ),
+                    TextKey::AssistedSharedListenOnSpeakersYouCanHear,
+                    TextKey::AssistedSharedTurnTheSpeakersUpALittle,
+                    TextKey::AssistedSharedTryAgainIfYouAreNot,
                 ],
             },
         ],
@@ -1037,140 +501,62 @@ pub static TESTS: &[TestDef] = &[
         id: "A7",
         group: Group::Audio,
         audience: Audience::Windows,
-        title: t(
-            "Dropouts on System Default",
-            "Cortes en la salida predeterminada",
-        ),
-        summary: t(
-            "Plays a track through System Default for ten minutes while you use the computer normally. The count is a minimum.",
-            "Reproduce una pista por la salida predeterminada del sistema durante diez minutos mientras usas la computadora con normalidad. El recuento es un mínimo.",
-        ),
+        title: TextKey::AssistedTestA7Title,
+        summary: TextKey::AssistedTestA7Summary,
         added_in: "0.2.2 Phase 4",
         minutes: 12,
         needs: &[Need::DefaultOutput],
         steps: &[
             Step {
-                text: t(
-                    "Close builds and other heavy programs first.",
-                    "Primero cierra las compilaciones de código y otros programas pesados.",
-                ),
-                expected: t(
-                    "Builds, exports and other heavy programs are closed.",
-                    "Las compilaciones de código, las exportaciones y otros programas pesados están cerrados.",
-                ),
+                text: TextKey::AssistedSharedCloseBuildsAndOtherHeavyPrograms,
+                expected: TextKey::AssistedTestA7Step1Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Close builds and other heavy programs first.",
-                        "Primero cierra las compilaciones de código y otros programas pesados.",
-                    ),
-                    t(
-                        "Close video exports and large downloads.",
-                        "Cierra las exportaciones de vídeo y las descargas grandes.",
-                    ),
-                    t(
-                        "Leave only the programs you normally use.",
-                        "Deja solo los programas que usas normalmente.",
-                    ),
+                    TextKey::AssistedSharedCloseBuildsAndOtherHeavyPrograms,
+                    TextKey::AssistedTestA7Step1Help1,
+                    TextKey::AssistedTestA7Step1Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Choose System Default as the sound output (MAIN / MASTER OUT in Settings -> Audio Routing).",
-                    "Elige Predeterminado del sistema como salida de audio (MAIN / MASTER OUT en Ajustes -> Ruteo de audio).",
-                ),
-                expected: t(
-                    "System Default is the sound output.",
-                    "Predeterminado del sistema es la salida de audio.",
-                ),
+                text: TextKey::AssistedTestA7Step2Do,
+                expected: TextKey::AssistedTestA7Step2Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Open Settings -> Audio Routing.",
-                        "Abre Ajustes -> Ruteo de audio.",
-                    ),
-                    t(
-                        "Choose System Default.",
-                        "Elige Predeterminado del sistema.",
-                    ),
-                    t("Click APPLY.", "Haz clic en APLICAR."),
+                    TextKey::AssistedSharedOpenSettingsAudioRouting,
+                    TextKey::AssistedTestA7Step2Help1,
+                    TextKey::AssistedSharedClickApply,
                 ],
             },
             Step {
-                text: t(
-                    "Play a track on Deck A.",
-                    "Reproduce una pista en el deck A.",
-                ),
-                expected: t(
-                    "Deck A is playing through System Default.",
-                    "El deck A está sonando por la salida predeterminada del sistema.",
-                ),
+                text: TextKey::AssistedSharedPlayATrackOnDeckA,
+                expected: TextKey::AssistedTestA7Step3Expected,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
-                    t(
-                        "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el deck A y pulsa PLAY.",
-                    ),
-                    t(
-                        "Check that System Default is the sound output.",
-                        "Comprueba que Predeterminado del sistema es la salida de audio.",
-                    ),
-                    t(
-                        "Listen on speakers you can hear well.",
-                        "Escucha en altavoces que oigas bien.",
-                    ),
+                    TextKey::AssistedSharedLoadATrackOnDeckA,
+                    TextKey::AssistedTestA7Step3Help1,
+                    TextKey::AssistedSharedListenOnSpeakersYouCanHear,
                 ],
             },
             Step {
-                text: t(
-                    "Use the computer normally for ten minutes while the track plays. Listen closely for clicks or gaps.",
-                    "Usa la computadora con normalidad diez minutos mientras suena la pista. Escucha con atención si hay clics o huecos.",
-                ),
-                expected: t(
-                    "No new dropouts are counted in ten minutes. The count here is a minimum.",
-                    "No se cuentan cortes nuevos en diez minutos. Aquí el recuento es un mínimo.",
-                ),
+                text: TextKey::AssistedTestA7Step4Do,
+                expected: TextKey::AssistedTestA7Step4Expected,
                 kind: StepKind::Check(Check::NoNewDropouts { minutes: 10 }),
                 help: &[
-                    t(
-                        "Close builds and other heavy programs first. The count here is a minimum: one very short gap may not be counted.",
-                        "Primero cierra las compilaciones de código y otros programas pesados. Aquí el recuento es un mínimo: puede que un hueco muy breve no se cuente.",
-                    ),
-                    t(
-                        "Keep Deck A playing the whole time.",
-                        "Mantén el deck A sonando todo el tiempo.",
-                    ),
+                    TextKey::AssistedTestA7Step4Help1,
+                    TextKey::AssistedSharedKeepDeckAPlayingTheWhole,
                 ],
             },
             Step {
-                text: t(
-                    "Think back to the ten minutes.",
-                    "Piensa en los diez minutos.",
-                ),
-                expected: t(
-                    "No click or gap is heard.",
-                    "No se oye ningún clic ni hueco.",
-                ),
+                text: TextKey::AssistedTestA7Step5Do,
+                expected: TextKey::AssistedSharedNoClickOrGapIsHeard,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Did you hear any click or gap in the ten minutes?",
-                        "¿Oíste algún clic o hueco en los diez minutos?",
-                    ),
+                    question: TextKey::AssistedTestA7Step5Question,
                     good: YesNo::No,
                 },
                 help: &[
-                    t(
-                        "Listen on speakers you can hear well.",
-                        "Escucha en altavoces que oigas bien.",
-                    ),
-                    t(
-                        "Keep the speakers low and the room quiet.",
-                        "Mantén los altavoces bajos y la sala en silencio.",
-                    ),
-                    t(
-                        "Try again if you are not sure.",
-                        "Vuelve a probar si no estás seguro.",
-                    ),
+                    TextKey::AssistedSharedListenOnSpeakersYouCanHear,
+                    TextKey::AssistedTestA7Step5Help1,
+                    TextKey::AssistedSharedTryAgainIfYouAreNot,
                 ],
             },
         ],
@@ -1179,88 +565,40 @@ pub static TESTS: &[TestDef] = &[
         id: "M1",
         group: Group::Midi,
         audience: Audience::Everyone,
-        title: t("Volume faders", "Faders de volumen"),
-        summary: t(
-            "Checks that the controller's volume faders move A VOL and B VOL from silent to 0 dB while GAIN stays still.",
-            "Comprueba que los faders de volumen del controlador mueven A VOL y B VOL desde silencio hasta 0 dB mientras GAIN no se mueve.",
-        ),
+        title: TextKey::AssistedTestM1Title,
+        summary: TextKey::AssistedTestM1Summary,
         added_in: "0.2.2 Phase 1",
         minutes: 3,
         needs: &[Need::Controller, Need::VolumeFaders],
         steps: &[
             Step {
-                text: t(
-                    "Choose GAIN on both decks. The GAIN | VOL switch is under the knob at the top right of each deck.",
-                    "Elige GAIN en ambos decks. El interruptor GAIN | VOL está debajo de la perilla, arriba a la derecha de cada deck.",
-                ),
-                expected: t(
-                    "GAIN is selected, not VOL.",
-                    "Está seleccionado GAIN, no VOL.",
-                ),
+                text: TextKey::AssistedTestM1Step1Do,
+                expected: TextKey::AssistedTestM1Step1Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Click GAIN | VOL on Deck A and on Deck B.",
-                        "Haz clic en GAIN | VOL en el deck A y en el deck B.",
-                    ),
-                    t(
-                        "Check that both show GAIN.",
-                        "Comprueba que ambos muestran GAIN.",
-                    ),
-                    t(
-                        "Use a track or silence; no music is needed.",
-                        "Usa una pista o silencio; no hace falta música.",
-                    ),
+                    TextKey::AssistedTestM1Step1Help1,
+                    TextKey::AssistedTestM1Step1Help2,
+                    TextKey::AssistedTestM1Step1Help3,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, move the volume fader of Deck A from the bottom to the top. A VOL on screen must follow it. Press Tab to close the library if you do not see A VOL.",
-                    "En tu controlador, mueve el fader de volumen del deck A de abajo arriba. A VOL en pantalla debe seguirlo. Pulsa Tab para cerrar la biblioteca si no ves A VOL.",
-                ),
-                expected: t(
-                    "A VOL moves from silent to 0 dB and GAIN does not move.",
-                    "A VOL pasa de silencio a 0 dB y GAIN no se mueve.",
-                ),
+                text: TextKey::AssistedTestM1Step2Do,
+                expected: TextKey::AssistedSharedAVolMovesFromSilentTo,
                 kind: StepKind::Check(Check::VolumeFaderRange(DeckId::A)),
                 help: &[
-                    t(
-                        "Turn PICKUP off if it is on.",
-                        "Desactiva PICKUP si está activado.",
-                    ),
-                    t(
-                        "Move the fader slowly from the bottom to the top.",
-                        "Mueve el fader despacio de abajo arriba.",
-                    ),
-                    t(
-                        "Check in the MIDI row that the fader is mapped to A VOL.",
-                        "Comprueba en la fila MIDI que el fader está asignado a A VOL.",
-                    ),
+                    TextKey::AssistedSharedTurnPickupOffIfItIs,
+                    TextKey::AssistedSharedMoveTheFaderSlowlyFromThe,
+                    TextKey::AssistedTestM1Step2Help1,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, move the volume fader of Deck B from the bottom to the top.",
-                    "En tu controlador, mueve el fader de volumen del deck B de abajo arriba.",
-                ),
-                expected: t(
-                    "B VOL moves from silent to 0 dB and GAIN does not move.",
-                    "B VOL pasa de silencio a 0 dB y GAIN no se mueve.",
-                ),
+                text: TextKey::AssistedTestM1Step3Do,
+                expected: TextKey::AssistedTestM1Step3Expected,
                 kind: StepKind::Check(Check::VolumeFaderRange(DeckId::B)),
                 help: &[
-                    t(
-                        "Turn PICKUP off if it is on.",
-                        "Desactiva PICKUP si está activado.",
-                    ),
-                    t(
-                        "Move the fader slowly from the bottom to the top.",
-                        "Mueve el fader despacio de abajo arriba.",
-                    ),
-                    t(
-                        "Check in the MIDI row that the fader is mapped to B VOL.",
-                        "Comprueba en la fila MIDI que el fader está asignado a B VOL.",
-                    ),
+                    TextKey::AssistedSharedTurnPickupOffIfItIs,
+                    TextKey::AssistedSharedMoveTheFaderSlowlyFromThe,
+                    TextKey::AssistedTestM1Step3Help1,
                 ],
             },
         ],
@@ -1269,163 +607,70 @@ pub static TESTS: &[TestDef] = &[
         id: "M2",
         group: Group::Midi,
         audience: Audience::Everyone,
-        title: t("Middle of a band knob", "Centro de una perilla de banda"),
-        summary: t(
-            "Checks that a sound band knob is silent at the bottom, 0 dB at its middle click, and reaches the top of each isolator mode.",
-            "Comprueba que una perilla de banda de sonido da silencio abajo, 0 dB en su muesca central y llega al máximo de cada modo del aislador.",
-        ),
+        title: TextKey::AssistedTestM2Title,
+        summary: TextKey::AssistedTestM2Summary,
         added_in: "0.2.2 Phase 1",
         minutes: 6,
         needs: &[Need::Controller, Need::BandKnob],
         steps: &[
             Step {
-                text: t(
-                    "SLKTR will set the isolator mode to Club for this test. It puts your own mode back at the end.",
-                    "SLKTR pondrá el modo del aislador en Club para esta prueba. Al final vuelve a poner tu modo.",
-                ),
-                expected: t(
-                    "The isolator mode is Club.",
-                    "El modo del aislador es Club.",
-                ),
+                text: TextKey::AssistedTestM2Step1Do,
+                expected: TextKey::AssistedSharedTheIsolatorModeIsClub,
                 kind: StepKind::Change(Action::SetIsolator(IsolatorMode::Club)),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can change the mode.",
-                        "Di que sí para que SLKTR pueda cambiar el modo.",
-                    ),
-                    t(
-                        "Your own isolator mode comes back at the end.",
-                        "Tu propio modo del aislador vuelve al final.",
-                    ),
-                    t(
-                        "No music is needed for this test.",
-                        "No hace falta música para esta prueba.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanChange,
+                    TextKey::AssistedSharedYourOwnIsolatorModeComesBack,
+                    TextKey::AssistedSharedNoMusicIsNeededForThis,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, turn one sound band knob from fully left to fully right. Stop for a moment at the middle click. Do not use the lowest band (SUB). On screen, these knobs are in the mixer when FX / ISO is set to ISO.",
-                    "En tu controlador, gira una perilla de banda de sonido de la izquierda del todo a la derecha del todo. Para un momento en la muesca central. No uses la banda más grave (SUB). En pantalla, estas perillas están en el mezclador cuando FX / ISO está en ISO.",
-                ),
-                expected: t(
-                    "Fully left is silent, the middle is 0 dB, and fully right is +6 dB.",
-                    "A la izquierda del todo hay silencio, en el centro 0 dB y a la derecha del todo +6 dB.",
-                ),
+                text: TextKey::AssistedTestM2Step2Do,
+                expected: TextKey::AssistedSharedFullyLeftIsSilentTheMiddle,
                 kind: StepKind::Check(Check::BandKnobRange(IsolatorMode::Club)),
                 help: &[
-                    t(
-                        "Click FX / ISO in the top bar so it shows ISO.",
-                        "Haz clic en FX / ISO arriba para ver ISO.",
-                    ),
-                    t(
-                        "Turn the knob slowly through the middle click.",
-                        "Gira la perilla despacio pasando por la muesca central.",
-                    ),
-                    t(
-                        "Check in the MIDI row that a sound band knob is mapped.",
-                        "Comprueba en la fila MIDI que hay una perilla de banda de sonido asignada.",
-                    ),
+                    TextKey::AssistedSharedClickFxIsoInTheTop,
+                    TextKey::AssistedSharedTurnTheKnobSlowlyThroughThe,
+                    TextKey::AssistedSharedCheckInTheMidiRowThat,
                 ],
             },
             Step {
-                text: t(
-                    "SLKTR will set the isolator mode to Standard.",
-                    "SLKTR pondrá el modo del aislador en Standard.",
-                ),
-                expected: t(
-                    "The isolator mode is Standard.",
-                    "El modo del aislador es Standard.",
-                ),
+                text: TextKey::AssistedTestM2Step3Do,
+                expected: TextKey::AssistedTestM2Step3Expected,
                 kind: StepKind::Change(Action::SetIsolator(IsolatorMode::Standard)),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can change the mode.",
-                        "Di que sí para que SLKTR pueda cambiar el modo.",
-                    ),
-                    t(
-                        "Keep your hands off the knob for a moment.",
-                        "No toques la perilla durante un momento.",
-                    ),
-                    t(
-                        "Your own isolator mode comes back at the end.",
-                        "Tu propio modo del aislador vuelve al final.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanChange,
+                    TextKey::AssistedSharedKeepYourHandsOffTheKnob,
+                    TextKey::AssistedSharedYourOwnIsolatorModeComesBack,
                 ],
             },
             Step {
-                text: t(
-                    "Turn the same sound band knob from fully left to fully right, stopping at the middle click.",
-                    "Gira la misma perilla de banda de sonido de la izquierda del todo a la derecha del todo, parando en la muesca central.",
-                ),
-                expected: t(
-                    "Fully left is silent, the middle is 0 dB, and fully right is +6 dB.",
-                    "A la izquierda del todo hay silencio, en el centro 0 dB y a la derecha del todo +6 dB.",
-                ),
+                text: TextKey::AssistedSharedTurnTheSameSoundBandKnob,
+                expected: TextKey::AssistedSharedFullyLeftIsSilentTheMiddle,
                 kind: StepKind::Check(Check::BandKnobRange(IsolatorMode::Standard)),
                 help: &[
-                    t(
-                        "Turn the knob slowly through the middle click.",
-                        "Gira la perilla despacio pasando por la muesca central.",
-                    ),
-                    t(
-                        "Use the same knob as before.",
-                        "Usa la misma perilla que antes.",
-                    ),
-                    t(
-                        "Check in the MIDI row that a sound band knob is mapped.",
-                        "Comprueba en la fila MIDI que hay una perilla de banda de sonido asignada.",
-                    ),
+                    TextKey::AssistedSharedTurnTheKnobSlowlyThroughThe,
+                    TextKey::AssistedSharedUseTheSameKnobAsBefore,
+                    TextKey::AssistedSharedCheckInTheMidiRowThat,
                 ],
             },
             Step {
-                text: t(
-                    "SLKTR will set the isolator mode to Sound System.",
-                    "SLKTR pondrá el modo del aislador en Sound System.",
-                ),
-                expected: t(
-                    "The isolator mode is Sound System.",
-                    "El modo del aislador es Sound System.",
-                ),
+                text: TextKey::AssistedTestM2Step5Do,
+                expected: TextKey::AssistedSharedTheIsolatorModeIsSoundSystem,
                 kind: StepKind::Change(Action::SetIsolator(IsolatorMode::SoundSystem)),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can change the mode.",
-                        "Di que sí para que SLKTR pueda cambiar el modo.",
-                    ),
-                    t(
-                        "Keep your hands off the knob for a moment.",
-                        "No toques la perilla durante un momento.",
-                    ),
-                    t(
-                        "Your own isolator mode comes back at the end.",
-                        "Tu propio modo del aislador vuelve al final.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanChange,
+                    TextKey::AssistedSharedKeepYourHandsOffTheKnob,
+                    TextKey::AssistedSharedYourOwnIsolatorModeComesBack,
                 ],
             },
             Step {
-                text: t(
-                    "Turn the same sound band knob from fully left to fully right, stopping at the middle click.",
-                    "Gira la misma perilla de banda de sonido de la izquierda del todo a la derecha del todo, parando en la muesca central.",
-                ),
-                expected: t(
-                    "Fully left is silent, the middle is 0 dB, and fully right is +12 dB.",
-                    "A la izquierda del todo hay silencio, en el centro 0 dB y a la derecha del todo +12 dB.",
-                ),
+                text: TextKey::AssistedSharedTurnTheSameSoundBandKnob,
+                expected: TextKey::AssistedTestM2Step6Expected,
                 kind: StepKind::Check(Check::BandKnobRange(IsolatorMode::SoundSystem)),
                 help: &[
-                    t(
-                        "Turn the knob slowly through the middle click.",
-                        "Gira la perilla despacio pasando por la muesca central.",
-                    ),
-                    t(
-                        "Use the same knob as before.",
-                        "Usa la misma perilla que antes.",
-                    ),
-                    t(
-                        "Check in the MIDI row that a sound band knob is mapped.",
-                        "Comprueba en la fila MIDI que hay una perilla de banda de sonido asignada.",
-                    ),
+                    TextKey::AssistedSharedTurnTheKnobSlowlyThroughThe,
+                    TextKey::AssistedSharedUseTheSameKnobAsBefore,
+                    TextKey::AssistedSharedCheckInTheMidiRowThat,
                 ],
             },
         ],
@@ -1434,157 +679,70 @@ pub static TESTS: &[TestDef] = &[
         id: "M3",
         group: Group::Midi,
         audience: Audience::Everyone,
-        title: t(
-            "Pickup after a mode change",
-            "PICKUP tras un cambio de modo",
-        ),
-        summary: t(
-            "Sets a sound band to about +3 dB, changes the isolator mode, and checks that the band waits for PICKUP and does not jump.",
-            "Pone una banda de sonido a unos +3 dB, cambia el modo del aislador y comprueba que la banda espera al PICKUP y no salta.",
-        ),
+        title: TextKey::AssistedTestM3Title,
+        summary: TextKey::AssistedTestM3Summary,
         added_in: "0.2.2 Phase 1",
         minutes: 5,
         needs: &[Need::Controller, Need::BandKnob],
         steps: &[
             Step {
-                text: t(
-                    "SLKTR will turn on PICKUP (press MIDI at the top right; it is in the bar at the bottom).",
-                    "SLKTR activará PICKUP (pulsa MIDI arriba a la derecha; está en la barra de abajo).",
-                ),
-                expected: t("PICKUP is on.", "PICKUP está activado."),
+                text: TextKey::AssistedSharedSlktrWillTurnOnPickupPress,
+                expected: TextKey::AssistedSharedPickupIsOn,
                 kind: StepKind::Change(Action::PickupOn),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can turn PICKUP on.",
-                        "Di que sí y SLKTR activa PICKUP.",
-                    ),
-                    t(
-                        "PICKUP is in the MIDI row at the bottom.",
-                        "PICKUP está en la fila MIDI de abajo.",
-                    ),
-                    t(
-                        "SLKTR puts your setting back at the end.",
-                        "SLKTR vuelve a poner tu ajuste al final.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanTurn,
+                    TextKey::AssistedSharedPickupIsInTheMidiRow,
+                    TextKey::AssistedSharedSlktrPutsYourSettingBackAt,
                 ],
             },
             Step {
-                text: t(
-                    "SLKTR will set the isolator mode to Club.",
-                    "SLKTR pondrá el modo del aislador en Club.",
-                ),
-                expected: t(
-                    "The isolator mode is Club.",
-                    "El modo del aislador es Club.",
-                ),
+                text: TextKey::AssistedTestM3Step2Do,
+                expected: TextKey::AssistedSharedTheIsolatorModeIsClub,
                 kind: StepKind::Change(Action::SetIsolator(IsolatorMode::Club)),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can change the mode.",
-                        "Di que sí para que SLKTR pueda cambiar el modo.",
-                    ),
-                    t(
-                        "No music is needed for this test.",
-                        "No hace falta música para esta prueba.",
-                    ),
-                    t(
-                        "Your own isolator mode comes back at the end.",
-                        "Tu propio modo del aislador vuelve al final.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanChange,
+                    TextKey::AssistedSharedNoMusicIsNeededForThis,
+                    TextKey::AssistedSharedYourOwnIsolatorModeComesBack,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, turn one sound band knob to about +3 dB. Do not use the lowest band (SUB). On screen, these knobs are in the mixer when FX / ISO is set to ISO.",
-                    "En tu controlador, gira una perilla de banda de sonido hasta unos +3 dB. No uses la banda más grave (SUB). En pantalla, estas perillas están en el mezclador cuando FX / ISO está en ISO.",
-                ),
-                expected: t(
-                    "The sound band is at about +3 dB.",
-                    "La banda de sonido está a unos +3 dB.",
-                ),
+                text: TextKey::AssistedTestM3Step3Do,
+                expected: TextKey::AssistedTestM3Step3Expected,
                 kind: StepKind::Check(Check::BandAt3Db),
                 help: &[
-                    t(
-                        "Click FX / ISO in the top bar so it shows ISO.",
-                        "Haz clic en FX / ISO arriba para ver ISO.",
-                    ),
-                    t(
-                        "Turn the knob slowly until it reads about +3 dB.",
-                        "Gira la perilla despacio hasta que marque unos +3 dB.",
-                    ),
-                    t(
-                        "Check in the MIDI row that a sound band knob is mapped.",
-                        "Comprueba en la fila MIDI que hay una perilla de banda de sonido asignada.",
-                    ),
+                    TextKey::AssistedSharedClickFxIsoInTheTop,
+                    TextKey::AssistedTestM3Step3Help1,
+                    TextKey::AssistedSharedCheckInTheMidiRowThat,
                 ],
             },
             Step {
-                text: t(
-                    "SLKTR will set the isolator mode to Sound System. Do not touch the band knob.",
-                    "SLKTR pondrá el modo del aislador en Sound System. No toques la perilla de banda.",
-                ),
-                expected: t(
-                    "The isolator mode is Sound System.",
-                    "El modo del aislador es Sound System.",
-                ),
+                text: TextKey::AssistedTestM3Step4Do,
+                expected: TextKey::AssistedSharedTheIsolatorModeIsSoundSystem,
                 kind: StepKind::Change(Action::SetIsolator(IsolatorMode::SoundSystem)),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can change the mode.",
-                        "Di que sí para que SLKTR pueda cambiar el modo.",
-                    ),
-                    t(
-                        "Leave the sound band knob where it is.",
-                        "Deja la perilla de banda de sonido donde está.",
-                    ),
-                    t(
-                        "Your own isolator mode comes back at the end.",
-                        "Tu propio modo del aislador vuelve al final.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanChange,
+                    TextKey::AssistedTestM3Step4Help1,
+                    TextKey::AssistedSharedYourOwnIsolatorModeComesBack,
                 ],
             },
             Step {
-                text: t(
-                    "Turn the same sound band knob slowly.",
-                    "Gira despacio la misma perilla de banda de sonido.",
-                ),
-                expected: t(
-                    "The band waits for PICKUP, then moves without a jump.",
-                    "La banda espera al PICKUP y luego se mueve sin saltos.",
-                ),
+                text: TextKey::AssistedTestM3Step5Do,
+                expected: TextKey::AssistedTestM3Step5Expected,
                 kind: StepKind::Check(Check::BandWaitsForPickup),
                 help: &[
-                    t(
-                        "Turn the knob slowly towards the value on screen.",
-                        "Gira la perilla despacio hacia el valor de la pantalla.",
-                    ),
-                    t(
-                        "Do not let go until PICKUP accepts the knob.",
-                        "No sueltes la perilla hasta que PICKUP la acepte.",
-                    ),
-                    t(
-                        "Make sure PICKUP is on in the MIDI row.",
-                        "Asegúrate de que PICKUP está activado en la fila MIDI.",
-                    ),
+                    TextKey::AssistedTestM3Step5Help1,
+                    TextKey::AssistedTestM3Step5Help2,
+                    TextKey::AssistedTestM3Step5Help3,
                 ],
             },
             Step {
-                text: t("SLKTR will turn PICKUP off.", "SLKTR desactivará PICKUP."),
-                expected: t("PICKUP is off.", "PICKUP está desactivado."),
+                text: TextKey::AssistedSharedSlktrWillTurnPickupOff,
+                expected: TextKey::AssistedSharedPickupIsOff,
                 kind: StepKind::Change(Action::PickupOff),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can put PICKUP back off.",
-                        "Di que sí y SLKTR vuelve a desactivar PICKUP.",
-                    ),
-                    t(
-                        "If PICKUP was on before the test, SLKTR restores it.",
-                        "Si PICKUP estaba activado antes de la prueba, SLKTR lo restaura.",
-                    ),
-                    t(
-                        "Check PICKUP in the MIDI row.",
-                        "Comprueba PICKUP en la fila MIDI.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanPut,
+                    TextKey::AssistedSharedIfPickupWasOnBeforeThe,
+                    TextKey::AssistedSharedCheckPickupInTheMidiRow,
                 ],
             },
         ],
@@ -1593,178 +751,85 @@ pub static TESTS: &[TestDef] = &[
         id: "M4",
         group: Group::Midi,
         audience: Audience::Everyone,
-        title: t("Older mapping", "Asignación antigua"),
-        summary: t(
-            "Loads a mapping saved in 0.2.1 or earlier and checks that a control that set the deck level now moves A VOL.",
-            "Carga una asignación guardada en 0.2.1 o anterior y comprueba que un control que fijaba el nivel del deck ahora mueve A VOL.",
-        ),
+        title: TextKey::AssistedTestM4Title,
+        summary: TextKey::AssistedTestM4Summary,
         added_in: "0.2.2 Phase 1",
         minutes: 5,
         needs: &[Need::Controller, Need::OldMapping],
         steps: &[
             Step {
-                text: t(
-                    "First save your own mapping, then load your old one. Both buttons are in the MIDI row: press MIDI at the top right.",
-                    "Primero guarda tu asignación y luego carga la antigua. Ambos botones están en la fila MIDI: pulsa MIDI arriba a la derecha.",
-                ),
-                expected: t(
-                    "The old mapping is loaded.",
-                    "La asignación antigua está cargada.",
-                ),
+                text: TextKey::AssistedTestM4Step1Do,
+                expected: TextKey::AssistedTestM4Step1Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Open the MIDI row at the bottom of the window.",
-                        "Abre la fila MIDI en la parte inferior de la ventana.",
-                    ),
-                    t(
-                        "Load the mapping you saved with an older SLKTR.",
-                        "Carga la asignación que guardaste con un SLKTR anterior.",
-                    ),
-                    t(
-                        "Keep a copy of your current mapping first.",
-                        "Antes, guarda una copia de tu asignación actual.",
-                    ),
+                    TextKey::AssistedSharedOpenTheMidiRowAtThe,
+                    TextKey::AssistedTestM4Step1Help1,
+                    TextKey::AssistedTestM4Step1Help2,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, move the control that used to set the level of Deck A, from the bottom to the top. A VOL on screen must follow it. Press Tab to close the library if you do not see A VOL.",
-                    "En tu controlador, mueve de abajo arriba el control que antes fijaba el nivel del deck A. A VOL en pantalla debe seguirlo. Pulsa Tab para cerrar la biblioteca si no ves A VOL.",
-                ),
-                expected: t(
-                    "A VOL moves from silent to 0 dB and GAIN does not move.",
-                    "A VOL pasa de silencio a 0 dB y GAIN no se mueve.",
-                ),
+                text: TextKey::AssistedTestM4Step2Do,
+                expected: TextKey::AssistedSharedAVolMovesFromSilentTo,
                 kind: StepKind::Check(Check::VolumeFaderRange(DeckId::A)),
                 help: &[
-                    t(
-                        "Turn PICKUP off if it is on.",
-                        "Desactiva PICKUP si está activado.",
-                    ),
-                    t(
-                        "Move the control slowly from the bottom to the top.",
-                        "Mueve el control despacio de abajo arriba.",
-                    ),
-                    t(
-                        "Check that GAIN | VOL shows GAIN.",
-                        "Comprueba que GAIN | VOL muestra GAIN.",
-                    ),
+                    TextKey::AssistedSharedTurnPickupOffIfItIs,
+                    TextKey::AssistedTestM4Step2Help1,
+                    TextKey::AssistedTestM4Step2Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Try the other controls on your controller the way you normally use them.",
-                    "Prueba los demás controles de tu controlador como los usas normalmente.",
-                ),
-                expected: t(
-                    "The other controls work as before and endless encoders move GAIN.",
-                    "Los demás controles funcionan como antes y los encoders sin fin mueven GAIN.",
-                ),
+                text: TextKey::AssistedTestM4Step3Do,
+                expected: TextKey::AssistedTestM4Step3Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Do the other controls work as before, and do endless encoders still move GAIN?",
-                        "¿Funcionan los demás controles como antes, y los encoders sin fin siguen moviendo GAIN?",
-                    ),
+                    question: TextKey::AssistedTestM4Step3Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Check a few buttons and knobs on each deck.",
-                        "Comprueba algunos botones y perillas de cada deck.",
-                    ),
-                    t(
-                        "Turn an endless encoder and watch GAIN.",
-                        "Gira un encoder sin fin y observa GAIN.",
-                    ),
-                    t(
-                        "If one control does not work, map it again.",
-                        "Si un control no funciona, asígnalo de nuevo.",
-                    ),
+                    TextKey::AssistedTestM4Step3Help1,
+                    TextKey::AssistedTestM4Step3Help2,
+                    TextKey::AssistedTestM4Step3Help3,
                 ],
             },
             Step {
-                text: t("Close SLKTR.", "Cierra SLKTR."),
-                expected: t("SLKTR is closed.", "SLKTR está cerrado."),
+                text: TextKey::AssistedSharedCloseSlktr,
+                expected: TextKey::AssistedSharedSlktrIsClosed,
                 kind: StepKind::Do,
                 help: &[
-                    t("Close SLKTR.", "Cierra SLKTR."),
-                    t(
-                        "Keep the old mapping loaded.",
-                        "Deja cargada la asignación antigua.",
-                    ),
-                    t(
-                        "Wait until the window is gone.",
-                        "Espera hasta que desaparezca la ventana.",
-                    ),
+                    TextKey::AssistedSharedCloseSlktr,
+                    TextKey::AssistedSharedKeepTheOldMappingLoaded,
+                    TextKey::AssistedSharedWaitUntilTheWindowIsGone,
                 ],
             },
             Step {
-                text: t("Start SLKTR again.", "Vuelve a iniciar SLKTR."),
-                expected: t("SLKTR is open again.", "SLKTR está abierto de nuevo."),
+                text: TextKey::AssistedTestM4Step5Do,
+                expected: TextKey::AssistedTestM4Step5Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t("Open SLKTR again.", "Vuelve a abrir SLKTR."),
-                    t(
-                        "Wait until the decks appear.",
-                        "Espera hasta que aparezcan los decks.",
-                    ),
-                    t(
-                        "Keep the old mapping loaded.",
-                        "Deja cargada la asignación antigua.",
-                    ),
+                    TextKey::AssistedTestM4Step5Help1,
+                    TextKey::AssistedTestM4Step5Help2,
+                    TextKey::AssistedSharedKeepTheOldMappingLoaded,
                 ],
             },
             Step {
-                text: t(
-                    "Try the same controls again after the restart.",
-                    "Prueba los mismos controles de nuevo tras reiniciar.",
-                ),
-                expected: t(
-                    "The controls work the same after the restart.",
-                    "Los controles funcionan igual tras reiniciar.",
-                ),
+                text: TextKey::AssistedTestM4Step6Do,
+                expected: TextKey::AssistedTestM4Step6Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "After the restart, do the controls work the same way?",
-                        "Tras reiniciar, ¿funcionan los controles de la misma manera?",
-                    ),
+                    question: TextKey::AssistedTestM4Step6Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Move the control that used to set the deck level.",
-                        "Mueve el control que antes fijaba el nivel del deck.",
-                    ),
-                    t(
-                        "Try an endless encoder and watch GAIN.",
-                        "Prueba un encoder sin fin y observa GAIN.",
-                    ),
-                    t(
-                        "Check that the old mapping is still loaded.",
-                        "Comprueba que la asignación antigua sigue cargada.",
-                    ),
+                    TextKey::AssistedTestM4Step6Help1,
+                    TextKey::AssistedTestM4Step6Help2,
+                    TextKey::AssistedTestM4Step6Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Load your own mapping again in the MIDI row.",
-                    "Vuelve a cargar tu asignación en la fila MIDI.",
-                ),
-                expected: t(
-                    "Your own mapping is back.",
-                    "Tu asignación vuelve a estar cargada.",
-                ),
+                text: TextKey::AssistedSharedLoadYourOwnMappingAgainIn,
+                expected: TextKey::AssistedSharedYourOwnMappingIsBack,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Choose the mapping you saved in the first step.",
-                        "Elige la asignación que guardaste en el primer paso.",
-                    ),
-                    t(
-                        "SLKTR also keeps a safety copy of it.",
-                        "SLKTR guarda además una copia de seguridad.",
-                    ),
+                    TextKey::AssistedTestM4Step7Help1,
+                    TextKey::AssistedSharedSlktrAlsoKeepsASafetyCopy,
                 ],
             },
         ],
@@ -1773,101 +838,50 @@ pub static TESTS: &[TestDef] = &[
         id: "M5",
         group: Group::Midi,
         audience: Audience::Everyone,
-        title: t("Load button", "Botón de carga"),
-        summary: t(
-            "Checks that the controller's load button puts a track on the deck shown in the ENTER heading and does not start it.",
-            "Comprueba que el botón de carga del controlador pone una pista en el deck que indica el encabezado ENTER y no la inicia.",
-        ),
+        title: TextKey::AssistedTestM5Title,
+        summary: TextKey::AssistedTestM5Summary,
         added_in: "0.2.2 Phase 2",
         minutes: 3,
         needs: &[Need::Controller, Need::LoadButton],
         steps: &[
             Step {
-                text: t(
-                    "Open the library with both decks on screen.",
-                    "Abre la biblioteca con ambos decks en pantalla.",
-                ),
-                expected: t("The library is open.", "La biblioteca está abierta."),
+                text: TextKey::AssistedTestM5Step1Do,
+                expected: TextKey::AssistedTestM5Step1Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Show the library and two decks.",
-                        "Muestra la biblioteca y dos decks.",
-                    ),
-                    t(
-                        "Press Tab if the library is hidden.",
-                        "Pulsa Tab si la biblioteca está oculta.",
-                    ),
-                    t(
-                        "Choose the two-deck layout if you see one deck.",
-                        "Elige la distribución de dos decks si ves uno solo.",
-                    ),
+                    TextKey::AssistedTestM5Step1Help1,
+                    TextKey::AssistedTestM5Step1Help2,
+                    TextKey::AssistedTestM5Step1Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Click ENTER (the heading above the load buttons in the library; click it to change the deck) until it shows Deck B.",
-                    "Haz clic en ENTER (el encabezado sobre los botones de carga de la biblioteca; haz clic en él para cambiar de deck) hasta que muestre el deck B.",
-                ),
-                expected: t("ENTER shows Deck B.", "ENTER muestra el deck B."),
+                text: TextKey::AssistedTestM5Step2Do,
+                expected: TextKey::AssistedTestM5Step2Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Click the ENTER heading above the load buttons.",
-                        "Haz clic en el encabezado ENTER sobre los botones de carga.",
-                    ),
-                    t(
-                        "Check that it shows ENTER B.",
-                        "Comprueba que muestra ENTER B.",
-                    ),
-                    t(
-                        "Click it again to change back if needed.",
-                        "Haz otro clic para volver si hace falta.",
-                    ),
+                    TextKey::AssistedTestM5Step2Help1,
+                    TextKey::AssistedTestM5Step2Help2,
+                    TextKey::AssistedTestM5Step2Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Select a track in the library.",
-                    "Selecciona una pista en la biblioteca.",
-                ),
-                expected: t("The track is highlighted.", "La pista está resaltada."),
+                text: TextKey::AssistedTestM5Step3Do,
+                expected: TextKey::AssistedTestM5Step3Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Click a track in the library.",
-                        "Haz clic en una pista de la biblioteca.",
-                    ),
-                    t(
-                        "Check that it is highlighted.",
-                        "Comprueba que está resaltada.",
-                    ),
-                    t("Do not double-click it.", "No hagas doble clic en ella."),
+                    TextKey::AssistedTestM5Step3Help1,
+                    TextKey::AssistedTestM5Step3Help2,
+                    TextKey::AssistedTestM5Step3Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Use the controller's load button.",
-                    "Usa el botón de carga del controlador.",
-                ),
-                expected: t(
-                    "The track loads on Deck B and does not start.",
-                    "La pista se carga en el deck B y no se inicia.",
-                ),
+                text: TextKey::AssistedTestM5Step4Do,
+                expected: TextKey::AssistedTestM5Step4Expected,
                 kind: StepKind::Check(Check::LoadButtonWaits),
                 help: &[
-                    t(
-                        "Press the controller's load button.",
-                        "Pulsa el botón de carga del controlador.",
-                    ),
-                    t(
-                        "Check that ENTER still shows Deck B.",
-                        "Comprueba que ENTER sigue mostrando el deck B.",
-                    ),
-                    t(
-                        "Check that both decks are paused.",
-                        "Comprueba que ambos decks están en pausa.",
-                    ),
+                    TextKey::AssistedTestM5Step4Help1,
+                    TextKey::AssistedTestM5Step4Help2,
+                    TextKey::AssistedTestM5Step4Help3,
                 ],
             },
         ],
@@ -1876,236 +890,110 @@ pub static TESTS: &[TestDef] = &[
         id: "M6",
         group: Group::Midi,
         audience: Audience::Everyone,
-        title: t(
-            "Bumped fader and AutoDJ",
-            "Fader movido sin querer y AutoDJ",
-        ),
-        summary: t(
-            "Checks that a held-back fader does not stop AutoDJ with PICKUP on, and that the fader stops AutoDJ once it takes over.",
-            "Comprueba que un fader retenido no detiene AutoDJ con PICKUP activado, y que el fader detiene AutoDJ cuando toma el control.",
-        ),
+        title: TextKey::AssistedTestM6Title,
+        summary: TextKey::AssistedTestM6Summary,
         added_in: "0.2.2 Phase 4",
         minutes: 6,
         needs: &[Need::Controller, Need::VolumeFaders],
         steps: &[
             Step {
-                text: t(
-                    "SLKTR will turn on PICKUP (press MIDI at the top right; it is in the bar at the bottom).",
-                    "SLKTR activará PICKUP (pulsa MIDI arriba a la derecha; está en la barra de abajo).",
-                ),
-                expected: t("PICKUP is on.", "PICKUP está activado."),
+                text: TextKey::AssistedSharedSlktrWillTurnOnPickupPress,
+                expected: TextKey::AssistedSharedPickupIsOn,
                 kind: StepKind::Change(Action::PickupOn),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can turn PICKUP on.",
-                        "Di que sí y SLKTR activa PICKUP.",
-                    ),
-                    t(
-                        "PICKUP is in the MIDI row at the bottom.",
-                        "PICKUP está en la fila MIDI de abajo.",
-                    ),
-                    t(
-                        "No music is needed to start.",
-                        "No hace falta música para empezar.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanTurn,
+                    TextKey::AssistedSharedPickupIsInTheMidiRow,
+                    TextKey::AssistedTestM6Step1Help1,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, put the volume fader of Deck B in the middle. Then, with the mouse, set B VOL on screen to 0 dB, all the way up. Press Tab to close the library if you do not see B VOL.",
-                    "En tu controlador, pon el fader de volumen del deck B en el centro. Luego, con el ratón, pon B VOL en pantalla a 0 dB, arriba del todo. Pulsa Tab para cerrar la biblioteca si no ves B VOL.",
-                ),
-                expected: t(
-                    "The fader is in the middle on the controller and B VOL is 0 dB on screen.",
-                    "El fader está en el centro en el controlador y B VOL está a 0 dB en pantalla.",
-                ),
+                text: TextKey::AssistedTestM6Step2Do,
+                expected: TextKey::AssistedTestM6Step2Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Press Tab to show the tall volume faders.",
-                        "Pulsa Tab para ver los faders de volumen largos.",
-                    ),
-                    t(
-                        "Move the controller fader to its middle.",
-                        "Mueve el fader del controlador a su centro.",
-                    ),
-                    t(
-                        "Double-click B VOL to set it to 0 dB.",
-                        "Haz doble clic en B VOL para ponerlo a 0 dB.",
-                    ),
+                    TextKey::AssistedSharedPressTabToShowTheTall,
+                    TextKey::AssistedTestM6Step2Help1,
+                    TextKey::AssistedTestM6Step2Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Turn on AUTO (in the top bar) and let AutoDJ play.",
-                    "Activa AUTO (en la barra superior) y deja que AutoDJ reproduzca.",
-                ),
-                expected: t("AutoDJ is on.", "AutoDJ está activado."),
+                text: TextKey::AssistedTestM6Step3Do,
+                expected: TextKey::AssistedSharedAutodjIsOn,
                 kind: StepKind::Check(Check::AutoDjOn),
                 help: &[
-                    t(
-                        "Add at least two tracks to the library.",
-                        "Añade al menos dos pistas a la biblioteca.",
-                    ),
-                    t(
-                        "Click AUTO in the top bar.",
-                        "Haz clic en AUTO en la barra superior.",
-                    ),
-                    t(
-                        "Wait until a deck starts playing.",
-                        "Espera hasta que un deck empiece a sonar.",
-                    ),
+                    TextKey::AssistedTestM6Step3Help1,
+                    TextKey::AssistedSharedClickAutoInTheTopBar,
+                    TextKey::AssistedSharedWaitUntilADeckStartsPlaying,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, move the volume fader of Deck B a little, without reaching the top.",
-                    "En tu controlador, mueve un poco el fader de volumen del deck B, sin llegar arriba del todo.",
-                ),
-                expected: t(
-                    "AutoDJ stays on and B VOL does not move.",
-                    "AutoDJ sigue activado y B VOL no se mueve.",
-                ),
+                text: TextKey::AssistedTestM6Step4Do,
+                expected: TextKey::AssistedTestM6Step4Expected,
                 kind: StepKind::Check(Check::BumpKeepsAutoDj),
                 help: &[
-                    t("Keep PICKUP on.", "Deja PICKUP activado."),
-                    t(
-                        "Move the fader only a little.",
-                        "Mueve el fader solo un poco.",
-                    ),
-                    t(
-                        "Keep the fader in the middle or above.",
-                        "Mantén el fader en el centro o por encima.",
-                    ),
+                    TextKey::AssistedSharedKeepPickupOn,
+                    TextKey::AssistedTestM6Step4Help1,
+                    TextKey::AssistedTestM6Step4Help2,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, move the volume fader of Deck B all the way to the top.",
-                    "En tu controlador, mueve el fader de volumen del deck B hasta arriba del todo.",
-                ),
-                expected: t(
-                    "AutoDJ stops and B VOL follows the fader.",
-                    "AutoDJ se detiene y B VOL sigue al fader.",
-                ),
+                text: TextKey::AssistedTestM6Step5Do,
+                expected: TextKey::AssistedTestM6Step5Expected,
                 kind: StepKind::Check(Check::TakeoverStopsAutoDj),
                 help: &[
-                    t(
-                        "Move the fader to the top.",
-                        "Mueve el fader arriba del todo.",
-                    ),
-                    t("Keep PICKUP on.", "Deja PICKUP activado."),
-                    t(
-                        "Try again if the fader does not take over.",
-                        "Inténtalo de nuevo si el fader no toma el control.",
-                    ),
+                    TextKey::AssistedTestM6Step5Help1,
+                    TextKey::AssistedSharedKeepPickupOn,
+                    TextKey::AssistedTestM6Step5Help2,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, put the crossfader fully to the left. Then, with the mouse, set the crossfader on screen to the middle.",
-                    "En tu controlador, pon el crossfader a la izquierda del todo. Luego, con el ratón, pon el crossfader en pantalla en el centro.",
-                ),
-                expected: t(
-                    "The crossfader is on the left on the controller and in the middle on screen.",
-                    "El crossfader está a la izquierda en el controlador y en el centro en pantalla.",
-                ),
+                text: TextKey::AssistedTestM6Step6Do,
+                expected: TextKey::AssistedTestM6Step6Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Push the controller crossfader fully to the left.",
-                        "Empuja el crossfader del controlador a la izquierda del todo.",
-                    ),
-                    t(
-                        "Click the middle of the crossfader on screen.",
-                        "Haz clic en el centro del crossfader en pantalla.",
-                    ),
-                    t("Keep PICKUP on.", "Deja PICKUP activado."),
+                    TextKey::AssistedTestM6Step6Help1,
+                    TextKey::AssistedTestM6Step6Help2,
+                    TextKey::AssistedSharedKeepPickupOn,
                 ],
             },
             Step {
-                text: t(
-                    "Turn on AUTO again and let AutoDJ play.",
-                    "Activa AUTO otra vez y deja que AutoDJ reproduzca.",
-                ),
-                expected: t("AutoDJ is on.", "AutoDJ está activado."),
+                text: TextKey::AssistedTestM6Step7Do,
+                expected: TextKey::AssistedSharedAutodjIsOn,
                 kind: StepKind::Check(Check::AutoDjOn),
                 help: &[
-                    t(
-                        "Click AUTO in the top bar.",
-                        "Haz clic en AUTO en la barra superior.",
-                    ),
-                    t(
-                        "Wait until a deck starts playing.",
-                        "Espera hasta que un deck empiece a sonar.",
-                    ),
-                    t(
-                        "Check that your library has more tracks.",
-                        "Comprueba que tu biblioteca tiene más pistas.",
-                    ),
+                    TextKey::AssistedSharedClickAutoInTheTopBar,
+                    TextKey::AssistedSharedWaitUntilADeckStartsPlaying,
+                    TextKey::AssistedTestM6Step7Help1,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, move the crossfader a little, without reaching the value on screen.",
-                    "En tu controlador, mueve un poco el crossfader, sin llegar al valor de la pantalla.",
-                ),
-                expected: t(
-                    "AutoDJ stays on and the crossfader does not move.",
-                    "AutoDJ sigue activado y el crossfader no se mueve.",
-                ),
+                text: TextKey::AssistedTestM6Step8Do,
+                expected: TextKey::AssistedTestM6Step8Expected,
                 kind: StepKind::Check(Check::BumpKeepsAutoDj),
                 help: &[
-                    t("Keep PICKUP on.", "Deja PICKUP activado."),
-                    t(
-                        "Move the crossfader only a little.",
-                        "Mueve el crossfader solo un poco.",
-                    ),
-                    t(
-                        "Watch the crossfader on screen.",
-                        "Observa el crossfader en pantalla.",
-                    ),
+                    TextKey::AssistedSharedKeepPickupOn,
+                    TextKey::AssistedTestM6Step8Help1,
+                    TextKey::AssistedTestM6Step8Help2,
                 ],
             },
             Step {
-                text: t(
-                    "On your controller, move the crossfader until it reaches the value on screen.",
-                    "En tu controlador, mueve el crossfader hasta que llegue al valor de la pantalla.",
-                ),
-                expected: t(
-                    "AutoDJ stops and the crossfader follows the controller.",
-                    "AutoDJ se detiene y el crossfader sigue al controlador.",
-                ),
+                text: TextKey::AssistedTestM6Step9Do,
+                expected: TextKey::AssistedTestM6Step9Expected,
                 kind: StepKind::Check(Check::TakeoverStopsAutoDj),
                 help: &[
-                    t(
-                        "Move the crossfader until it takes over.",
-                        "Mueve el crossfader hasta que tome el control.",
-                    ),
-                    t("Keep PICKUP on.", "Deja PICKUP activado."),
-                    t(
-                        "Try again if the crossfader does not take over.",
-                        "Inténtalo de nuevo si el crossfader no toma el control.",
-                    ),
+                    TextKey::AssistedTestM6Step9Help1,
+                    TextKey::AssistedSharedKeepPickupOn,
+                    TextKey::AssistedTestM6Step9Help2,
                 ],
             },
             Step {
-                text: t("SLKTR will turn PICKUP off.", "SLKTR desactivará PICKUP."),
-                expected: t("PICKUP is off.", "PICKUP está desactivado."),
+                text: TextKey::AssistedSharedSlktrWillTurnPickupOff,
+                expected: TextKey::AssistedSharedPickupIsOff,
                 kind: StepKind::Change(Action::PickupOff),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can put PICKUP back off.",
-                        "Di que sí y SLKTR vuelve a desactivar PICKUP.",
-                    ),
-                    t(
-                        "If PICKUP was on before the test, SLKTR restores it.",
-                        "Si PICKUP estaba activado antes de la prueba, SLKTR lo restaura.",
-                    ),
-                    t(
-                        "Check PICKUP in the MIDI row.",
-                        "Comprueba PICKUP en la fila MIDI.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanPut,
+                    TextKey::AssistedSharedIfPickupWasOnBeforeThe,
+                    TextKey::AssistedSharedCheckPickupInTheMidiRow,
                 ],
             },
         ],
@@ -2114,125 +1002,59 @@ pub static TESTS: &[TestDef] = &[
         id: "M7",
         group: Group::Midi,
         audience: Audience::Everyone,
-        title: t(
-            "Two controls on one setting",
-            "Dos controles en un mismo ajuste",
-        ),
-        summary: t(
-            "Checks that two controls that move the same setting take over one after the other without a jump.",
-            "Comprueba que dos controles que mueven el mismo ajuste toman el control uno tras otro sin saltos.",
-        ),
+        title: TextKey::AssistedTestM7Title,
+        summary: TextKey::AssistedTestM7Summary,
         added_in: "0.2.2 Phase 4",
         minutes: 4,
         needs: &[Need::Controller, Need::TwoControls],
         steps: &[
             Step {
-                text: t(
-                    "In the MIDI row, load a mapping that moves one setting from two controls.",
-                    "En la fila MIDI, carga una asignación que mueva un ajuste desde dos controles.",
-                ),
-                expected: t(
-                    "Two controls move the same setting.",
-                    "Dos controles mueven el mismo ajuste.",
-                ),
+                text: TextKey::AssistedTestM7Step1Do,
+                expected: TextKey::AssistedTestM7Step1Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "The 8-Fader Console preset moves MASTER from three controls.",
-                        "El preset 8-Fader Console mueve MASTER desde tres controles.",
-                    ),
-                    t(
-                        "Open the MIDI row at the bottom of the window.",
-                        "Abre la fila MIDI en la parte inferior de la ventana.",
-                    ),
-                    t(
-                        "Keep a copy of your own mapping first.",
-                        "Antes, guarda una copia de tu propia asignación.",
-                    ),
+                    TextKey::AssistedTestM7Step1Help1,
+                    TextKey::AssistedSharedOpenTheMidiRowAtThe,
+                    TextKey::AssistedTestM7Step1Help2,
                 ],
             },
             Step {
-                text: t(
-                    "SLKTR will turn on PICKUP (press MIDI at the top right; it is in the bar at the bottom).",
-                    "SLKTR activará PICKUP (pulsa MIDI arriba a la derecha; está en la barra de abajo).",
-                ),
-                expected: t("PICKUP is on.", "PICKUP está activado."),
+                text: TextKey::AssistedSharedSlktrWillTurnOnPickupPress,
+                expected: TextKey::AssistedSharedPickupIsOn,
                 kind: StepKind::Change(Action::PickupOn),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can turn PICKUP on.",
-                        "Di que sí y SLKTR activa PICKUP.",
-                    ),
-                    t(
-                        "PICKUP is in the MIDI row at the bottom.",
-                        "PICKUP está en la fila MIDI de abajo.",
-                    ),
-                    t(
-                        "SLKTR puts your setting back at the end.",
-                        "SLKTR vuelve a poner tu ajuste al final.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanTurn,
+                    TextKey::AssistedSharedPickupIsInTheMidiRow,
+                    TextKey::AssistedSharedSlktrPutsYourSettingBackAt,
                 ],
             },
             Step {
-                text: t(
-                    "Move the first control that changes the setting, then move the second control.",
-                    "Mueve el primer control que cambia el ajuste y luego el segundo.",
-                ),
-                expected: t(
-                    "The setting does not jump when the second control moves.",
-                    "El ajuste no salta cuando se mueve el segundo control.",
-                ),
+                text: TextKey::AssistedTestM7Step3Do,
+                expected: TextKey::AssistedTestM7Step3Expected,
                 kind: StepKind::Check(Check::TwoControlsNoJump),
                 help: &[
-                    t("Keep PICKUP on.", "Deja PICKUP activado."),
-                    t(
-                        "Move the first control, then the other one.",
-                        "Mueve el primer control y luego el otro.",
-                    ),
-                    t(
-                        "Move each control slowly to see the value on screen.",
-                        "Mueve cada control despacio para ver el valor en pantalla.",
-                    ),
+                    TextKey::AssistedSharedKeepPickupOn,
+                    TextKey::AssistedTestM7Step3Help1,
+                    TextKey::AssistedTestM7Step3Help2,
                 ],
             },
             Step {
-                text: t("SLKTR will turn PICKUP off.", "SLKTR desactivará PICKUP."),
-                expected: t("PICKUP is off.", "PICKUP está desactivado."),
+                text: TextKey::AssistedSharedSlktrWillTurnPickupOff,
+                expected: TextKey::AssistedSharedPickupIsOff,
                 kind: StepKind::Change(Action::PickupOff),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can put PICKUP back off.",
-                        "Di que sí y SLKTR vuelve a desactivar PICKUP.",
-                    ),
-                    t(
-                        "If PICKUP was on before the test, SLKTR restores it.",
-                        "Si PICKUP estaba activado antes de la prueba, SLKTR lo restaura.",
-                    ),
-                    t(
-                        "Check PICKUP in the MIDI row.",
-                        "Comprueba PICKUP en la fila MIDI.",
-                    ),
+                    TextKey::AssistedSharedSayYesSoSlktrCanPut,
+                    TextKey::AssistedSharedIfPickupWasOnBeforeThe,
+                    TextKey::AssistedSharedCheckPickupInTheMidiRow,
                 ],
             },
             Step {
-                text: t(
-                    "Load your own mapping again in the MIDI row.",
-                    "Vuelve a cargar tu asignación en la fila MIDI.",
-                ),
-                expected: t(
-                    "Your own mapping is back.",
-                    "Tu asignación vuelve a estar cargada.",
-                ),
+                text: TextKey::AssistedSharedLoadYourOwnMappingAgainIn,
+                expected: TextKey::AssistedSharedYourOwnMappingIsBack,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Choose the mapping you saved before the first step.",
-                        "Elige la asignación que guardaste antes del primer paso.",
-                    ),
-                    t(
-                        "SLKTR also keeps a safety copy of it.",
-                        "SLKTR guarda además una copia de seguridad.",
-                    ),
+                    TextKey::AssistedTestM7Step5Help1,
+                    TextKey::AssistedSharedSlktrAlsoKeepsASafetyCopy,
                 ],
             },
         ],
@@ -2241,222 +1063,108 @@ pub static TESTS: &[TestDef] = &[
         id: "V1",
         group: Group::Vinyl,
         audience: Audience::Everyone,
-        title: t(
-            "Real vinyl on LIVE with RIAA",
-            "Vinilo real en LIVE con RIAA",
-        ),
-        summary: t(
-            "Plays a normal record on a LIVE deck with RIAA on and off, and asks about the tone, clicks and level.",
-            "Reproduce un vinilo normal en un deck LIVE con y sin RIAA, y pregunta por el tono, los chasquidos y el nivel.",
-        ),
+        title: TextKey::AssistedTestV1Title,
+        summary: TextKey::AssistedTestV1Summary,
         added_in: "0.2.2 Phase 3",
         minutes: 5,
         needs: &[Need::LineTurntable],
         steps: &[
             Step {
-                text: t(
-                    "Set Deck A to LIVE (the FILE / LIVE button at the top of the deck) with your turntable input, with Enable DVS off.",
-                    "Pon el deck A en LIVE (botón FILE / LIVE en la parte superior del deck) con la entrada de tu tocadiscos y Activar DVS desactivado.",
-                ),
-                expected: t(
-                    "Deck A is on LIVE with your turntable input.",
-                    "El deck A está en LIVE con la entrada de tu tocadiscos.",
-                ),
+                text: TextKey::AssistedTestV1Step1Do,
+                expected: TextKey::AssistedTestV1Step1Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Connect the turntable to a line input.",
-                        "Conecta el tocadiscos a una entrada de línea.",
-                    ),
-                    t(
-                        "Keep Enable DVS off for this test.",
-                        "Deja Activar DVS desactivado en esta prueba.",
-                    ),
-                    t(
-                        "Choose the input for Deck A in Settings -> Audio Routing.",
-                        "Elige la entrada del deck A en Ajustes -> Ruteo de audio.",
-                    ),
+                    TextKey::AssistedTestV1Step1Help1,
+                    TextKey::AssistedTestV1Step1Help2,
+                    TextKey::AssistedTestV1Step1Help3,
                 ],
             },
             Step {
-                text: t("Play the record.", "Reproduce el vinilo."),
-                expected: t(
-                    "Deck A is playing on LIVE.",
-                    "El deck A está reproduciendo en LIVE.",
-                ),
+                text: TextKey::AssistedTestV1Step2Do,
+                expected: TextKey::AssistedSharedDeckAIsPlayingOnLive,
                 kind: StepKind::Check(Check::LiveRunning(DeckId::A)),
                 help: &[
-                    t("Start the turntable.", "Pon en marcha el tocadiscos."),
-                    t(
-                        "Check that Deck A shows LIVE.",
-                        "Comprueba que el deck A muestra LIVE.",
-                    ),
-                    t(
-                        "Check the input for Deck A in Settings -> Audio Routing.",
-                        "Comprueba la entrada del deck A en Ajustes -> Ruteo de audio.",
-                    ),
+                    TextKey::AssistedSharedStartTheTurntable,
+                    TextKey::AssistedSharedCheckThatDeckAShowsLive,
+                    TextKey::AssistedTestV1Step2Help1,
                 ],
             },
             Step {
-                text: t(
-                    "Turn on RIAA (on a LIVE deck, between HPF and WIDTH).",
-                    "Activa RIAA (en un deck LIVE, entre HPF y WIDTH).",
-                ),
-                expected: t(
-                    "Deck A is on LIVE with RIAA on.",
-                    "El deck A está en LIVE con RIAA activado.",
-                ),
+                text: TextKey::AssistedTestV1Step3Do,
+                expected: TextKey::AssistedSharedDeckAIsOnLiveWith,
                 kind: StepKind::Check(Check::LiveWithRiaa {
                     deck: DeckId::A,
                     riaa: true,
                 }),
                 help: &[
-                    t(
-                        "Click RIAA so it lights up.",
-                        "Haz clic en RIAA para que se ilumine.",
-                    ),
-                    t(
-                        "Check that Deck A shows LIVE.",
-                        "Comprueba que el deck A muestra LIVE.",
-                    ),
-                    t("Keep the record playing.", "Deja el vinilo sonando."),
+                    TextKey::AssistedSharedClickRiaaSoItLightsUp,
+                    TextKey::AssistedSharedCheckThatDeckAShowsLive,
+                    TextKey::AssistedSharedKeepTheRecordPlaying,
                 ],
             },
             Step {
-                text: t(
-                    "Listen to the record while it plays on LIVE with RIAA on.",
-                    "Escucha el vinilo mientras suena en LIVE con RIAA activado.",
-                ),
-                expected: t("The record sounds natural.", "El vinilo suena natural."),
+                text: TextKey::AssistedTestV1Step4Do,
+                expected: TextKey::AssistedTestV1Step4Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Does the record sound natural, not thin or sharp?",
-                        "¿El vinilo suena natural, ni delgado ni estridente?",
-                    ),
+                    question: TextKey::AssistedTestV1Step4Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Turn the speakers low and listen closely.",
-                        "Pon los altavoces bajos y escucha con atención.",
-                    ),
-                    t(
-                        "Check that the needle is clean.",
-                        "Comprueba que la aguja esté limpia.",
-                    ),
-                    t("Check that RIAA is on.", "Mira que RIAA esté activado."),
+                    TextKey::AssistedTestV1Step4Help1,
+                    TextKey::AssistedTestV1Step4Help2,
+                    TextKey::AssistedTestV1Step4Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Turn RIAA off while the record plays.",
-                    "Desactiva RIAA mientras suena el vinilo.",
-                ),
-                expected: t(
-                    "Deck A is on LIVE with RIAA off.",
-                    "El deck A está en LIVE con RIAA desactivado.",
-                ),
+                text: TextKey::AssistedTestV1Step5Do,
+                expected: TextKey::AssistedTestV1Step5Expected,
                 kind: StepKind::Check(Check::LiveWithRiaa {
                     deck: DeckId::A,
                     riaa: false,
                 }),
                 help: &[
-                    t(
-                        "Click RIAA so it goes dark.",
-                        "Haz clic en RIAA para que se apague.",
-                    ),
-                    t("Keep the record playing.", "Deja el vinilo sonando."),
-                    t(
-                        "Check that Deck A still shows LIVE.",
-                        "Comprueba que el deck A sigue mostrando LIVE.",
-                    ),
+                    TextKey::AssistedTestV1Step5Help1,
+                    TextKey::AssistedSharedKeepTheRecordPlaying,
+                    TextKey::AssistedSharedCheckThatDeckAStillShows,
                 ],
             },
             Step {
-                text: t(
-                    "Turn RIAA on again while the record plays.",
-                    "Vuelve a activar RIAA mientras suena el vinilo.",
-                ),
-                expected: t(
-                    "Deck A is on LIVE with RIAA on.",
-                    "El deck A está en LIVE con RIAA activado.",
-                ),
+                text: TextKey::AssistedTestV1Step6Do,
+                expected: TextKey::AssistedSharedDeckAIsOnLiveWith,
                 kind: StepKind::Check(Check::LiveWithRiaa {
                     deck: DeckId::A,
                     riaa: true,
                 }),
                 help: &[
-                    t(
-                        "Click RIAA so it lights up.",
-                        "Haz clic en RIAA para que se ilumine.",
-                    ),
-                    t("Keep the record playing.", "Deja el vinilo sonando."),
-                    t(
-                        "Check that Deck A still shows LIVE.",
-                        "Comprueba que el deck A sigue mostrando LIVE.",
-                    ),
+                    TextKey::AssistedSharedClickRiaaSoItLightsUp,
+                    TextKey::AssistedSharedKeepTheRecordPlaying,
+                    TextKey::AssistedSharedCheckThatDeckAStillShows,
                 ],
             },
             Step {
-                text: t(
-                    "Listen while RIAA changed off and on again.",
-                    "Escucha mientras RIAA se desactiva y se vuelve a activar.",
-                ),
-                expected: t(
-                    "No click is heard and the bass changes.",
-                    "No se oye ningún chasquido y los graves cambian.",
-                ),
+                text: TextKey::AssistedTestV1Step7Do,
+                expected: TextKey::AssistedTestV1Step7Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Did the bass change clearly, without a click?",
-                        "¿Los graves cambiaron claramente, sin ningún chasquido?",
-                    ),
+                    question: TextKey::AssistedTestV1Step7Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Turn the speakers a little louder.",
-                        "Sube un poco los altavoces.",
-                    ),
-                    t(
-                        "Use a record with steady bass.",
-                        "Usa un vinilo con graves constantes.",
-                    ),
-                    t(
-                        "Try the step again if you are not sure.",
-                        "Repite el paso si no lo tienes claro.",
-                    ),
+                    TextKey::AssistedTestV1Step7Help1,
+                    TextKey::AssistedTestV1Step7Help2,
+                    TextKey::AssistedTestV1Step7Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Check the level while the record plays with RIAA on.",
-                    "Comprueba el nivel mientras suena el vinilo con RIAA activado.",
-                ),
-                expected: t(
-                    "The level is loud enough with at most 12 dB of GAIN.",
-                    "El volumen es suficiente con 12 dB de GAIN como máximo.",
-                ),
+                text: TextKey::AssistedTestV1Step8Do,
+                expected: TextKey::AssistedTestV1Step8Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Is the level loud enough with the interface gain and at most 12 dB of GAIN?",
-                        "¿El volumen es suficiente con la ganancia de la interfaz y 12 dB de GAIN como máximo?",
-                    ),
+                    question: TextKey::AssistedTestV1Step8Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Turn up the interface input gain first.",
-                        "Primero sube la ganancia de entrada de la interfaz.",
-                    ),
-                    t(
-                        "Then turn GAIN up, up to +12 dB.",
-                        "Después sube GAIN, hasta +12 dB.",
-                    ),
-                    t(
-                        "If the sound is still too quiet, use a phono preamp.",
-                        "Si el sonido sigue demasiado bajo, usa un previo phono.",
-                    ),
+                    TextKey::AssistedTestV1Step8Help1,
+                    TextKey::AssistedTestV1Step8Help2,
+                    TextKey::AssistedTestV1Step8Help3,
                 ],
             },
         ],
@@ -2465,207 +1173,102 @@ pub static TESTS: &[TestDef] = &[
         id: "V2",
         group: Group::Vinyl,
         audience: Audience::Everyone,
-        title: t(
-            "Turntable unplugged and back",
-            "Desconectar y reconectar el tocadiscos",
-        ),
-        summary: t(
-            "Unplugs the timecode interface in ABS and in REL, plugs it back into the same port, and checks that the deck follows the record again.",
-            "Desconecta la interfaz de timecode en ABS y en REL, la vuelve a conectar al mismo puerto y comprueba que el deck sigue de nuevo al vinilo.",
-        ),
+        title: TextKey::AssistedTestV2Title,
+        summary: TextKey::AssistedTestV2Summary,
         added_in: "0.2.2 Phase 3",
         minutes: 8,
         needs: &[Need::Turntable, Need::TimecodeRecord],
         steps: &[
             Step {
-                text: t(
-                    "Load a track on Deck A. Set Deck A to ABS (in the mode list at the top of the deck; first turn on Enable DVS in Settings -> DVS) and play the control record.",
-                    "Carga una pista en el deck A. Pon el deck A en ABS (lista de modos en la parte superior del deck; antes activa Activar DVS en Ajustes -> DVS) y reproduce el vinilo de control.",
-                ),
-                expected: t("Deck A follows the record.", "El deck A sigue al vinilo."),
+                text: TextKey::AssistedTestV2Step1Do,
+                expected: TextKey::AssistedSharedDeckAFollowsTheRecord,
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
                     mode: DvsMode::Abs,
                 }),
                 help: &[
-                    t(
-                        "Turn on Enable DVS in Settings -> DVS.",
-                        "Activa Activar DVS en Ajustes -> DVS.",
-                    ),
-                    t(
-                        "Choose ABS in the mode list on Deck A.",
-                        "Elige ABS en la lista de modos del deck A.",
-                    ),
-                    t(
-                        "Start the control record and check the needle.",
-                        "Pon en marcha el vinilo de control y comprueba la aguja.",
-                    ),
+                    TextKey::AssistedSharedTurnOnEnableDvsInSettings,
+                    TextKey::AssistedSharedChooseAbsInTheModeList,
+                    TextKey::AssistedSharedStartTheControlRecordAndCheck,
                 ],
             },
             Step {
-                text: t(
-                    "Unplug the USB cable of your interface.",
-                    "Desconecta el cable USB de tu interfaz.",
-                ),
-                expected: t(
-                    "The interface is gone and SLKTR is still running.",
-                    "La interfaz ha desaparecido y SLKTR sigue funcionando.",
-                ),
+                text: TextKey::AssistedTestV2Step2Do,
+                expected: TextKey::AssistedSharedTheInterfaceIsGoneAndSlktr,
                 kind: StepKind::Check(Check::InterfaceGone(DeckId::A)),
                 help: &[
-                    t(
-                        "Pull the USB plug out of the computer.",
-                        "Saca el conector USB de la computadora.",
-                    ),
-                    t("Leave the record turning.", "Deja el vinilo girando."),
-                    t(
-                        "If the interface also plays the main sound, the sound stops.",
-                        "Si la interfaz también reproduce el sonido principal, el sonido se corta.",
-                    ),
+                    TextKey::AssistedSharedPullTheUsbPlugOutOf,
+                    TextKey::AssistedSharedLeaveTheRecordTurning,
+                    TextKey::AssistedSharedIfTheInterfaceAlsoPlaysThe,
                 ],
             },
             Step {
-                text: t(
-                    "Plug the cable into the same USB port. Leave the record turning.",
-                    "Conecta el cable al mismo puerto USB. Deja el vinilo girando.",
-                ),
-                expected: t("The interface is back.", "La interfaz ha vuelto."),
+                text: TextKey::AssistedTestV2Step3Do,
+                expected: TextKey::AssistedSharedTheInterfaceIsBack,
                 kind: StepKind::Check(Check::InterfaceBack(DeckId::A)),
                 help: &[
-                    t(
-                        "Use the same USB port as before.",
-                        "Usa el mismo puerto USB que antes.",
-                    ),
-                    t(
-                        "Check that the plug is fully in.",
-                        "Comprueba que el conector esté bien metido.",
-                    ),
-                    t(
-                        "Wait a few seconds for SLKTR to find it.",
-                        "Espera unos segundos a que SLKTR la encuentre.",
-                    ),
+                    TextKey::AssistedSharedUseTheSameUsbPortAs,
+                    TextKey::AssistedSharedCheckThatThePlugIsFully,
+                    TextKey::AssistedSharedWaitAFewSecondsForSlktr,
                 ],
             },
             Step {
-                text: t(
-                    "Wait while the record takes control again.",
-                    "Espera mientras el vinilo vuelve a tomar el control.",
-                ),
-                expected: t(
-                    "Deck A follows the record again within 45 seconds.",
-                    "El deck A vuelve a seguir al vinilo en menos de 45 segundos.",
-                ),
+                text: TextKey::AssistedSharedWaitWhileTheRecordTakesControl,
+                expected: TextKey::AssistedSharedDeckAFollowsTheRecordAgain,
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
                     mode: DvsMode::Abs,
                 }),
                 help: &[
-                    t(
-                        "Lift the needle and put it down again.",
-                        "Levanta la aguja y vuelve a bajarla.",
-                    ),
-                    t(
-                        "Check that Deck A is still on ABS.",
-                        "Comprueba que el deck A siga en ABS.",
-                    ),
-                    t("Try the step again.", "Repite el paso."),
+                    TextKey::AssistedSharedLiftTheNeedleAndPutIt,
+                    TextKey::AssistedTestV2Step4Help1,
+                    TextKey::AssistedSharedTryTheStepAgain,
                 ],
             },
             Step {
-                text: t(
-                    "Switch Deck A to REL and keep the record turning.",
-                    "Cambia el deck A a REL y deja el vinilo girando.",
-                ),
-                expected: t(
-                    "Deck A follows the record in REL.",
-                    "El deck A sigue al vinilo en REL.",
-                ),
+                text: TextKey::AssistedTestV2Step5Do,
+                expected: TextKey::AssistedTestV2Step5Expected,
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
                     mode: DvsMode::Rel,
                 }),
                 help: &[
-                    t(
-                        "Choose REL in the mode list on Deck A.",
-                        "Elige REL en la lista de modos del deck A.",
-                    ),
-                    t(
-                        "Keep the control record turning.",
-                        "Deja el vinilo de control girando.",
-                    ),
-                    t(
-                        "Check the needle and cables.",
-                        "Comprueba la aguja y los cables.",
-                    ),
+                    TextKey::AssistedTestV2Step5Help1,
+                    TextKey::AssistedTestV2Step5Help2,
+                    TextKey::AssistedTestV2Step5Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Unplug the USB cable again.",
-                    "Vuelve a desconectar el cable USB.",
-                ),
-                expected: t(
-                    "The interface is gone and SLKTR is still running.",
-                    "La interfaz ha desaparecido y SLKTR sigue funcionando.",
-                ),
+                text: TextKey::AssistedTestV2Step6Do,
+                expected: TextKey::AssistedSharedTheInterfaceIsGoneAndSlktr,
                 kind: StepKind::Check(Check::InterfaceGone(DeckId::A)),
                 help: &[
-                    t(
-                        "Pull the USB plug out of the computer.",
-                        "Saca el conector USB de la computadora.",
-                    ),
-                    t("Leave the record turning.", "Deja el vinilo girando."),
-                    t(
-                        "SLKTR may show a signal loss message.",
-                        "SLKTR puede mostrar un aviso de pérdida de señal.",
-                    ),
+                    TextKey::AssistedSharedPullTheUsbPlugOutOf,
+                    TextKey::AssistedSharedLeaveTheRecordTurning,
+                    TextKey::AssistedTestV2Step6Help1,
                 ],
             },
             Step {
-                text: t(
-                    "Plug the cable into the same USB port again. Leave the record turning.",
-                    "Vuelve a conectar el cable al mismo puerto USB. Deja el vinilo girando.",
-                ),
-                expected: t("The interface is back.", "La interfaz ha vuelto."),
+                text: TextKey::AssistedTestV2Step7Do,
+                expected: TextKey::AssistedSharedTheInterfaceIsBack,
                 kind: StepKind::Check(Check::InterfaceBack(DeckId::A)),
                 help: &[
-                    t(
-                        "Use the same USB port as before.",
-                        "Usa el mismo puerto USB que antes.",
-                    ),
-                    t(
-                        "Check that the plug is fully in.",
-                        "Comprueba que el conector esté bien metido.",
-                    ),
-                    t(
-                        "Wait a few seconds for SLKTR to find it.",
-                        "Espera unos segundos a que SLKTR la encuentre.",
-                    ),
+                    TextKey::AssistedSharedUseTheSameUsbPortAs,
+                    TextKey::AssistedSharedCheckThatThePlugIsFully,
+                    TextKey::AssistedSharedWaitAFewSecondsForSlktr,
                 ],
             },
             Step {
-                text: t(
-                    "Wait while the record takes control again.",
-                    "Espera mientras el vinilo vuelve a tomar el control.",
-                ),
-                expected: t(
-                    "Deck A follows the record again within 45 seconds.",
-                    "El deck A vuelve a seguir al vinilo en menos de 45 segundos.",
-                ),
+                text: TextKey::AssistedSharedWaitWhileTheRecordTakesControl,
+                expected: TextKey::AssistedSharedDeckAFollowsTheRecordAgain,
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
                     mode: DvsMode::Rel,
                 }),
                 help: &[
-                    t(
-                        "Lift the needle and put it down again.",
-                        "Levanta la aguja y vuelve a bajarla.",
-                    ),
-                    t(
-                        "Check that Deck A is still on REL.",
-                        "Comprueba que el deck A siga en REL.",
-                    ),
-                    t("Try the step again.", "Repite el paso."),
+                    TextKey::AssistedSharedLiftTheNeedleAndPutIt,
+                    TextKey::AssistedTestV2Step8Help1,
+                    TextKey::AssistedSharedTryTheStepAgain,
                 ],
             },
         ],
@@ -2674,155 +1277,74 @@ pub static TESTS: &[TestDef] = &[
         id: "V3",
         group: Group::Vinyl,
         audience: Audience::Everyone,
-        title: t("LIVE unplugged", "LIVE desconectado"),
-        summary: t(
-            "Unplugs the interface of a LIVE deck and checks that it stays on LIVE, silent, and plays again by itself after you plug it in.",
-            "Desconecta la interfaz de un deck LIVE y comprueba que sigue en LIVE, en silencio, y que vuelve a sonar solo cuando la conectas.",
-        ),
+        title: TextKey::AssistedTestV3Title,
+        summary: TextKey::AssistedTestV3Summary,
         added_in: "0.2.2 Phase 3",
         minutes: 4,
         needs: &[Need::Turntable],
         steps: &[
             Step {
-                text: t(
-                    "Set Deck A to LIVE (the FILE / LIVE button at the top of the deck) and play a record.",
-                    "Pon el deck A en LIVE (botón FILE / LIVE en la parte superior del deck) y reproduce un vinilo.",
-                ),
-                expected: t(
-                    "Deck A is playing on LIVE.",
-                    "El deck A está reproduciendo en LIVE.",
-                ),
+                text: TextKey::AssistedTestV3Step1Do,
+                expected: TextKey::AssistedSharedDeckAIsPlayingOnLive,
                 kind: StepKind::Check(Check::LiveRunning(DeckId::A)),
                 help: &[
-                    t(
-                        "Click LIVE at the top of Deck A.",
-                        "Haz clic en LIVE, arriba en el deck A.",
-                    ),
-                    t(
-                        "Choose the turntable input in Settings -> Audio Routing.",
-                        "Elige la entrada del tocadiscos en Ajustes -> Ruteo de audio.",
-                    ),
-                    t("Start the turntable.", "Pon en marcha el tocadiscos."),
+                    TextKey::AssistedTestV3Step1Help1,
+                    TextKey::AssistedTestV3Step1Help2,
+                    TextKey::AssistedSharedStartTheTurntable,
                 ],
             },
             Step {
-                text: t(
-                    "Unplug the interface. Leave the record playing and Deck A alone.",
-                    "Desconecta la interfaz. Deja el vinilo sonando y no toques el deck A.",
-                ),
-                expected: t(
-                    "The input of Deck A stops.",
-                    "La entrada del deck A se detiene.",
-                ),
+                text: TextKey::AssistedTestV3Step2Do,
+                expected: TextKey::AssistedTestV3Step2Expected,
                 kind: StepKind::Check(Check::InterfaceGone(DeckId::A)),
                 help: &[
-                    t(
-                        "Pull the USB plug out of the computer.",
-                        "Saca el conector USB de la computadora.",
-                    ),
-                    t("Wait a few seconds.", "Espera unos segundos."),
-                    t(
-                        "If the interface also plays the main sound, the sound stops.",
-                        "Si la interfaz también reproduce el sonido principal, el sonido se corta.",
-                    ),
+                    TextKey::AssistedSharedPullTheUsbPlugOutOf,
+                    TextKey::AssistedTestV3Step2Help1,
+                    TextKey::AssistedSharedIfTheInterfaceAlsoPlaysThe,
                 ],
             },
             Step {
-                text: t(
-                    "Look at Deck A while the interface is unplugged.",
-                    "Mira el deck A mientras la interfaz está desconectada.",
-                ),
-                expected: t(
-                    "Deck A stays on LIVE, silent, and waits for the interface.",
-                    "El deck A sigue en LIVE, en silencio, y espera a la interfaz.",
-                ),
+                text: TextKey::AssistedTestV3Step3Do,
+                expected: TextKey::AssistedTestV3Step3Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Did Deck A stay on LIVE and stay silent, without going to FILE?",
-                        "¿El deck A siguió en LIVE y en silencio, sin pasar a FILE?",
-                    ),
+                    question: TextKey::AssistedTestV3Step3Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Check that Deck A still shows LIVE.",
-                        "Comprueba que el deck A sigue mostrando LIVE.",
-                    ),
-                    t(
-                        "Check that no track started on Deck A.",
-                        "Comprueba que no arrancó ninguna pista en el deck A.",
-                    ),
+                    TextKey::AssistedSharedCheckThatDeckAStillShows,
+                    TextKey::AssistedTestV3Step3Help1,
                 ],
             },
             Step {
-                text: t(
-                    "Plug the interface in again.",
-                    "Vuelve a conectar la interfaz.",
-                ),
-                expected: t("The interface is back.", "La interfaz ha vuelto."),
+                text: TextKey::AssistedTestV3Step4Do,
+                expected: TextKey::AssistedSharedTheInterfaceIsBack,
                 kind: StepKind::Check(Check::InterfaceBack(DeckId::A)),
                 help: &[
-                    t(
-                        "Use the same USB port as before.",
-                        "Usa el mismo puerto USB que antes.",
-                    ),
-                    t(
-                        "Wait a few seconds for SLKTR to find it.",
-                        "Espera unos segundos a que SLKTR la encuentre.",
-                    ),
-                    t(
-                        "Do not click anything on Deck A.",
-                        "No hagas clic en nada del deck A.",
-                    ),
+                    TextKey::AssistedSharedUseTheSameUsbPortAs,
+                    TextKey::AssistedSharedWaitAFewSecondsForSlktr,
+                    TextKey::AssistedTestV3Step4Help1,
                 ],
             },
             Step {
-                text: t(
-                    "Wait for Deck A to resume by itself.",
-                    "Espera a que el deck A se reanude solo.",
-                ),
-                expected: t(
-                    "Deck A is running on LIVE again.",
-                    "El deck A vuelve a funcionar en LIVE.",
-                ),
+                text: TextKey::AssistedTestV3Step5Do,
+                expected: TextKey::AssistedTestV3Step5Expected,
                 kind: StepKind::Check(Check::LiveRunning(DeckId::A)),
                 help: &[
-                    t(
-                        "Check that Deck A still shows LIVE.",
-                        "Comprueba que el deck A sigue mostrando LIVE.",
-                    ),
-                    t(
-                        "Check the input in Settings -> Audio Routing.",
-                        "Comprueba la entrada en Ajustes -> Ruteo de audio.",
-                    ),
-                    t(
-                        "Start the turntable again if it stopped.",
-                        "Vuelve a poner en marcha el tocadiscos si se detuvo.",
-                    ),
+                    TextKey::AssistedSharedCheckThatDeckAStillShows,
+                    TextKey::AssistedTestV3Step5Help1,
+                    TextKey::AssistedTestV3Step5Help2,
                 ],
             },
             Step {
-                text: t("Listen to Deck A.", "Escucha el deck A."),
-                expected: t(
-                    "The record sounds again, and you did not click anything.",
-                    "El vinilo vuelve a sonar y no has hecho clic en nada.",
-                ),
+                text: TextKey::AssistedTestV3Step6Do,
+                expected: TextKey::AssistedTestV3Step6Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Did the record on Deck A come back by itself?",
-                        "¿El vinilo del deck A volvió a sonar solo?",
-                    ),
+                    question: TextKey::AssistedTestV3Step6Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Check that the turntable is still playing.",
-                        "Comprueba que el tocadiscos siga reproduciendo.",
-                    ),
-                    t(
-                        "Check the volume fader and GAIN of Deck A.",
-                        "Comprueba el fader de volumen y GAIN del deck A.",
-                    ),
+                    TextKey::AssistedTestV3Step6Help1,
+                    TextKey::AssistedTestV3Step6Help2,
                 ],
             },
         ],
@@ -2831,91 +1353,46 @@ pub static TESTS: &[TestDef] = &[
         id: "V4",
         group: Group::Vinyl,
         audience: Audience::Everyone,
-        title: t("Record sticker", "Adhesivo en vinilo"),
-        summary: t(
-            "Drops the needle at a sticker ten times and checks that the raw record position at each lock is within 0.1 seconds.",
-            "Deja caer la aguja en un adhesivo diez veces y comprueba que la posición sin procesar del vinilo en cada enganche varía 0.1 segundos como máximo.",
-        ),
+        title: TextKey::AssistedTestV4Title,
+        summary: TextKey::AssistedTestV4Summary,
         added_in: "0.2.0",
         minutes: 5,
         needs: &[Need::Turntable, Need::TimecodeRecord],
         steps: &[
             Step {
-                text: t(
-                    "Set Deck A to ABS (in the mode list at the top of the deck; first turn on Enable DVS in Settings -> DVS) and play the control record.",
-                    "Pon el deck A en ABS (lista de modos en la parte superior del deck; antes activa Activar DVS en Ajustes -> DVS) y reproduce el vinilo de control.",
-                ),
-                expected: t("Deck A follows the record.", "El deck A sigue al vinilo."),
+                text: TextKey::AssistedTestV4Step1Do,
+                expected: TextKey::AssistedSharedDeckAFollowsTheRecord,
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
                     mode: DvsMode::Abs,
                 }),
                 help: &[
-                    t(
-                        "Turn on Enable DVS in Settings -> DVS.",
-                        "Activa Activar DVS en Ajustes -> DVS.",
-                    ),
-                    t(
-                        "Choose ABS in the mode list on Deck A.",
-                        "Elige ABS en la lista de modos del deck A.",
-                    ),
-                    t(
-                        "Start the control record and check the needle.",
-                        "Pon en marcha el vinilo de control y comprueba la aguja.",
-                    ),
+                    TextKey::AssistedSharedTurnOnEnableDvsInSettings,
+                    TextKey::AssistedSharedChooseAbsInTheModeList,
+                    TextKey::AssistedSharedStartTheControlRecordAndCheck,
                 ],
             },
             Step {
-                text: t(
-                    "Put the needle at your sticker and press MARK beside Sticker Lock. The button is in the deck's timecode window.",
-                    "Pon la aguja en tu adhesivo y pulsa MARCAR junto a Sticker Lock. El botón está en la ventana de timecode del deck.",
-                ),
-                expected: t(
-                    "STICKER LOCK is set at your sticker.",
-                    "STICKER LOCK está fijado en tu adhesivo.",
-                ),
+                text: TextKey::AssistedTestV4Step2Do,
+                expected: TextKey::AssistedTestV4Step2Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Wait until the ring on the deck is solid.",
-                        "Espera hasta que el anillo del deck quede fijo.",
-                    ),
-                    t(
-                        "Put the needle at the place you want.",
-                        "Pon la aguja en el punto que quieras.",
-                    ),
-                    t(
-                        "Press MARK beside Sticker Lock in the timecode window.",
-                        "Pulsa MARCAR junto a Sticker Lock en la ventana de timecode.",
-                    ),
+                    TextKey::AssistedTestV4Step2Help1,
+                    TextKey::AssistedTestV4Step2Help2,
+                    TextKey::AssistedTestV4Step2Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Lift the needle and drop it at the sticker ten times.",
-                    "Levanta la aguja y déjala caer en el adhesivo diez veces.",
-                ),
-                expected: t(
-                    "The track starts in the same place each time, within 0.1 seconds.",
-                    "La pista empieza en el mismo punto cada vez, con un margen de 0.1 segundos.",
-                ),
+                text: TextKey::AssistedTestV4Step3Do,
+                expected: TextKey::AssistedTestV4Step3Expected,
                 kind: StepKind::Check(Check::StickerDrops {
                     deck: DeckId::A,
                     drops: 10,
                 }),
                 help: &[
-                    t(
-                        "Drop the needle at the same sticker each time.",
-                        "Deja caer la aguja en el mismo adhesivo cada vez.",
-                    ),
-                    t(
-                        "Keep the record turning at normal speed.",
-                        "Deja el vinilo girando a velocidad normal.",
-                    ),
-                    t(
-                        "Check the needle for dust if a drop is missed.",
-                        "Si falla alguna caída, comprueba que la aguja no tenga polvo.",
-                    ),
+                    TextKey::AssistedTestV4Step3Help1,
+                    TextKey::AssistedTestV4Step3Help2,
+                    TextKey::AssistedTestV4Step3Help3,
                 ],
             },
         ],
@@ -2924,113 +1401,53 @@ pub static TESTS: &[TestDef] = &[
         id: "V5",
         group: Group::Vinyl,
         audience: Audience::Developer,
-        title: t(
-            "Control-vinyl recordings",
-            "Grabaciones de vinilo de control",
-        ),
-        summary: t(
-            "Records four real control-vinyl files and runs the developer check on them.",
-            "Graba cuatro archivos reales de vinilo de control y ejecuta sobre ellos la comprobación para desarrolladores.",
-        ),
+        title: TextKey::AssistedTestV5Title,
+        summary: TextKey::AssistedTestV5Summary,
         added_in: "0.2.0",
         minutes: 10,
         needs: &[],
         steps: &[
             Step {
-                text: t(
-                    "Record the four control-vinyl files with the recording guide.",
-                    "Graba los cuatro archivos de vinilo de control con la guía de grabación.",
-                ),
-                expected: t(
-                    "All four recording files exist.",
-                    "Existen los cuatro archivos de grabación.",
-                ),
+                text: TextKey::AssistedTestV5Step1Do,
+                expected: TextKey::AssistedTestV5Step1Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Use real turntables and the listed control records.",
-                        "Usa tocadiscos reales y los vinilos de control de la lista.",
-                    ),
-                    t(
-                        "Follow the recording guide exactly.",
-                        "Sigue la guía de grabación al pie de la letra.",
-                    ),
-                    t(
-                        "Check the file names and lengths in the guide.",
-                        "Comprueba en la guía los nombres y las duraciones de los archivos.",
-                    ),
+                    TextKey::AssistedTestV5Step1Help1,
+                    TextKey::AssistedTestV5Step1Help2,
+                    TextKey::AssistedTestV5Step1Help3,
                 ],
             },
             Step {
-                text: t("Close SLKTR.", "Cierra SLKTR."),
-                expected: t("SLKTR is closed.", "SLKTR está cerrado."),
+                text: TextKey::AssistedSharedCloseSlktr,
+                expected: TextKey::AssistedSharedSlktrIsClosed,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Close SLKTR before the check runs.",
-                        "Cierra SLKTR antes de ejecutar la comprobación.",
-                    ),
-                    t(
-                        "Check the status bar for no recording.",
-                        "Mira en la barra de estado que no se graba.",
-                    ),
-                    t(
-                        "Wait until the window is gone.",
-                        "Espera hasta que desaparezca la ventana.",
-                    ),
+                    TextKey::AssistedTestV5Step2Help1,
+                    TextKey::AssistedTestV5Step2Help2,
+                    TextKey::AssistedSharedWaitUntilTheWindowIsGone,
                 ],
             },
             Step {
-                text: t(
-                    "In the source folder, run: pwsh -NoProfile -File scripts/verify.ps1 -DvsFixtures FOLDER. FOLDER is where the recordings are.",
-                    "En la carpeta del código fuente, ejecuta: pwsh -NoProfile -File scripts/verify.ps1 -DvsFixtures FOLDER. FOLDER es donde están las grabaciones.",
-                ),
-                expected: t(
-                    "The command ends with all four files found and passed.",
-                    "El comando termina con los cuatro archivos encontrados y correctos.",
-                ),
+                text: TextKey::AssistedTestV5Step3Do,
+                expected: TextKey::AssistedTestV5Step3Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Run the command from the App folder.",
-                        "Ejecuta el comando desde la carpeta App.",
-                    ),
-                    t(
-                        "Never run cargo test directly.",
-                        "Nunca ejecutes cargo test directamente.",
-                    ),
-                    t(
-                        "Read the last lines of the output.",
-                        "Lee las últimas líneas de la salida.",
-                    ),
+                    TextKey::AssistedTestV5Step3Help1,
+                    TextKey::AssistedTestV5Step3Help2,
+                    TextKey::AssistedTestV5Step3Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Read the result of the developer check.",
-                    "Lee el resultado de la comprobación para desarrolladores.",
-                ),
-                expected: t("All four recordings pass.", "Las cuatro grabaciones pasan."),
+                text: TextKey::AssistedTestV5Step4Do,
+                expected: TextKey::AssistedTestV5Step4Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Did all four recordings pass?",
-                        "¿Pasaron las cuatro grabaciones?",
-                    ),
+                    question: TextKey::AssistedTestV5Step4Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Look for the line that names each recording.",
-                        "Busca la línea que nombra cada grabación.",
-                    ),
-                    t(
-                        "Check that every recording passed.",
-                        "Comprueba que pasaron todas las grabaciones.",
-                    ),
-                    t(
-                        "Keep the output for the report.",
-                        "Guarda la salida para el informe.",
-                    ),
+                    TextKey::AssistedTestV5Step4Help1,
+                    TextKey::AssistedTestV5Step4Help2,
+                    TextKey::AssistedTestV5Step4Help3,
                 ],
             },
         ],
@@ -3039,223 +1456,100 @@ pub static TESTS: &[TestDef] = &[
         id: "L1",
         group: Group::Library,
         audience: Audience::Everyone,
-        title: t(
-            "Load tracks in every way",
-            "Cargar pistas de todas las formas",
-        ),
-        summary: t(
-            "Loads a track with each method and checks that the deck loads it without starting, and that a playing deck asks first.",
-            "Carga una pista con cada método y comprueba que el deck la carga sin arrancar, y que un deck que está sonando pregunta primero.",
-        ),
+        title: TextKey::AssistedTestL1Title,
+        summary: TextKey::AssistedTestL1Summary,
         added_in: "0.2.2 Phase 2",
         minutes: 6,
         needs: &[],
         steps: &[
             Step {
-                text: t(
-                    "With both decks paused, load a different track with a double-click in the library.",
-                    "Con los dos decks en pausa, carga otra pista con doble clic en la biblioteca.",
-                ),
-                expected: t(
-                    "The track loads and does not play.",
-                    "La pista se carga y no suena.",
-                ),
+                text: TextKey::AssistedTestL1Step1Do,
+                expected: TextKey::AssistedSharedTheTrackLoadsAndDoesNot,
                 kind: StepKind::Check(Check::LoadedAndWaiting),
                 help: &[
-                    t(
-                        "Pause both decks first.",
-                        "Primero pon en pausa los dos decks.",
-                    ),
-                    t(
-                        "Double-click a track in the library.",
-                        "Haz doble clic en una pista de la biblioteca.",
-                    ),
-                    t(
-                        "Choose a different track from the one on the deck.",
-                        "Elige una pista distinta de la que está en el deck.",
-                    ),
+                    TextKey::AssistedSharedPauseBothDecksFirst,
+                    TextKey::AssistedTestL1Step1Help1,
+                    TextKey::AssistedTestL1Step1Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Load a different track by dragging it to a deck.",
-                    "Carga otra pista arrastrándola a un deck.",
-                ),
-                expected: t(
-                    "The track loads and does not play.",
-                    "La pista se carga y no suena.",
-                ),
+                text: TextKey::AssistedTestL1Step2Do,
+                expected: TextKey::AssistedSharedTheTrackLoadsAndDoesNot,
                 kind: StepKind::Check(Check::LoadedAndWaiting),
                 help: &[
-                    t(
-                        "Drag a track from the library to a deck.",
-                        "Arrastra una pista de la biblioteca a un deck.",
-                    ),
-                    t("Choose a different track.", "Elige otra pista."),
-                    t(
-                        "Check that the deck does not start.",
-                        "Comprueba que el deck no arranca.",
-                    ),
+                    TextKey::AssistedTestL1Step2Help1,
+                    TextKey::AssistedSharedChooseADifferentTrack,
+                    TextKey::AssistedSharedCheckThatTheDeckDoesNot,
                 ],
             },
             Step {
-                text: t(
-                    "Load a different track with the A button.",
-                    "Carga otra pista con el botón A.",
-                ),
-                expected: t(
-                    "The track loads and does not play.",
-                    "La pista se carga y no suena.",
-                ),
+                text: TextKey::AssistedTestL1Step3Do,
+                expected: TextKey::AssistedSharedTheTrackLoadsAndDoesNot,
                 kind: StepKind::Check(Check::LoadedAndWaiting),
                 help: &[
-                    t(
-                        "Select a track and click A in the library.",
-                        "Selecciona una pista y haz clic en A en la biblioteca.",
-                    ),
-                    t("Choose a different track.", "Elige otra pista."),
-                    t(
-                        "Check that Deck A does not start.",
-                        "Comprueba que el deck A no arranca.",
-                    ),
+                    TextKey::AssistedTestL1Step3Help1,
+                    TextKey::AssistedSharedChooseADifferentTrack,
+                    TextKey::AssistedTestL1Step3Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Load a different track with the B button.",
-                    "Carga otra pista con el botón B.",
-                ),
-                expected: t(
-                    "The track loads and does not play.",
-                    "La pista se carga y no suena.",
-                ),
+                text: TextKey::AssistedTestL1Step4Do,
+                expected: TextKey::AssistedSharedTheTrackLoadsAndDoesNot,
                 kind: StepKind::Check(Check::LoadedAndWaiting),
                 help: &[
-                    t(
-                        "Select a track and click B in the library.",
-                        "Selecciona una pista y haz clic en B en la biblioteca.",
-                    ),
-                    t("Choose a different track.", "Elige otra pista."),
-                    t(
-                        "Check that Deck B does not start.",
-                        "Comprueba que el deck B no arranca.",
-                    ),
+                    TextKey::AssistedTestL1Step4Help1,
+                    TextKey::AssistedSharedChooseADifferentTrack,
+                    TextKey::AssistedTestL1Step4Help2,
                 ],
             },
             Step {
-                text: t(
-                    "Load a different track with the Enter key on the keyboard.",
-                    "Carga otra pista con la tecla Enter del teclado.",
-                ),
-                expected: t(
-                    "The track loads and does not play.",
-                    "La pista se carga y no suena.",
-                ),
+                text: TextKey::AssistedTestL1Step5Do,
+                expected: TextKey::AssistedSharedTheTrackLoadsAndDoesNot,
                 kind: StepKind::Check(Check::LoadedAndWaiting),
                 help: &[
-                    t(
-                        "Select a track and use the Enter key.",
-                        "Selecciona una pista y usa la tecla Enter.",
-                    ),
-                    t(
-                        "Check which deck the ENTER heading shows.",
-                        "Comprueba qué deck muestra el encabezado ENTER.",
-                    ),
-                    t("Choose a different track.", "Elige otra pista."),
+                    TextKey::AssistedTestL1Step5Help1,
+                    TextKey::AssistedTestL1Step5Help2,
+                    TextKey::AssistedSharedChooseADifferentTrack,
                 ],
             },
             Step {
-                text: t(
-                    "Load a different track from the right-click menu.",
-                    "Carga otra pista desde el menú del clic derecho.",
-                ),
-                expected: t(
-                    "The track loads and does not play.",
-                    "La pista se carga y no suena.",
-                ),
+                text: TextKey::AssistedTestL1Step6Do,
+                expected: TextKey::AssistedSharedTheTrackLoadsAndDoesNot,
                 kind: StepKind::Check(Check::LoadedAndWaiting),
                 help: &[
-                    t(
-                        "Right-click a track in the library.",
-                        "Haz clic derecho en una pista de la biblioteca.",
-                    ),
-                    t(
-                        "Choose load on Deck A or Deck B.",
-                        "Elige cargar en el deck A o en el deck B.",
-                    ),
-                    t("Choose a different track.", "Elige otra pista."),
+                    TextKey::AssistedTestL1Step6Help1,
+                    TextKey::AssistedTestL1Step6Help2,
+                    TextKey::AssistedSharedChooseADifferentTrack,
                 ],
             },
             Step {
-                text: t(
-                    "Load a different track by dropping a file from the desktop.",
-                    "Carga otra pista soltando un archivo desde el escritorio.",
-                ),
-                expected: t(
-                    "The track loads and does not play.",
-                    "La pista se carga y no suena.",
-                ),
+                text: TextKey::AssistedTestL1Step7Do,
+                expected: TextKey::AssistedSharedTheTrackLoadsAndDoesNot,
                 kind: StepKind::Check(Check::LoadedAndWaiting),
                 help: &[
-                    t(
-                        "Drag a music file from the desktop to a deck.",
-                        "Arrastra un archivo de música desde el escritorio a un deck.",
-                    ),
-                    t(
-                        "Choose a file that is not already on the deck.",
-                        "Elige un archivo que no esté ya en el deck.",
-                    ),
-                    t(
-                        "Check that the deck does not start.",
-                        "Comprueba que el deck no arranca.",
-                    ),
+                    TextKey::AssistedTestL1Step7Help1,
+                    TextKey::AssistedTestL1Step7Help2,
+                    TextKey::AssistedSharedCheckThatTheDeckDoesNot,
                 ],
             },
             Step {
-                text: t(
-                    "Play a track on Deck A.",
-                    "Reproduce una pista en el deck A.",
-                ),
-                expected: t("Deck A is playing.", "El deck A está sonando."),
+                text: TextKey::AssistedSharedPlayATrackOnDeckA,
+                expected: TextKey::AssistedSharedDeckAIsPlaying,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
-                    t(
-                        "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el deck A y pulsa PLAY.",
-                    ),
-                    t(
-                        "Check that Deck A is not paused.",
-                        "Comprueba que el deck A no está en pausa.",
-                    ),
-                    t(
-                        "Stop waiting if the track does not play.",
-                        "Deja de esperar si la pista no suena.",
-                    ),
+                    TextKey::AssistedSharedLoadATrackOnDeckA,
+                    TextKey::AssistedSharedCheckThatDeckAIsNot,
+                    TextKey::AssistedSharedStopWaitingIfTheTrackDoes,
                 ],
             },
             Step {
-                text: t(
-                    "Load a different track on Deck A and confirm LOAD when SLKTR asks.",
-                    "Carga otra pista en el deck A y confirma CARGAR cuando SLKTR pregunte.",
-                ),
-                expected: t(
-                    "Deck A stops and the new track waits.",
-                    "El deck A se detiene y la pista nueva espera.",
-                ),
+                text: TextKey::AssistedTestL1Step9Do,
+                expected: TextKey::AssistedTestL1Step9Expected,
                 kind: StepKind::Check(Check::LoadedAndWaiting),
                 help: &[
-                    t(
-                        "Use any load method while Deck A plays.",
-                        "Usa cualquier método mientras suena el deck A.",
-                    ),
-                    t(
-                        "Click LOAD in the question from SLKTR.",
-                        "Haz clic en CARGAR en la pregunta de SLKTR.",
-                    ),
-                    t(
-                        "Check that the new track does not start.",
-                        "Comprueba que la pista nueva no arranca.",
-                    ),
+                    TextKey::AssistedTestL1Step9Help1,
+                    TextKey::AssistedTestL1Step9Help2,
+                    TextKey::AssistedTestL1Step9Help3,
                 ],
             },
         ],
@@ -3264,210 +1558,90 @@ pub static TESTS: &[TestDef] = &[
         id: "L2",
         group: Group::Library,
         audience: Audience::Everyone,
-        title: t(
-            "RELINK a music folder",
-            "Volver a localizar una carpeta de música",
-        ),
-        summary: t(
-            "Adds a small test folder, saves a hot cue on a test track, moves the folder, checks that its tracks show MISSING, and checks that RELINK brings them back with the hot cue.",
-            "Añade una carpeta pequeña de prueba, guarda un Hot Cue en una pista de prueba, mueve la carpeta, comprueba que sus pistas muestran SIN ARCHIVO y comprueba que BUSCAR ARCHIVOS las recupera con el Hot Cue.",
-        ),
+        title: TextKey::AssistedTestL2Title,
+        summary: TextKey::AssistedTestL2Summary,
         added_in: "0.2.2 Phase 2",
         minutes: 6,
         needs: &[],
         steps: &[
             Step {
-                text: t(
-                    "SLKTR will add a small folder with short test tracks to your library. It copies your library first.",
-                    "SLKTR añadirá a tu biblioteca una carpeta pequeña con pistas cortas de prueba. Antes copia tu biblioteca.",
-                ),
-                expected: t(
-                    "The test tracks are in the library.",
-                    "Las pistas de prueba están en la biblioteca.",
-                ),
+                text: TextKey::AssistedTestL2Step1Do,
+                expected: TextKey::AssistedTestL2Step1Expected,
                 kind: StepKind::Change(Action::AddTestTracks),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can add its test tracks.",
-                        "Di que sí para que SLKTR añada sus pistas de prueba.",
-                    ),
-                    t(
-                        "SLKTR copies your library first.",
-                        "SLKTR copia antes tu biblioteca.",
-                    ),
-                    t(
-                        "SLKTR removes its test tracks at the end.",
-                        "SLKTR quita sus pistas de prueba al final.",
-                    ),
+                    TextKey::AssistedTestL2Step1Help1,
+                    TextKey::AssistedTestL2Step1Help2,
+                    TextKey::AssistedSharedSlktrRemovesItsTestTracksAt,
                 ],
             },
             Step {
-                text: t(
-                    "Load a test track on Deck A.",
-                    "Carga una pista de prueba en el deck A.",
-                ),
-                expected: t(
-                    "The test track is on Deck A.",
-                    "La pista de prueba está en el deck A.",
-                ),
+                text: TextKey::AssistedTestL2Step2Do,
+                expected: TextKey::AssistedTestL2Step2Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Find the test tracks in the library.",
-                        "Busca las pistas de prueba en la biblioteca.",
-                    ),
-                    t("Load one on Deck A.", "Carga una en el deck A."),
-                    t("Do not start it.", "No la arranques."),
+                    TextKey::AssistedTestL2Step2Help1,
+                    TextKey::AssistedTestL2Step2Help2,
+                    TextKey::AssistedTestL2Step2Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Click an empty hot cue on Deck A to save hot cue 1.",
-                    "Haz clic en un Hot Cue vacío del deck A para guardar el Hot Cue 1.",
-                ),
-                expected: t(
-                    "Hot cue 1 is saved with the test track.",
-                    "El Hot Cue 1 queda guardado con la pista de prueba.",
-                ),
+                text: TextKey::AssistedTestL2Step3Do,
+                expected: TextKey::AssistedTestL2Step3Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Move the track to the place you want.",
-                        "Mueve la pista al punto que quieras.",
-                    ),
-                    t(
-                        "Click an empty hot cue on Deck A.",
-                        "Haz clic en un Hot Cue vacío del deck A.",
-                    ),
-                    t(
-                        "Hot cue 1 is one of the four numbered boxes.",
-                        "El Hot Cue 1 es una de las cuatro casillas numeradas.",
-                    ),
+                    TextKey::AssistedTestL2Step3Help1,
+                    TextKey::AssistedTestL2Step3Help2,
+                    TextKey::AssistedTestL2Step3Help3,
                 ],
             },
             Step {
-                text: t(
-                    "SLKTR will move its test folder to a new place, so the library loses its test tracks.",
-                    "SLKTR moverá su carpeta de prueba a otro sitio, así que la biblioteca perderá sus pistas de prueba.",
-                ),
-                expected: t(
-                    "The test folder is moved.",
-                    "La carpeta de prueba está en su nuevo sitio.",
-                ),
+                text: TextKey::AssistedTestL2Step4Do,
+                expected: TextKey::AssistedTestL2Step4Expected,
                 kind: StepKind::Change(Action::MoveTestTracks),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can move its test folder.",
-                        "Di que sí para que SLKTR mueva su carpeta de prueba.",
-                    ),
-                    t(
-                        "Do not move any of your own files.",
-                        "No muevas ningún archivo tuyo.",
-                    ),
-                    t(
-                        "SLKTR removes its test tracks at the end.",
-                        "SLKTR quita sus pistas de prueba al final.",
-                    ),
+                    TextKey::AssistedTestL2Step4Help1,
+                    TextKey::AssistedTestL2Step4Help2,
+                    TextKey::AssistedSharedSlktrRemovesItsTestTracksAt,
                 ],
             },
             Step {
-                text: t(
-                    "Wait while SLKTR checks the library.",
-                    "Espera mientras SLKTR comprueba la biblioteca.",
-                ),
-                expected: t(
-                    "The test tracks show MISSING.",
-                    "Las pistas de prueba muestran SIN ARCHIVO.",
-                ),
+                text: TextKey::AssistedTestL2Step5Do,
+                expected: TextKey::AssistedTestL2Step5Expected,
                 kind: StepKind::Check(Check::TestTracksMissing),
                 help: &[
-                    t(
-                        "Look for MISSING beside the test tracks.",
-                        "Busca SIN ARCHIVO junto a las pistas de prueba.",
-                    ),
-                    t(
-                        "Wait for the library to finish loading.",
-                        "Espera a que la biblioteca termine de cargar.",
-                    ),
-                    t(
-                        "Try again if the library is still busy.",
-                        "Inténtalo de nuevo si la biblioteca sigue ocupada.",
-                    ),
+                    TextKey::AssistedTestL2Step5Help1,
+                    TextKey::AssistedTestL2Step5Help2,
+                    TextKey::AssistedTestL2Step5Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Click RELINK beside a test track that shows MISSING, and choose the moved test folder.",
-                    "Haz clic en BUSCAR ARCHIVOS junto a una pista de prueba que muestre SIN ARCHIVO y elige la carpeta de prueba que se movió.",
-                ),
-                expected: t(
-                    "The test tracks are found again.",
-                    "Las pistas de prueba se encuentran de nuevo.",
-                ),
+                text: TextKey::AssistedTestL2Step6Do,
+                expected: TextKey::AssistedTestL2Step6Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "The moved test folder is inside SLKTR's equipment test folder.",
-                        "La carpeta movida está en la carpeta de pruebas de equipo de SLKTR.",
-                    ),
-                    t(
-                        "Choose the folder that holds the short test tracks.",
-                        "Elige la carpeta que contiene las pistas cortas de prueba.",
-                    ),
-                    t(
-                        "Try again if the wrong folder is chosen.",
-                        "Inténtalo de nuevo si se elige la carpeta equivocada.",
-                    ),
+                    TextKey::AssistedTestL2Step6Help1,
+                    TextKey::AssistedTestL2Step6Help2,
+                    TextKey::AssistedTestL2Step6Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Wait while SLKTR checks the test tracks.",
-                    "Espera mientras SLKTR comprueba las pistas de prueba.",
-                ),
-                expected: t(
-                    "The test tracks are found again with their hot cue.",
-                    "Las pistas de prueba se encuentran de nuevo con su Hot Cue.",
-                ),
+                text: TextKey::AssistedTestL2Step7Do,
+                expected: TextKey::AssistedTestL2Step7Expected,
                 kind: StepKind::Check(Check::TestTracksRelinked),
                 help: &[
-                    t(
-                        "Check that the test tracks are no longer MISSING.",
-                        "Comprueba que las pistas de prueba ya no muestran SIN ARCHIVO.",
-                    ),
-                    t(
-                        "Check that hot cue 1 is still saved.",
-                        "Comprueba que el Hot Cue 1 sigue guardado.",
-                    ),
-                    t(
-                        "Try RELINK again if the tracks stay missing.",
-                        "Repite BUSCAR ARCHIVOS si siguen sin archivo.",
-                    ),
+                    TextKey::AssistedTestL2Step7Help1,
+                    TextKey::AssistedTestL2Step7Help2,
+                    TextKey::AssistedTestL2Step7Help3,
                 ],
             },
             Step {
-                text: t(
-                    "SLKTR will remove its test tracks and put your library back.",
-                    "SLKTR quitará sus pistas de prueba y dejará tu biblioteca como estaba.",
-                ),
-                expected: t(
-                    "The test tracks are removed.",
-                    "Las pistas de prueba ya no están.",
-                ),
+                text: TextKey::AssistedTestL2Step8Do,
+                expected: TextKey::AssistedTestL2Step8Expected,
                 kind: StepKind::Change(Action::RemoveTestTracks),
                 help: &[
-                    t(
-                        "Say yes so SLKTR can remove its test tracks.",
-                        "Di que sí para que SLKTR quite sus pistas de prueba.",
-                    ),
-                    t(
-                        "Your own tracks and crates stay.",
-                        "Tus pistas y tus crates se quedan.",
-                    ),
-                    t(
-                        "Check the library when it finishes.",
-                        "Revisa la biblioteca cuando termine.",
-                    ),
+                    TextKey::AssistedTestL2Step8Help1,
+                    TextKey::AssistedTestL2Step8Help2,
+                    TextKey::AssistedTestL2Step8Help3,
                 ],
             },
         ],
@@ -3476,119 +1650,56 @@ pub static TESTS: &[TestDef] = &[
         id: "P1",
         group: Group::Platform,
         audience: Audience::Mac,
-        title: t("First start on a Mac", "Primer inicio en un Mac"),
-        summary: t(
-            "Installs SLKTR on a clean Mac and checks the microphone question and the Privacy and Security list.",
-            "Instala SLKTR en un Mac limpio y comprueba la pregunta del micrófono y la lista de Privacidad y seguridad.",
-        ),
+        title: TextKey::AssistedTestP1Title,
+        summary: TextKey::AssistedTestP1Summary,
         added_in: "0.2.0",
         minutes: 5,
         needs: &[],
         steps: &[
             Step {
-                text: t(
-                    "On a Mac that has never run SLKTR, download the release and follow the Mac install steps in the manual.",
-                    "En un Mac que nunca haya ejecutado SLKTR, descarga la versión y sigue los pasos de instalación para Mac del manual.",
-                ),
-                expected: t(
-                    "SLKTR opens and every step matches the manual.",
-                    "SLKTR se abre y todos los pasos coinciden con el manual.",
-                ),
+                text: TextKey::AssistedTestP1Step1Do,
+                expected: TextKey::AssistedSharedSlktrOpensAndEveryStepMatches,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Use a Mac that has never run SLKTR.",
-                        "Usa un Mac que nunca haya ejecutado SLKTR.",
-                    ),
-                    t(
-                        "Follow the manual's Mac install steps exactly.",
-                        "Sigue exactamente los pasos de instalación para Mac del manual.",
-                    ),
-                    t(
-                        "Write down anything that differs.",
-                        "Apunta todo lo que sea distinto.",
-                    ),
+                    TextKey::AssistedTestP1Step1Help1,
+                    TextKey::AssistedTestP1Step1Help2,
+                    TextKey::AssistedSharedWriteDownAnythingThatDiffers,
                 ],
             },
             Step {
-                text: t(
-                    "Compare every install step with the manual.",
-                    "Compara cada paso de instalación con el manual.",
-                ),
-                expected: t(
-                    "Every install step matches.",
-                    "Todos los pasos de instalación coinciden.",
-                ),
+                text: TextKey::AssistedSharedCompareEveryInstallStepWithThe,
+                expected: TextKey::AssistedSharedEveryInstallStepMatches,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Did every install step match what you saw?",
-                        "¿Coincidieron todos los pasos de instalación con lo que viste?",
-                    ),
+                    question: TextKey::AssistedSharedDidEveryInstallStepMatchWhat,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Read each install step in the manual again.",
-                        "Vuelve a leer cada paso de instalación del manual.",
-                    ),
-                    t(
-                        "Try again on a clean Mac if you can.",
-                        "Inténtalo de nuevo en un Mac limpio si puedes.",
-                    ),
-                    t(
-                        "Write down the first step that differed.",
-                        "Apunta el primer paso que fue distinto.",
-                    ),
+                    TextKey::AssistedSharedReadEachInstallStepInThe,
+                    TextKey::AssistedTestP1Step2Help1,
+                    TextKey::AssistedSharedWriteDownTheFirstStepThat,
                 ],
             },
             Step {
-                text: t(
-                    "Set a deck to LIVE (the FILE / LIVE button at the top of the deck) or turn on MIC.",
-                    "Pon un deck en LIVE (el botón FILE / LIVE en la parte superior del deck) o activa MIC.",
-                ),
-                expected: t("macOS asks for the microphone.", "macOS pide el micrófono."),
+                text: TextKey::AssistedTestP1Step3Do,
+                expected: TextKey::AssistedTestP1Step3Expected,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Click LIVE at the top of a deck and choose an input.",
-                        "Haz clic en LIVE en la parte superior de un deck y elige una entrada.",
-                    ),
-                    t(
-                        "Or turn on MIC in the top bar.",
-                        "O activa MIC en la barra superior.",
-                    ),
-                    t(
-                        "Watch for the macOS question.",
-                        "Estate atento a la pregunta de macOS.",
-                    ),
+                    TextKey::AssistedTestP1Step3Help1,
+                    TextKey::AssistedTestP1Step3Help2,
+                    TextKey::AssistedTestP1Step3Help3,
                 ],
             },
             Step {
-                text: t(
-                    "Look at the macOS question and at Privacy and Security in System Settings.",
-                    "Mira la pregunta de macOS y Privacidad y seguridad en Ajustes del Sistema.",
-                ),
-                expected: t(
-                    "macOS asks for the microphone and SLKTR appears in Privacy and Security.",
-                    "macOS pide el micrófono y SLKTR aparece en Privacidad y seguridad.",
-                ),
+                text: TextKey::AssistedTestP1Step4Do,
+                expected: TextKey::AssistedTestP1Step4Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Did macOS ask for the microphone, and does SLKTR appear in Privacy and Security?",
-                        "¿Pidió macOS el micrófono y aparece SLKTR en Privacidad y seguridad?",
-                    ),
+                    question: TextKey::AssistedTestP1Step4Question,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Open System Settings, then Privacy and Security.",
-                        "Abre Ajustes del Sistema y después Privacidad y seguridad.",
-                    ),
-                    t("Look under Microphone.", "Mira en Micrófono."),
-                    t(
-                        "Check that the SLKTR switch is listed.",
-                        "Comprueba que aparece el interruptor de SLKTR.",
-                    ),
+                    TextKey::AssistedTestP1Step4Help1,
+                    TextKey::AssistedTestP1Step4Help2,
+                    TextKey::AssistedTestP1Step4Help3,
                 ],
             },
         ],
@@ -3597,122 +1708,56 @@ pub static TESTS: &[TestDef] = &[
         id: "P2",
         group: Group::Platform,
         audience: Audience::Linux,
-        title: t("First start on Linux", "Primer inicio en Linux"),
-        summary: t(
-            "Installs SLKTR on a clean Linux computer, plays a track and checks that no extra package is missing from the manual.",
-            "Instala SLKTR en una computadora limpia con Linux, reproduce una pista y comprueba que al manual no le falta ningún paquete adicional.",
-        ),
+        title: TextKey::AssistedTestP2Title,
+        summary: TextKey::AssistedTestP2Summary,
         added_in: "0.2.0",
         minutes: 5,
         needs: &[],
         steps: &[
             Step {
-                text: t(
-                    "On a computer that has never run SLKTR, download the release and follow the Linux install steps in the manual.",
-                    "En una computadora que nunca haya ejecutado SLKTR, descarga la versión y sigue los pasos de instalación para Linux del manual.",
-                ),
-                expected: t(
-                    "SLKTR opens and every step matches the manual.",
-                    "SLKTR se abre y todos los pasos coinciden con el manual.",
-                ),
+                text: TextKey::AssistedTestP2Step1Do,
+                expected: TextKey::AssistedSharedSlktrOpensAndEveryStepMatches,
                 kind: StepKind::Do,
                 help: &[
-                    t(
-                        "Use a computer that has never run SLKTR.",
-                        "Usa una computadora que nunca haya ejecutado SLKTR.",
-                    ),
-                    t(
-                        "Follow the manual's Linux install steps exactly.",
-                        "Sigue exactamente los pasos de instalación para Linux del manual.",
-                    ),
-                    t(
-                        "Write down anything that differs.",
-                        "Apunta todo lo que sea distinto.",
-                    ),
+                    TextKey::AssistedTestP2Step1Help1,
+                    TextKey::AssistedTestP2Step1Help2,
+                    TextKey::AssistedSharedWriteDownAnythingThatDiffers,
                 ],
             },
             Step {
-                text: t(
-                    "Compare every install step with the manual.",
-                    "Compara cada paso de instalación con el manual.",
-                ),
-                expected: t(
-                    "Every install step matches.",
-                    "Todos los pasos de instalación coinciden.",
-                ),
+                text: TextKey::AssistedSharedCompareEveryInstallStepWithThe,
+                expected: TextKey::AssistedSharedEveryInstallStepMatches,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Did every install step match what you saw?",
-                        "¿Coincidieron todos los pasos de instalación con lo que viste?",
-                    ),
+                    question: TextKey::AssistedSharedDidEveryInstallStepMatchWhat,
                     good: YesNo::Yes,
                 },
                 help: &[
-                    t(
-                        "Read each install step in the manual again.",
-                        "Vuelve a leer cada paso de instalación del manual.",
-                    ),
-                    t(
-                        "Try again on a clean computer if you can.",
-                        "Inténtalo de nuevo en una computadora limpia si puedes.",
-                    ),
-                    t(
-                        "Write down the first step that differed.",
-                        "Apunta el primer paso que fue distinto.",
-                    ),
+                    TextKey::AssistedSharedReadEachInstallStepInThe,
+                    TextKey::AssistedTestP2Step2Help1,
+                    TextKey::AssistedSharedWriteDownTheFirstStepThat,
                 ],
             },
             Step {
-                text: t(
-                    "Play a track on Deck A.",
-                    "Reproduce una pista en el deck A.",
-                ),
-                expected: t("Deck A plays sound.", "El deck A reproduce sonido."),
+                text: TextKey::AssistedSharedPlayATrackOnDeckA,
+                expected: TextKey::AssistedTestP2Step3Expected,
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
-                    t(
-                        "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el deck A y pulsa PLAY.",
-                    ),
-                    t(
-                        "Choose an output in Settings -> Audio Routing.",
-                        "Elige una salida en Ajustes -> Ruteo de audio.",
-                    ),
-                    t(
-                        "Check that Deck A is not paused.",
-                        "Comprueba que el deck A no está en pausa.",
-                    ),
+                    TextKey::AssistedSharedLoadATrackOnDeckA,
+                    TextKey::AssistedTestP2Step3Help1,
+                    TextKey::AssistedSharedCheckThatDeckAIsNot,
                 ],
             },
             Step {
-                text: t(
-                    "Check whether you had to install any package that the manual does not name.",
-                    "Comprueba si tuviste que instalar algún paquete que el manual no nombra.",
-                ),
-                expected: t(
-                    "No extra package was missing from the manual.",
-                    "Al manual no le faltaba ningún paquete adicional.",
-                ),
+                text: TextKey::AssistedTestP2Step4Do,
+                expected: TextKey::AssistedTestP2Step4Expected,
                 kind: StepKind::Ask {
-                    question: t(
-                        "Did any package need to be installed that the manual does not name?",
-                        "¿Hizo falta instalar algún paquete que el manual no nombra?",
-                    ),
+                    question: TextKey::AssistedTestP2Step4Question,
                     good: YesNo::No,
                 },
                 help: &[
-                    t(
-                        "Read the install steps in the manual again.",
-                        "Vuelve a leer los pasos de instalación del manual.",
-                    ),
-                    t(
-                        "Write down the name of any extra package.",
-                        "Apunta el nombre de cualquier paquete adicional.",
-                    ),
-                    t(
-                        "Try the install again on a clean computer.",
-                        "Prueba de nuevo la instalación en una computadora limpia.",
-                    ),
+                    TextKey::AssistedTestP2Step4Help1,
+                    TextKey::AssistedTestP2Step4Help2,
+                    TextKey::AssistedTestP2Step4Help3,
                 ],
             },
         ],
@@ -3772,7 +1817,9 @@ pub fn markdown() -> String {
         }
         out.push_str(&format!(
             "### {}. {}\n\n{}\n\n",
-            test.id, test.title.en, test.summary.en
+            test.id,
+            test.title.en(),
+            test.summary.en()
         ));
         if let Some(audience) = audience_text(test.audience) {
             out.push_str(&format!("- For: {audience}\n"));
@@ -3781,18 +1828,18 @@ pub fn markdown() -> String {
         out.push_str(&format!("- Time: about {} minutes\n\n", test.minutes));
         for (step_index, step) in test.steps.iter().enumerate() {
             let mut line = |text: String| out.push_str(&format!("{text}\n"));
-            line(format!("{}. {}", step_index + 1, step.text.en));
+            line(format!("{}. {}", step_index + 1, step.text.en()));
             let checked_by = match step.kind {
                 StepKind::Ask { question, .. } => {
-                    line(format!("   - **Question:** {}", question.en));
+                    line(format!("   - **Question:** {}", question.en()));
                     "you"
                 }
                 StepKind::Do => "you",
                 StepKind::Check(_) => "SLKTR",
                 StepKind::Change(_) => "SLKTR, after you say yes",
             };
-            let help: Vec<&str> = step.help.iter().map(|line| line.en).collect();
-            line(format!("   - **Expected:** {}", step.expected.en));
+            let help: Vec<&str> = step.help.iter().map(|line| line.en()).collect();
+            line(format!("   - **Expected:** {}", step.expected.en()));
             line(format!("   - **Checked by:** {checked_by}"));
             line(format!("   - **If not:** {}", help.join(" ")));
         }
@@ -3803,18 +1850,19 @@ pub fn markdown() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slktr_core::tooltips::Locale;
     use std::collections::BTreeSet;
 
     fn all_text(test: &TestDef) -> Vec<String> {
-        let mut texts = vec![test.title.en.to_string(), test.summary.en.to_string()];
+        let mut texts = vec![test.title.en().to_string(), test.summary.en().to_string()];
         for step in test.steps {
-            texts.push(step.text.en.to_string());
-            texts.push(step.expected.en.to_string());
+            texts.push(step.text.en().to_string());
+            texts.push(step.expected.en().to_string());
             if let StepKind::Ask { question, .. } = step.kind {
-                texts.push(question.en.to_string());
+                texts.push(question.en().to_string());
             }
             for help in step.help {
-                texts.push(help.en.to_string());
+                texts.push(help.en().to_string());
             }
         }
         texts
@@ -3837,18 +1885,18 @@ mod tests {
         {
             for test in TESTS {
                 assert!(
-                    !test.title.en.is_empty() && test.title.en.len() <= 40,
+                    !test.title.en().is_empty() && test.title.en().len() <= 40,
                     "title of {}",
                     test.id
                 );
-                assert!(test.summary.en.len() >= 30, "summary of {}", test.id);
+                assert!(test.summary.en().len() >= 30, "summary of {}", test.id);
                 assert!(!test.steps.is_empty(), "steps of {}", test.id);
                 assert!(test.steps.len() <= 11, "too many steps in {}", test.id);
                 let mut waiting_minutes = 0u16;
                 for step in test.steps {
-                    assert!(!step.text.en.trim().is_empty(), "text in {}", test.id);
+                    assert!(!step.text.en().trim().is_empty(), "text in {}", test.id);
                     assert!(
-                        !step.expected.en.trim().is_empty(),
+                        !step.expected.en().trim().is_empty(),
                         "expected in {}",
                         test.id
                     );
@@ -3858,7 +1906,7 @@ mod tests {
                         test.id
                     );
                     for help in step.help {
-                        assert!(!help.en.trim().is_empty(), "empty help in {}", test.id);
+                        assert!(!help.en().trim().is_empty(), "empty help in {}", test.id);
                     }
                     if let StepKind::Check(Check::NoNewDropouts { minutes }) = step.kind {
                         waiting_minutes = waiting_minutes.saturating_add(minutes);
@@ -3939,7 +1987,7 @@ mod tests {
         let digits = |text: &str| -> String { text.chars().filter(char::is_ascii_digit).collect() };
         for test in TESTS {
             assert!(
-                test.title.es.chars().count() <= 40,
+                test.title.text(Locale::Es).chars().count() <= 40,
                 "Spanish title of {}",
                 test.id
             );
@@ -3949,22 +1997,28 @@ mod tests {
                 lines.extend(step.help);
                 if let StepKind::Ask { question, .. } = step.kind {
                     assert!(
-                        question.es.contains('¿') && question.es.ends_with('?'),
+                        question.text(Locale::Es).contains('¿')
+                            && question.text(Locale::Es).ends_with('?'),
                         "{}",
-                        question.es
+                        question.text(Locale::Es)
                     );
                     lines.push(question);
                 }
             }
             for line in lines {
                 assert!(
-                    !line.es.trim().is_empty() && line.es != line.en,
+                    !line.text(Locale::Es).trim().is_empty() && line.text(Locale::Es) != line.en(),
                     "{}: no Spanish for {:?}",
                     test.id,
-                    line.en
+                    line.en()
                 );
                 // A lost number changes a limit or a wait.
-                assert_eq!(digits(line.es), digits(line.en), "{}", line.es);
+                assert_eq!(
+                    digits(line.text(Locale::Es)),
+                    digits(line.en()),
+                    "{}",
+                    line.text(Locale::Es)
+                );
             }
         }
     }
@@ -3976,7 +2030,7 @@ mod tests {
             format!(
                 "| `{}` | {} | {} | {} min |",
                 test.id,
-                test.title.en,
+                test.title.en(),
                 needs_text(test),
                 test.minutes
             )

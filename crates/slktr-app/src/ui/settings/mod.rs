@@ -404,7 +404,7 @@ impl State {
             self.sync_audio_routing_ui();
             if self.audio_routing_ui.has_unapplied_edits() {
                 self.select_settings_tab(SettingsTab::Audio);
-                self.audio_routing_ui.notice = Some(TextKey::UiChangesNotApplied.into());
+                self.audio_routing_ui.notice = Some(TextKey::SettingsChangesNotApplied.into());
                 return;
             }
         }

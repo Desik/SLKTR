@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use rune::{BoolHandler, Cursor, El, PointerEvent, PointerHandler, WheelHandler, col, el, row};
 use slktr_core::actions::{ActionId, KeybindMap};
-use slktr_core::i18n::TextKey;
-pub(crate) use slktr_core::i18n::{Text, tr};
+pub(crate) use slktr_core::i18n::Text;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId, TooltipMode, tooltip_for};
 
 use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
@@ -95,7 +95,8 @@ fn bound_shortcut(locale: Locale, id: TooltipId, map: &KeybindMap) -> Option<Opt
         (!parts.is_empty()).then(|| parts.join("; "))
     };
     let band = |band: u8| {
-        decks_with_band(map, band).map(|keys| TextKey::UiKeysHoldToCut.with(locale, &[&keys]))
+        decks_with_band(map, band)
+            .map(|keys| say::TooltipModeKeysHoldToCut { keys: &keys }.with(locale))
     };
     Some(match id {
         Id::LayoutSingleDeck | Id::LayoutDualDeck => key(Act::ToggleLayoutMode),
@@ -111,7 +112,7 @@ fn bound_shortcut(locale: Locale, id: TooltipId, map: &KeybindMap) -> Option<Opt
         Id::DeckCue => joined([
             decks(Act::DeckCueJump),
             list(&[Act::DeckCueSet(0), Act::DeckCueSet(1)], ", ")
-                .map(|keys| TextKey::UiKeysSet.with(locale, &[&keys])),
+                .map(|keys| say::TooltipModeKeysSet { keys: &keys }.with(locale)),
         ]),
         Id::DeckNudgeBack => decks(Act::DeckNudgeBack),
         Id::DeckNudgeForward => decks(Act::DeckNudgeForward),
@@ -120,7 +121,7 @@ fn bound_shortcut(locale: Locale, id: TooltipId, map: &KeybindMap) -> Option<Opt
         Id::DeckAutoLoop => joined([
             decks(Act::DeckAutoLoop),
             list(&[Act::DeckLoopToggle(0), Act::DeckLoopToggle(1)], ", ")
-                .map(|keys| TextKey::UiKeysWholeTrack.with(locale, &[&keys])),
+                .map(|keys| say::TooltipModeKeysWholeTrack { keys: &keys }.with(locale)),
         ]),
         Id::DeckInstantDoubles => decks(Act::DeckInstantDouble),
         Id::DeckHandoff => decks(Act::DeckHandoff),
@@ -142,7 +143,8 @@ fn bound_shortcut(locale: Locale, id: TooltipId, map: &KeybindMap) -> Option<Opt
         }
         Id::FxAuxPunch => {
             let parts: Vec<_> = [
-                key(Act::EchoPunchHold).map(|keys| TextKey::UiKeysEcho.with(locale, &[&keys])),
+                key(Act::EchoPunchHold)
+                    .map(|keys| say::TooltipModeKeysEcho { keys: &keys }.with(locale)),
                 key(Act::ReverbPunchHold).map(|keys| format!("{keys} (reverb)")),
             ]
             .into_iter()
@@ -543,9 +545,9 @@ pub(crate) fn tooltip_mode_row(state: &State, p: &Palette) -> El {
     let pills = TooltipMode::ALL.map(|mode| {
         let active = mode == current;
         let name = match mode {
-            TooltipMode::Detailed => TextKey::TooltipDetailed,
-            TooltipMode::Simple => TextKey::TooltipSimple,
-            TooltipMode::Off => TextKey::SwitchOff,
+            TooltipMode::Detailed => TextKey::TooltipModeDetailed,
+            TooltipMode::Simple => TextKey::TooltipModeSimple,
+            TooltipMode::Off => TextKey::CommonSwitchOff,
         }
         .text(locale);
         row()
@@ -584,7 +586,7 @@ pub(crate) fn tooltip_mode_row(state: &State, p: &Palette) -> El {
         .items_center()
         .child(
             label(
-                TextKey::TooltipModeLabel.text(locale),
+                TextKey::TooltipModeModeLabel.text(locale),
                 TYPE_BUTTON_SMALL,
                 700.0,
                 p.ink,

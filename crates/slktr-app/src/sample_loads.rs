@@ -7,9 +7,8 @@ use super::*;
 use crate::audio::track::{PlaybackDecodeGuard, Track};
 use crate::sample_kit::{LoadedKit, PendingKit};
 use slktr_core::i18n::Text;
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use std::thread::JoinHandle;
 
 pub(crate) struct PadLoad {
@@ -78,7 +77,7 @@ impl State {
     pub(crate) fn refuse_while_sampler_loads(&mut self) -> bool {
         let busy = self.sample_loads.is_busy();
         if busy {
-            self.status = TextKey::SayWaitForSampleLoadingToFinish.into();
+            self.status = TextKey::MessageWaitForSampleLoadingToFinish.into();
         }
         busy
     }
@@ -87,7 +86,7 @@ impl State {
     fn refuse_while_pad_loads(&mut self, slot: usize) -> bool {
         let busy = self.sample_loads.kit_is_loading() || self.sample_loads.pad_is_loading(slot);
         if busy {
-            self.status = TextKey::SayWaitForSampleLoadingToFinish.into();
+            self.status = TextKey::MessageWaitForSampleLoadingToFinish.into();
         }
         busy
     }
@@ -106,7 +105,10 @@ impl State {
                 self.sample_loads = SampleLoads::Kit(kit);
                 status
             }
-            Err(error) => say!(TextKey::SayCouldNotLoadSamplePreset, reason(&error)),
+            Err(error) => say::MessageCouldNotLoadSamplePreset {
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -129,9 +131,15 @@ impl State {
         self.status = match worker {
             Ok(worker) => {
                 pads.push(PadLoad { slot, path, worker });
-                say!(TextKey::SayLoadingSample, format!("{:02}", slot + 1))
+                say::MessageLoadingSample {
+                    slot: format!("{:02}", slot + 1),
+                }
+                .say()
             }
-            Err(error) => say!(TextKey::SayCouldNotLoadSample, reason(&error)),
+            Err(error) => say::MessageCouldNotLoadSample {
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -141,8 +149,14 @@ impl State {
             return;
         }
         self.status = match self.put_sample(slot, None) {
-            Ok(()) => say!(TextKey::SaySampleCleared, format!("{:02}", slot + 1)),
-            Err(error) => say!(TextKey::SayCouldNotClearSample, reason(&error)),
+            Ok(()) => say::MessageSampleCleared {
+                slot: format!("{:02}", slot + 1),
+            }
+            .say(),
+            Err(error) => say::MessageCouldNotClearSample {
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -182,8 +196,15 @@ impl State {
         let mut changed = false;
         if let Some(loaded) = self.sample_loads.take_finished_kit() {
             self.status = match loaded.and_then(|kit| self.land_kit(kit)) {
-                Ok(name) => say!(TextKey::SayLoadedPads, &name, &PAD_COUNT),
-                Err(error) => say!(TextKey::SayCouldNotLoadSamplePreset, reason(&error)),
+                Ok(name) => say::MessageLoadedPads {
+                    name: &name,
+                    pads: &PAD_COUNT,
+                }
+                .say(),
+                Err(error) => say::MessageCouldNotLoadSamplePreset {
+                    error: reason(&error),
+                }
+                .say(),
             };
             changed = true;
         }
@@ -191,16 +212,16 @@ impl State {
         while let Some(PadLoad { slot, path, worker }) = self.sample_loads.take_finished_pad() {
             let landed = join(worker).and_then(|track| self.put_sample(slot, Some((track, path))));
             messages.push(match landed {
-                Ok(()) => say!(
-                    TextKey::UiSampleLoaded,
-                    format!("{:02}", slot + 1),
-                    &self.sample_names[slot]
-                ),
-                Err(error) => say!(
-                    TextKey::UiSampleNotLoaded,
-                    format!("{:02}", slot + 1),
-                    reason(&error)
-                ),
+                Ok(()) => say::SampleLoadsSampleLoaded {
+                    slot: format!("{:02}", slot + 1),
+                    name: &self.sample_names[slot],
+                }
+                .say(),
+                Err(error) => say::SampleLoadsSampleNotLoaded {
+                    slot: format!("{:02}", slot + 1),
+                    error: reason(&error),
+                }
+                .say(),
             });
         }
         if !messages.is_empty() {

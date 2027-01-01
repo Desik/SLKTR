@@ -23,16 +23,14 @@ use crate::diagnostics::{
 use crate::ipc_host::AudioEngineState;
 use crate::preset::config_dir;
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
-use crate::ui::tooltip::{TooltipExt, tr};
+use crate::ui::tooltip::TooltipExt;
 use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text_input};
-use slktr_core::i18n::{Text, TextKey, reason};
-use slktr_core::say;
+use slktr_core::i18n::{Text, TextKey, reason, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_hwtest::catalog::{self, TESTS};
 use slktr_hwtest::{
-    AnsweredBy, App, AppError, Audience, Engine, Group, Input, Line, Outcome, Phase, Step,
-    StepKind, Store, TestDef, UndoEntry, UndoList, View, YesNo, build_report, readiness,
-    told_before,
+    AnsweredBy, App, AppError, Audience, Engine, Group, Input, Outcome, Phase, Step, StepKind,
+    Store, TestDef, UndoEntry, UndoList, View, YesNo, build_report, readiness, told_before,
 };
 use slktr_ipc::protocol::{
     AppSetParams, AppStatusResult, AudioDevicesParams, AudioDevicesResult, AudioSetParams, Command,
@@ -151,7 +149,7 @@ fn telemetry(state: &State, p: &Palette) -> El {
     let device = summary
         .output_device
         .clone()
-        .unwrap_or_else(|| TextKey::DiagnosticsNoOutput.text(locale).to_owned());
+        .unwrap_or_else(|| TextKey::SettingsDiagnosticsNoOutput.text(locale).to_owned());
     let count_color = |count: u64| if count == 0 { p.ink } else { p.amber };
     let port_color = |waiting: bool| if waiting { p.amber } else { p.ink };
     let dropouts = summary
@@ -163,18 +161,24 @@ fn telemetry(state: &State, p: &Palette) -> El {
         .child(pair(
             metric(
                 p,
-                TextKey::DiagnosticsAudioEngine.text(locale),
+                TextKey::SettingsDiagnosticsAudioEngine.text(locale),
                 match summary.engine_state {
-                    AudioEngineState::Running => TextKey::DiagnosticsEngineRunning.text(locale),
-                    AudioEngineState::Stopped => TextKey::DiagnosticsEngineStopped.text(locale),
-                    AudioEngineState::Stalled => TextKey::DiagnosticsEngineStalled.text(locale),
+                    AudioEngineState::Running => {
+                        TextKey::SettingsDiagnosticsEngineRunning.text(locale)
+                    }
+                    AudioEngineState::Stopped => {
+                        TextKey::SettingsDiagnosticsEngineStopped.text(locale)
+                    }
+                    AudioEngineState::Stalled => {
+                        TextKey::SettingsDiagnosticsEngineStalled.text(locale)
+                    }
                 }
                 .to_owned(),
                 engine_color,
             ),
             metric(
                 p,
-                TextKey::DiagnosticsBackendDevice.text(locale),
+                TextKey::SettingsDiagnosticsBackendDevice.text(locale),
                 format!("{} · {device}", summary.backend),
                 p.ink,
             ),
@@ -182,13 +186,13 @@ fn telemetry(state: &State, p: &Palette) -> El {
         .child(pair(
             metric(
                 p,
-                TextKey::DiagnosticsSampleRate.text(locale),
+                TextKey::SettingsDiagnosticsSampleRate.text(locale),
                 summary.sample_rate_text(),
                 p.ink,
             ),
             metric(
                 p,
-                TextKey::DiagnosticsBufferSize.text(locale),
+                TextKey::SettingsDiagnosticsBufferSize.text(locale),
                 summary.buffer_text(locale),
                 p.ink,
             ),
@@ -196,13 +200,13 @@ fn telemetry(state: &State, p: &Palette) -> El {
         .child(pair(
             metric(
                 p,
-                TextKey::DiagnosticsLatency.text(locale),
+                TextKey::SettingsDiagnosticsLatency.text(locale),
                 summary.latency_text(locale),
                 p.ink,
             ),
             metric(
                 p,
-                TextKey::DiagnosticsDropouts.text(locale),
+                TextKey::SettingsDiagnosticsDropouts.text(locale),
                 summary.dropout_text(locale),
                 count_color(dropouts),
             ),
@@ -210,13 +214,13 @@ fn telemetry(state: &State, p: &Palette) -> El {
         .child(pair(
             metric(
                 p,
-                TextKey::DiagnosticsMidiIn.text(locale),
+                TextKey::SettingsDiagnosticsMidiIn.text(locale),
                 summary.midi_input.text(locale),
                 port_color(summary.midi_input.is_waiting()),
             ),
             metric(
                 p,
-                TextKey::DiagnosticsMidiOut.text(locale),
+                TextKey::SettingsDiagnosticsMidiOut.text(locale),
                 summary.midi_output.text(locale),
                 port_color(summary.midi_output.is_waiting()),
             ),
@@ -225,7 +229,7 @@ fn telemetry(state: &State, p: &Palette) -> El {
             metric(p, "DVS", summary.dvs_text(locale), p.ink),
             metric(
                 p,
-                TextKey::DiagnosticsSkinVersion.text(locale),
+                TextKey::SettingsDiagnosticsSkinVersion.text(locale),
                 format!("{} · {}", summary.skin_id, summary.app_version),
                 p.ink,
             ),
@@ -250,30 +254,24 @@ fn actions(locale: Locale, p: &Palette) -> El {
             button_face(
                 p,
                 "settings-diagnostics-copy",
-                TextKey::DiagnosticsCopy.text(locale),
+                TextKey::SettingsDiagnosticsCopy.text(locale),
             )
             .on_press(|state: &mut State, tx: &mut Tx| state.copy_diagnostic_details(tx))
             .text_tooltip(
-                tr("Copy diagnostic details", "Copiar datos de diagnóstico"),
-                Some(tr(
-                    "Copy these values and the recent log as plain text.",
-                    "Copia estos valores y el registro reciente como texto.",
-                )),
+                TextKey::SettingsDiagnosticsCopyDiagnosticDetails.say(),
+                Some(TextKey::SettingsDiagnosticsCopyTheseValuesAndTheRecent.say()),
             ),
         )
         .child(
             button_face(
                 p,
                 "settings-diagnostics-export",
-                TextKey::DiagnosticsExportLog.text(locale),
+                TextKey::SettingsDiagnosticsExportLog.text(locale),
             )
             .on_press(|state: &mut State, tx: &mut Tx| state.export_diagnostic_log(tx))
             .text_tooltip(
-                tr("Export log file", "Exportar registro"),
-                Some(tr(
-                    "Save the same text to a file you choose.",
-                    "Guarda el mismo texto en el archivo que elijas.",
-                )),
+                TextKey::SettingsDiagnosticsExportLogFile.say(),
+                Some(TextKey::SettingsDiagnosticsSaveTheSameTextToA.say()),
             ),
         )
 }
@@ -282,7 +280,7 @@ fn portable(locale: Locale, p: &Palette) -> El {
     card(p)
         .child(note(
             p,
-            TextKey::UiSaveOrRestoreSettingsKeybindsMidi.text(locale),
+            TextKey::SettingsDiagnosticsSaveOrRestoreSettingsKeybindsMidi.text(locale),
         ))
         .child(
             row()
@@ -293,30 +291,24 @@ fn portable(locale: Locale, p: &Palette) -> El {
                     button_face(
                         p,
                         "settings-diagnostics-export-settings",
-                        TextKey::DiagnosticsExportSettings.text(locale),
+                        TextKey::SettingsDiagnosticsExportSettings.text(locale),
                     )
                     .on_press(|state: &mut State, tx: &mut Tx| state.export_portable_settings(tx))
                     .text_tooltip(
-                        tr("Export settings", "Exportar ajustes"),
-                        Some(tr(
-                            "Save your setup to a slktr-settings.json file.",
-                            "Guarda tu configuración en un archivo slktr-settings.json.",
-                        )),
+                        TextKey::SettingsDiagnosticsExportSettingsTip.say(),
+                        Some(TextKey::SettingsDiagnosticsSaveYourSetupToASlktr.say()),
                     ),
                 )
                 .child(
                     button_face(
                         p,
                         "settings-diagnostics-import-settings",
-                        TextKey::DiagnosticsImportSettings.text(locale),
+                        TextKey::SettingsDiagnosticsImportSettings.text(locale),
                     )
                     .on_press(|state: &mut State, tx: &mut Tx| state.import_portable_settings(tx))
                     .text_tooltip(
-                        tr("Import settings", "Importar ajustes"),
-                        Some(tr(
-                            "Restore your setup from a slktr-settings.json file.",
-                            "Restaura tu configuración desde un archivo slktr-settings.json.",
-                        )),
+                        TextKey::SettingsDiagnosticsImportSettingsTip.say(),
+                        Some(TextKey::SettingsDiagnosticsRestoreYourSetupFromASlktr.say()),
                     ),
                 ),
         )
@@ -371,21 +363,21 @@ fn recent_log(state: &State, p: &Palette) -> El {
         .shrink_by(0.0)
         .items_center()
         .gap(6.0)
-        .child(section_title(p, TextKey::DiagnosticsLogTitle.text(locale)).grow(1.0))
+        .child(section_title(p, TextKey::SettingsDiagnosticsLogTitle.text(locale)).grow(1.0))
         .child(
             button_face(
                 p,
                 "settings-diagnostics-clear",
-                TextKey::DiagnosticsClear.text(locale),
+                TextKey::SettingsDiagnosticsClear.text(locale),
             )
             .on_press(|state: &mut State| state.diagnostics_log.clear())
             .text_tooltip(
-                tr("Clear the log", "Vaciar el registro"),
-                Some(tr("Remove every entry.", "Borra todas las entradas.")),
+                TextKey::SettingsDiagnosticsClearTheLog.say(),
+                Some(TextKey::SettingsDiagnosticsRemoveEveryEntry.say()),
             ),
         );
     let well = if entries.is_empty() {
-        card(p).child(note(p, TextKey::DiagnosticsLogEmpty.text(locale)))
+        card(p).child(note(p, TextKey::SettingsDiagnosticsLogEmpty.text(locale)))
     } else {
         col()
             .key("settings-diagnostics-log")
@@ -416,7 +408,10 @@ fn overview(state: &State, p: &Palette) -> El {
     pane()
         .child(telemetry(state, p))
         .child(actions(locale, p))
-        .child(heading(p, TextKey::DiagnosticsPortable.text(locale)))
+        .child(heading(
+            p,
+            TextKey::SettingsDiagnosticsPortable.text(locale),
+        ))
         .child(portable(locale, p))
         .child(recent_log(state, p))
 }
@@ -653,7 +648,7 @@ fn restore_changes(
             }
             list.push(reason(&entry.describe()));
         }
-        return Some(say!(TextKey::AssistedStillChanged, list));
+        return Some(say::AssistedStillChanged { list }.say());
     }
     restored.err().map(|error| reason(&error))
 }
@@ -668,7 +663,12 @@ fn write_report(engine: &Engine) -> Result<(), Text> {
         engine.store().dir().join(&report.file_name),
         report.text.as_bytes(),
     )
-    .map_err(|error| say!(TextKey::AssistedReportFailed, reason(&error)))
+    .map_err(|error| {
+        say::AssistedReportFailed {
+            error: reason(&error),
+        }
+        .say()
+    })
 }
 
 impl State {
@@ -684,18 +684,22 @@ impl State {
         let spawned = std::thread::Builder::new()
             .name("assisted-test-open".into())
             .spawn(move || {
-                let opened =
-                    Store::open(&dir)
-                        .map_err(|error| reason(&error))
-                        .and_then(|store| {
-                            if !resume {
-                                let library = slktr_core::db::LibraryDb::default_path();
-                                store.safety_copy(&config, &library, unix_ms()).map_err(
-                                    |error| say!(TextKey::AssistedCopyFailed, reason(&error)),
-                                )?;
-                            }
-                            Ok(store)
-                        });
+                let opened = Store::open(&dir)
+                    .map_err(|error| reason(&error))
+                    .and_then(|store| {
+                        if !resume {
+                            let library = slktr_core::db::LibraryDb::default_path();
+                            store
+                                .safety_copy(&config, &library, unix_ms())
+                                .map_err(|error| {
+                                    say::AssistedCopyFailed {
+                                        error: reason(&error),
+                                    }
+                                    .say()
+                                })?;
+                        }
+                        Ok(store)
+                    });
                 let _ = send.send(opened);
             });
         match spawned {
@@ -705,7 +709,12 @@ impl State {
                 assisted.message = None;
             }
             Err(error) => {
-                assisted.message = Some(say!(TextKey::AssistedStartFailed, reason(&error)))
+                assisted.message = Some(
+                    say::AssistedStartFailed {
+                        error: reason(&error),
+                    }
+                    .say(),
+                )
             }
         }
     }
@@ -816,7 +825,7 @@ impl State {
             Err(error) => Some(reason(&error)),
         };
         if let Some(message) = &message {
-            self.status = say!(TextKey::AssistedStatus, message);
+            self.status = say::AssistedStatus { message }.say();
         }
         self.settings_ui.assisted.message = message;
     }
@@ -838,7 +847,7 @@ impl State {
             };
             self.settings_ui.assisted.opening = None;
             if let Err(error) = opened.and_then(|store| self.assisted_test_opened(store)) {
-                self.status = say!(TextKey::AssistedStatus, &error);
+                self.status = say::AssistedStatus { message: &error }.say();
                 self.settings_ui.assisted.message = Some(error);
             }
             return true;
@@ -876,15 +885,17 @@ impl State {
                 });
                 let waiting = matches!(view.phase, Phase::Measuring { .. });
                 let line = if waiting {
-                    say!(
-                        TextKey::AssistedStepStatus,
-                        &view.test_id,
-                        view.step.to_string(),
-                        step_of(&view)
-                            .map_or_else(|| view.text.as_str().into(), |step| shown(step.text))
-                    )
+                    say::AssistedStepStatus {
+                        id: &view.test_id,
+                        step: view.step,
+                        text: step_of(&view).map_or_else(
+                            || view.text.as_str().into(),
+                            |step| Text::from(step.text),
+                        ),
+                    }
+                    .say()
                 } else {
-                    say!(TextKey::AssistedAnswerStatus, &view.test_id)
+                    say::AssistedAnswerStatus { id: &view.test_id }.say()
                 };
                 assisted.view = Some(view);
                 if moved && !self.settings_open() {
@@ -1123,10 +1134,6 @@ fn step_of(view: &View) -> Option<&'static Step> {
         .get(view.step.saturating_sub(1))
 }
 
-fn shown(line: Line) -> Text {
-    tr(line.en, line.es)
-}
-
 fn bullet_list<'a>(p: &Palette, items: impl IntoIterator<Item = &'a str>) -> El {
     col()
         .w_full()
@@ -1139,13 +1146,13 @@ fn runner(locale: Locale, p: &Palette, view: &View, assisted: &AssistedTestUiSta
     let (Some(def), Some(shown_step)) = (catalog::find(&view.test_id), step_of(view)) else {
         return col();
     };
-    let help = || bullet_list(p, shown_step.help.iter().map(|line| line.get(locale)));
+    let help = || bullet_list(p, shown_step.help.iter().map(|line| line.text(locale)));
     // Finished tests plus the share of this one.
     let finished = usize::from(matches!(view.phase, Phase::TestDone { .. }));
     let done = (view.number - 1) * view.steps + (view.step - 1) + finished;
     let mut step = card(p)
         .gap(8.0)
-        .child(text_line(shown_step.text.get(locale), p.ink))
+        .child(text_line(shown_step.text.text(locale), p.ink))
         .children(
             view.hint
                 .as_deref()
@@ -1153,11 +1160,14 @@ fn runner(locale: Locale, p: &Palette, view: &View, assisted: &AssistedTestUiSta
         )
         .child(note(
             p,
-            &TextKey::AssistedExpected.with(locale, &[shown_step.expected.get(locale)]),
+            &say::AssistedExpected {
+                expected: shown_step.expected,
+            }
+            .with(locale),
         ));
     step = match &view.phase {
         Phase::Ask { .. } => match shown_step.kind {
-            StepKind::Ask { question, .. } => step.child(text_line(question.get(locale), p.amber)),
+            StepKind::Ask { question, .. } => step.child(text_line(question.text(locale), p.amber)),
             _ => step,
         },
         Phase::Consent => step.child(text_line(TextKey::AssistedConsent.text(locale), p.amber)),
@@ -1167,7 +1177,7 @@ fn runner(locale: Locale, p: &Palette, view: &View, assisted: &AssistedTestUiSta
         } => {
             let message = reason(message);
             let message = match seconds_left {
-                Some(seconds) => say!(TextKey::AssistedSecondsLeft, message, seconds.to_string()),
+                Some(seconds) => say::AssistedSecondsLeft { message, seconds }.say(),
                 None => message,
             };
             step.child(text_line(message.get(locale), p.status_ok))
@@ -1199,12 +1209,7 @@ fn runner(locale: Locale, p: &Palette, view: &View, assisted: &AssistedTestUiSta
         .on_press(|state: &mut State| state.close_settings())
         .text_tooltip(
             TextKey::AssistedGoToConsole,
-            Some(tr(
-                "Close Settings to use the decks. The test keeps running; open Diagnostics to \
-                     go on.",
-                "Cierra los ajustes para usar los decks. La prueba sigue; abre Diagnóstico \
-                     para continuar.",
-            )),
+            Some(TextKey::SettingsDiagnosticsCloseSettingsToUseTheDecks.say()),
         ),
     ];
     console.push(
@@ -1215,11 +1220,8 @@ fn runner(locale: Locale, p: &Palette, view: &View, assisted: &AssistedTestUiSta
         )
         .on_press(|state: &mut State| state.stop_assisted_test())
         .text_tooltip(
-            tr("Stop and resume later", "Parar y seguir más tarde"),
-            Some(tr(
-                "Put changes back and keep your place.",
-                "Deshace los cambios y guarda por dónde vas.",
-            )),
+            TextKey::SettingsDiagnosticsStopAndResumeLater.say(),
+            Some(TextKey::SettingsDiagnosticsPutChangesBackAndKeepYour.say()),
         ),
     );
     col()
@@ -1228,17 +1230,15 @@ fn runner(locale: Locale, p: &Palette, view: &View, assisted: &AssistedTestUiSta
         .gap(8.0)
         .child(note(
             p,
-            &TextKey::AssistedPlace.with(
-                locale,
-                &[
-                    &view.number.to_string(),
-                    &view.of.to_string(),
-                    group_name(def.group).text(locale),
-                    &format!("{}  {}", def.id, def.title.get(locale)),
-                    &view.step.to_string(),
-                    &view.steps.to_string(),
-                ],
-            ),
+            &say::AssistedPlace {
+                number: view.number,
+                total: view.of,
+                group: group_name(def.group).text(locale),
+                title: format!("{}  {}", def.id, def.title.text(locale)),
+                step: view.step,
+                steps: view.steps,
+            }
+            .with(locale),
         ))
         .child(progress_bar(p, done, view.of * view.steps))
         .child(step)
@@ -1264,7 +1264,7 @@ fn test_row(
     chosen: bool,
     result: Option<&AssistedTestCase>,
 ) -> El {
-    let title = def.title.get(locale);
+    let title = def.title.text(locale);
     let (caption, color) = result.map_or((TextKey::AssistedNotRun.text(locale), p.dim), |case| {
         (
             outcome_label(case.outcome).text(locale),
@@ -1276,7 +1276,7 @@ fn test_row(
             format!("{title}: {}", reason(&case.finding).get(locale))
         }
         Some(case) => format!("{} ({} UTC)", title, case.finished),
-        None if !runs_here(def) => TextKey::AssistedOtherSystem.with(locale, &[title]),
+        None if !runs_here(def) => say::AssistedOtherSystem { title }.with(locale),
         None => title.to_owned(),
     };
     let mut line = row()
@@ -1332,7 +1332,10 @@ fn summary(locale: Locale, p: &Palette, report: &AssistedTestReport) -> El {
     card(p)
         .child(note(
             p,
-            &TextKey::AssistedLatest.with(locale, &[&report.finished]),
+            &say::AssistedLatest {
+                time: &report.finished,
+            }
+            .with(locale),
         ))
         .child(
             row()
@@ -1385,10 +1388,7 @@ fn leftovers(locale: Locale, p: &Palette, entries: &[UndoEntry]) -> El {
             .on_press(|state: &mut State| state.restore_saved_changes(true, false))
             .text_tooltip(
                 TextKey::AssistedRestore,
-                Some(tr(
-                    "Put back the settings from before the test.",
-                    "Recupera los ajustes de antes de la prueba.",
-                )),
+                Some(TextKey::SettingsDiagnosticsPutBackTheSettingsFromBefore.say()),
             ),
             action_button(
                 p,
@@ -1398,10 +1398,7 @@ fn leftovers(locale: Locale, p: &Palette, entries: &[UndoEntry]) -> El {
             .on_press(|state: &mut State| state.keep_current_settings())
             .text_tooltip(
                 TextKey::AssistedKeepMine,
-                Some(tr(
-                    "Keep your settings as they are now and forget these.",
-                    "Mantiene tus ajustes actuales y olvida estos.",
-                )),
+                Some(TextKey::SettingsDiagnosticsKeepYourSettingsAsTheyAre.say()),
             ),
         ]))
 }
@@ -1451,7 +1448,7 @@ fn chooser(locale: Locale, p: &Palette, assisted: &AssistedTestUiState) -> El {
         .sum();
     let count = match ids.len() {
         1 => TextKey::AssistedOneTest.text(locale).to_owned(),
-        n => TextKey::AssistedManyTests.with(locale, &[&n.to_string()]),
+        n => say::AssistedManyTests { count: n }.with(locale),
     };
     let mut buttons = Vec::new();
     if assisted.opening.is_some() {
@@ -1467,10 +1464,7 @@ fn chooser(locale: Locale, p: &Palette, assisted: &AssistedTestUiState) -> El {
                 .on_press(|state: &mut State| state.open_assisted_test(false))
                 .text_tooltip(
                     TextKey::AssistedStart,
-                    Some(tr(
-                        "Save a safety copy, then run the chosen tests.",
-                        "Guarda una copia de seguridad y ejecuta las pruebas elegidas.",
-                    )),
+                    Some(TextKey::SettingsDiagnosticsSaveASafetyCopyThenRun.say()),
                 ),
             );
         }
@@ -1479,16 +1473,17 @@ fn chooser(locale: Locale, p: &Palette, assisted: &AssistedTestUiState) -> El {
                 action_button(
                     p,
                     "assisted-resume".into(),
-                    &TextKey::AssistedResume
-                        .with(locale, &[&id, &number.to_string(), &of.to_string()]),
+                    &say::AssistedResume {
+                        id: &id,
+                        number,
+                        total: of,
+                    }
+                    .with(locale),
                 )
                 .on_press(|state: &mut State| state.open_assisted_test(true))
                 .text_tooltip(
-                    tr("Resume", "Continuar"),
-                    Some(tr(
-                        "Continue the interrupted test run.",
-                        "Sigue la serie de pruebas interrumpida.",
-                    )),
+                    TextKey::SettingsDiagnosticsResume.say(),
+                    Some(TextKey::SettingsDiagnosticsContinueTheInterruptedTestRun.say()),
                 ),
             );
         }
@@ -1501,14 +1496,8 @@ fn chooser(locale: Locale, p: &Palette, assisted: &AssistedTestUiState) -> El {
         )
         .on_press(|state: &mut State| state.open_equipment_reports_folder())
         .text_tooltip(
-            tr(
-                TextKey::AssistedReportsFolder.text(locale),
-                "Abrir la carpeta de informes",
-            ),
-            Some(tr(
-                "Show the saved test results and reports.",
-                "Muestra los resultados e informes guardados.",
-            )),
+            TextKey::SettingsDiagnosticsReportsFolderTip.say(),
+            Some(TextKey::SettingsDiagnosticsShowTheSavedTestResultsAnd.say()),
         ),
     );
     buttons.push(
@@ -1523,10 +1512,7 @@ fn chooser(locale: Locale, p: &Palette, assisted: &AssistedTestUiState) -> El {
         })
         .text_tooltip(
             TextKey::AssistedRefresh,
-            Some(tr(
-                "Read the test results again.",
-                "Vuelve a leer los resultados de las pruebas.",
-            )),
+            Some(TextKey::SettingsDiagnosticsReadTheTestResultsAgain.say()),
         ),
     );
     col()
@@ -1555,12 +1541,16 @@ fn chooser(locale: Locale, p: &Palette, assisted: &AssistedTestUiState) -> El {
         .child(
             note(
                 p,
-                &TextKey::AssistedChosen.with(locale, &[&count, &minutes.to_string()]),
+                &say::AssistedChosen {
+                    count: &count,
+                    minutes,
+                }
+                .with(locale),
             )
             .key("assisted-count"),
         )
         .child(button_row(buttons).key("assisted-actions"))
-        .child(heading(p, TextKey::DiagnosticsTests.text(locale)).key("assisted-heading"))
+        .child(heading(p, TextKey::SettingsDiagnosticsTests.text(locale)).key("assisted-heading"))
         .child(
             col()
                 .key("assisted-tests")
@@ -1607,12 +1597,12 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
     let pages = [
         (
             DiagnosticsPage::Overview,
-            TextKey::DiagnosticsOverview,
+            TextKey::SettingsDiagnosticsOverview,
             "settings-diagnostics-overview",
         ),
         (
             DiagnosticsPage::AssistedTest,
-            TextKey::DiagnosticsAssisted,
+            TextKey::SettingsDiagnosticsAssisted,
             "settings-diagnostics-assisted",
         ),
     ]

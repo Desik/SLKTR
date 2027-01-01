@@ -13,7 +13,7 @@ use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label, mono,
     panel_col,
 };
-use super::tooltip::{TooltipExt, tr};
+use super::tooltip::TooltipExt;
 use crate::State;
 use crate::audio::capture::CaptureState;
 use crate::held::HeldControl;
@@ -44,13 +44,13 @@ const MIC_CARD_METER_W: f32 = 12.0;
 
 fn capture_badge(locale: Locale, p: &Palette, state: &CaptureState) -> (&'static str, Color) {
     match state {
-        CaptureState::Off => (TextKey::SwitchOff.text(locale), p.dim),
+        CaptureState::Off => (TextKey::CommonSwitchOff.text(locale), p.dim),
         CaptureState::Open { fallback: true, .. } => (TextKey::AudioFallback.text(locale), p.amber),
-        CaptureState::Open { shared: true, .. } => (TextKey::UiSharedCaps.text(locale), p.green),
+        CaptureState::Open { shared: true, .. } => (TextKey::MicSharedCaps.text(locale), p.green),
         CaptureState::Open { .. } => ("LIVE", p.green),
-        CaptureState::NoDevice => (TextKey::UiNoDevCaps.text(locale), p.amber),
+        CaptureState::NoDevice => (TextKey::MicNoDevCaps.text(locale), p.amber),
         CaptureState::Failed(_) => ("ERR", p.red),
-        CaptureState::Lost(_) => (TextKey::UiLostCaps.text(locale), p.red),
+        CaptureState::Lost(_) => (TextKey::MicLostCaps.text(locale), p.red),
     }
 }
 
@@ -159,10 +159,7 @@ fn ptt_button(state: &State, p: &Palette, width: f32) -> El {
     .center()
     .tooltip_with_note(
         TooltipId::MixerMicPtt,
-        tr(
-            "Overrides MUTE while held.",
-            "Anula MUTE mientras lo mantienes.",
-        ),
+        TextKey::MicOverridesMuteWhileHeld.say(),
     )
     .learn_press(state, MidiAction::MicPtt)
     .key_mode_press(state, ActionId::MicPtt)
@@ -179,11 +176,8 @@ fn talk_button(state: &State, p: &Palette, width: f32) -> El {
     .center()
     .learn_press(state, ParamId::MIC_TALKOVER_ENABLED)
     .text_tooltip(
-        tr("Talkover", "Talkover"),
-        Some(tr(
-            "Turn the music down while you speak.",
-            "Baja la música mientras hablas.",
-        )),
+        TextKey::MicTalkover.say(),
+        Some(TextKey::MicTurnTheMusicDownWhileYou.say()),
     )
     .key_mode_press(state, ActionId::MicTalkover)
 }
@@ -291,7 +285,7 @@ pub(crate) fn mic_card(state: &State) -> El {
             .live_text(&state.live_talkover_duck)
     } else {
         mono(
-            TextKey::UiIdleCaps.text(state.settings.locale).to_owned(),
+            TextKey::MicIdleCaps.text(state.settings.locale).to_owned(),
             7.5,
             700.0,
             p.dim,
@@ -335,16 +329,10 @@ pub(crate) fn mic_card(state: &State) -> El {
     let clip_led = el()
         .key("mic-clip-led")
         .role("button")
-        .label(TextKey::UiResetMicrophoneClipHold.text(state.settings.locale))
+        .label(TextKey::MicResetMicrophoneClipHold.text(state.settings.locale))
         .text_tooltip(
-            tr(
-                "Reset microphone clip hold",
-                "Borrar el aviso de saturación del micrófono",
-            ),
-            Some(tr(
-                "Clear the clip warning light.",
-                "Apaga la luz de saturación.",
-            )),
+            TextKey::MicResetClipHoldTip.say(),
+            Some(TextKey::MicClearTheClipWarningLight.say()),
         )
         .focusable(true)
         .size(MIC_CARD_METER_W, STATUS_H)
@@ -583,7 +571,7 @@ pub(crate) fn mic_strip(state: &State) -> El {
         .justify_center()
         .gap(5.0)
         .child(section_tag(
-            TextKey::UiMicLevelCaps.text(state.settings.locale),
+            TextKey::MicLevelCaps.text(state.settings.locale),
             p.muted,
         ))
         .child(level_meter(state, p, 88.0))

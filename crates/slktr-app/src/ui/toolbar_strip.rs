@@ -11,7 +11,7 @@ use super::learn::KeyModeControl;
 use super::theme::{
     CONTROL_H_SMALL, HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, panel_col,
 };
-use super::tooltip::{TooltipExt, tr};
+use super::tooltip::TooltipExt;
 use crate::State;
 use crate::preset::LayoutMode;
 use crate::transfer::Tab;
@@ -49,7 +49,7 @@ fn filter_chip<F>(
     state: &State,
     key: &'static str,
     caption: &str,
-    (accessible, spanish): (&'static str, &'static str),
+    accessible: TextKey,
     active: bool,
     accent: Color,
     on_press: F,
@@ -61,7 +61,7 @@ where
     let locale = state.settings.locale;
     text_button(
         TextButton {
-            label: tr(accessible, spanish).get(locale).to_owned(),
+            label: accessible.text(locale).to_owned(),
             height: Some(CONTROL_H_SMALL),
             min_height: Some(CONTROL_H_SMALL),
             pad_x: 6.0,
@@ -72,7 +72,7 @@ where
         },
         TextButtonColors::solid(p, active, accent),
     )
-    .text_tooltip(tr(accessible, spanish), None)
+    .text_tooltip(accessible.say(), None)
     .on_press(move |state: &mut State| on_press(state))
 }
 
@@ -173,10 +173,7 @@ fn left_panel(state: &State, p: &Palette) -> El {
                     state,
                     "library-key-match",
                     &key_caption,
-                    (
-                        "Toggle key match filter",
-                        "Activar o quitar el filtro de tonalidad",
-                    ),
+                    TextKey::ToolbarToggleKeyMatchTip,
                     state.library_key_match_only,
                     p.green,
                     |state| state.library_toggle_key_match(),
@@ -185,10 +182,7 @@ fn left_panel(state: &State, p: &Palette) -> El {
                     state,
                     "library-bpm-match",
                     &bpm_caption,
-                    (
-                        "Toggle BPM window filter",
-                        "Activar o quitar el filtro de BPM",
-                    ),
+                    TextKey::ToolbarToggleBpmWindowTip,
                     state.library_bpm_window_active,
                     p.amber,
                     |state| state.library_toggle_bpm_window(),
@@ -316,11 +310,8 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
             )
             .keyed_tooltip(
                 ActionId::LibraryImportCrate,
-                tr("Import and export", "Importar y exportar"),
-                tr(
-                    "Bring in or hand over a library of another DJ program.",
-                    "Trae o entrega una biblioteca de otro programa de DJ.",
-                ),
+                TextKey::ToolbarImportAndExport.say(),
+                TextKey::ToolbarBringInOrHandOverA.say(),
             )
             .on_press(|state: &mut State| state.open_transfer(Tab::Import))
             .key_mode_press(state, ActionId::LibraryImportCrate),
@@ -329,7 +320,7 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
             action(
                 "library-analyze",
                 if active {
-                    TextKey::CancelButton.text(locale)
+                    TextKey::CommonCancelButton.text(locale)
                 } else {
                     TextKey::LibraryAnalyze.text(locale)
                 },
@@ -343,9 +334,9 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
             .tooltip_with_note(
                 TooltipId::LibraryAnalyze,
                 if active {
-                    tr("Click to cancel.", "Haz clic para cancelar.")
+                    TextKey::ToolbarClickToCancel.say()
                 } else {
-                    tr("Click to start.", "Haz clic para empezar.")
+                    TextKey::ToolbarClickToStart.say()
                 },
             )
             .on_press(State::toggle_analysis)

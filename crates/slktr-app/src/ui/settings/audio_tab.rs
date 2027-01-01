@@ -9,16 +9,15 @@ use crate::ipc_host::AudioEngineState;
 use crate::ui::audio_settings::{AudioRoutingUiState, Slot, buffer_hint, rate_mismatch_note};
 use crate::ui::controls::{dropdown_trigger, wheel_notches};
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
-use crate::ui::tooltip::{TooltipExt, tr};
+use crate::ui::tooltip::TooltipExt;
 use crate::{DropdownId, State};
 use rune::{Cursor, Drag, El, Phase, Tx, WheelEvent, col, el, row};
 use slktr_core::asio_detect::{
     ASIO4ALL_URL, AudioBackend, FLEXASIO_URL, SLKTR_ASIO_GUIDE_URL, asio_status_copy,
 };
 use slktr_core::audio::track::ENGINE_RATE;
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ipc::protocol::{AudioStatusResult, HotplugState};
 use slktr_ui::badge::{Badge, badge};
@@ -90,7 +89,11 @@ fn device_button(state: &State, p: &Palette, ui: &AudioRoutingUiState, slot: Slo
         p,
         DeviceButton {
             key: format!("audio-settings-{}-device", slot.id()),
-            label: TextKey::UiSlotDevice.with(locale, &[slot.name().get(locale), caption]),
+            label: say::SettingsAudioSlotDevice {
+                slot: slot.name().get(locale),
+                device: caption,
+            }
+            .with(locale),
             value: caption.to_owned(),
             open: state.dropdown_is_open(id),
             off: AudioRoutingUiState::route(&ui.draft, slot).is_none(),
@@ -165,7 +168,7 @@ fn backend_switcher(
         p,
         "audio-settings-backend-wasapi",
         "WASAPI",
-        TextKey::UiWasapiAudioBackend.text(locale),
+        TextKey::SettingsAudioWasapiAudioBackend.text(locale),
         ui.backend == AudioBackend::Wasapi,
         TooltipId::AudioBackendWasapi,
         false,
@@ -180,9 +183,9 @@ fn backend_switcher(
         "audio-settings-backend-asio",
         "ASIO",
         if first.is_some() {
-            TextKey::UiAsioAudioBackend.text(locale)
+            TextKey::SettingsAudioAsioAudioBackend.text(locale)
         } else {
-            TextKey::UiAsioAudioBackendUnavailableInThis.text(locale)
+            TextKey::SettingsAudioAsioAudioBackendUnavailableInThis.text(locale)
         },
         ui.backend == primary,
         if first.is_some() {
@@ -198,7 +201,7 @@ fn backend_switcher(
             p,
             "audio-settings-backend-asio-sdk",
             sdk.caption(),
-            TextKey::UiAsioAudioBackendThroughTheSteinberg.text(locale),
+            TextKey::SettingsAudioAsioAudioBackendThroughTheSteinberg.text(locale),
             ui.backend == sdk,
             TooltipId::AudioBackendAsioSdk,
             false,
@@ -243,7 +246,7 @@ fn asio_section(p: &Palette, state: &State) -> El {
     let show_install_links = copy.show_driver_links;
 
     let drivers_text = if probing || probe.is_none() {
-        TextKey::UiScanning.text(locale).to_owned()
+        TextKey::SettingsAudioScanning.text(locale).to_owned()
     } else if drivers.is_empty() {
         TextKey::AudioNoAsio.text(locale).to_owned()
     } else {
@@ -429,7 +432,7 @@ fn device_section(
 ) -> El {
     let locale = state.settings.locale;
     let connected = match &status.output {
-        Some(output) => TextKey::AudioConnected.with(locale, &[output]),
+        Some(output) => say::AudioConnected { device: output }.with(locale),
         None => TextKey::AudioNoOutput.text(locale).to_owned(),
     };
     col()
@@ -488,7 +491,10 @@ fn rate_section(
 ) -> El {
     let locale = state.settings.locale;
     let latency = match status.output_latency_ms {
-        Some(ms) => TextKey::AudioEstimatedLatency.with(locale, &[&format!("{ms:.1}")]),
+        Some(ms) => say::AudioEstimatedLatency {
+            ms: format!("{ms:.1}"),
+        }
+        .with(locale),
         None => buffer_hint(ui.draft.buffer_frames, ui.draft_rate())
             .get(locale)
             .to_owned(),
@@ -543,7 +549,12 @@ fn booth_control(state: &State, p: &Palette) -> El {
     let track = el()
         .key("settings-booth-gain")
         .role("slider")
-        .label(TextKey::UiBoothGainDB.with(state.settings.locale, &[&format!("{:+.1}", db)]))
+        .label(
+            say::SettingsAudioBoothGainDB {
+                db: format!("{:+.1}", db),
+            }
+            .with(state.settings.locale),
+        )
         .w(SLIDER_W)
         .h(16.0)
         .shrink_by(0.0)
@@ -568,11 +579,8 @@ fn booth_control(state: &State, p: &Palette) -> El {
             true
         })
         .text_tooltip(
-            tr("Booth gain", "Ganancia de cabina"),
-            Some(tr(
-                "Trims the booth output. Double-click for 0 dB.",
-                "Ajusta la salida de cabina. Doble clic para 0 dB.",
-            )),
+            TextKey::SettingsAudioBoothGain.say(),
+            Some(TextKey::SettingsAudioTrimsTheBoothOutputDoubleClick.say()),
         )
         .child(el().absolute(0.0, 7.0).size(SLIDER_W, 2.0).fill(p.line))
         .child(
@@ -608,7 +616,10 @@ impl State {
         }
         self.settings.deck_mixer.split_mono_cue = on;
         if let Err(error) = self.save_mixer_choice() {
-            self.status = say!(TextKey::StatusSettingsSaveFailed, reason(&error));
+            self.status = say::StatusSettingsSaveFailed {
+                error: reason(&error),
+            }
+            .say();
         }
     }
 }
@@ -625,19 +636,16 @@ fn split_control(state: &State, p: &Palette) -> El {
             key: "settings-split-mono".to_owned(),
             label: TextKey::AudioSplitMono.text(locale).to_owned(),
             on,
-            on_label: TextKey::SwitchOn.text(locale).to_owned(),
-            off_label: TextKey::SwitchOff.text(locale).to_owned(),
+            on_label: TextKey::CommonSwitchOn.text(locale).to_owned(),
+            off_label: TextKey::CommonSwitchOff.text(locale).to_owned(),
             disabled: false,
             accent: None,
         },
         State::toggle_cue_split_saved,
     )
     .text_tooltip(
-        tr("Split-mono cueing", "Escucha en mono dividido"),
-        Some(tr(
-            "Master in the left ear, cue in the right.",
-            "Máster en el oído izquierdo, escucha en el derecho.",
-        )),
+        TextKey::SettingsAudioSplitMonoCueing.say(),
+        Some(TextKey::SettingsAudioMasterInTheLeftEarCue.say()),
     );
     row()
         .grow(1.0)
@@ -647,7 +655,7 @@ fn split_control(state: &State, p: &Palette) -> El {
         .gap(8.0)
         .child(
             label(
-                TextKey::UiSplitMono.text(locale),
+                TextKey::SettingsAudioSplitMono.text(locale),
                 TYPE_BUTTON_SMALL,
                 500.0,
                 p.muted,
@@ -683,12 +691,12 @@ fn capture_of(state: &State, slot: Slot) -> Option<&CaptureState> {
 
 fn slot_name(locale: Locale, slot: Slot) -> &'static str {
     match slot {
-        Slot::Master => TextKey::UiStemMaster.text(locale),
+        Slot::Master => TextKey::CommonStemMaster.text(locale),
         Slot::Cue => TextKey::AudioCuePhones.text(locale),
         Slot::Booth => "Booth",
         Slot::DeckA => TextKey::DeckNamedA.text(locale),
         Slot::DeckB => TextKey::DeckNamedB.text(locale),
-        Slot::Mic => TextKey::UiStemMic.text(locale),
+        Slot::Mic => TextKey::CommonStemMic.text(locale),
     }
 }
 
@@ -799,8 +807,11 @@ fn banner(
             waiting = true;
             lines.push((
                 p.amber,
-                TextKey::UiInWaitingForInputCheckThe
-                    .with(locale, &[slot_name(locale, slot), &pair.to_string()]),
+                say::SettingsAudioInWaitingForInputCheckThe {
+                    input: slot_name(locale, slot),
+                    pair: pair.to_string(),
+                }
+                .with(locale),
             ));
         }
     }
@@ -866,12 +877,12 @@ fn banner(
             button(
                 p,
                 "settings-audio-diagnostics",
-                TextKey::UiDiagnostics.text(locale),
+                TextKey::SettingsAudioDiagnostics.text(locale),
                 false,
                 true,
                 |state| state.select_settings_tab(SettingsTab::Diagnostics),
             )
-            .text_tooltip(tr("Open Diagnostics", "Abrir Diagnóstico"), None),
+            .text_tooltip(TextKey::SettingsAudioOpenDiagnostics.say(), None),
         );
     }
     actions = actions.child(el().grow(1.0).min_w(0.0));

@@ -77,9 +77,9 @@ fn fx_hold_paddle(state: &State, p: &Palette, deck: usize, accent: Color) -> El 
         p,
         format!("dj-master-deck-{deck}-hold"),
         if deck == 0 {
-            TextKey::UiDeckAFxHoldMomentary.text(state.settings.locale)
+            TextKey::MixerDeckAFxHoldMomentary.text(state.settings.locale)
         } else {
-            TextKey::UiDeckBFxHoldMomentary.text(state.settings.locale)
+            TextKey::MixerDeckBFxHoldMomentary.text(state.settings.locale)
         },
         state.fx_hold_active(deck),
         accent,
@@ -106,9 +106,9 @@ fn side_column_header(state: &State, p: &Palette, deck: usize) -> El {
     let fx_badge = text_button(
         TextButton {
             label: if deck == 0 {
-                TextKey::UiDeckAFx.text(state.settings.locale)
+                TextKey::MixerDeckAFx.text(state.settings.locale)
             } else {
-                TextKey::UiDeckBFx.text(state.settings.locale)
+                TextKey::MixerDeckBFx.text(state.settings.locale)
             }
             .to_owned(),
             width: Some(22.0),
@@ -138,9 +138,9 @@ fn side_column_header(state: &State, p: &Palette, deck: usize) -> El {
         .child(
             col().grow(1.0).min_w(0.0).items_start().child(label(
                 if enabled {
-                    TextKey::SwitchOn
+                    TextKey::CommonSwitchOn
                 } else {
-                    TextKey::SwitchOff
+                    TextKey::CommonSwitchOff
                 }
                 .text(state.settings.locale),
                 9.0,
@@ -344,9 +344,9 @@ fn phones(state: &State, p: &Palette, d: usize) -> El {
     })
     .role("button")
     .label(if d == 0 {
-        TextKey::UiCueDeckA.text(state.settings.locale)
+        TextKey::MixerCueDeckA.text(state.settings.locale)
     } else {
-        TextKey::UiCueDeckB.text(state.settings.locale)
+        TextKey::MixerCueDeckB.text(state.settings.locale)
     })
     .tooltip(TooltipId::MixerChannelCue)
     .checked(on)
@@ -380,7 +380,7 @@ fn cue_pills(state: &State, p: &Palette) -> El {
             CUE_PILL_H,
             State::toggle_cue_split_saved,
         )
-        .label(TextKey::UiSplitCue.text(state.settings.locale))
+        .label(TextKey::MixerSplitCue.text(state.settings.locale))
         .tooltip(TooltipId::MixerSplitCue)
         .w(44.)
         .learn_press(state, ParamId::CUE_SPLIT_MONO)

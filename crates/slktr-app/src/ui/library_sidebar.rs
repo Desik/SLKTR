@@ -15,7 +15,7 @@ use crate::track_meta::{LibrarySidebarItem, LibrarySidebarSelection};
 use crate::{LibraryMenu, State};
 use rune::{Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Tx, col, el, icon, row, text_input};
 use slktr_core::actions::ActionId;
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 
@@ -148,7 +148,11 @@ fn nav_row(
 ) -> El {
     let selected = state.library_selection == selection;
     let key = sidebar_key(&selection);
-    let accessible = TextKey::UiTracks.with(state.settings.locale, &[caption, &count.to_string()]);
+    let accessible = say::LibraryTracksText {
+        name: caption,
+        count,
+    }
+    .with(state.settings.locale);
     let selection_for_press = selection.clone();
     let mut shell = sidebar_row_shell(p, key, accessible, selected, row_h).on_press(
         move |state: &mut State| {
@@ -165,11 +169,15 @@ fn nav_row(
     shell = match tip {
         Some(tip) => shell.tooltip_with_note(
             tip,
-            TextKey::UiTracks.with(state.settings.locale, &[caption, &count.to_string()]),
+            say::LibraryTracksText {
+                name: caption,
+                count,
+            }
+            .with(state.settings.locale),
         ),
         None => shell.dynamic_tooltip(
             caption,
-            Some(TextKey::ExportManyTracks.with(state.settings.locale, &[&count.to_string()])),
+            Some(say::RecordingExportTracks { count }.with(state.settings.locale)),
         ),
     };
     let caption_label = match selection {
@@ -209,9 +217,9 @@ fn expand_button(
         .label(format!(
             "{} {}",
             if item.expanded {
-                TextKey::UiCollapse.text(locale)
+                TextKey::LibraryCollapse.text(locale)
             } else {
-                TextKey::UiExpand.text(locale)
+                TextKey::LibraryExpand.text(locale)
             },
             item.label
         ))
@@ -244,10 +252,11 @@ fn tree_row(
 ) -> El {
     let selected = state.library_selection == item.selection;
     let key = sidebar_key(&item.selection);
-    let accessible = TextKey::UiTracks.with(
-        state.settings.locale,
-        &[&item.label.to_string(), &item.count.to_string()],
-    );
+    let accessible = say::LibraryTracksText {
+        name: &item.label,
+        count: item.count,
+    }
+    .with(state.settings.locale);
     let selection_for_press = item.selection.clone();
     let mut row_el = sidebar_row_shell(p, key.clone(), accessible, selected, row_h)
         .on_press(move |state: &mut State| {
@@ -293,7 +302,7 @@ fn tree_row(
     row_el
         .dynamic_tooltip(
             item.label.clone(),
-            Some(TextKey::ExportManyTracks.with(state.settings.locale, &[&item.count.to_string()])),
+            Some(say::RecordingExportTracks { count: item.count }.with(state.settings.locale)),
         )
         .child(
             super::theme::reading_label(
@@ -318,9 +327,9 @@ fn crate_edit_row(state: &State, p: &Palette, renaming: bool, row_h: f32) -> El 
     let input = text_input(&state.library_new_crate_edit, style)
         .key(CRATE_EDIT_INPUT_KEY)
         .label(if renaming {
-            TextKey::UiRenameCrate.text(locale)
+            TextKey::LibraryRenameCrate.text(locale)
         } else {
-            TextKey::UiNewCrateName.text(locale)
+            TextKey::LibraryNewCrateName.text(locale)
         })
         .single_line()
         .select_all_on_focus(true)
@@ -536,16 +545,22 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
             let selected = state.library_selection == selection;
             let key = sidebar_key(&selection);
             let count = state.smart_crate_count(&smart_crate.id);
-            let accessible = TextKey::UiTracks
-                .with(locale, &[&smart_crate.name.to_string(), &count.to_string()]);
+            let accessible = say::LibraryTracksText {
+                name: &smart_crate.name,
+                count,
+            }
+            .with(locale);
             let selection_for_press = selection.clone();
             let menu = LibraryMenu::SmartCrate(smart_crate.id.clone());
             section = section.child(
                 sidebar_row_shell(p, key, accessible, selected, row_h)
                     .tooltip_with_note(
                         TooltipId::LibraryCrateItem,
-                        TextKey::UiTracks
-                            .with(locale, &[&smart_crate.name.to_string(), &count.to_string()]),
+                        say::LibraryTracksText {
+                            name: &smart_crate.name,
+                            count,
+                        }
+                        .with(locale),
                     )
                     .on_press(move |state: &mut State| {
                         state.library_select_sidebar(selection_for_press.clone());
@@ -706,7 +721,7 @@ pub(crate) fn library_sidebar(state: &State) -> El {
             p,
             "library-sidebar-new-crate",
             &NEW_CRATE,
-            TextKey::UiCreateNewCrate.text(state.settings.locale),
+            TextKey::LibraryCreateNewCrate.text(state.settings.locale),
             TooltipId::LibraryNewCrate,
             tight,
             |state, tx| {

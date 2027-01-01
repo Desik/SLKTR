@@ -19,7 +19,7 @@ use crate::preset::{LayoutMode, ModuleKind, UnitSlotId};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
 use slktr_core::actions::ActionId;
 use slktr_core::audio::filter::lfo_division_label;
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use slktr_ui::layout::{SlotClass, SlotGrid, slot_rows};
@@ -242,10 +242,11 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
                     .center()
                     .tooltip_with_note(
                         TooltipId::MixerIsoKill,
-                        TextKey::UiDeck.with(
-                            state.settings.locale,
-                            &[(if deck == 0 { "A" } else { "B" }), band_label],
-                        ),
+                        say::PanelsDeck {
+                            deck: (if deck == 0 { "A" } else { "B" }),
+                            band: band_label,
+                        }
+                        .with(state.settings.locale),
                     )
                     .learn_press(state, ParamId::BAND_KILLS[deck][index])
                     .key_mode_press(
@@ -276,7 +277,7 @@ fn band_strip(state: &State, deck: usize, index: usize) -> El {
                     .learn_press(state, ParamId::BAND_KILL_MOMENTARIES[deck][index])
                     .tooltip_with_note(
                         TooltipId::MixerIsoKill,
-                        TextKey::UiHoldToCutReleaseToBring.text(state.settings.locale),
+                        TextKey::PanelsHoldToCutReleaseToBring.text(state.settings.locale),
                     )
                     .key_mode_press(
                         state,
@@ -296,24 +297,24 @@ pub(crate) fn deck_isolator(state: &State, deck: usize) -> El {
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let accent = if deck == 0 { p.deck_a } else { p.deck_b };
     let deck_caption = if deck == 0 {
-        TextKey::UiDeckACaps.text(state.settings.locale)
+        TextKey::CommonDeckACaps.text(state.settings.locale)
     } else {
-        TextKey::UiDeckBCaps.text(state.settings.locale)
+        TextKey::CommonDeckBCaps.text(state.settings.locale)
     };
     let mode = state.params.isolator_mode();
     let bands = mode.control_bands();
     let title = if single {
         if bands.len() == 3 {
-            TextKey::UiThreeWayIsolatorCaps
+            TextKey::PanelsThreeWayIsolatorCaps
                 .text(state.settings.locale)
                 .to_owned()
         } else {
-            TextKey::UiFourWayIsolatorCaps
+            TextKey::PanelsFourWayIsolatorCaps
                 .text(state.settings.locale)
                 .to_owned()
         }
     } else {
-        TextKey::UiIsolatorCaps.with(state.settings.locale, &[deck_caption])
+        say::PanelsIsolatorCaps { mode: deck_caption }.with(state.settings.locale)
     };
     let strips = row()
         .w_full()
@@ -387,13 +388,13 @@ fn bay_volume_fader(state: &State, p: &Palette, deck: usize) -> El {
     let (title, accessible_name, tick_x) = if deck == 0 {
         (
             "A VOL",
-            TextKey::UiDeckAVolume.text(state.settings.locale),
+            TextKey::PanelsDeckAVolume.text(state.settings.locale),
             29.0,
         )
     } else {
         (
             "B VOL",
-            TextKey::UiDeckBVolume.text(state.settings.locale),
+            TextKey::PanelsDeckBVolume.text(state.settings.locale),
             7.0,
         )
     };
@@ -746,10 +747,11 @@ pub(super) fn module_header(
         .filter_map(|(slot, preset_index)| {
             let preset_name = module.presets().get(preset_index)?.name;
             let active = active_index == Some(preset_index);
-            let label = TextKey::UiFavorite.with(
-                state.settings.locale,
-                &[&(slot + 1).to_string(), preset_name],
-            );
+            let label = say::PanelsFavorite {
+                slot: slot + 1,
+                preset: preset_name,
+            }
+            .with(state.settings.locale);
             Some(
                 favorite_number_button(
                     p,
@@ -765,7 +767,7 @@ pub(super) fn module_header(
                 .dynamic_tooltip(
                     label,
                     Some(
-                        TextKey::UiRecallThisStarredPreset
+                        TextKey::PanelsRecallThisStarredPreset
                             .text(state.settings.locale)
                             .to_owned(),
                     ),
@@ -869,12 +871,12 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
             )
             .radius(HARDWARE_RADIUS + 2.0)
             .on_press(|state: &mut State| state.tap_tempo())
-            .label(TextKey::KeyActionTempoTap.text(state.settings.locale))
+            .label(TextKey::ShortcutActionTempoTap.text(state.settings.locale))
             .learn_press(state, MidiAction::TapTempo)
             .dynamic_tooltip(
-                TextKey::KeyActionTempoTap.text(state.settings.locale),
+                TextKey::ShortcutActionTempoTap.text(state.settings.locale),
                 Some(
-                    TextKey::UiTapInTimeWithTheMusic
+                    TextKey::PanelsTapInTimeWithTheMusic
                         .text(state.settings.locale)
                         .to_owned(),
                 ),
@@ -901,7 +903,7 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     .on_press(move |state: &mut State| {
         state.set_param(ParamId::ECHO_TIME_MODE, if clean { 0.0 } else { 1.0 })
     })
-    .label(TextKey::UiToggleTapeEchoTapeOrClean.text(state.settings.locale))
+    .label(TextKey::PanelsToggleTapeEchoTapeOrClean.text(state.settings.locale))
     .learn_press(state, ParamId::ECHO_TIME_MODE)
     .tooltip(if clean {
         TooltipId::FxTapeEchoModeClean
@@ -921,12 +923,12 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
         7.5,
         |state| state.toggle_echo_clock_sync(),
     )
-    .label(TextKey::UiLockTapeEchoToTheMaster.text(state.settings.locale))
+    .label(TextKey::PanelsLockTapeEchoToTheMaster.text(state.settings.locale))
     .learn_press(state, ParamId::ECHO_CLOCK_SYNC)
     .dynamic_tooltip(
-        TextKey::UiEchoClock.text(state.settings.locale),
+        TextKey::PanelsEchoClock.text(state.settings.locale),
         Some(
-            TextKey::UiFollowTheTempoOfTheMaster
+            TextKey::PanelsFollowTheTempoOfTheMaster
                 .text(state.settings.locale)
                 .to_owned(),
         ),
@@ -945,9 +947,9 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     )
     .learn_press(state, ParamId::ECHO_SYNC)
     .dynamic_tooltip(
-        TextKey::KeyActionEchoSync.text(state.settings.locale),
+        TextKey::ShortcutActionEchoSync.text(state.settings.locale),
         Some(
-            TextKey::UiLockTheEchoTimeToThe
+            TextKey::PanelsLockTheEchoTimeToThe
                 .text(state.settings.locale)
                 .to_owned(),
         ),
@@ -968,7 +970,7 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
     .learn_press(state, ParamId::ECHO_DIVISION)
     .tooltip_with_note(
         TooltipId::FxTapeEchoTime,
-        TextKey::UiBeatLengthUsedWhenSyncIs.text(state.settings.locale),
+        TextKey::PanelsBeatLengthUsedWhenSyncIs.text(state.settings.locale),
     );
 
     let ping_pong_button = stack_button(
@@ -982,12 +984,12 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
         7.5,
         |state| state.toggle_param(ParamId::ECHO_PING_PONG),
     )
-    .label(TextKey::UiToggleTapeEchoPingPongStereo.text(state.settings.locale))
+    .label(TextKey::PanelsToggleTapeEchoPingPongStereo.text(state.settings.locale))
     .learn_press(state, ParamId::ECHO_PING_PONG)
     .dynamic_tooltip(
-        TextKey::KeyActionEchoPingPong.text(state.settings.locale),
+        TextKey::ShortcutActionEchoPingPong.text(state.settings.locale),
         Some(
-            TextKey::UiBounceTheRepeatsBetweenLeftAnd
+            TextKey::PanelsBounceTheRepeatsBetweenLeftAnd
                 .text(state.settings.locale)
                 .to_owned(),
         ),
@@ -1014,7 +1016,7 @@ fn echo_section(state: &State, p: &Palette, dial: f32) -> El {
                 grid_cell([stacked_compact_knob(
                     state,
                     "echo-time",
-                    TextKey::UiTimeCaps.text(state.settings.locale),
+                    TextKey::CommonTimeCaps.text(state.settings.locale),
                     ParamId::ECHO_TIME_MS,
                     green_accent,
                     compact_dial,
@@ -1126,9 +1128,9 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
     .center()
     .learn_press(state, ParamId::REVERB_TYPE)
     .dynamic_tooltip(
-        TextKey::KeyActionReverbType.text(state.settings.locale),
+        TextKey::ShortcutActionReverbType.text(state.settings.locale),
         Some(
-            TextKey::UiSwitchBetweenSpringAndRoomReverb
+            TextKey::PanelsSwitchBetweenSpringAndRoomReverb
                 .text(state.settings.locale)
                 .to_owned(),
         ),
@@ -1147,12 +1149,12 @@ fn reverb_section(state: &State, p: &Palette, dial: f32) -> El {
     .px(0.0)
     .py(0.0)
     .center()
-    .label(TextKey::UiKillBypassMasterWetFxReturn.text(state.settings.locale))
+    .label(TextKey::PanelsKillBypassMasterWetFxReturn.text(state.settings.locale))
     .learn_press(state, ParamId::FX_RETURN_KILL)
     .dynamic_tooltip(
-        TextKey::KeyActionFxKill.text(state.settings.locale),
+        TextKey::ShortcutActionFxKill.text(state.settings.locale),
         Some(
-            TextKey::UiSilenceAllEffectReturns
+            TextKey::PanelsSilenceAllEffectReturns
                 .text(state.settings.locale)
                 .to_owned(),
         ),
@@ -1257,7 +1259,7 @@ fn filter_routing_button(state: &State, p: &Palette, master: bool, width: f32) -
         if master {
             "MASTER"
         } else {
-            TextKey::UiMusicCaps.text(state.settings.locale)
+            TextKey::PanelsMusicCaps.text(state.settings.locale)
         },
         master,
         p.amber,
@@ -1268,9 +1270,9 @@ fn filter_routing_button(state: &State, p: &Palette, master: bool, width: f32) -
     )
     .learn_press(state, ParamId::DUB_FILTER_ROUTING)
     .dynamic_tooltip(
-        TextKey::KeyActionFilterRouting.text(state.settings.locale),
+        TextKey::ShortcutActionFilterRouting.text(state.settings.locale),
         Some(
-            TextKey::UiFilterTheMusicOnlyOrThe
+            TextKey::PanelsFilterTheMusicOnlyOrThe
                 .text(state.settings.locale)
                 .to_owned(),
         ),
@@ -1632,9 +1634,9 @@ fn siren_trigger_stack(state: &State, p: &Palette) -> El {
             )
             .learn_press(state, ParamId::SIREN_LATCH)
             .dynamic_tooltip(
-                TextKey::KeyActionSirenLatch.text(state.settings.locale),
+                TextKey::ShortcutActionSirenLatch.text(state.settings.locale),
                 Some(
-                    TextKey::UiKeepTheSirenSoundingUntilYou
+                    TextKey::PanelsKeepTheSirenSoundingUntilYou
                         .text(state.settings.locale)
                         .to_owned(),
                 ),
@@ -1716,7 +1718,7 @@ fn siren_wave_stack(state: &State, p: &Palette) -> El {
                     .learn_press(state, ParamId::SIREN_LFO_SHAPE)
                     .tooltip_with_note(
                         TooltipId::FxDubSirenMode,
-                        TextKey::UiShapeOfTheWobble.text(state.settings.locale),
+                        TextKey::PanelsShapeOfTheWobble.text(state.settings.locale),
                     )
                     .key_mode_press(state, ActionId::CycleSirenLfoWave),
                 ),

@@ -10,9 +10,8 @@ use slktr_core::audio::dvs::{
     LockState as CoreLockState, PhonoEq, SignalLossPolicy as CoreSignalLossPolicy, TimecodeId,
 };
 use slktr_core::i18n::Text;
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::preset::AppSettings;
-use slktr_core::say;
 use slktr_ipc::protocol::{
     DeckId, DvsCalibrateAction, DvsCalibrateResult, DvsCalibrationState as IpcCalibrationState,
     DvsDeckStatus, DvsDeckSummary, DvsLockState, DvsMode as IpcDvsMode, DvsSignalLossPolicy,
@@ -385,10 +384,10 @@ impl State {
 
     /// Row 1 hardware input readout for regular LIVE input: `LIVE INPUT · Ch 1/2`.
     pub(crate) fn live_input_title(&self, deck: usize) -> String {
-        TextKey::UiLiveInputCh.with(
-            self.settings.locale,
-            &[&self.hardware_input_pair_label(deck)],
-        )
+        say::DvsLiveInputCh {
+            channels: self.hardware_input_pair_label(deck),
+        }
+        .with(self.settings.locale)
     }
 
     /// Row 1 hardware input readout for DVS THRU:
@@ -418,7 +417,7 @@ impl State {
     pub(crate) fn select_dvs_mode(&mut self, deck: usize, mode: CoreDvsMode) {
         let deck = deck.min(1);
         if !self.settings.dvs_enabled {
-            self.status = TextKey::SayDvsIsOffTurnOnEnable.into();
+            self.status = TextKey::MessageDvsIsOffTurnOnEnable.into();
             return;
         }
         self.dvs_preview[deck] = None;
@@ -494,11 +493,11 @@ impl State {
         } else {
             "ABS"
         };
-        self.status = say!(
-            TextKey::SayDvsTimecodeLockReArmed,
-            crate::deck_text(deck),
-            &mode
-        );
+        self.status = say::MessageDvsTimecodeLockReArmed {
+            deck: crate::deck_text(deck),
+            mode: &mode,
+        }
+        .say();
     }
 
     /// Switches a deck cleanly back to internal control (`DvsMode::Int`).
@@ -508,7 +507,10 @@ impl State {
         let mut next = self.dvs_settings(deck);
         next.mode = CoreDvsMode::Int;
         self.apply_dvs_settings(deck, next);
-        self.status = say!(TextKey::SayDvsIntControl, crate::deck_text(deck));
+        self.status = say::MessageDvsIntControl {
+            deck: crate::deck_text(deck),
+        }
+        .say();
     }
 
     /// Turns DVS on or off for the whole app. Turning it off returns both decks to INT, stops a
@@ -536,9 +538,9 @@ impl State {
             }
         }
         self.status = if enabled {
-            TextKey::SayDvsIsOnChooseIntAbs.into()
+            TextKey::MessageDvsIsOnChooseIntAbs.into()
         } else {
-            TextKey::SayDvsIsOffBothDecksAre.into()
+            TextKey::MessageDvsIsOffBothDecksAre.into()
         };
         #[cfg(not(test))]
         {
@@ -550,7 +552,7 @@ impl State {
     /// a press must not start a mode the screen does not show.
     pub(crate) fn midi_dvs_mode(&mut self, deck: usize, mode: CoreDvsMode) {
         if !self.settings.dvs_enabled {
-            self.status = TextKey::SayDvsIsOffTurnOnEnable.into();
+            self.status = TextKey::MessageDvsIsOffTurnOnEnable.into();
             return;
         }
         self.select_dvs_mode(deck, mode);

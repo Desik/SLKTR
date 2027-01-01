@@ -4,6 +4,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// The translation gate. It also runs alone, before the app is built.
+#[path = "../../slktr-core/tests/locale_gate.rs"]
+mod locale_gate;
+
 fn app_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -277,93 +281,44 @@ fn slktr_ui_has_zero_slktr_dependencies() {
     );
 }
 
+/// Text that nothing shows would be translated for nothing. Tooltips, controls and reasons have
+/// their own checks.
 #[test]
-fn every_text_key_has_two_usable_translations_and_a_reference() {
-    use slktr_core::i18n::TextKey;
-    use slktr_core::tooltips::Locale;
+fn every_text_has_a_reference() {
     use std::collections::HashSet;
 
-    fn placeholders(template: &str) -> Vec<usize> {
-        let mut indices: Vec<_> = template
-            .split('{')
-            .skip(1)
-            .map(|part| {
-                let (index, _) = part
-                    .split_once('}')
-                    .expect("placeholder has a closing brace");
-                index.parse().expect("placeholder index is a number")
-            })
-            .collect();
-        indices.sort_unstable();
-        indices.dedup();
-        indices
-    }
-
     let mut referenced = HashSet::new();
-    visit_rs_files(
-        &app_root().join("crates/slktr-app/src"),
-        &mut |_, source| {
-            for (index, prefix) in source.match_indices("TextKey::") {
-                let name: String = source[index + prefix.len()..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                referenced.insert(name);
-            }
-        },
-    );
-
-    for &key in TextKey::ALL {
-        let en = key.text(Locale::En);
-        let es = key.text(Locale::Es);
-        assert!(!en.trim().is_empty() && !es.trim().is_empty(), "{key:?}");
-        let slots = placeholders(en);
-        assert_eq!(slots, placeholders(es), "{key:?}");
-        assert!(slots.iter().copied().eq(0..slots.len()), "{key:?}");
-        assert!(
-            referenced.contains(&format!("{key:?}")),
-            "{key:?} is unused"
+    for name in ["slktr-core", "slktr-app", "slktr-hwtest"] {
+        visit_rs_files(
+            &app_root().join("crates").join(name).join("src"),
+            &mut |_, source| {
+                for prefix in ["TextKey::", "say::"] {
+                    for (index, _) in source.match_indices(prefix) {
+                        let name: String = source[index + prefix.len()..]
+                            .chars()
+                            .take_while(char::is_ascii_alphanumeric)
+                            .collect();
+                        referenced.insert(name);
+                    }
+                }
+            },
         );
     }
-}
-
-#[test]
-fn every_tooltip_has_text_and_falls_back_to_english() {
-    use slktr_core::tooltips::{Locale, TooltipId, tooltip_for};
-
-    for &id in TooltipId::ALL {
-        for locale in [Locale::En, Locale::Es] {
-            let spec = tooltip_for(id, locale);
-            assert!(
-                !spec.title.trim().is_empty() && !spec.detail.trim().is_empty(),
-                "{id:?} has no tooltip text for {locale:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn every_tooltip_has_explicit_spanish_translation() {
-    use slktr_core::tooltips::{Locale, TooltipId, localized_spec};
-
-    for &id in TooltipId::ALL {
-        let en = localized_spec(id, Locale::En).expect("English spec must exist");
-        let es = localized_spec(id, Locale::Es)
-            .unwrap_or_else(|| panic!("{id:?} is missing a Locale::Es translation"));
-        assert!(
-            !es.title.trim().is_empty() && !es.detail.trim().is_empty(),
-            "{id:?} has blank Locale::Es title or detail"
-        );
-        assert_ne!(
-            (es.title, es.detail),
-            (en.title, en.detail),
-            "{id:?} Locale::Es entry matches English silently"
-        );
-        assert_eq!(
-            es.shortcut, en.shortcut,
-            "{id:?} Locale::Es shortcut drifted from English"
-        );
-    }
+    let (english, _) = locale_gate::read_all();
+    let unused: Vec<_> = english
+        .entries
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| {
+            let own_check = ["tooltip.", "control.", "reason."]
+                .iter()
+                .any(|group| key.starts_with(group));
+            let stem = key.strip_suffix(".one").or(key.strip_suffix(".other"));
+            !own_check
+                && !referenced.contains(&locale_gate::locales::rust_name(stem.unwrap_or(key)))
+        })
+        .collect();
+    assert!(unused.is_empty(), "nothing shows these texts: {unused:#?}");
 }
 
 /// Every registered tooltip must be attached to a live control in `src/ui`, so unused entries
@@ -518,23 +473,11 @@ fn string_literals(source: &str) -> Vec<Literal> {
     found
 }
 
-/// Text that is drawn must come from the catalog, or sit beside its Spanish. This reads the text
+/// Text that is drawn must come from `locales/*.json`. This reads the text
 /// that the screen code gives straight to a function or a method. It does not see text that a
 /// constant, a tuple or a `match` arm hands on.
 #[test]
 fn the_screen_code_has_no_text_in_one_language() {
-    // These take both languages.
-    const PAIRS: &[&str] = &[
-        "tr",
-        "pick",
-        "t",
-        "named",
-        "identified",
-        "stepper",
-        "of",
-        "pair_button",
-        "step_button",
-    ];
     // These do not draw.
     const NOT_DRAWN: &[&str] = &[
         "Named",
@@ -584,7 +527,6 @@ fn the_screen_code_has_no_text_in_one_language() {
             let end = source.find("\n#[cfg(test)]\nmod ").unwrap_or(source.len());
             for Literal { line, text, call } in string_literals(&source[..end]) {
                 let skipped = call.is_empty()
-                    || PAIRS.contains(&call.as_str())
                     || NOT_DRAWN.contains(&call.as_str())
                     || SAME.contains(&text.as_str());
                 // Without the values, a sentence or a word still has small letters, and a space
@@ -615,7 +557,44 @@ fn the_screen_code_has_no_text_in_one_language() {
     );
     assert!(
         faults.is_empty(),
-        "give these a `TextKey`, or their Spanish beside them:\n{}",
+        "put these in locales/*.json and use their `TextKey`:\n{}",
+        faults.join("\n")
+    );
+}
+
+/// A translation in the code would not change with `locales/*.json`, and the next language would not
+/// have it.
+#[test]
+fn no_translation_sits_in_the_code() {
+    // Each language names itself, and a preset keeps its name.
+    const NAMES: &[&str] = &["Español", "Sonidero Clásico"];
+
+    let (english, others) = locale_gate::read_all();
+    let source: std::collections::HashSet<&str> = english.map().into_values().collect();
+    let translations: std::collections::HashSet<&str> = others
+        .iter()
+        .flat_map(|language| language.map())
+        .filter(|(_, text)| !source.contains(text) && (text.contains(' ') || !text.is_ascii()))
+        .map(|(_, text)| text)
+        .collect();
+    let mut faults = Vec::new();
+    visit_rs_files(&app_root().join("crates"), &mut |path, source| {
+        let place = path.to_string_lossy().replace('\\', "/");
+        if place.contains("/tests/") || place.ends_with("tests.rs") {
+            return;
+        }
+        let end = source.find("\n#[cfg(test)]\nmod ").unwrap_or(source.len());
+        for Literal { line, text, .. } in string_literals(&source[..end]) {
+            let accents = text.contains(|letter| "áéíóúñ¿¡ÁÉÍÓÚÑ".contains(letter));
+            if (accents || translations.contains(text.as_str())) && !NAMES.contains(&text.as_str())
+            {
+                faults.push(format!("{place}:{line}: {text:?}"));
+            }
+        }
+    });
+    assert!(
+        faults.is_empty(),
+        "put these in locales/*.json:\n{}",
         faults.join("\n")
     );
 }
@@ -654,22 +633,29 @@ fn dropped_spanish_words_do_not_return() {
     ];
     const PLATTER: &[&str] = &["Plato del deck", "Plato con timecode"];
 
-    let mut faults = Vec::new();
+    let dropped = |text: &str| {
+        !PLATTER.iter().any(|start| text.starts_with(start))
+            && (text
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| ANY_CASE.contains(&word.to_lowercase().as_str()))
+                || LABELS.iter().any(|label| text.contains(label)))
+    };
+    let (_, others) = locale_gate::read_all();
+    let spanish = others.iter().find(|catalog| catalog.code == "es");
+    let mut faults: Vec<String> = spanish
+        .expect("es.json")
+        .entries
+        .iter()
+        .filter(|(key, text)| !key.ends_with(".search") && dropped(text))
+        .map(|(key, text)| format!("es.json: {key}: {text:?}"))
+        .collect();
+    assert!(dropped("el plato A") && !dropped("Plato del deck A"));
     for name in ["slktr-core", "slktr-app", "slktr-hwtest", "slktr-ui"] {
         visit_rs_files(
             &app_root().join("crates").join(name).join("src"),
             &mut |path, source| {
-                let lines: Vec<&str> = source.lines().collect();
                 for Literal { line, text, .. } in string_literals(source) {
-                    let search = lines[line - 1].contains("Search => (");
-                    if search || PLATTER.iter().any(|start| text.starts_with(start)) {
-                        continue;
-                    }
-                    let dropped = text
-                        .split(|c: char| !c.is_alphanumeric())
-                        .any(|word| ANY_CASE.contains(&word.to_lowercase().as_str()))
-                        || LABELS.iter().any(|label| text.contains(label));
-                    if dropped {
+                    if dropped(&text) {
                         faults.push(format!("{}:{line}: {text:?}", path.display()));
                     }
                 }
@@ -683,10 +669,11 @@ fn dropped_spanish_words_do_not_return() {
     );
 }
 
-/// `reason` finds Spanish by the English sentence, so a changed sentence would lose it silently.
+/// `reason` finds a translation by the English sentence. That sentence is in the code that gives the
+/// reason and in `en.json`, so a change in only one of them would lose the translation silently.
 #[test]
 fn every_translated_reason_is_still_said_somewhere() {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     // `{error}`, `{}` and `{0}` are the same place.
     fn shape(text: &str) -> String {
@@ -699,24 +686,51 @@ fn every_translated_reason_is_still_said_somewhere() {
         }
         shape.replace("\\\"", "\"")
     }
+    fn words(text: &str) -> HashSet<&str> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect()
+    }
 
-    let mut said = HashSet::new();
+    let mut said = HashMap::new();
     for part in ["core", "app", "hwtest", "ipc"] {
         let root = app_root().join(format!("crates/slktr-{part}/src"));
         visit_rs_files(&root, &mut |path, source| {
             if !path.ends_with("reasons.rs") {
-                said.extend(
-                    string_literals(source)
-                        .iter()
-                        .map(|literal| shape(&literal.text)),
-                );
+                for literal in string_literals(source) {
+                    said.entry(shape(&literal.text))
+                        .or_insert_with(|| format!("{}:{}", path.display(), literal.line));
+                }
             }
         });
     }
-    let lost: Vec<_> = slktr_core::i18n::REASONS
+    let (english, _) = locale_gate::read_all();
+    let lost: Vec<String> = english
+        .entries
         .iter()
-        .map(|(english, _)| english)
-        .filter(|english| !said.contains(&shape(english)))
+        .filter(|(key, text)| key.starts_with("reason.") && !said.contains_key(&shape(text)))
+        .map(|(key, text)| {
+            // The sentence that changed still has most of its words.
+            let wanted = words(text);
+            let close = said
+                .iter()
+                .map(|(sentence, place)| {
+                    let found = words(sentence);
+                    let same = wanted.intersection(&found).count();
+                    (
+                        2 * same * 100 / (wanted.len() + found.len()).max(1),
+                        sentence,
+                        place,
+                    )
+                })
+                .max();
+            let (_, sentence, place) = close.expect("the code has text");
+            format!("{key}\n  en.json: {text:?}\n  closest: {sentence:?}\n  in {place}")
+        })
         .collect();
-    assert!(lost.is_empty(), "nothing says these any more: {lost:#?}");
+    assert!(
+        lost.is_empty(),
+        "these must be the same in en.json and in the code:\n{}",
+        lost.join("\n")
+    );
 }

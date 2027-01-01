@@ -1,7 +1,6 @@
 //! Display-only fixtures for debug screenshots. No worker jobs or library writes.
 use super::*;
-use slktr_core::i18n::{TextKey, tr};
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 
 impl State {
     pub(crate) fn stage_care(&mut self, page: &str) {
@@ -46,10 +45,16 @@ impl State {
             )),
             "audit" => {
                 self.care.auditing = true;
-                self.care_status(say!(TextKey::SayAuditingAudioOf, 12, 24));
+                self.care_status(
+                    say::MessageAuditingAudioOf {
+                        done: 12,
+                        total: 24,
+                    }
+                    .say(),
+                );
             }
             "error" => self.care_fault(
-                TextKey::SayBackupFailed,
+                TextKey::MessageBackupFailed,
                 &"create backup destination: The device is not ready. (os error 21)",
             ),
             _ => {}
@@ -66,15 +71,15 @@ impl State {
         self.care.review = match page {
             "relink" => Review {
                 kind: Kind::Relink,
-                title: TextKey::SayReviewSmartRelink.into(),
-                subtitle: TextKey::SayChooseWhichMissingTracksToReconnect.into(),
+                title: TextKey::MessageReviewSmartRelink.into(),
+                subtitle: TextKey::MessageChooseWhichMissingTracksToReconnect.into(),
                 path: r"G:\Music\SLKTR Stress".into(),
                 rows: [
                     "Dub/Raw Rewind.wav",
                     "Reggae/Ragga Rollers.wav",
                     "Dubplates/Dub Session.wav",
                 ]
-                .iter()
+                .into_iter()
                 .enumerate()
                 .map(|(i, name)| {
                     row(
@@ -82,116 +87,101 @@ impl State {
                         r"D:\Music\SLKTR Stress".into(),
                         name.into(),
                         if i == 2 {
-                            TextKey::SayLowNameMatchesDurationDiffers
+                            TextKey::MessageLowNameMatchesDurationDiffers
                         } else {
-                            TextKey::SayHighNameAndDuration
+                            TextKey::MessageHighNameAndDuration
                         }
                         .into(),
                         i != 2,
                     )
                 })
                 .collect(),
-                summary: TextKey::SayPathsUpdateForSelectedTracksCrates.into(),
-                footer: TextKey::Say1TrackStaysMissing.into(),
-                apply: say!(TextKey::SayRelinkManyTracks, 2),
+                summary: TextKey::MessagePathsUpdateForSelectedTracksCrates.into(),
+                footer: TextKey::Message1TrackStaysMissing.into(),
+                apply: say::MessageRelinkManyTracks { count: 2 }.say(),
                 enabled: true,
                 ..Default::default()
             },
             "merge" => Review {
                 kind: Kind::Merge,
-                title: TextKey::SayReviewDuplicateMerge.into(),
-                subtitle: TextKey::CareKeepBoth.into(),
+                title: TextKey::MessageReviewDuplicateMerge.into(),
+                subtitle: TextKey::LibraryHealthKeepBoth.into(),
                 path: "KING TUBBY — DUB SESSION".into(),
                 detail: "04:18".into(),
                 rows: vec![
                     row(
                         "Dub/Dub Session.wav",
-                        tr(
-                            "WAV · 2 crates · 3 tags · hot cues 1, 2",
-                            "WAV · 2 crates · 3 etiquetas · Hot Cues 1, 2",
-                        ),
+                        TextKey::LibraryHealthSampleWav2Crates3TagsHot.say(),
                         "".into(),
                         "".into(),
                         true,
                     ),
                     row(
                         "Dubplates/Dub Session.wav",
-                        tr(
-                            "WAV · 1 crate · 2 tags · hot cues 2, 4",
-                            "WAV · 1 crate · 2 etiquetas · Hot Cues 2, 4",
-                        ),
+                        TextKey::LibraryHealthSampleWav1Crate2TagsHot.say(),
                         "".into(),
                         "".into(),
                         false,
                     ),
                 ],
-                summary: tr(
-                    "3 crate memberships, 4 unique tags and hot cues 1–4.",
-                    "Presencia en 3 crates, 4 etiquetas distintas y Hot Cues 1–4.",
-                ),
-                warning: say!(TextKey::CareCueMovesOne, 2, 3),
-                footer: TextKey::Say1DuplicateLibraryEntryWillBe.into(),
-                apply: say!(TextKey::CareMergeOne, 1),
+                summary: TextKey::LibraryHealthSample3CrateMemberships4UniqueTags.say(),
+                warning: say::LibraryHealthCueMovesOne { from: 2, to: 3 }.say(),
+                footer: TextKey::Message1DuplicateLibraryEntryWillBe.into(),
+                apply: say::LibraryHealthMergeDuplicates { count: 1 }.say(),
                 enabled: true,
             },
             "blocked" => Review {
                 kind: Kind::Merge,
-                title: TextKey::SayReviewDuplicateMerge.into(),
-                subtitle: TextKey::CareKeepBoth.into(),
+                title: TextKey::MessageReviewDuplicateMerge.into(),
+                subtitle: TextKey::LibraryHealthKeepBoth.into(),
                 path: "KING TUBBY — DUB SESSION".into(),
                 detail: "04:18".into(),
                 rows: vec![
                     row(
                         "Dub/Dub Session.wav",
-                        tr(
-                            "WAV · 2 crates · 3 tags · hot cues 1, 2",
-                            "WAV · 2 crates · 3 etiquetas · Hot Cues 1, 2",
-                        ),
+                        TextKey::LibraryHealthSampleWav2Crates3TagsHot.say(),
                         "".into(),
                         "".into(),
                         true,
                     ),
                     row(
                         "Dubplates/Dub Session.wav",
-                        tr(
-                            "WAV · 1 crate · 2 tags · hot cues 2, 4",
-                            "WAV · 1 crate · 2 etiquetas · Hot Cues 2, 4",
-                        ),
+                        TextKey::LibraryHealthSampleWav1Crate2TagsHot.say(),
                         "".into(),
                         "".into(),
                         false,
                     ),
                 ],
-                summary: TextKey::SayNothingChangesUntilTheEntriesMatch.into(),
-                warning: say!(
-                    TextKey::SayTheseEntriesDifferInMakeThem,
-                    tr("genre and title", "género y título")
-                ),
+                summary: TextKey::MessageNothingChangesUntilTheEntriesMatch.into(),
+                warning: say::MessageTheseEntriesDifferInMakeThem {
+                    fields: TextKey::LibraryHealthSampleGenreAndTitle.say(),
+                }
+                .say(),
                 footer: Text::default(),
-                apply: say!(TextKey::CareMergeOne, 1),
+                apply: say::LibraryHealthMergeDuplicates { count: 1 }.say(),
                 enabled: false,
             },
             "restore" => Review {
                 kind: Kind::Restore,
-                title: TextKey::SayReviewBackupRestore.into(),
-                subtitle: TextKey::SayCheckTheBackupAndWhatIt.into(),
+                title: TextKey::MessageReviewBackupRestore.into(),
+                subtitle: TextKey::MessageCheckTheBackupAndWhatIt.into(),
                 path: r"G:\SLKTR Backups\SLKTR-backup-2026-12-31-140000.zip".into(),
                 detail: format!("{today} 14:00"),
                 rows: vec![
                     ReviewRow {
-                        name: TextKey::SayLibraryDatabase.into(),
-                        target: tr("24 tracks · 4 folders", "24 pistas · 4 carpetas"),
+                        name: TextKey::MessageLibraryDatabase.into(),
+                        target: TextKey::LibraryHealthSample24Tracks4Folders.say(),
                         ..Default::default()
                     },
                     ReviewRow {
-                        name: TextKey::SayAppSettingsAndCustomKeybinds.into(),
-                        target: TextKey::CareIncluded.into(),
+                        name: TextKey::MessageAppSettingsAndCustomKeybinds.into(),
+                        target: TextKey::LibraryHealthIncluded.into(),
                         ..Default::default()
                     },
                 ],
-                warning: TextKey::SayReplacesYourCurrentLibraryAppSettings.into(),
-                footer: TextKey::SayAudioFilesStayOnDisk.into(),
-                apply: TextKey::SayRestoreBackup.into(),
+                warning: TextKey::MessageReplacesYourCurrentLibraryAppSettings.into(),
+                footer: TextKey::MessageAudioFilesStayOnDisk.into(),
+                apply: TextKey::MessageRestoreBackup.into(),
                 enabled: true,
                 ..Default::default()
             },
@@ -237,7 +227,7 @@ impl State {
             r"D:\Music\SLKTR Stress\Reggae\Ragga Rollers.wav",
             r"D:\Music\SLKTR Stress\Dubplates\Dub Session.wav",
         ]
-        .map(|path| find(path, TextKey::SayFileNotFound.into()))
+        .map(|path| find(path, TextKey::MessageFileNotFound.into()))
         .into();
         missing.extend(
             [
@@ -256,7 +246,7 @@ impl State {
             .map(|name| {
                 find(
                     &format!(r"F:\Gig Drive\Dub\{name}.wav"),
-                    TextKey::SayDriveIsNotConnected.into(),
+                    TextKey::MessageDriveIsNotConnected.into(),
                 )
             }),
         );
@@ -268,21 +258,21 @@ impl State {
                 missing,
                 vec![find(
                     r"D:\Music\SLKTR Stress\Dub\Take 3.wav",
-                    TextKey::SayFileIsEmpty.into(),
+                    TextKey::MessageFileIsEmpty.into(),
                 )],
                 vec![
                     find(
                         r"D:\Music\SLKTR Stress\Dub\Dub Session.wav",
-                        say!(TextKey::SayIdenticalFilesGroup, 1),
+                        say::MessageIdenticalFilesGroup { number: 1 }.say(),
                     ),
                     find(
                         r"D:\Music\SLKTR Stress\Dubplates\Dub Session.wav",
-                        say!(TextKey::SayIdenticalFilesGroup, 1),
+                        say::MessageIdenticalFilesGroup { number: 1 }.say(),
                     ),
                 ],
                 Vec::new(),
                 ["a41f.jpg", "c07b.png"]
-                    .map(|name| find(name, TextKey::SayPictureIsEmptyOrDamaged.into()))
+                    .map(|name| find(name, TextKey::MessagePictureIsEmptyOrDamaged.into()))
                     .into(),
             ],
             groups: 1,

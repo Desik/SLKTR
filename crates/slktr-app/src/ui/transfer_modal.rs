@@ -9,11 +9,11 @@ use super::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_BUTTON_SMALL, TYPE_META, TYPE_PANEL_TITLE, label,
     mono,
 };
-use super::tooltip::{TooltipExt, tr};
+use super::tooltip::TooltipExt;
 use crate::State;
 use crate::library_care::day_and_time;
 use crate::recording::local_time;
-use crate::transfer::words::{self, number, pick, program};
+use crate::transfer::words::{self, number, program};
 use crate::transfer::{
     CrateId, CueCounts, Exported, Failure, Import, Imported, ListKind, Listing, Plan, Review,
     Setup, Source, Tab, Transfer, View,
@@ -23,8 +23,8 @@ use slktr_core::exchange::{
     ExchangeFormat, ExportTarget, ImportMode, MarkOutcome, MarkResult, RemovalBlock, SourceStatus,
     TrackAction, Warnings,
 };
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -56,10 +56,6 @@ struct Look<'a> {
 }
 
 impl Look<'_> {
-    fn t<'t>(&self, en: &'t str, es: &'t str) -> &'t str {
-        pick(self.locale, en, es)
-    }
-
     fn n(&self, count: usize) -> String {
         number(self.locale, count)
     }
@@ -186,7 +182,7 @@ fn tall(state: &State, scroll: &ScrollBarState, height: f32, content: El) -> El 
         p,
         scroll,
         "transfer-page",
-        TextKey::UiImportAndExportScrollBar.text(state.settings.locale),
+        TextKey::TransferImportAndExportScrollBar.text(state.settings.locale),
         col()
             .key("transfer-page")
             .w_full()
@@ -239,10 +235,13 @@ fn review_button(look: Look, key: String, format: ExchangeFormat, path: &Path, t
     let locale = look.locale;
     let path = path.to_owned();
     small_button(look.p, key, TextKey::TransferReview.text(look.locale), tone)
-        .label(TextKey::UiReview.with(
-            locale,
-            &[(program(look.locale, format)), &path.display().to_string()],
-        ))
+        .label(
+            say::TransferReviewText {
+                name: (program(look.locale, format)),
+                path: path.display().to_string(),
+            }
+            .with(locale),
+        )
         .tooltip(TooltipId::TransferReview)
         .on_press(move |state: &mut State| state.import_source(format, path.clone(), false))
 }
@@ -406,11 +405,7 @@ fn import_page(state: &State, look: Look) -> El {
             .collect();
         if !drives.is_empty() {
             let list = drives.join(", ");
-            notes.push(pick(
-                look.locale,
-                format!("No answer from {list}."),
-                format!("Sin respuesta de {list}."),
-            ));
+            notes.push(say::TransferNoAnswerFrom { list }.with(look.locale));
         }
         if detection.drives_unknown {
             notes.push(
@@ -498,7 +493,7 @@ fn figure(look: Look, count: usize, name: &str, color: Color, list: Option<ListK
                 format!("transfer-list-{kind:?}"),
                 name,
                 color,
-                TextKey::LibraryShowCount.with(locale, &[&count.to_string(), name]),
+                say::LibraryShowCount { count, name }.with(locale),
             )
             .on_press(move |state: &mut State| state.show_import_tracks(kind)),
         ),
@@ -524,12 +519,12 @@ fn removal_box(look: Look, review: &Review, name: &str) -> El {
             .child(label(&look.n(count), 17.0, 750.0, p.red))
             .child(label(&of, TYPE_META, 500.0, p.muted))
     };
-    let of = |all: usize, en: &str, es: &str| {
+    let of = |all: usize, what: TextKey| {
         format!(
             "{} {} {}",
             TextKey::TransferOf.text(look.locale),
             look.n(all),
-            look.t(en, es)
+            what.text(look.locale)
         )
     };
     let see = small_button(
@@ -568,15 +563,11 @@ fn removal_box(look: Look, review: &Review, name: &str) -> El {
                 .gap(28.0)
                 .child(big(
                     summary.removed,
-                    of(summary.owned_tracks, "tracks", "pistas"),
+                    of(summary.owned_tracks, TextKey::TransferOfTracks),
                 ))
                 .child(big(
                     summary.entries_removed,
-                    of(
-                        summary.owned_entries,
-                        "playlist entries",
-                        "entradas de listas",
-                    ),
+                    of(summary.owned_entries, TextKey::TransferOfEntries),
                 ))
                 .child(big(
                     summary.playlists_removed,
@@ -584,11 +575,7 @@ fn removal_box(look: Look, review: &Review, name: &str) -> El {
                 )),
         )
         .child(look.text(
-            &pick(
-                look.locale,
-                format!("Of what came from {name}. Your music files stay on your disk."),
-                format!("De lo que vino de {name}. Tus archivos de música se quedan en el disco."),
-            ),
+            &say::TransferOfWhatCameFromYourMusic { name }.with(look.locale),
             p.muted,
         ))
 }
@@ -615,11 +602,7 @@ fn notes(look: Look, warnings: &Warnings) -> Option<El> {
     }
     let more = all.len().saturating_sub(shown);
     if more > 0 {
-        let text = pick(
-            look.locale,
-            format!("{more} more notes"),
-            format!("{more} notas más"),
-        );
+        let text = say::TransferMoreNotes { more }.with(look.locale);
         list = list.child(
             row().h(NOTE_H).items_center().child(
                 link(p, "transfer-notes".into(), &text, p.amber, text.clone())
@@ -677,11 +660,7 @@ fn review_page(state: &State, look: Look, import: &Import, review: &Review) -> E
         }
     };
     let explain = if mirror {
-        pick(
-            look.locale,
-            format!("Also removes what {name} no longer has."),
-            format!("También quita lo que ya no está en {name}."),
-        )
+        say::TransferAlsoRemovesWhatNoLongerHas { name }.with(look.locale)
     } else {
         TextKey::TransferAddsAndUpdatesRemovesNothing
             .text(look.locale)
@@ -711,19 +690,11 @@ fn review_page(state: &State, look: Look, import: &Import, review: &Review) -> E
             .on_press(move |state: &mut State| state.set_open_network(open))
         };
         let list = hosts.join(", ");
-        let tracks = words::tracks(look.locale, *count);
-        let one = *count == 1;
-        let text = pick(
-            look.locale,
-            format!(
-                "{tracks} {} on the network: {list}.",
-                if one { "is" } else { "are" }
-            ),
-            format!(
-                "{tracks} {} en la red: {list}.",
-                if one { "está" } else { "están" }
-            ),
-        );
+        let text = say::TransferOnTheNetwork {
+            count: words::Grouped(*count),
+            list,
+        }
+        .with(look.locale);
         height += 46.0;
         page = page.child(amber_box(
             p,
@@ -962,7 +933,7 @@ fn track_list(state: &State, look: Look, list: &Listing) -> El {
             p,
             &state.transfer.list_scroll,
             "transfer-tracks",
-            TextKey::CareTrackScrollbar.text(state.settings.locale),
+            TextKey::LibraryHealthTrackScrollbar.text(state.settings.locale),
             rows,
         ))
 }
@@ -1322,10 +1293,7 @@ fn imported_footer(look: Look, done: &Imported) -> El {
                 TextKey::TransferOpenBackups.text(look.locale),
                 Tone::Plain,
             )
-            .text_tooltip(
-                tr("See and restore backups", "Ver y restaurar copias"),
-                None,
-            )
+            .text_tooltip(TextKey::TransferSeeAndRestoreBackups.say(), None)
             .on_press(|state: &mut State| {
                 state.close_editor();
                 state.open_settings(SettingsTab::Backup);
@@ -1377,11 +1345,7 @@ type ResultLine = (String, String, Color);
 /// Files that were never tried, one line for each reason.
 fn left_alone(look: Look, cues: &CueCounts) -> Vec<ResultLine> {
     let line = |count: usize, reason: String| {
-        let text = pick(
-            look.locale,
-            format!("Not changed: {reason}"),
-            format!("Sin cambios: {reason}"),
-        );
+        let text = say::TransferNotChanged { reason }.with(look.locale);
         (words::music_files(look.locale, count), text, look.p.amber)
     };
     let mut lines: Vec<_> = cues
@@ -1447,7 +1411,7 @@ fn exported_page(state: &State, look: Look, done: &Exported) -> El {
                     "transfer-copies".into(),
                     TextKey::TransferCopiesOfTheReplacedCrates.text(look.locale),
                     p.muted,
-                    TextKey::UiOpenTheFolderWithTheCopies
+                    TextKey::TransferOpenTheFolderWithTheCopies
                         .text(state.settings.locale)
                         .into(),
                 )
@@ -1459,21 +1423,12 @@ fn exported_page(state: &State, look: Look, done: &Exported) -> El {
         return page;
     }
     let [written, same, other] = done.counts();
-    let total = pick(
-        look.locale,
-        format!(
-            "{} written · {} up to date · {} not changed",
-            look.n(written),
-            look.n(same),
-            look.n(other)
-        ),
-        format!(
-            "{} escritos · {} al día · {} sin cambios",
-            look.n(written),
-            look.n(same),
-            look.n(other)
-        ),
-    );
+    let total = say::TransferWrittenUpToDateNotChanged {
+        written: look.n(written),
+        same: look.n(same),
+        other: look.n(other),
+    }
+    .with(look.locale);
     page = page.child(heading(
         p,
         TextKey::TransferCuesInMusicFiles.text(look.locale),
@@ -1520,7 +1475,7 @@ fn exported_page(state: &State, look: Look, done: &Exported) -> El {
         p,
         &state.transfer.list_scroll,
         "transfer-results",
-        TextKey::UiResultScrollBar.text(state.settings.locale),
+        TextKey::TransferResultScrollBar.text(state.settings.locale),
         list,
     ))
 }
@@ -1666,7 +1621,7 @@ fn crate_list(state: &State, look: Look, setup: &Setup) -> El {
                     p,
                     &state.transfer.crate_scroll,
                     "transfer-crates",
-                    TextKey::UiCrateListScrollBar.text(state.settings.locale),
+                    TextKey::TransferCrateListScrollBar.text(state.settings.locale),
                     list,
                 )),
         )
@@ -1741,11 +1696,11 @@ fn export_page(state: &State, look: Look) -> El {
             .unwrap_or_default()
     } else {
         let chosen = look.n(setup.chosen.len());
-        pick(
-            look.locale,
-            format!("{chosen} of {} chosen", look.n(all)),
-            format!("{chosen} de {}", look.n(all)),
-        )
+        say::TransferOfChosen {
+            chosen,
+            all: look.n(all),
+        }
+        .with(look.locale)
     };
     let mut page = col()
         .w_full()
@@ -1957,19 +1912,7 @@ fn export_footer(look: Look, setup: &Setup) -> El {
         (reason(error).get(look.locale).to_owned(), p.amber)
     } else if many > 0 {
         let what = replaced_name(look, setup, many);
-        let text = pick(
-            look.locale,
-            if many == 1 {
-                format!("{what} with this name already exists.")
-            } else {
-                format!("{what} with these names already exist.")
-            },
-            if many == 1 {
-                format!("Ya existe {what} con este nombre.")
-            } else {
-                format!("Ya existen {what} con estos nombres.")
-            },
-        );
+        let text = say::TransferNamesExist { count: many, what }.with(look.locale);
         (text, p.amber)
     } else if setup.planned().is_none() {
         (TextKey::TransferChecking2.text(look.locale).into(), p.muted)
@@ -2007,12 +1950,7 @@ fn replaced_name(look: Look, setup: &Setup, many: usize) -> String {
     if setup.format == ExchangeFormat::Serato {
         words::crates(look.locale, many)
     } else {
-        words::count(
-            look.locale,
-            many,
-            ("file", "archivo"),
-            ("files", "archivos"),
-        )
+        words::files(look.locale, many)
     }
 }
 
@@ -2035,10 +1973,10 @@ pub(super) fn removal_question(state: &State) -> (String, String, String) {
     let entries = words::entries(locale, summary.entries_removed);
     // The larger loss is the one in the title.
     let (gone, before, also, what) = if summary.removed > 0 {
-        let what = pick(locale, "TRACKS", "PISTAS");
+        let what = TextKey::TransferTracks.text(locale);
         (summary.removed, summary.owned_tracks, entries, what)
     } else {
-        let what = pick(locale, "PLAYLIST ENTRIES", "ENTRADAS DE LISTAS");
+        let what = TextKey::TransferPlaylistEntries.text(locale);
         (
             summary.entries_removed,
             summary.owned_entries,
@@ -2047,29 +1985,16 @@ pub(super) fn removal_question(state: &State) -> (String, String, String) {
         )
     };
     let (gone, before) = (number(locale, gone), number(locale, before));
-    let text = pick(
-        locale,
-        format!(
-            "Also {also} and {lists}. {name} no longer has them, or its file is not complete. \
-             SLKTR saves a backup first."
-        ),
-        format!(
-            "También {also} y {lists}. Ya no están en {name}, o su archivo no está completo. \
-             SLKTR guarda antes una copia."
-        ),
-    );
+    let text = say::TransferAlsoRemoved { also, lists, name }.with(locale);
     (
-        pick(
-            locale,
-            format!("REMOVE {gone} OF {before} {what}?"),
-            format!("¿QUITAR {gone} DE {before} {what}?"),
-        ),
+        say::TransferRemoveOf {
+            gone: &gone,
+            before,
+            what,
+        }
+        .with(locale),
         text,
-        pick(
-            locale,
-            format!("REMOVE {gone} {what}"),
-            format!("QUITAR {gone} {what}"),
-        ),
+        say::TransferRemove { gone, what }.with(locale),
     )
 }
 
@@ -2096,52 +2021,34 @@ pub(super) fn cues_question(state: &State) -> (String, String, String) {
         alone.push(format!(
             "{} {}",
             number(locale, on_deck),
-            pick(locale, "on a deck", "en un deck")
+            TextKey::TransferOnADeck.text(locale)
         ));
     }
     if missing > 0 {
         alone.push(format!(
             "{} {}",
             number(locale, missing),
-            pick(locale, "not found", "sin encontrar")
+            TextKey::TransferNotFound2.text(locale)
         ));
     }
-    let mut text = pick(
-        locale,
-        "SLKTR writes hot cues and loops into them. A cue in the same slot is replaced. Sound and \
-         other tags stay the same. There is no undo.",
-        "SLKTR escribe en ellos hot cues y loops. Un cue con el mismo número se reemplaza. El sonido \
-         y las demás etiquetas no cambian. No se puede deshacer.",
-    )
-    .to_owned();
+    let mut text = TextKey::TransferSlktrWritesHotCuesAndLoops
+        .text(locale)
+        .to_owned();
     if !alone.is_empty() {
         text.push_str(&format!(
             " {}: {}.",
-            pick(locale, "Left alone", "Sin tocar"),
+            TextKey::TransferLeftAlone.text(locale),
             alone.join(", ")
         ));
     }
     let what = words::music_files(locale, files).to_uppercase();
     (
-        pick(
-            locale,
-            format!("CHANGE {what}?"),
-            format!("¿CAMBIAR {what}?"),
-        ),
+        say::TransferChangeFilesQuestion { what }.with(locale),
         text,
-        pick(
-            locale,
-            format!(
-                "CHANGE {} {}",
-                number(locale, files),
-                if files == 1 { "FILE" } else { "FILES" }
-            ),
-            format!(
-                "CAMBIAR {} {}",
-                number(locale, files),
-                if files == 1 { "ARCHIVO" } else { "ARCHIVOS" }
-            ),
-        ),
+        say::TransferChangeFiles {
+            count: words::Grouped(files),
+        }
+        .with(locale),
     )
 }
 
@@ -2162,24 +2069,11 @@ pub(super) fn usb_tracks_question(state: &State) -> (String, String, String) {
         .usb
         .ready()
         .map_or(0, |ready| ready.shown.changed);
-    let s = if count == 1 { "" } else { "S" };
-    let title = pick(
-        locale,
-        format!("REPLACE {count} TRACK{s} ON THE DRIVE?"),
-        format!("¿REEMPLAZAR {count} PISTA{s} EN LA UNIDAD?"),
-    );
-    let detail = pick(
-        locale,
-        "Changes another program made to these copies are lost. The music on this computer stays as it is."
-            .to_owned(),
-        "Se pierden los cambios que otro programa hizo en estas copias. La música de esta computadora sigue igual."
-            .to_owned(),
-    );
-    let caption = pick(
-        locale,
-        format!("REPLACE {count} TRACK{s}"),
-        format!("REEMPLAZAR {count} PISTA{s}"),
-    );
+    let title = say::TransferReplaceTracksOnTheDrive { count }.with(locale);
+    let detail = TextKey::TransferChangesAnotherProgramMadeToThese
+        .text(locale)
+        .to_owned();
+    let caption = say::TransferReplaceTracks { count }.with(locale);
     (title, detail, caption)
 }
 
@@ -2241,8 +2135,8 @@ pub(super) fn footer_chip(state: &State) -> Option<El> {
             .key("transfer-footer")
             .role("button")
             .label(
-                TextKey::UiOpenTheImportAndExportWindow
-                    .with(state.settings.locale, &[&text.to_string()]),
+                say::TransferOpenTheImportAndExportWindow { state: &text }
+                    .with(state.settings.locale),
             )
             .focusable(true)
             .press_on_return()
@@ -2568,7 +2462,7 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
         .child(footer);
     Some(editor_overlay(
         "transfer-overlay",
-        TextKey::UiImportAndExport.text(state.settings.locale),
+        TextKey::TransferImportAndExportText.text(state.settings.locale),
         card,
         window_controls,
     ))

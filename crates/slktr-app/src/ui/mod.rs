@@ -423,7 +423,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.learn.selected().is_some() {
         root = root.on_background_press(|state: &mut State| {
             state.learn.clear_armed();
-            state.status = TextKey::SayMidiLearnClickAControl.into();
+            state.status = TextKey::MessageMidiLearnClickAControl.into();
         });
     }
     if let Some(overlay) = autodj_popover::overlay(state) {

@@ -3,12 +3,12 @@
 //! centered dark flat hardware card matching SLKTR's panel, border and typography language.
 
 use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_TITLE, label};
-use super::tooltip::{TooltipExt, tr};
+use super::tooltip::TooltipExt;
 use super::transfer_modal;
 use crate::recording::clock;
 use crate::{PendingModal, State};
 use rune::{Color, El, col, el, row};
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -76,7 +76,7 @@ fn modal_button(p: &Palette, key: &'static str, caption: &str, accent: Option<Co
 }
 
 fn cancel_caption(state: &State) -> &'static str {
-    TextKey::CancelButton.text(state.settings.locale)
+    TextKey::CommonCancelButton.text(state.settings.locale)
 }
 
 pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
@@ -138,10 +138,10 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         ),
         ConfirmKind::DiscardRecording => (
             TextKey::ConfirmDeleteRecording.text(locale),
-            TextKey::ConfirmDeleteRecordingDetail.with(
-                locale,
-                &[&clock(state.recording_view.waiting_seconds as usize)],
-            ),
+            say::ConfirmDeleteRecordingDetail {
+                length: clock(state.recording_view.waiting_seconds as usize),
+            }
+            .with(locale),
         ),
         ConfirmKind::RemoveFolder => {
             let folder = match state.confirmation() {
@@ -150,7 +150,7 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             };
             (
                 TextKey::ConfirmRemoveFolder.text(locale),
-                TextKey::ConfirmRemoveFolderDetail.with(locale, &[&folder]),
+                say::ConfirmRemoveFolderDetail { folder: &folder }.with(locale),
             )
         }
     };
@@ -227,8 +227,13 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
     };
     let (cancel, confirm) = match kind {
         ConfirmKind::Stop => (
-            modal_button(p, "stop-cancel", TextKey::CancelButton.text(locale), None)
-                .tooltip(TooltipId::ExitModalCancel),
+            modal_button(
+                p,
+                "stop-cancel",
+                TextKey::CommonCancelButton.text(locale),
+                None,
+            )
+            .tooltip(TooltipId::ExitModalCancel),
             modal_button(
                 p,
                 "stop-confirm",
@@ -242,10 +247,10 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             let cancel = modal_button(
                 p,
                 "exit-confirm-cancel",
-                TextKey::CancelButton.text(locale),
+                TextKey::CommonCancelButton.text(locale),
                 None,
             )
-            .label(TextKey::UiCancelClosingSlktrEsc.text(locale))
+            .label(TextKey::ConfirmCancelClosingSlktrEsc.text(locale))
             .tooltip(TooltipId::ExitModalCancel);
             let exit = modal_button(
                 p,
@@ -265,13 +270,13 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             modal_button(
                 p,
                 "preset-replace-cancel",
-                TextKey::CancelButton.text(locale),
+                TextKey::CommonCancelButton.text(locale),
                 None,
             )
             .label(TextKey::ConfirmReplaceCancel.text(locale))
             .tooltip_with_note(
                 TooltipId::PresetReplace,
-                TextKey::UiKeepsThePresetYouSavedBefore.text(locale),
+                TextKey::ConfirmKeepsThePresetYouSavedBefore.text(locale),
             ),
             modal_button(
                 p,
@@ -287,11 +292,11 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             modal_button(
                 p,
                 "clear-played-cancel",
-                TextKey::CancelButton.text(locale),
+                TextKey::CommonCancelButton.text(locale),
                 None,
             )
             .label(TextKey::ConfirmClearCancel.text(locale))
-            .text_tooltip(tr("Keep the PLAYED marks", "Conservar las marcas"), None),
+            .text_tooltip(TextKey::ConfirmKeepThePlayedMarks.say(), None),
             modal_button(
                 p,
                 "clear-played-confirm",
@@ -306,15 +311,15 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             modal_button(
                 p,
                 "reset-library-cancel",
-                TextKey::CancelButton.text(locale),
+                TextKey::CommonCancelButton.text(locale),
                 None,
             )
             .label(TextKey::ConfirmResetCancel.text(locale))
-            .text_tooltip(tr("Keep the library", "Conservar la biblioteca"), None),
+            .text_tooltip(TextKey::ConfirmKeepTheLibrary.say(), None),
             modal_button(
                 p,
                 "reset-library-confirm",
-                TextKey::ResetButton.text(locale),
+                TextKey::CommonResetButton.text(locale),
                 Some(p.red),
             )
             .label(TextKey::ConfirmResetAction.text(locale))
@@ -325,11 +330,11 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             modal_button(
                 p,
                 "discard-recording-cancel",
-                TextKey::CancelButton.text(locale),
+                TextKey::CommonCancelButton.text(locale),
                 None,
             )
             .label(TextKey::ConfirmDiscardCancel.text(locale))
-            .text_tooltip(tr("Keep the recording", "Conservar la grabación"), None),
+            .text_tooltip(TextKey::ConfirmKeepTheRecording.say(), None),
             modal_button(
                 p,
                 "discard-recording-confirm",
@@ -342,25 +347,22 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
         ),
         ConfirmKind::LargeRemoval => (
             modal_button(p, "large-removal-cancel", cancel_caption(state), None)
-                .text_tooltip(tr("Remove nothing", "No quitar nada"), None),
+                .text_tooltip(TextKey::ConfirmRemoveNothing.say(), None),
             modal_button(p, "large-removal-confirm", &confirm_caption, Some(p.red))
                 .tooltip(TooltipId::TransferImport)
                 .on_press(|state: &mut State| state.resolve_large_removal(true)),
         ),
         ConfirmKind::ChangeMusicFiles => (
             modal_button(p, "change-files-cancel", cancel_caption(state), None)
-                .text_tooltip(tr("Change nothing", "No cambiar nada"), None),
+                .text_tooltip(TextKey::ConfirmChangeNothing.say(), None),
             modal_button(p, "change-files-confirm", &confirm_caption, Some(p.red))
                 .tooltip(TooltipId::TransferCues)
                 .on_press(|state: &mut State| state.resolve_change_music_files(true)),
         ),
         ConfirmKind::ReplaceUsbLists => (
             modal_button(p, "usb-replace-lists-cancel", cancel_caption(state), None).text_tooltip(
-                tr("Keep them on the drive", "Conservarlas en la unidad"),
-                Some(tr(
-                    "The lists on the drive stay as they are.",
-                    "Las listas de la unidad siguen igual.",
-                )),
+                TextKey::ConfirmKeepThemOnTheDrive.say(),
+                Some(TextKey::ConfirmTheListsOnTheDriveStay.say()),
             ),
             modal_button(
                 p,
@@ -369,21 +371,15 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 Some(p.red),
             )
             .text_tooltip(
-                tr("Replace the lists", "Reemplazar las listas"),
-                Some(tr(
-                    "SLKTR saves a copy on this computer first.",
-                    "SLKTR guarda antes una copia en esta computadora.",
-                )),
+                TextKey::ConfirmReplaceTheLists.say(),
+                Some(TextKey::ConfirmSlktrSavesACopyOnThis.say()),
             )
             .on_press(|state: &mut State| state.resolve_usb_replace_lists(true)),
         ),
         ConfirmKind::ReplaceUsbTracks => (
             modal_button(p, "usb-replace-tracks-cancel", cancel_caption(state), None).text_tooltip(
-                tr("Keep them on the drive", "Conservarlas en la unidad"),
-                Some(tr(
-                    "The copies on the drive stay as they are.",
-                    "Las copias de la unidad siguen igual.",
-                )),
+                TextKey::ConfirmKeepThemOnTheDrive.say(),
+                Some(TextKey::ConfirmTheCopiesOnTheDriveStay.say()),
             ),
             modal_button(
                 p,
@@ -392,11 +388,8 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 Some(p.red),
             )
             .text_tooltip(
-                tr("Replace the copies", "Reemplazar las copias"),
-                Some(tr(
-                    "The music on this computer stays as it is.",
-                    "La música de esta computadora sigue igual.",
-                )),
+                TextKey::ConfirmReplaceTheCopies.say(),
+                Some(TextKey::ConfirmTheMusicOnThisComputerStays.say()),
             )
             .on_press(|state: &mut State| state.resolve_usb_replace_tracks(true)),
         ),
@@ -404,11 +397,11 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             modal_button(
                 p,
                 "remove-folder-cancel",
-                TextKey::CancelButton.text(locale),
+                TextKey::CommonCancelButton.text(locale),
                 None,
             )
             .label(TextKey::ConfirmFolderCancel.text(locale))
-            .text_tooltip(tr("Keep the folder", "Conservar la carpeta"), None),
+            .text_tooltip(TextKey::ConfirmKeepTheFolder.say(), None),
             modal_button(
                 p,
                 "remove-folder-confirm",
@@ -417,14 +410,8 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             )
             .label(TextKey::ConfirmFolderAction.text(locale))
             .text_tooltip(
-                tr(
-                    "Remove this folder from the library",
-                    "Quitar esta carpeta de la biblioteca",
-                ),
-                Some(tr(
-                    "The files stay on your disk.",
-                    "Los archivos siguen en tu disco.",
-                )),
+                TextKey::ConfirmRemoveThisFolderFromTheLibrary.say(),
+                Some(TextKey::ConfirmTheFilesStayOnYourDisk.say()),
             )
             .on_press(|state: &mut State| state.resolve_remove_folder(true)),
         ),

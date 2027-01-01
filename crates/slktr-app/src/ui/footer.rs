@@ -18,7 +18,7 @@ use crate::recording::{clock, space_is_low};
 use crate::{RecordingUi, State};
 use rune::{Cursor, El, col, el, icon, row, text};
 use slktr_core::actions::ActionId;
-use slktr_core::i18n::{TextKey, reason};
+use slktr_core::i18n::{TextKey, reason, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -40,28 +40,28 @@ fn recording_controls(state: &State, p: &Palette) -> El {
                 tiny_button(
                     p,
                     "record",
-                    TextKey::RecordExportedBadge.text(locale),
+                    TextKey::RecordingExportedBadge.text(locale),
                     true,
                     p.green,
                     open,
                 )
-                .label(TextKey::RecordExportFinished.text(locale))
+                .label(TextKey::RecordingExportFinished.text(locale))
             } else {
                 tiny_button(
                     p,
                     "record",
-                    TextKey::RecordSave.text(locale),
+                    TextKey::RecordingSave.text(locale),
                     true,
                     p.amber,
                     State::toggle_recording,
                 )
-                .label(TextKey::RecordSaveAction.text(locale))
+                .label(TextKey::RecordingSaveAction.text(locale))
             }
             .tooltip(TooltipId::FooterRecordSave);
             let discard = el()
                 .key("record-discard")
                 .role("button")
-                .label(TextKey::RecordDiscardAction.text(locale))
+                .label(TextKey::RecordingDiscardAction.text(locale))
                 .tooltip(TooltipId::FooterRecordDiscard)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
@@ -91,7 +91,7 @@ fn recording_controls(state: &State, p: &Palette) -> El {
         RecordingUi::Exporting(id) => return export_progress(state, p, id),
         RecordingUi::Finishing => {
             return label(
-                TextKey::RecordSaving.text(locale),
+                TextKey::RecordingSaving.text(locale),
                 TYPE_META,
                 700.0,
                 p.amber,
@@ -106,7 +106,7 @@ fn recording_controls(state: &State, p: &Palette) -> El {
         p,
         "record",
         if active {
-            TextKey::UiEndCaps.text(locale)
+            TextKey::FooterEndCaps.text(locale)
         } else {
             "REC"
         },
@@ -128,7 +128,7 @@ fn export_progress(state: &State, p: &Palette, id: u64) -> El {
     row()
         .key("export-footer-progress")
         .role("button")
-        .label(TextKey::RecordOpenExport.with(locale, &[&percent.to_string()]))
+        .label(say::RecordingOpenExport { percent }.with(locale))
         .focusable(true)
         .press_on_return()
         .h(22.0)
@@ -152,7 +152,7 @@ fn export_progress(state: &State, p: &Palette, id: u64) -> El {
                 .child(el().h_full().w_frac(percent as f32 / 100.0).fill(p.green)),
         )
         .child(mono(
-            TextKey::RecordProgress.with(locale, &[&percent.to_string()]),
+            say::RecordingProgress { percent }.with(locale),
             TYPE_META,
             700.0,
             p.green,
@@ -166,7 +166,7 @@ fn record_level(state: &State, p: &Palette) -> El {
     col()
         .key("record-level")
         .role("meter")
-        .label(TextKey::RecordMasterLevel.text(locale))
+        .label(TextKey::RecordingMasterLevel.text(locale))
         .w(44.0)
         .gap(2.0)
         .shrink_by(0.0)
@@ -186,13 +186,13 @@ fn record_level(state: &State, p: &Palette) -> El {
 fn mark_button(state: &State, p: &Palette, markers: usize) -> El {
     let locale = state.settings.locale;
     let caption = if markers == 0 {
-        TextKey::RecordMark.text(locale).to_owned()
+        TextKey::RecordingMark.text(locale).to_owned()
     } else {
-        TextKey::RecordMarkCount.with(locale, &[&markers.to_string()])
+        say::RecordingMarkCount { count: markers }.with(locale)
     };
     text_button(
         TextButton {
-            label: TextKey::RecordAddMarker.with(locale, &[&markers.to_string()]),
+            label: say::RecordingAddMarker { count: markers }.with(locale),
             height: Some(22.0),
             min_height: Some(22.0),
             pad_x: 8.0,
@@ -259,7 +259,7 @@ pub(crate) fn footer(state: &State) -> El {
         };
         let mut text = format!("REC   {}", clock(seconds));
         if let Some(minutes) = low {
-            text.push_str(&TextKey::RecordMinutesLeft.with(locale, &[&minutes.to_string()]));
+            text.push_str(&say::RecordingMinutesLeft { minutes }.with(locale));
         }
         // Ahead of the button, so REC and STOP AUDIO stay put when a take starts.
         recording = recording.child(
@@ -344,10 +344,11 @@ pub(crate) fn footer(state: &State) -> El {
                 )
                 .child(
                     mono(
-                        TextKey::FooterAnalyzing.with(
-                            locale,
-                            &[&analysis.done.to_string(), &analysis.total.to_string()],
-                        ),
+                        say::FooterAnalyzing {
+                            done: analysis.done,
+                            total: analysis.total,
+                        }
+                        .with(locale),
                         TYPE_META,
                         700.0,
                         p.amber,

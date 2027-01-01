@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use slktr_core::i18n::reason;
-use slktr_core::say;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::process::Command;
@@ -17,9 +16,9 @@ use crate::track_meta::KeyNotation;
 use crate::ui::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono, palette,
 };
-use crate::ui::tooltip::{TooltipExt, tr};
+use crate::ui::tooltip::TooltipExt;
 use rune::{Color, Cursor, El, Shape, canvas_with, col, el, row};
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
 use slktr_ui::skin::SkinFile;
@@ -252,8 +251,10 @@ fn wave_strip(
 fn mode_name(locale: Locale, mode: WaveformMode) -> &'static str {
     match mode {
         WaveformMode::Mono => "Mono",
-        WaveformMode::Freq3Band => TextKey::AppearanceThreeBands.text(locale),
-        WaveformMode::StemComposite | WaveformMode::StemSplit => TextKey::UiStemSplit.text(locale),
+        WaveformMode::Freq3Band => TextKey::SettingsAppearanceThreeBands.text(locale),
+        WaveformMode::StemComposite | WaveformMode::StemSplit => {
+            TextKey::SettingsAppearanceStemSplit.text(locale)
+        }
     }
 }
 
@@ -269,10 +270,10 @@ fn preview(state: &State, p: &Palette) -> El {
         line: p.line,
     };
     let decks = [
-        (0, "settings-preview-deck-a", "Deck A"),
-        (1, "settings-preview-deck-b", "Deck B"),
+        (0, "settings-preview-deck-a"),
+        (1, "settings-preview-deck-b"),
     ]
-    .map(|(index, key, caption)| {
+    .map(|(index, key)| {
         let name = [TextKey::DeckNamedA, TextKey::DeckNamedB][index];
         segment(
             p,
@@ -284,14 +285,11 @@ fn preview(state: &State, p: &Palette) -> El {
             },
         )
         .text_tooltip(
-            tr(
-                format!("Preview the {caption} colour"),
-                if index == 0 {
-                    "Ver el color del deck A"
-                } else {
-                    "Ver el color del deck B"
-                },
-            ),
+            [
+                TextKey::SettingsAppearancePreviewDeckAColour,
+                TextKey::SettingsAppearancePreviewDeckBColour,
+            ][index]
+                .say(),
             None,
         )
     });
@@ -366,7 +364,10 @@ fn open_skins_folder(state: &mut State) {
     let opened = std::fs::create_dir_all(&dir)
         .and_then(|()| Command::new(program).arg(&dir).spawn().map(drop));
     if let Err(error) = opened {
-        state.status = say!(TextKey::SayCouldNotOpenTheSkinsFolder, reason(&error));
+        state.status = say::MessageCouldNotOpenTheSkinsFolder {
+            error: reason(&error),
+        }
+        .say();
     }
 }
 
@@ -418,7 +419,7 @@ fn skin_card(
     swatch_card(p, skin.bg, skin.band_colors, active)
         .key(key)
         .role("button")
-        .label(TextKey::UiSkinName.with(locale, &[name]))
+        .label(say::SettingsAppearanceSkinName { name }.with(locale))
         .checked(active)
         .focusable(true)
         .press_on_return()
@@ -432,7 +433,7 @@ fn empty_custom_card(locale: Locale, p: &Palette) -> El {
     swatch_card(p, p.well, [p.line; 4], false)
         .key("settings-skin-custom")
         .role("button")
-        .label(TextKey::AppearanceCustomOpen.text(locale))
+        .label(TextKey::SettingsAppearanceCustomOpen.text(locale))
         .focusable(true)
         .press_on_return()
         .hover_border(p.control_hover_line)
@@ -440,20 +441,14 @@ fn empty_custom_card(locale: Locale, p: &Palette) -> El {
         .on_press(open_skins_folder)
         .child(
             label(
-                TextKey::AppearanceCustom.text(locale),
+                TextKey::SettingsAppearanceCustom.text(locale),
                 TYPE_META,
                 500.0,
                 p.muted,
             )
             .truncate(),
         )
-        .text_tooltip(
-            tr(
-                "Add a skin file to the skins folder",
-                "Añade un archivo de tema a la carpeta de temas",
-            ),
-            None,
-        )
+        .text_tooltip(TextKey::SettingsAppearanceAddASkinFileToThe.say(), None)
 }
 
 fn skin_section(state: &State, p: &Palette) -> El {
@@ -477,13 +472,7 @@ fn skin_section(state: &State, p: &Palette) -> El {
                 selected == theme.key(),
             )
             .on_press(move |state: &mut State| state.set_theme(theme))
-            .text_tooltip(
-                tr(
-                    format!("Use the {name} skin"),
-                    format!("Usar el tema {name}"),
-                ),
-                None,
-            )
+            .text_tooltip(say::SettingsAppearanceUseTheSkin { name }.say(), None)
         })
         .collect();
 
@@ -506,10 +495,7 @@ fn skin_section(state: &State, p: &Palette) -> El {
             )
             .on_press(move |state: &mut State| state.set_skin_id(&id))
             .text_tooltip(
-                tr(
-                    format!("Use the {} skin", file.name),
-                    format!("Usar el tema {}", file.name),
-                ),
+                say::SettingsAppearanceUseTheSkin { name: &file.name }.say(),
                 None,
             )
         }
@@ -518,37 +504,28 @@ fn skin_section(state: &State, p: &Palette) -> El {
 
     let mut header = section_row()
         .gap(5.0)
-        .child(section_title(p, TextKey::AppearanceSkin.text(locale)).grow(1.0));
+        .child(section_title(p, TextKey::SettingsAppearanceSkin.text(locale)).grow(1.0));
     if custom.len() > 1 {
         let next = custom[(shown + 1) % custom.len()].0.id.clone();
         header = header.child(
             action_button(
                 p,
                 "settings-skin-next",
-                TextKey::AppearanceNextSkin.text(locale),
+                TextKey::SettingsAppearanceNextSkin.text(locale),
             )
             .on_press(move |state: &mut State| state.set_skin_id(&next))
-            .text_tooltip(
-                tr(
-                    "Use the next skin file in the Custom card",
-                    "Usar el siguiente archivo de tema en la tarjeta Custom",
-                ),
-                None,
-            ),
+            .text_tooltip(TextKey::SettingsAppearanceUseTheNextSkinFileIn.say(), None),
         );
     }
     header = header.child(
         action_button(
             p,
             "settings-skins-folder",
-            TextKey::AppearanceOpenSkinFolder.text(locale),
+            TextKey::SettingsAppearanceOpenSkinFolder.text(locale),
         )
         .on_press(open_skins_folder)
         .text_tooltip(
-            tr(
-                "Open the folder for skin files",
-                "Abrir la carpeta de archivos de tema",
-            ),
+            TextKey::SettingsAppearanceOpenTheFolderForSkinFiles.say(),
             None,
         ),
     );
@@ -570,7 +547,7 @@ fn display_row(state: &State, p: &Palette) -> El {
     let modes = [
         (
             WaveformMode::Freq3Band,
-            TextKey::AppearanceThreeBands.text(locale),
+            TextKey::SettingsAppearanceThreeBands.text(locale),
             "settings-wave-mode-3band",
         ),
         (WaveformMode::Mono, "Mono", "settings-wave-mode-mono"),
@@ -584,12 +561,12 @@ fn display_row(state: &State, p: &Palette) -> El {
     let styles = [
         (
             WaveformStyle::Continuous,
-            TextKey::AppearanceSmooth.text(locale),
+            TextKey::SettingsAppearanceSmooth.text(locale),
             "settings-wave-style-cont",
         ),
         (
             WaveformStyle::Bars,
-            TextKey::AppearanceBars.text(locale),
+            TextKey::SettingsAppearanceBars.text(locale),
             "settings-wave-style-bars",
         ),
     ]
@@ -605,7 +582,10 @@ fn display_row(state: &State, p: &Palette) -> El {
     });
     section_row()
         .gap(5.0)
-        .child(setting_name(p, TextKey::AppearanceDisplay.text(locale)))
+        .child(setting_name(
+            p,
+            TextKey::SettingsAppearanceDisplay.text(locale),
+        ))
         .child(segment_group().children(modes))
         .child(segment_group().children(styles))
 }
@@ -622,7 +602,7 @@ fn color_cards(state: &State, p: &Palette) -> El {
         (
             Preset::Rekordbox3Band,
             WaveformColorPreset::Rekordbox3Band,
-            TextKey::AppearanceThreeBands.text(locale),
+            TextKey::SettingsAppearanceThreeBands.text(locale),
             "settings-wave-color-rbx",
         ),
         (
@@ -634,13 +614,13 @@ fn color_cards(state: &State, p: &Palette) -> El {
         (
             Preset::CoolSpectrum,
             WaveformColorPreset::CoolSpectrum,
-            TextKey::UiCool.text(locale),
+            TextKey::SettingsAppearanceCool.text(locale),
             "settings-wave-color-cool",
         ),
         (
             Preset::InfraredPop,
             WaveformColorPreset::InfraredPop,
-            TextKey::UiInfrared.text(locale),
+            TextKey::SettingsAppearanceInfrared.text(locale),
             "settings-wave-color-ir",
         ),
     ]
@@ -656,7 +636,12 @@ fn color_cards(state: &State, p: &Palette) -> El {
         swatch_card(p, p.well, swatches, active)
             .key(key)
             .role("button")
-            .label(TextKey::UiWaveformColours.with(locale, &[colors.name()]))
+            .label(
+                say::SettingsAppearanceWaveformColours {
+                    colors: colors.name(),
+                }
+                .with(locale),
+            )
             .checked(active)
             .focusable(true)
             .press_on_return()
@@ -688,7 +673,7 @@ fn color_cards(state: &State, p: &Palette) -> El {
                 .gap(6.0)
                 .child(
                     label(
-                        TextKey::AppearanceWaveColors.text(locale),
+                        TextKey::SettingsAppearanceWaveColors.text(locale),
                         TYPE_META,
                         500.0,
                         p.muted,
@@ -696,7 +681,7 @@ fn color_cards(state: &State, p: &Palette) -> El {
                     .grow(1.0),
                 )
                 .child(label(
-                    TextKey::UiPickAPaletteToSwitchTo.text(locale),
+                    TextKey::SettingsAppearancePickAPaletteToSwitchTo.text(locale),
                     TYPE_META,
                     500.0,
                     p.muted,
@@ -744,7 +729,7 @@ fn keys_row(state: &State, p: &Palette) -> El {
         (
             KeyNotation::Standard,
             "settings-keys-standard",
-            TextKey::AppearanceStandard.text(locale),
+            TextKey::SettingsAppearanceStandard.text(locale),
         ),
     ]
     .map(|(notation, key, caption)| {
@@ -755,12 +740,15 @@ fn keys_row(state: &State, p: &Palette) -> El {
             state.settings.key_notation == notation,
             move |state| state.set_key_notation(notation),
         )
-        .label(TextKey::UiKeyNotation.with(locale, &[caption]))
+        .label(say::SettingsAppearanceKeyNotation { notation: caption }.with(locale))
         .tooltip(TooltipId::KeyNotation)
     });
     section_row()
         .gap(8.0)
-        .child(setting_name(p, TextKey::AppearanceNotation.text(locale)))
+        .child(setting_name(
+            p,
+            TextKey::SettingsAppearanceNotation.text(locale),
+        ))
         .child(
             mono(example.to_owned(), TYPE_BUTTON_SMALL, 800.0, p.deck_a)
                 .key("settings-keys-example"),
@@ -784,7 +772,7 @@ fn reset_appearance(state: &mut State) {
     state.set_tooltip_mode(defaults.tooltip_mode);
     state.set_locale(defaults.locale);
     state.set_key_notation(defaults.key_notation);
-    state.status = TextKey::SayAppearanceReset.into();
+    state.status = TextKey::MessageAppearanceReset.into();
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {
@@ -801,7 +789,10 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
     let colors = shows(COLOR_WORDS);
     if display || colors {
         body = body
-            .child(section_title(p, TextKey::AppearanceWaveforms.text(locale)))
+            .child(section_title(
+                p,
+                TextKey::SettingsAppearanceWaveforms.text(locale),
+            ))
             .child(hairline(p));
     }
     if display {
@@ -814,7 +805,10 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
     let keys = shows(KEY_WORDS);
     if tooltips || keys {
         body = body
-            .child(section_title(p, TextKey::AppearanceInterface.text(locale)))
+            .child(section_title(
+                p,
+                TextKey::SettingsAppearanceInterface.text(locale),
+            ))
             .child(hairline(p));
     }
     if tooltips {
@@ -831,14 +825,11 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
             action_button(
                 p,
                 "settings-reset-appearance",
-                TextKey::AppearanceReset.text(locale),
+                TextKey::SettingsAppearanceReset.text(locale),
             )
             .on_press(reset_appearance)
             .text_tooltip(
-                tr(
-                    "Restore the default skin, waveforms, tooltips, language and key notation",
-                    "Restaura el tema, las ondas, las ayudas, el idioma y la notación de tonalidad",
-                ),
+                TextKey::SettingsAppearanceRestoreTheDefaultSkinWaveformsTooltips.say(),
                 None,
             ),
         ),

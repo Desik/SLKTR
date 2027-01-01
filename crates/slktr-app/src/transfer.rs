@@ -20,10 +20,8 @@ use slktr_core::exchange::{
     apply_import, export_library, library_hosts, plan_export, plan_marks, preview_import,
     read_for_import, recognize, recorded_sources, run_export, source_key, write_file_marks,
 };
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
-use slktr_core::i18n::tr;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use slktr_ui::scrollbar::ScrollBarState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -619,7 +617,7 @@ impl State {
             return;
         }
         if self.editor().is_some() {
-            self.status = TextKey::SayCloseTheOpenWindowFirst.into();
+            self.status = TextKey::MessageCloseTheOpenWindowFirst.into();
             return;
         }
         if !self.transfer.in_footer() {
@@ -950,7 +948,7 @@ impl State {
                             .sort_by_key(|file| !matches!(file.result, MarkResult::NotChanged(_)));
                         self.transfer.list_scroll = ScrollBarState::new();
                         self.transfer.view = View::Exported(finished);
-                        self.tell_when_hidden("Export complete.", "Exportación completa.");
+                        self.tell_when_hidden(TextKey::TransferExportCompleteStatus);
                     }
                     // Stopped before the first file.
                     None => self.show_transfer_page(Tab::Export),
@@ -960,9 +958,9 @@ impl State {
     }
 
     /// The bottom line says it, because nobody looks at the window.
-    fn tell_when_hidden(&mut self, en: &'static str, es: &'static str) {
+    fn tell_when_hidden(&mut self, text: TextKey) {
         if !self.transfer_open() {
-            self.status = tr(en, es);
+            self.status = text.say();
         }
     }
 }
@@ -1194,10 +1192,7 @@ impl State {
             self.transfer.want(Want::Apply);
         } else {
             self.transfer.view = View::Review;
-            self.tell_when_hidden(
-                "The import is ready to review.",
-                "La importación espera tu revisión.",
-            );
+            self.tell_when_hidden(TextKey::TransferImportReadyStatus);
         }
     }
 
@@ -1355,7 +1350,7 @@ impl State {
                 }
                 self.library_visible = true;
                 self.transfer.view = View::Imported(Box::new(done));
-                self.tell_when_hidden("Import complete.", "Importación completa.");
+                self.tell_when_hidden(TextKey::TransferImportCompleteStatus);
             }
             Ok(Checked::NotNow(review)) => {
                 self.show_import_review(review);
@@ -1365,9 +1360,9 @@ impl State {
                 }
             }
             Err(error) => {
-                self.log_library_fault(TextKey::SayImportFailed, &error);
+                self.log_library_fault(TextKey::MessageImportFailed, &error);
                 self.transfer.fail(Tab::Import, error);
-                self.tell_when_hidden("The import stopped.", "La importación se detuvo.");
+                self.tell_when_hidden(TextKey::TransferImportStoppedStatus);
             }
         }
     }
@@ -1658,10 +1653,10 @@ impl State {
         let export = &self.transfer.export;
         let format = export.format;
         let title = match format {
-            ExchangeFormat::Rekordbox => TextKey::UiSaveRekordbox,
-            ExchangeFormat::Traktor => TextKey::UiSaveTraktor,
-            ExchangeFormat::Serato => TextKey::UiChooseSerato,
-            _ => TextKey::UiChoosePlaylistFolder,
+            ExchangeFormat::Rekordbox => TextKey::TransferSaveRekordbox,
+            ExchangeFormat::Traktor => TextKey::TransferSaveTraktor,
+            ExchangeFormat::Serato => TextKey::TransferChooseSerato,
+            _ => TextKey::TransferChoosePlaylistFolder,
         };
         let start = export.path().and_then(|path| path.parent());
         let options = FileDialogOptions {
@@ -1707,7 +1702,10 @@ impl State {
             _ => done.folder().to_owned(),
         };
         if let Err(error) = recording::export::show_folder(&folder) {
-            self.status = say!(TextKey::SayCouldNotOpenTheFolder, reason(&error));
+            self.status = say::MessageCouldNotOpenTheFolder {
+                error: reason(&error),
+            }
+            .say();
         }
     }
 }

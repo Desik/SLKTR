@@ -19,7 +19,7 @@ use crate::transfer::Tab;
 use crate::{AnalysisScope, LibraryAction, LibraryMenu, PendingModal, State};
 use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
 use slktr_core::actions::ActionId;
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -81,7 +81,7 @@ fn with_scroll_bar(locale: Locale, p: &Palette, scroll: &TableScroll, viewport: 
         p,
         scroll,
         SCROLL_KEY,
-        TextKey::UiScrollTrackList.text(locale),
+        TextKey::LibraryScrollTrackList.text(locale),
         viewport,
     )
 }
@@ -186,7 +186,7 @@ fn sort_header(
         .items_center()
         .key(format!("library-sort-{}", sort_slug(column)))
         .role("button")
-        .label(TextKey::UiSortBy.with(state.settings.locale, &[caption]))
+        .label(say::LibrarySortBy { column: caption }.with(state.settings.locale))
         .tooltip_with_note(TooltipId::LibrarySortColumn, caption)
         .focusable(true)
         .h(22.0)
@@ -272,7 +272,7 @@ fn table_header(state: &State, p: &Palette) -> El {
             state,
             p,
             fixed_cell(time_w).justify_end(),
-            TextKey::UiTimeCaps.text(locale),
+            TextKey::CommonTimeCaps.text(locale),
             LibrarySortColumn::Time,
         ));
     }
@@ -287,9 +287,17 @@ fn table_header(state: &State, p: &Palette) -> El {
     } else {
         let deck = state.active_crate_deck();
         let (letter, color, accessible) = if deck == 0 {
-            ("A", p.deck_a, TextKey::UiEnterLoadsOnDeckA.text(locale))
+            (
+                "A",
+                p.deck_a,
+                TextKey::LibraryEnterLoadsOnDeckA.text(locale),
+            )
         } else {
-            ("B", p.deck_b, TextKey::UiEnterLoadsOnDeckB.text(locale))
+            (
+                "B",
+                p.deck_b,
+                TextKey::LibraryEnterLoadsOnDeckB.text(locale),
+            )
         };
         let caption = format!("ENTER {letter}");
         load_cell.child(
@@ -318,12 +326,14 @@ fn table_header(state: &State, p: &Palette) -> El {
 
 fn status_badge(locale: Locale, p: &Palette, status: LibraryTrackStatus) -> El {
     match status {
-        LibraryTrackStatus::DeckA => {
-            badge(p, Badge::solid(TextKey::UiDeckACaps.text(locale), p.deck_a))
-        }
-        LibraryTrackStatus::DeckB => {
-            badge(p, Badge::solid(TextKey::UiDeckBCaps.text(locale), p.deck_b))
-        }
+        LibraryTrackStatus::DeckA => badge(
+            p,
+            Badge::solid(TextKey::CommonDeckACaps.text(locale), p.deck_a),
+        ),
+        LibraryTrackStatus::DeckB => badge(
+            p,
+            Badge::solid(TextKey::CommonDeckBCaps.text(locale), p.deck_b),
+        ),
         LibraryTrackStatus::BothDecks => badge(p, Badge::solid("A + B", p.amber)),
         LibraryTrackStatus::Missing => badge(
             p,
@@ -386,7 +396,7 @@ fn row_action_button(
 fn relink_button(locale: Locale, p: &Palette, index: usize, width: f32) -> El {
     text_button(
         TextButton {
-            label: TextKey::UiRelinkMissingTracks.text(locale).to_owned(),
+            label: TextKey::LibraryRelinkMissingTracks.text(locale).to_owned(),
             width: Some(width),
             min_width: Some(width),
             height: Some(ACTION_H),
@@ -395,7 +405,7 @@ fn relink_button(locale: Locale, p: &Palette, index: usize, width: f32) -> El {
             weight: 800.0,
             ..TextButton::new(
                 format!("library-row-{index}-relink"),
-                TextKey::UiRelinkCaps.text(locale),
+                TextKey::LibraryRelinkCaps.text(locale),
             )
         },
         TextButtonColors {
@@ -493,21 +503,21 @@ fn render_row(state: &State, index: usize) -> El {
         let load_b_path = path.clone();
         let load_a_caption = if single {
             if single_b {
-                TextKey::UiLoadBCaps.text(state.settings.locale)
+                TextKey::LibraryLoadBCaps.text(state.settings.locale)
             } else {
-                TextKey::UiLoadACaps.text(state.settings.locale)
+                TextKey::LibraryLoadACaps.text(state.settings.locale)
             }
         } else {
             "A"
         };
         let load_a_label = if single {
             if single_b {
-                TextKey::UiLoadTrackToDeckB.text(state.settings.locale)
+                TextKey::LibraryLoadTrackToDeckB.text(state.settings.locale)
             } else {
-                TextKey::UiLoadTrackToDeckA.text(state.settings.locale)
+                TextKey::LibraryLoadTrackToDeckA.text(state.settings.locale)
             }
         } else {
-            TextKey::UiLoadTrackToDeckA.text(state.settings.locale)
+            TextKey::LibraryLoadTrackToDeckA.text(state.settings.locale)
         };
         let load_a_accent = if single_b { p.deck_b } else { p.deck_a };
         let load_a_w = if single {
@@ -550,7 +560,7 @@ fn render_row(state: &State, index: usize) -> El {
                     p,
                     format!("library-row-{index}-load-b"),
                     "B",
-                    TextKey::UiLoadTrackToDeckB.text(state.settings.locale),
+                    TextKey::LibraryLoadTrackToDeckB.text(state.settings.locale),
                     p.deck_b,
                     primary && enter_deck == 1,
                     move |state| state.load_track(1, load_b_path.clone()),
@@ -559,7 +569,7 @@ fn render_row(state: &State, index: usize) -> El {
                 .min_w(24.0)
                 .tooltip_with_note(
                     TooltipId::DeckLoadTrack,
-                    TextKey::UiLoadTrackToDeckB.text(state.settings.locale),
+                    TextKey::LibraryLoadTrackToDeckB.text(state.settings.locale),
                 )
             }))
             .child(
@@ -567,7 +577,7 @@ fn render_row(state: &State, index: usize) -> El {
                     p,
                     format!("library-row-{index}-prepare"),
                     "+Q",
-                    TextKey::UiToggleTrackInQueue.text(state.settings.locale),
+                    TextKey::LibraryToggleTrackInQueue.text(state.settings.locale),
                     p.amber,
                     view.in_prepare,
                     move |state| state.library_toggle_row_prepare(index),
@@ -575,9 +585,9 @@ fn render_row(state: &State, index: usize) -> El {
                 .w(32.0)
                 .min_w(32.0)
                 .dynamic_tooltip(
-                    TextKey::UiQueue.text(state.settings.locale),
+                    TextKey::LibraryQueueText.text(state.settings.locale),
                     Some(
-                        TextKey::UiAddThisTrackToQueueOr
+                        TextKey::LibraryAddThisTrackToQueueOr
                             .text(state.settings.locale)
                             .to_owned(),
                     ),
@@ -712,7 +722,7 @@ fn crate_menu(locale: Locale, p: &Palette, name: &str, rows: &mut Vec<El>) {
     rows.push(menu_item(
         p,
         "library-menu-rename-crate".to_owned(),
-        TextKey::UiRename.text(locale),
+        TextKey::LibraryRename.text(locale),
         false,
         move |state, tx| {
             state.begin_crate_edit(Some(rename.clone()), Vec::new());
@@ -723,7 +733,7 @@ fn crate_menu(locale: Locale, p: &Palette, name: &str, rows: &mut Vec<El>) {
     rows.push(menu_item(
         p,
         "library-menu-analyze-crate".to_owned(),
-        TextKey::UiAnalyzeCrate.text(locale),
+        TextKey::LibraryAnalyzeCrate.text(locale),
         false,
         move |state, _| {
             state.library_action(LibraryAction::AnalyzeSelection(AnalysisScope::Source(
@@ -735,7 +745,7 @@ fn crate_menu(locale: Locale, p: &Palette, name: &str, rows: &mut Vec<El>) {
     rows.push(menu_item(
         p,
         "library-menu-delete-crate".to_owned(),
-        TextKey::UiDeleteCrate.text(locale),
+        TextKey::LibraryDeleteCrate.text(locale),
         true,
         move |state, _| {
             state.library_action(LibraryAction::DeleteCrate(delete.clone()));
@@ -748,7 +758,7 @@ fn folder_menu(locale: Locale, p: &Palette, path: &std::path::Path, rows: &mut V
     rows.push(menu_item(
         p,
         "library-menu-rescan-folder".to_owned(),
-        TextKey::UiRescanFolder.text(locale),
+        TextKey::LibraryRescanFolder.text(locale),
         false,
         move |state, _| {
             state.library_action(LibraryAction::RescanFolder(rescan.clone()));
@@ -758,7 +768,7 @@ fn folder_menu(locale: Locale, p: &Palette, path: &std::path::Path, rows: &mut V
     rows.push(menu_item(
         p,
         "library-menu-analyze-folder".to_owned(),
-        TextKey::UiAnalyzeFolder.text(locale),
+        TextKey::LibraryAnalyzeFolder.text(locale),
         false,
         move |state, _| {
             state.library_action(LibraryAction::AnalyzeSelection(AnalysisScope::Source(
@@ -770,7 +780,7 @@ fn folder_menu(locale: Locale, p: &Palette, path: &std::path::Path, rows: &mut V
     rows.push(menu_item(
         p,
         "library-menu-remove-folder".to_owned(),
-        TextKey::UiRemoveFolder.text(locale),
+        TextKey::LibraryRemoveFolderText.text(locale),
         true,
         move |state, _| {
             state.close_library_menu();
@@ -797,9 +807,9 @@ fn track_menu(
                 "library-menu-load-deck-a"
             };
             let caption = if target == 1 {
-                TextKey::UiLoadToDeckB.text(locale)
+                TextKey::LibraryLoadToDeckB.text(locale)
             } else {
-                TextKey::UiLoadToDeckA.text(locale)
+                TextKey::LibraryLoadToDeckA.text(locale)
             };
             rows.push(menu_item(
                 p,
@@ -816,7 +826,7 @@ fn track_menu(
             rows.push(menu_item(
                 p,
                 "library-menu-load-deck-a".to_owned(),
-                TextKey::UiLoadToDeckA.text(locale),
+                TextKey::LibraryLoadToDeckA.text(locale),
                 false,
                 move |state, _| state.load_track(0, load_a.clone()),
             ));
@@ -824,7 +834,7 @@ fn track_menu(
             rows.push(menu_item(
                 p,
                 "library-menu-load-deck-b".to_owned(),
-                TextKey::UiLoadToDeckB.text(locale),
+                TextKey::LibraryLoadToDeckB.text(locale),
                 false,
                 move |state, _| state.load_track(1, load_b.clone()),
             ));
@@ -834,7 +844,7 @@ fn track_menu(
     rows.push(menu_item(
         p,
         "library-menu-add-prepare".to_owned(),
-        TextKey::UiAddToQueue.text(locale),
+        TextKey::LibraryAddToQueue.text(locale),
         false,
         move |state, _| {
             let paths = state.menu_paths(&prepare);
@@ -887,7 +897,7 @@ fn track_menu(
         } else {
             button = button.disabled(true).opacity(0.42).tooltip_with_note(
                 TooltipId::LibraryBpmMultiplier,
-                TextKey::UiAnalyzeTheTrackFirst.text(locale),
+                TextKey::LibraryAnalyzeTheTrackFirst.text(locale),
             );
         }
         button
@@ -911,7 +921,7 @@ fn track_menu(
         menu_item(
             p,
             "library-menu-add-to-crate".to_owned(),
-            TextKey::UiAddToCrate.text(locale),
+            TextKey::LibraryAddToCrate.text(locale),
             false,
             move |state, _| {
                 state.open_library_menu(
@@ -931,7 +941,7 @@ fn track_menu(
     rows.push(menu_item(
         p,
         "library-menu-analyze-track".to_owned(),
-        TextKey::UiAnalyzeTrack.text(locale),
+        TextKey::LibraryAnalyzeTrack.text(locale),
         false,
         move |state, _| {
             let paths = state.menu_paths(&analyze);
@@ -942,7 +952,7 @@ fn track_menu(
     rows.push(menu_item(
         p,
         "library-menu-edit-tags".to_owned(),
-        TextKey::UiEditTagsRiddim.text(locale),
+        TextKey::LibraryEditTagsRiddim.text(locale),
         false,
         move |state, tx| {
             state.open_track_tag_modal(tag_path.clone());
@@ -955,7 +965,7 @@ fn track_menu(
         rows.push(menu_item(
             p,
             "library-menu-remove-from-crate".to_owned(),
-            TextKey::UiRemoveFromCrate.text(locale),
+            TextKey::LibraryRemoveFromCrate.text(locale),
             true,
             move |state, _| {
                 let paths = state.menu_paths(&remove_path);
@@ -973,7 +983,7 @@ fn smart_crate_menu(locale: Locale, p: &Palette, id: &str, rows: &mut Vec<El>) {
     rows.push(menu_item(
         p,
         "library-menu-edit-smart-crate".to_owned(),
-        TextKey::UiEditSmartCrate.text(locale),
+        TextKey::LibraryEditSmartCrate.text(locale),
         false,
         move |state, tx| {
             state.open_smart_crate_modal_edit(&edit_id);
@@ -984,7 +994,7 @@ fn smart_crate_menu(locale: Locale, p: &Palette, id: &str, rows: &mut Vec<El>) {
     rows.push(menu_item(
         p,
         "library-menu-delete-smart-crate".to_owned(),
-        TextKey::UiDeleteSmartCrate.text(locale),
+        TextKey::LibraryDeleteSmartCrate.text(locale),
         true,
         move |state, _| {
             state.delete_smart_crate(&delete_id);
@@ -1018,7 +1028,7 @@ fn add_to_crate_menu(state: &State, p: &Palette, path: &std::path::Path, rows: &
     rows.push(menu_item(
         p,
         "library-menu-new-crate".to_owned(),
-        TextKey::UiNewCrate.text(state.settings.locale),
+        TextKey::LibraryNewCrate.text(state.settings.locale),
         false,
         move |state, tx| {
             let paths = state.menu_paths(&target);
@@ -1026,7 +1036,10 @@ fn add_to_crate_menu(state: &State, p: &Palette, path: &std::path::Path, rows: &
             tx.focus(CRATE_EDIT_INPUT_KEY, true);
         },
     ));
-    menu_header(p, TextKey::UiAddToCrateCaps.text(state.settings.locale))
+    menu_header(
+        p,
+        TextKey::LibraryAddToCrateCaps.text(state.settings.locale),
+    )
 }
 
 /// Full-window context menu overlay for the Unified Library. The root UI mounts this whenever
@@ -1278,7 +1291,7 @@ pub(crate) fn library_table(state: &State) -> El {
                 .px(16.0)
                 .clip_y()
                 .child(super::theme::reading_label(
-                    TextKey::UiNoTracksMatchTheCurrentView.text(locale),
+                    TextKey::LibraryNoTracksMatchTheCurrentView.text(locale),
                     TYPE_BUTTON_SMALL,
                     550.0,
                     p.muted,

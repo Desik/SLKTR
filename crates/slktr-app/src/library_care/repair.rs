@@ -1,11 +1,10 @@
 use super::*;
 use slktr_core::db::LibraryDb;
-use slktr_core::i18n::{TextKey, reason};
+use slktr_core::i18n::{TextKey, reason, say};
 use slktr_core::relink::{
     DuplicateMergePreview, RelinkIssue, RelinkPreview, RelinkRow, apply_duplicate_merge,
     apply_relink, detect_duplicates, preview_duplicate_merge, preview_smart_relink,
 };
-use slktr_core::say;
 use slktr_core::track_meta::path_cache_key;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -22,7 +21,7 @@ impl State {
     pub(crate) fn care_merge(&mut self) {
         let cancel = self.care_cancel_flag();
         let result = self.start_library_read(
-            TextKey::SayFindingDuplicates,
+            TextKey::MessageFindingDuplicates,
             move |db| {
                 let scan = detect_duplicates(db, &|| cancel.load(Ordering::Relaxed))?;
                 let mut blocked = None;
@@ -52,22 +51,22 @@ impl State {
             },
             |state, result| match result {
                 Ok(Some((paths, preview))) => state.load_merge_review(paths, preview),
-                Ok(None) => state.care_status(TextKey::SayNoDuplicateTracksFound),
-                Err(error) => state.care_fault(TextKey::SayCouldNotReviewDuplicates, &error),
+                Ok(None) => state.care_status(TextKey::MessageNoDuplicateTracksFound),
+                Err(error) => state.care_fault(TextKey::MessageCouldNotReviewDuplicates, &error),
             },
         );
         if let Err(error) = result {
-            self.care_fault(TextKey::SayCouldNotReviewDuplicates, &error);
+            self.care_fault(TextKey::MessageCouldNotReviewDuplicates, &error);
         }
     }
 
     pub(crate) fn care_relink(&mut self, tx: &mut rune::Tx) {
         if self.library_job_busy() {
-            self.care_status(TextKey::SayWaitForTheCurrentLibraryJob);
+            self.care_status(TextKey::MessageWaitForTheCurrentLibraryJob);
             return;
         }
         let options = rune::FileDialogOptions {
-            title: TextKey::SayChooseAFolderToSearchFor
+            title: TextKey::MessageChooseAFolderToSearchFor
                 .text(self.settings.locale)
                 .into(),
             ..Default::default()
@@ -76,7 +75,7 @@ impl State {
             Ok(Some(folder)) => {
                 let display_path = folder.display().to_string();
                 let result = state.start_library_read(
-                    TextKey::SayFindingMissingTracks,
+                    TextKey::MessageFindingMissingTracks,
                     move |db| {
                         let preview = preview_smart_relink(db, &folder)?;
                         let rows = preview
@@ -90,27 +89,28 @@ impl State {
                         Ok((preview, rows)) => {
                             let mut review = Review {
                                 kind: Kind::Relink,
-                                title: TextKey::SayReviewSmartRelink.into(),
-                                subtitle: TextKey::SayChooseWhichMissingTracksToReconnect.into(),
+                                title: TextKey::MessageReviewSmartRelink.into(),
+                                subtitle: TextKey::MessageChooseWhichMissingTracksToReconnect
+                                    .into(),
                                 path: display_path,
                                 rows,
-                                summary: TextKey::SayPathsUpdateForSelectedTracksCrates.into(),
+                                summary: TextKey::MessagePathsUpdateForSelectedTracksCrates.into(),
                                 ..Review::default()
                             };
                             update_relink_review(&mut review);
                             state.show_review(review, Action::Repair(Repair::Relink(preview)));
                         }
                         Err(error) => {
-                            state.care_fault(TextKey::SayCouldNotFindMissingTracks, &error)
+                            state.care_fault(TextKey::MessageCouldNotFindMissingTracks, &error)
                         }
                     },
                 );
                 if let Err(error) = result {
-                    state.care_fault(TextKey::SayCouldNotFindMissingTracks, &error);
+                    state.care_fault(TextKey::MessageCouldNotFindMissingTracks, &error);
                 }
             }
             Ok(None) => {}
-            Err(error) => state.care_fault(TextKey::SayCouldNotOpenTheFolderPicker, &error),
+            Err(error) => state.care_fault(TextKey::MessageCouldNotOpenTheFolderPicker, &error),
         });
     }
 
@@ -122,20 +122,24 @@ impl State {
                     return;
                 }
                 if let Err(error) = preview.retain_selected(&selected) {
-                    self.care_fault(TextKey::SayCouldNotRelinkTracks, &error);
+                    self.care_fault(TextKey::MessageCouldNotRelinkTracks, &error);
                     return;
                 }
                 let result = self.start_library_mutation(
-                    TextKey::SayRelinkingTracks,
+                    TextKey::MessageRelinkingTracks,
                     move |db| apply_relink(db, &preview),
                     |state, result| match result {
-                        Ok(1) => state.care_status(TextKey::SayRelinked1Track),
-                        Ok(count) => state.care_status(say!(TextKey::SayRelinkedTracks, &count)),
-                        Err(error) => state.care_fault(TextKey::SayCouldNotRelinkTracks, &error),
+                        Ok(1) => state.care_status(TextKey::MessageRelinked1Track),
+                        Ok(count) => {
+                            state.care_status(say::MessageRelinkedTracks { count: &count }.say())
+                        }
+                        Err(error) => {
+                            state.care_fault(TextKey::MessageCouldNotRelinkTracks, &error)
+                        }
                     },
                 );
                 if let Err(error) = result {
-                    self.care_fault(TextKey::SayCouldNotRelinkTracks, &error);
+                    self.care_fault(TextKey::MessageCouldNotRelinkTracks, &error);
                 }
             }
             Repair::Merge { preview, .. } => {
@@ -143,20 +147,21 @@ impl State {
                     return;
                 }
                 let result = self.start_library_mutation(
-                    TextKey::SayMergingDuplicates,
+                    TextKey::MessageMergingDuplicates,
                     // The Apply button accepts the cue moves shown in this preview.
                     move |db| apply_duplicate_merge(db, &preview, true),
                     |state, result| match result {
-                        Ok(1) => state.care_status(TextKey::SayMerged1DuplicateEntryBothAudio),
-                        Ok(count) => state.care_status(say!(
-                            TextKey::SayMergedDuplicateEntriesTheAudioFiles,
-                            &count
-                        )),
-                        Err(error) => state.care_fault(TextKey::SayCouldNotMergeDuplicates, &error),
+                        Ok(1) => state.care_status(TextKey::MessageMerged1DuplicateEntryBothAudio),
+                        Ok(count) => state.care_status(
+                            say::MessageMergedDuplicateEntriesTheAudioFiles { count: &count }.say(),
+                        ),
+                        Err(error) => {
+                            state.care_fault(TextKey::MessageCouldNotMergeDuplicates, &error)
+                        }
                     },
                 );
                 if let Err(error) = result {
-                    self.care_fault(TextKey::SayCouldNotMergeDuplicates, &error);
+                    self.care_fault(TextKey::MessageCouldNotMergeDuplicates, &error);
                 }
             }
         }
@@ -184,7 +189,7 @@ impl State {
             {
                 let paths = paths.clone();
                 let result = self.start_library_read(
-                    TextKey::SayUpdatingDuplicateReview,
+                    TextKey::MessageUpdatingDuplicateReview,
                     move |db| {
                         let preview = merge_preview(db, &paths, index)?;
                         Ok((paths, preview))
@@ -201,9 +206,9 @@ impl State {
                             Err(error) => {
                                 state.care.review.enabled = false;
                                 state.care.review.warning =
-                                    TextKey::SayCouldNotUpdateThePreviewRun.into();
+                                    TextKey::MessageCouldNotUpdateThePreviewRun.into();
                                 state.log_library_fault(
-                                    TextKey::SayCouldNotUpdateThePreview,
+                                    TextKey::MessageCouldNotUpdateThePreview,
                                     &error,
                                 );
                             }
@@ -211,7 +216,7 @@ impl State {
                     },
                 );
                 if let Err(error) = result {
-                    self.care_fault(TextKey::SayCouldNotUpdateTheDuplicateReview, &error);
+                    self.care_fault(TextKey::MessageCouldNotUpdateTheDuplicateReview, &error);
                 }
             }
             _ => {}
@@ -281,16 +286,14 @@ impl State {
                 detail: {
                     let mut detail = Text::from(&format);
                     for part in [
-                        counted(
-                            in_crates.len() as u64,
-                            TextKey::CareCrateOne,
-                            TextKey::CareCrateMany,
-                        ),
-                        counted(
-                            own_tags.len() as u64,
-                            TextKey::CareTagOne,
-                            TextKey::CareTagMany,
-                        ),
+                        say::LibraryHealthCrates {
+                            count: in_crates.len(),
+                        }
+                        .say(),
+                        say::LibraryHealthTags {
+                            count: own_tags.len(),
+                        }
+                        .say(),
                         cue_list(&own_cues),
                     ] {
                         detail.push(" · ");
@@ -319,7 +322,10 @@ impl State {
                 }
             }
             fields.sort_by(|a, b| a.en().cmp(b.en()));
-            say!(TextKey::SayTheseEntriesDifferInMakeThem, joined(&fields))
+            say::MessageTheseEntriesDifferInMakeThem {
+                fields: joined(&fields),
+            }
+            .say()
         } else {
             preview
                 .cue_moves()
@@ -329,64 +335,56 @@ impl State {
                         moves.push(" ");
                     }
                     moves.push(if duplicates == 1 {
-                        say!(TextKey::CareCueMovesOne, cue.from + 1, cue.to + 1)
+                        say::LibraryHealthCueMovesOne {
+                            from: cue.from + 1,
+                            to: cue.to + 1,
+                        }
+                        .say()
                     } else {
-                        say!(
-                            TextKey::CareCueMovesIn,
-                            cue.from + 1,
-                            short_path(&cue.source),
-                            cue.to + 1
-                        )
+                        say::LibraryHealthCueMovesIn {
+                            from: cue.from + 1,
+                            path: short_path(&cue.source),
+                            to: cue.to + 1,
+                        }
+                        .say()
                     });
                     moves
                 })
         };
         Review {
             kind: Kind::Merge,
-            title: TextKey::SayReviewDuplicateMerge.into(),
+            title: TextKey::MessageReviewDuplicateMerge.into(),
             subtitle: if duplicates == 1 {
-                TextKey::CareKeepBoth
+                TextKey::LibraryHealthKeepBoth
             } else {
-                TextKey::CareKeepAll
+                TextKey::LibraryHealthKeepAll
             }
             .into(),
             path: heading.unwrap_or_else(|| short_path(preview.kept())),
             detail: length,
             rows,
             summary: if blocked {
-                TextKey::SayNothingChangesUntilTheEntriesMatch.into()
+                TextKey::MessageNothingChangesUntilTheEntriesMatch.into()
             } else {
-                say!(
-                    TextKey::SayAnd,
-                    counted(
-                        crates.len() as u64,
-                        TextKey::CareMembershipOne,
-                        TextKey::CareMembershipMany
-                    ),
-                    counted(
-                        tags.len() as u64,
-                        TextKey::CareUniqueTagOne,
-                        TextKey::CareUniqueTagMany
-                    ),
-                    cue_list(&cues)
-                )
+                say::MessageAnd {
+                    list: say::LibraryHealthMemberships {
+                        count: crates.len(),
+                    }
+                    .say(),
+                    last: say::LibraryHealthUniqueTags { count: tags.len() }.say(),
+                    cues: cue_list(&cues),
+                }
+                .say()
             },
             warning,
             footer: if blocked {
                 Text::default()
             } else if duplicates == 1 {
-                TextKey::Say1DuplicateLibraryEntryWillBe.into()
+                TextKey::Message1DuplicateLibraryEntryWillBe.into()
             } else {
-                say!(
-                    TextKey::SayDuplicateLibraryEntriesWillBeRemoved,
-                    &duplicates
-                )
+                say::MessageDuplicateLibraryEntriesWillBeRemoved { count: &duplicates }.say()
             },
-            apply: counted(
-                duplicates as u64,
-                TextKey::CareMergeOne,
-                TextKey::CareMergeMany,
-            ),
+            apply: say::LibraryHealthMergeDuplicates { count: duplicates }.say(),
             enabled: !blocked,
         }
     }
@@ -422,12 +420,8 @@ fn joined(words: &[Text]) -> Text {
     if list.is_empty() {
         last.clone()
     } else {
-        say!(TextKey::ExportListAnd, list, last)
+        say::RecordingExportListAnd { list, last }.say()
     }
-}
-
-pub(super) fn counted(count: u64, one: TextKey, many: TextKey) -> Text {
-    say!(if count == 1 { one } else { many }, count)
 }
 
 /// Hot cue slots as the pads number them, from 1. Runs of three or more are shortened.
@@ -448,9 +442,12 @@ fn cue_list(slots: &BTreeSet<u8>) -> Text {
         })
         .collect();
     match slots.len() {
-        0 => TextKey::SayNoHotCues.into(),
-        1 => say!(TextKey::SayHotCue, &runs[0]),
-        _ => say!(TextKey::SayHotCues, runs.join(", ")),
+        0 => TextKey::MessageNoHotCues.into(),
+        1 => say::MessageHotCue { slots: &runs[0] }.say(),
+        _ => say::MessageHotCues {
+            slots: runs.join(", "),
+        }
+        .say(),
     }
 }
 
@@ -466,22 +463,22 @@ fn short_path(path: &Path) -> String {
 
 fn conflict_name(field: &str) -> Text {
     match field.strip_prefix("analysis.").unwrap_or(field) {
-        "saved_loops_json" => TextKey::SaySavedLoops,
-        "track_color" => TextKey::CareFieldColor,
-        "musical_key" => TextKey::CareFieldKey,
-        "duration_secs" => TextKey::CareFieldLength,
-        "art_hash" => TextKey::SayCoverArt,
+        "saved_loops_json" => TextKey::MessageSavedLoops,
+        "track_color" => TextKey::LibraryHealthFieldColor,
+        "musical_key" => TextKey::LibraryHealthFieldKey,
+        "duration_secs" => TextKey::LibraryHealthFieldLength,
+        "art_hash" => TextKey::MessageCoverArt,
         "bpm" | "bpm_multiplier" => return "BPM".into(),
-        "beat_grid" | "downbeat_offset" => TextKey::SayBeatGrid,
-        "bpm_confidence" | "key_confidence" | "source" => TextKey::CareFieldAnalysis,
-        "title" => TextKey::CareFieldTitle,
-        "artist" => TextKey::CareFieldArtist,
-        "album" => TextKey::CareFieldAlbum,
-        "genre" => TextKey::CareFieldGenre,
-        "year" => TextKey::CareFieldYear,
-        "comment" | "comments" => TextKey::CareFieldComment,
-        "rating" => TextKey::CareFieldRating,
-        "tags" => TextKey::CareFieldTags,
+        "beat_grid" | "downbeat_offset" => TextKey::MessageBeatGrid,
+        "bpm_confidence" | "key_confidence" | "source" => TextKey::LibraryHealthFieldAnalysis,
+        "title" => TextKey::LibraryHealthFieldTitle,
+        "artist" => TextKey::LibraryHealthFieldArtist,
+        "album" => TextKey::LibraryHealthFieldAlbum,
+        "genre" => TextKey::LibraryHealthFieldGenre,
+        "year" => TextKey::LibraryHealthFieldYear,
+        "comment" | "comments" => TextKey::LibraryHealthFieldComment,
+        "rating" => TextKey::LibraryHealthFieldRating,
+        "tags" => TextKey::LibraryHealthFieldTags,
         other => return reason(other),
     }
     .into()
@@ -492,17 +489,17 @@ fn relink_row(row: &RelinkRow, folder: &Path) -> ReviewRow {
     let (detail, name) = old.rsplit_once(['/', '\\']).unwrap_or(("", old.as_ref()));
     let candidate = row.candidates.first();
     let note = match row.issue {
-        None => TextKey::SayHighNameAndDuration,
+        None => TextKey::MessageHighNameAndDuration,
         Some(RelinkIssue::NoCandidate) if candidate.is_some() => {
-            TextKey::SayLowNameMatchesDurationDiffers
+            TextKey::MessageLowNameMatchesDurationDiffers
         }
-        Some(RelinkIssue::NoCandidate) => TextKey::SayNoMatchFound,
-        Some(RelinkIssue::UnavailableDestination) => TextKey::SayProposedFileIsUnavailable,
-        Some(RelinkIssue::UnconfirmedDuration) => TextKey::SayLowDurationCouldNotBeConfirmed,
-        Some(RelinkIssue::Ambiguous) => TextKey::SayTheSearchDidNotFindA,
-        Some(RelinkIssue::DestinationOccupied) => TextKey::SayProposedFileIsAlreadyInThe,
-        Some(RelinkIssue::IncompleteSearch) => TextKey::SaySomeFilesCouldNotBeChecked,
-        Some(RelinkIssue::UnresolvedTracks) => TextKey::SaySomeTracksStillNeedAMatch,
+        Some(RelinkIssue::NoCandidate) => TextKey::MessageNoMatchFound,
+        Some(RelinkIssue::UnavailableDestination) => TextKey::MessageProposedFileIsUnavailable,
+        Some(RelinkIssue::UnconfirmedDuration) => TextKey::MessageLowDurationCouldNotBeConfirmed,
+        Some(RelinkIssue::Ambiguous) => TextKey::MessageTheSearchDidNotFindA,
+        Some(RelinkIssue::DestinationOccupied) => TextKey::MessageProposedFileIsAlreadyInThe,
+        Some(RelinkIssue::IncompleteSearch) => TextKey::MessageSomeFilesCouldNotBeChecked,
+        Some(RelinkIssue::UnresolvedTracks) => TextKey::MessageSomeTracksStillNeedAMatch,
     };
     let enabled = row.issue.is_none() && candidate.is_some();
     ReviewRow {
@@ -530,15 +527,15 @@ fn relink_row(row: &RelinkRow, folder: &Path) -> ReviewRow {
 fn update_relink_review(review: &mut Review) {
     let selected = review.rows.iter().filter(|row| row.selected).count();
     review.apply = match selected {
-        0 => TextKey::SayRelinkTracks.into(),
-        1 => TextKey::SayRelink1Track.into(),
-        count => say!(TextKey::SayRelinkManyTracks, &count),
+        0 => TextKey::MessageRelinkTracks.into(),
+        1 => TextKey::MessageRelink1Track.into(),
+        count => say::MessageRelinkManyTracks { count: &count }.say(),
     };
     review.enabled = selected > 0;
     review.footer = match review.rows.len() - selected {
-        0 if review.rows.is_empty() => TextKey::SayNoMissingTracksFound.into(),
-        0 => TextKey::SayAllMissingTracksAreSelected.into(),
-        1 => TextKey::Say1TrackStaysMissing.into(),
-        count => say!(TextKey::SayTracksStayMissing, &count),
+        0 if review.rows.is_empty() => TextKey::MessageNoMissingTracksFound.into(),
+        0 => TextKey::MessageAllMissingTracksAreSelected.into(),
+        1 => TextKey::Message1TrackStaysMissing.into(),
+        count => say::MessageTracksStayMissing { count: &count }.say(),
     };
 }

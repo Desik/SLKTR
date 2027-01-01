@@ -6,8 +6,7 @@
 
 use super::*;
 use rune::PhysicalKeyCode;
-use slktr_core::i18n::TextKey;
-use slktr_core::say;
+use slktr_core::i18n::say;
 
 /// A control that is on only while something holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,7 +294,10 @@ impl State {
             }
             LearnTarget::Action(action) => {
                 if self.learn.arm_action(action) {
-                    self.status = say!(TextKey::SayMidiLearnArmedSendANote, action_label(action));
+                    self.status = say::MessageMidiLearnArmedSendANote {
+                        action: action_label(action),
+                    }
+                    .say();
                     return;
                 }
             }

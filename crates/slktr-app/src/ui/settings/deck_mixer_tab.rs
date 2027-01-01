@@ -13,11 +13,10 @@ use crate::ui::controls::wheel_notches;
 use crate::ui::theme::{
     HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, TYPE_VALUE, label, mono,
 };
-use crate::ui::tooltip::{TooltipExt, tr};
+use crate::ui::tooltip::TooltipExt;
 use rune::{Cursor, Drag, El, Phase, Shape, Tx, WheelEvent, canvas_with, col, el, row};
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::knob::{KnobArc, KnobSpec, knob_dial};
 use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
@@ -44,7 +43,10 @@ const SCALE_H: f32 = 12.0;
 
 fn persist(state: &mut State) {
     if let Err(error) = state.save_mixer_choice() {
-        state.status = say!(TextKey::StatusSettingsSaveFailed, reason(&error));
+        state.status = say::StatusSettingsSaveFailed {
+            error: reason(&error),
+        }
+        .say();
     }
 }
 
@@ -55,8 +57,7 @@ fn stepper(
     locale: Locale,
     p: &Palette,
     key: &'static str,
-    name: &'static str,
-    spanish: &'static str,
+    name: TextKey,
     text: String,
     step: f32,
     reset: f32,
@@ -66,7 +67,7 @@ fn stepper(
     row()
         .key(key)
         .role("slider")
-        .label(format!("{} {text}", tr(name, spanish).get(locale)))
+        .label(format!("{} {text}", name.text(locale)))
         .focusable(true)
         .w(FIELD_W)
         .h(26.0)
@@ -99,11 +100,8 @@ fn stepper(
         })
         .on_double_press(move |state: &mut State| set(state, reset, true))
         .text_tooltip(
-            tr(name, spanish),
-            Some(tr(
-                "Drag or scroll to change. Double-click to reset.",
-                "Arrastra o usa la rueda para cambiar. Doble clic para restablecer.",
-            )),
+            name.say(),
+            Some(TextKey::SettingsDeckMixerDragOrScrollToChangeDouble.say()),
         )
         .child(mono(text, TYPE_BUTTON_SMALL, 500.0, p.muted))
 }
@@ -217,9 +215,9 @@ fn crossover_row(state: &State, p: &Palette) -> El {
     let mode = state.settings.isolator_mode;
     let defaults = mode.crossovers_hz();
     let names = [
-        ("Sub crossover", "Cruce de subgraves"),
-        ("Bass crossover", "Cruce de graves"),
-        ("Mid crossover", "Cruce de medios"),
+        TextKey::SettingsDeckMixerSubCrossover,
+        TextKey::SettingsDeckMixerBassCrossover,
+        TextKey::SettingsDeckMixerMidCrossover,
     ];
     let captions = ["SUB", "BASS", "MID"];
     let keys = [
@@ -238,8 +236,7 @@ fn crossover_row(state: &State, p: &Palette) -> El {
                 state.settings.locale,
                 p,
                 keys[band],
-                names[band].0,
-                names[band].1,
+                names[band],
                 format!("{:.0}", splits[band]),
                 steps[band],
                 defaults[band],
@@ -256,16 +253,13 @@ fn crossover_row(state: &State, p: &Palette) -> El {
         segment(
             p,
             "settings-crossover-reset",
-            TextKey::UiReset.text(locale),
+            TextKey::CommonReset.text(locale),
             false,
             reset_crossovers,
         )
         .text_tooltip(
-            tr("Reset crossovers", "Restablecer cruces"),
-            Some(tr(
-                "Use the splits of the isolator mode.",
-                "Usa los cortes del modo de aislador.",
-            )),
+            TextKey::SettingsDeckMixerResetCrossovers.say(),
+            Some(TextKey::SettingsDeckMixerUseTheSplitsOfTheIsolator.say()),
         ),
     );
     setting_line(p, TextKey::MixerCrossovers.text(locale), fields)
@@ -405,7 +399,7 @@ fn isolator_preview(state: &State, p: &Palette) -> El {
                 .items_center()
                 .child(gutter_name(
                     p,
-                    TextKey::UiKnobsCaps.text(state.settings.locale),
+                    TextKey::SettingsDeckMixerKnobsCaps.text(state.settings.locale),
                 )),
         );
     let strips = mode.control_bands().iter().map(|&band| {
@@ -464,7 +458,10 @@ fn isolator_card(state: &State, p: &Palette) -> El {
                 .pt(3.0)
                 .child(section_title(p, TextKey::MixerIsolatorPreview.text(locale)))
                 .child(mono(
-                    TextKey::UiUnity0DbMaxDbCaps.with(locale, &[&format!("{:.0}", mode.cap_db())]),
+                    say::SettingsDeckMixerUnity0DbMaxDbCaps {
+                        db: format!("{:.0}", mode.cap_db()),
+                    }
+                    .with(locale),
                     TYPE_VALUE,
                     500.0,
                     p.muted,
@@ -629,8 +626,7 @@ fn curve_section(state: &State, p: &Palette) -> El {
                 state.settings.locale,
                 p,
                 "settings-cut-in",
-                "Cut-in lag",
-                "Retardo de entrada",
+                TextKey::SettingsDeckMixerCutInLag,
                 format!("{percent:.1}"),
                 0.5,
                 DeckMixerSettings::default().crossfader_cut_in_pct,
@@ -697,8 +693,7 @@ fn vinyl_row(state: &State, p: &Palette) -> El {
             state.settings.locale,
             p,
             "settings-vinyl-start",
-            "Vinyl start time",
-            "Tiempo de arranque del vinilo",
+            TextKey::SettingsDeckMixerVinylStartTime,
             format!("{start:.0}"),
             10.0,
             f32::from(defaults.vinyl_start_ms),
@@ -710,8 +705,7 @@ fn vinyl_row(state: &State, p: &Palette) -> El {
             state.settings.locale,
             p,
             "settings-vinyl-brake",
-            "Vinyl brake time",
-            "Tiempo de frenado del vinilo",
+            TextKey::SettingsDeckMixerVinylBrakeTime,
             format!("{brake:.0}"),
             10.0,
             f32::from(defaults.vinyl_brake_ms),
@@ -777,16 +771,13 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
             segment(
                 p,
                 "settings-mixer-reset",
-                TextKey::LayoutReset.text(locale),
+                TextKey::SettingsLayoutReset.text(locale),
                 false,
                 reset_tab,
             )
             .text_tooltip(
-                tr("Reset to default", "Restablecer"),
-                Some(tr(
-                    "Restore the deck and mixer settings on this tab.",
-                    "Restaura los ajustes de decks y mezclador de esta pestaña.",
-                )),
+                TextKey::SettingsDeckMixerResetToDefault.say(),
+                Some(TextKey::SettingsDeckMixerRestoreTheDeckAndMixerSettings.say()),
             ),
         ),
     )

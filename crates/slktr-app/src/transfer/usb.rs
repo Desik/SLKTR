@@ -7,9 +7,8 @@
 use super::{Setup, View};
 use crate::{PendingModal, State};
 use slktr_core::exchange::{LibraryExchange, Warnings, export_library};
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::usb_export::{
     self, Action, LeftOut, Missing, PlayerNote, RenameReason, UsbDrive, UsbList, UsbOptions,
     UsbPlan, UsbProgress, UsbReport, UsbStop, UsbTrack,
@@ -996,7 +995,7 @@ impl State {
                 usb.expected_id = Some(shown.drive_id.clone());
                 usb.stopped = Some(stopped.clone());
                 self.transfer.view = View::UsbStopped(Box::new(stopped));
-                self.tell_when_hidden("The copy stopped.", "La copia se detuvo.");
+                self.tell_when_hidden(TextKey::TransferCopyStoppedStatus);
             }
             None => {
                 let done = UsbDone::new(&shown, &report);
@@ -1005,7 +1004,7 @@ impl State {
                 usb.stopped = None;
                 usb.expected_id = None;
                 self.transfer.view = View::UsbDone(Box::new(done));
-                self.tell_when_hidden("Copy complete.", "Copia completa.");
+                self.tell_when_hidden(TextKey::TransferCopyCompleteStatus);
             }
         }
     }
@@ -1087,7 +1086,10 @@ impl State {
             return;
         };
         if let Err(error) = crate::recording::export::show_folder(&copies) {
-            self.status = say!(TextKey::SayCouldNotOpenTheFolder, reason(&error));
+            self.status = say::MessageCouldNotOpenTheFolder {
+                error: reason(&error),
+            }
+            .say();
         }
     }
 
@@ -1169,7 +1171,10 @@ impl State {
             done.drive.root.clone()
         };
         if let Err(error) = crate::recording::export::show_folder(&folder) {
-            self.status = say!(TextKey::SayCouldNotOpenTheFolder, reason(&error));
+            self.status = say::MessageCouldNotOpenTheFolder {
+                error: reason(&error),
+            }
+            .say();
         }
     }
 }

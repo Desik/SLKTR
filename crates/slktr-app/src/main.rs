@@ -102,8 +102,7 @@ use slktr_core::actions::{ActionCategory, ActionId, KeyChord, KeyCode};
 use slktr_core::audio::dvs::DvsMode;
 use slktr_core::audio::routing::HotplugState;
 use slktr_core::i18n::reason;
-use slktr_core::i18n::{Text, TextKey, control_name};
-use slktr_core::say;
+use slktr_core::i18n::{Text, TextKey, control_name, say};
 use slktr_core::tooltips::{Locale, TooltipMode};
 use slktr_core::update_check::{
     UpdateChecker, UpdateSnapshot, open_local_manual, open_release_url, resolve_manual_path,
@@ -516,18 +515,22 @@ struct RelinkReport {
 
 impl RelinkReport {
     fn text(&self) -> Text {
-        let mut text = say!(TextKey::UiRelinkedTracks, self.relinked);
-        for (count, note) in [
-            (self.not_found, TextKey::UiRelinkNotFound),
-            (self.ambiguous, TextKey::UiRelinkNoMatch),
-            (self.occupied, TextKey::UiRelinkOccupied),
-        ] {
-            if count > 0 {
-                text.push(say!(note, count));
-            }
+        let mut text = say::StatusRelinkedTracks {
+            count: self.relinked,
+        }
+        .say();
+        let (missing, unsure, taken) = (self.not_found, self.ambiguous, self.occupied);
+        if missing > 0 {
+            text.push(say::StatusRelinkNotFound { count: missing }.say());
+        }
+        if unsure > 0 {
+            text.push(say::StatusRelinkNoMatch { count: unsure }.say());
+        }
+        if taken > 0 {
+            text.push(say::StatusRelinkOccupied { count: taken }.say());
         }
         if self.incomplete {
-            text.push(TextKey::UiRelinkLargeFolder);
+            text.push(TextKey::StatusRelinkLargeFolder);
         }
         text
     }
@@ -1419,7 +1422,10 @@ impl State {
                 TextKey::StatusUpdatesOff
             }
             .into(),
-            Err(error) => say!(TextKey::StatusSettingsSaveFailed, reason(&error)),
+            Err(error) => say::StatusSettingsSaveFailed {
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -1455,7 +1461,7 @@ impl State {
 
     pub(crate) fn open_external_url(&mut self, url: &str) {
         if !open_release_url(url) {
-            self.status = say!(TextKey::SayCouldNotOpen, &url);
+            self.status = say::MessageCouldNotOpen { url: &url }.say();
         }
     }
 
@@ -1727,21 +1733,24 @@ impl State {
         let status = crate_error.map_or_else(
             || {
                 if !demo_loaded {
-                    TextKey::SayLibraryRestoredLoadATrackOnto.into()
+                    TextKey::MessageLibraryRestoredLoadATrackOnto.into()
                 } else if settings.layout == LayoutMode::SingleDeck {
-                    TextKey::SayDemoRiddimLoadedOnDeckAStart.into()
+                    TextKey::MessageDemoRiddimLoadedOnDeckAStart.into()
                 } else {
-                    TextKey::SayDemoRiddimLoadedOnDeckALoad.into()
+                    TextKey::MessageDemoRiddimLoadedOnDeckALoad.into()
                 }
             },
             |error| {
                 if demo_loaded {
-                    say!(TextKey::SayDemoRiddimLoadedOnDeckA, reason(&error))
+                    say::MessageDemoRiddimLoadedOnDeckA {
+                        error: reason(&error),
+                    }
+                    .say()
                 } else {
-                    say!(
-                        TextKey::SayLibraryRestoredLibraryUnavailable,
-                        reason(&error)
-                    )
+                    say::MessageLibraryRestoredLibraryUnavailable {
+                        error: reason(&error),
+                    }
+                    .say()
                 }
             },
         );
@@ -2089,7 +2098,10 @@ impl State {
             let _ = preset::save_settings(&state.settings);
         }
         if let Some(error) = state.persistence.take_failure_note() {
-            state.status = say!(TextKey::SayTheLastLibraryChangesWereNot, reason(&error));
+            state.status = say::MessageTheLastLibraryChangesWereNot {
+                error: reason(&error),
+            }
+            .say();
         }
         if let Some(notice) = state.engine.take_skipped_asio_notice() {
             state.status = Text::from(notice);
@@ -2115,7 +2127,10 @@ impl State {
         if !self.learn.arm(id) {
             return false;
         }
-        self.status = say!(TextKey::SayMidiLearnArmedMoveAControl, control_name(id));
+        self.status = say::MessageMidiLearnArmedMoveAControl {
+            control: control_name(id),
+        }
+        .say();
         true
     }
 
@@ -2174,21 +2189,27 @@ impl State {
             Ok(()) => {
                 self.mic_input_status = self.engine.mic_input_state();
                 self.status = if next {
-                    say!(TextKey::SayMicOn, self.mic_input_device_name())
+                    say::MessageMicOn {
+                        device: self.mic_input_device_name(),
+                    }
+                    .say()
                 } else {
-                    TextKey::SayMicOff.into()
+                    TextKey::MessageMicOff.into()
                 };
             }
             Err(failure) => {
                 self.mic_input_status = failure.clone();
-                self.status = say!(TextKey::SayMic, reason(&failure));
+                self.status = say::MessageMic {
+                    error: reason(&failure),
+                }
+                .say();
             }
         }
     }
 
     pub fn mic_input_device_name(&self) -> String {
         self.settings.mic_input_device.clone().unwrap_or_else(|| {
-            TextKey::UiSystemDefaultCaps
+            TextKey::StatusSystemDefaultCaps
                 .text(self.settings.locale)
                 .to_owned()
         })
@@ -2201,14 +2222,23 @@ impl State {
                     name.map(slktr_core::audio::routing::DeviceRef::from_name);
                 self.settings.mirror_routing_to_legacy_fields();
                 self.status = match preset::save_settings(&self.settings) {
-                    Ok(()) => say!(TextKey::SayMicInput, self.mic_input_device_name()),
-                    Err(error) => say!(TextKey::SayMicInputChangedCouldNotSave, reason(&error)),
+                    Ok(()) => say::MessageMicInput {
+                        device: self.mic_input_device_name(),
+                    }
+                    .say(),
+                    Err(error) => say::MessageMicInputChangedCouldNotSave {
+                        error: reason(&error),
+                    }
+                    .say(),
                 };
                 self.mic_input_status = self.engine.mic_input_state();
                 self.sync_audio_routing_ui();
             }
             Err(failure) => {
-                self.status = say!(TextKey::SayMicInput, reason(&failure));
+                self.status = say::MessageMicInput {
+                    device: reason(&failure),
+                }
+                .say();
                 self.diagnostics_log
                     .error(diagnostics::LogCategory::Audio, self.status.en());
                 self.mic_input_status = failure;
@@ -2229,9 +2259,12 @@ impl State {
         }
         self.sound_preset_active = None;
         self.status = if enable {
-            say!(TextKey::SayIsTheMasterClock, deck_text(deck))
+            say::MessageIsTheMasterClock {
+                deck: deck_text(deck),
+            }
+            .say()
         } else {
-            TextKey::SayMasterClockReleased.into()
+            TextKey::MessageMasterClockReleased.into()
         };
     }
 
@@ -2249,17 +2282,20 @@ impl State {
         self.fx_hold[deck] = held;
         self.engine.set_deck_fx_hold(deck, held);
         self.status = if held {
-            say!(
-                TextKey::SayFxHold,
-                deck_text(deck),
-                if self.params.get_bool(ParamId::DECK_FX_ENABLED[deck]) {
+            say::MessageFxHold {
+                deck: deck_text(deck),
+                effect: if self.params.get_bool(ParamId::DECK_FX_ENABLED[deck]) {
                     TextKey::FxPunchDry
                 } else {
                     TextKey::FxPunchWet
-                }
-            )
+                },
+            }
+            .say()
         } else {
-            say!(TextKey::SayFxHoldReleased, deck_text(deck))
+            say::MessageFxHoldReleased {
+                deck: deck_text(deck),
+            }
+            .say()
         };
     }
 
@@ -2320,7 +2356,7 @@ impl State {
     pub fn toggle_midi_learn(&mut self) {
         if self.learn.toggle() {
             self.exit_key_mode();
-            self.status = TextKey::UiMidiLearnOn.into();
+            self.status = TextKey::StatusMidiLearnOn.into();
         } else {
             self.status = TextKey::StatusMidiLearnOff.into();
         }
@@ -2343,16 +2379,22 @@ impl State {
         };
         self.learn.clear_armed();
         match preset::save_default_mapping(&self.mapping) {
-            Ok(()) => self.status = say!(TextKey::SayClearedMidiBindingsFor, &name),
+            Ok(()) => self.status = say::MessageClearedMidiBindingsFor { name: &name }.say(),
             Err(error) => {
-                self.status = say!(TextKey::SayClearedInMemoryCouldNotSave, reason(&error))
+                self.status = say::MessageClearedInMemoryCouldNotSave {
+                    error: reason(&error),
+                }
+                .say()
             }
         }
     }
 
     pub fn toggle_play(&mut self, deck: usize) {
         if self.deck_source_live(deck) {
-            self.status = say!(TextKey::SayIsInLiveModePlayAnd, deck_text(deck));
+            self.status = say::MessageIsInLiveModePlayAnd {
+                deck: deck_text(deck),
+            }
+            .say();
             return;
         }
         self.disengage_manual_override();
@@ -2364,9 +2406,9 @@ impl State {
         self.deck_playing[deck] = self.engine.is_playing_deck(deck);
         let label = deck_text(deck);
         self.status = if self.deck_playing[deck] {
-            say!(TextKey::SayPlayingCutTheBandsThenThrow, &label)
+            say::MessagePlayingCutTheBandsThenThrow { deck: &label }.say()
         } else {
-            say!(TextKey::SayPausedTheEchoAndReverbTails, &label)
+            say::MessagePausedTheEchoAndReverbTails { deck: &label }.say()
         };
     }
 
@@ -2430,7 +2472,7 @@ impl State {
             self.set_deck_input(deck, self.deck_input(deck).with_mute());
         }
         self.engine.clear_fx_tails();
-        self.status = TextKey::SayGlobalStopDecksPausedSamplerStopped.into();
+        self.status = TextKey::MessageGlobalStopDecksPausedSamplerStopped.into();
     }
 
     fn close_activity_snapshot(&self) -> ([bool; 2], [bool; 2], bool, CloseRecordingState) {
@@ -2508,12 +2550,12 @@ impl State {
         }
         self.settings.isolator_mode = mode;
         self.status = match self.save_mixer_choice() {
-            Ok(()) => say!(TextKey::SayIsolator, mode.label()),
-            Err(error) => say!(
-                TextKey::SayIsolatorCouldNotSaveSettings,
-                mode.label(),
-                reason(&error)
-            ),
+            Ok(()) => say::MessageIsolator { mode: mode.label() }.say(),
+            Err(error) => say::MessageIsolatorCouldNotSaveSettings {
+                mode: mode.label(),
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -2521,7 +2563,7 @@ impl State {
     pub fn set_deck_knob_mode(&mut self, deck: usize, mode: DeckKnobMode) {
         self.settings.deck_knob_mode[deck] = mode;
         if let Err(error) = self.save_mixer_choice() {
-            self.status = say!(TextKey::StatusSettingsSaveFailed, &error.to_string());
+            self.status = say::StatusSettingsSaveFailed { error }.say();
         }
     }
 
@@ -2593,14 +2635,17 @@ impl State {
         }
         self.sync_single_deck_audio();
         self.status = match preset::save_settings(&self.settings) {
-            Ok(()) => say!(
-                TextKey::SayConsoleLayout,
-                match layout {
-                    LayoutMode::SingleDeck => TextKey::Ui1DeckCaps,
-                    LayoutMode::DualDeck => TextKey::Ui2DeckCaps,
-                }
-            ),
-            Err(error) => say!(TextKey::StatusSettingsSaveFailed, reason(&error)),
+            Ok(()) => say::MessageConsoleLayout {
+                layout: match layout {
+                    LayoutMode::SingleDeck => TextKey::Common1DeckCaps,
+                    LayoutMode::DualDeck => TextKey::Common2DeckCaps,
+                },
+            }
+            .say(),
+            Err(error) => say::StatusSettingsSaveFailed {
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -2618,8 +2663,11 @@ impl State {
         self.settings.console_mode = mode;
         self.master_side_mode = [MasterSideMode::for_console_mode(mode); 2];
         self.status = match preset::save_settings(&self.settings) {
-            Ok(()) => say!(TextKey::SayConsoleMode, mode.label()),
-            Err(error) => say!(TextKey::StatusSettingsSaveFailed, reason(&error)),
+            Ok(()) => say::MessageConsoleMode { mode: mode.label() }.say(),
+            Err(error) => say::StatusSettingsSaveFailed {
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -2630,14 +2678,14 @@ impl State {
     pub fn set_master_side_mode(&mut self, deck: usize, mode: MasterSideMode) {
         let deck = deck.min(1);
         self.master_side_mode[deck] = mode;
-        self.status = say!(
-            TextKey::SayMasterBank,
-            deck_text(deck),
-            match mode {
+        self.status = say::MessageMasterBank {
+            deck: deck_text(deck),
+            bank: match mode {
                 MasterSideMode::Fx => "FX",
                 MasterSideMode::Iso => "ISO",
-            }
-        );
+            },
+        }
+        .say();
     }
 
     pub fn toggle_console_mode(&mut self) {
@@ -2722,7 +2770,10 @@ impl State {
         self.settings.sampler_hidden = self.sampler_visible();
         self.settings.layout_config.show_sampler = !self.settings.sampler_hidden;
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = say!(TextKey::SayCouldNotSaveSamplerPreference, reason(&error));
+            self.status = say::MessageCouldNotSaveSamplerPreference {
+                error: reason(&error),
+            }
+            .say();
         }
     }
     fn toggle_analysis(&mut self) {
@@ -3100,7 +3151,7 @@ impl State {
                 self.library.invalidate_indexes();
                 self.rebuild_library_cache();
                 self.schedule_library_save();
-                self.status = say!(TextKey::StatusSmartCrateSaved, &saved_name);
+                self.status = say::StatusSmartCrateSaved { name: &saved_name }.say();
             }
             Err(error) => {
                 if let Some(modal) = self.smart_crate_editor_mut() {
@@ -3198,7 +3249,7 @@ impl State {
         self.rebuild_library_cache();
         self.schedule_library_save();
         let title = self.library.title_for_path(&path);
-        self.status = say!(TextKey::StatusTagsSaved, &title);
+        self.status = say::StatusTagsSaved { title: &title }.say();
     }
 
     fn begin_crate_edit(&mut self, rename: Option<String>, paths: Vec<PathBuf>) {
@@ -3493,7 +3544,7 @@ impl State {
             return;
         };
         if row.missing {
-            self.status = say!(TextKey::StatusTrackMissing, &row.title);
+            self.status = say::StatusTrackMissing { title: &row.title }.say();
             return;
         }
         self.load_track(deck, row.path);
@@ -3589,9 +3640,9 @@ impl State {
         };
         let added = self.library.toggle_prepare(&row.path);
         self.status = if added {
-            say!(TextKey::SayAddedToPrepare, row.title)
+            say::MessageAddedToPrepare { title: row.title }.say()
         } else {
-            say!(TextKey::SayRemovedFromPrepare, row.title)
+            say::MessageRemovedFromPrepare { title: row.title }.say()
         };
         self.rebuild_library_cache();
         self.schedule_library_save();
@@ -3681,9 +3732,9 @@ impl State {
                     TrackDragPayload::LibraryTrack { path, title } => {
                         let ok = self.library.insert_prepare_at(&path, insert_index);
                         self.status = if ok {
-                            say!(TextKey::SayQueued, &title)
+                            say::MessageQueued { title: &title }.say()
                         } else {
-                            say!(TextKey::SayAlreadyInTheQueue, &title)
+                            say::MessageAlreadyInTheQueue { title: &title }.say()
                         };
                         ok
                     }
@@ -3701,13 +3752,17 @@ impl State {
             TrackDropTarget::UserCrate(name) => {
                 let path = payload.path().to_path_buf();
                 self.status = match self.add_to_user_crate(&name, vec![path]) {
-                    Some(0) => say!(TextKey::SayAlreadyInCrate, &name),
+                    Some(0) => say::MessageAlreadyInCrate { crate_name: &name }.say(),
                     Some(_) => {
                         self.rebuild_library_cache();
                         self.schedule_library_save();
-                        say!(TextKey::SayAddedToCrate, payload.title(), &name)
+                        say::MessageAddedToCrate {
+                            title: payload.title(),
+                            crate_name: &name,
+                        }
+                        .say()
                     }
-                    None => say!(TextKey::SayCrateNoLongerExists, &name),
+                    None => say::MessageCrateNoLongerExists { crate_name: &name }.say(),
                 };
             }
         }
@@ -3843,12 +3898,13 @@ impl State {
             |state, result| match result {
                 Ok(()) => state.finish_library_reset(),
                 Err(error) => {
-                    state.status = state.log_library_fault(TextKey::SayLibraryResetFailed, &error);
+                    state.status =
+                        state.log_library_fault(TextKey::MessageLibraryResetFailed, &error);
                 }
             },
         );
         if let Err(error) = started {
-            self.status = self.log_library_fault(TextKey::SayLibraryResetCancelled, &error);
+            self.status = self.log_library_fault(TextKey::MessageLibraryResetCancelled, &error);
         }
     }
 
@@ -3910,7 +3966,10 @@ impl State {
         if self.settings.queue_panel_width != width {
             self.settings.queue_panel_width = width;
             if let Err(error) = preset::save_settings(&self.settings) {
-                self.status = say!(TextKey::SayCouldNotSaveQueueWidth, reason(&error));
+                self.status = say::MessageCouldNotSaveQueueWidth {
+                    error: reason(&error),
+                }
+                .say();
             }
         }
     }
@@ -3936,7 +3995,10 @@ impl State {
         if self.settings.library_sidebar_width != clamped {
             self.settings.library_sidebar_width = clamped;
             if let Err(error) = preset::save_settings(&self.settings) {
-                self.status = say!(TextKey::SayCouldNotSaveSidebarWidth, reason(&error));
+                self.status = say::MessageCouldNotSaveSidebarWidth {
+                    error: reason(&error),
+                }
+                .say();
             }
         }
     }
@@ -3947,7 +4009,10 @@ impl State {
         if self.settings.library_sidebar_width != default {
             self.settings.library_sidebar_width = default;
             if let Err(error) = preset::save_settings(&self.settings) {
-                self.status = say!(TextKey::SayCouldNotSaveSidebarWidth, reason(&error));
+                self.status = say::MessageCouldNotSaveSidebarWidth {
+                    error: reason(&error),
+                }
+                .say();
             }
         }
         self.status = TextKey::StatusSidebarWidthReset.into();
@@ -3955,7 +4020,7 @@ impl State {
 
     pub fn library_relink_row(&mut self, index: usize, tx: &mut Tx) {
         if let Some(row) = self.library_row_view(index) {
-            self.status = say!(TextKey::StatusChooseTrackFolder, &row.title);
+            self.status = say::StatusChooseTrackFolder { title: &row.title }.say();
         }
         ui::actions::relink_crate(self.settings.locale, tx);
     }
@@ -4124,8 +4189,14 @@ impl State {
         self.settings.skin_id = None;
         self.reload_active_palette();
         self.status = match preset::save_settings(&self.settings) {
-            Ok(()) => say!(TextKey::SaySkin, theme.label()),
-            Err(error) => say!(TextKey::StatusSettingsSaveFailed, reason(&error)),
+            Ok(()) => say::MessageSkin {
+                skin: theme.label(),
+            }
+            .say(),
+            Err(error) => say::StatusSettingsSaveFailed {
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -4135,7 +4206,7 @@ impl State {
             self.tooltip.dismiss();
         }
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = say!(TextKey::StatusSettingsSaveFailed, &error.to_string());
+            self.status = say::StatusSettingsSaveFailed { error }.say();
         }
     }
 
@@ -4143,7 +4214,7 @@ impl State {
         self.settings.locale = locale;
         self.tooltip.dismiss();
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = say!(TextKey::StatusSettingsSaveFailed, &error.to_string());
+            self.status = say::StatusSettingsSaveFailed { error }.say();
         }
     }
 
@@ -4155,10 +4226,10 @@ impl State {
     pub fn cycle_input_routing(&mut self) {
         let routing = (self.params.get_choice(ParamId::INPUT_ROUTING) + 1) % 3;
         self.set_param(ParamId::INPUT_ROUTING, routing as f32);
-        self.status = say!(
-            TextKey::SayLiveInputRouting,
-            ParamId::INPUT_ROUTING.spec().variants[routing]
-        );
+        self.status = say::MessageLiveInputRouting {
+            routing: ParamId::INPUT_ROUTING.spec().variants[routing],
+        }
+        .say();
     }
 
     pub fn set_filter_mode(&mut self, mode: usize) {
@@ -4178,9 +4249,9 @@ impl State {
         self.params
             .set(ParamId::DUB_FILTER_ROUTING, if master { 0.0 } else { 1.0 });
         self.status = if master {
-            TextKey::SayDubFilterMusicOnlyFxReturns.into()
+            TextKey::MessageDubFilterMusicOnlyFxReturns.into()
         } else {
-            TextKey::SayDubFilterMasterFxReturnsAre.into()
+            TextKey::MessageDubFilterMasterFxReturnsAre.into()
         };
     }
 
@@ -4192,7 +4263,10 @@ impl State {
         let wave = (self.params.get_choice(ParamId::FILTER_LFO_WAVE) + 1) % variants.len();
         self.sound_preset_active = None;
         self.params.set(ParamId::FILTER_LFO_WAVE, wave as f32);
-        self.status = say!(TextKey::SayFilterLfo, variants[wave]);
+        self.status = say::MessageFilterLfo {
+            wave: variants[wave],
+        }
+        .say();
     }
 
     pub fn toggle_echo_sync(&mut self) {
@@ -4210,9 +4284,9 @@ impl State {
         }
         self.params.set_bool(ParamId::ECHO_SYNC, !was_sync);
         self.status = if was_sync {
-            TextKey::SayEchoTimeInMilliseconds.into()
+            TextKey::MessageEchoTimeInMilliseconds.into()
         } else {
-            TextKey::SayEchoLockedToTempo.into()
+            TextKey::MessageEchoLockedToTempo.into()
         };
     }
 
@@ -4226,9 +4300,9 @@ impl State {
         let enable = !self.params.get_bool(ParamId::ECHO_CLOCK_SYNC);
         self.params.set_bool(ParamId::ECHO_CLOCK_SYNC, enable);
         self.status = if enable {
-            TextKey::SayEchoClockLockOnTapeEcho.into()
+            TextKey::MessageEchoClockLockOnTapeEcho.into()
         } else {
-            TextKey::SayEchoClockLockOffTempoSync.into()
+            TextKey::MessageEchoClockLockOffTempoSync.into()
         };
     }
 
@@ -4238,10 +4312,10 @@ impl State {
         }
         let division = (self.params.get_choice(ParamId::ECHO_DIVISION) + 1) % 3;
         self.params.set(ParamId::ECHO_DIVISION, division as f32);
-        self.status = say!(
-            TextKey::SayEchoDivision,
-            ParamId::ECHO_DIVISION.spec().variants[division]
-        );
+        self.status = say::MessageEchoDivision {
+            division: ParamId::ECHO_DIVISION.spec().variants[division],
+        }
+        .say();
     }
 
     pub fn toggle_reverb_type(&mut self) {
@@ -4252,9 +4326,9 @@ impl State {
         self.params
             .set(ParamId::REVERB_TYPE, if spring { 1.0 } else { 0.0 });
         self.status = if spring {
-            TextKey::SayReverbRoomFreeverb.into()
+            TextKey::MessageReverbRoomFreeverb.into()
         } else {
-            TextKey::SayReverbSpringTank.into()
+            TextKey::MessageReverbSpringTank.into()
         };
     }
 
@@ -4271,7 +4345,10 @@ impl State {
         };
         self.params
             .set(ParamId::ECHO_TIME_MS, milliseconds.clamp(20.0, 2_000.0));
-        self.status = say!(TextKey::SayTempoBpm, format!("{:.1}", bpm));
+        self.status = say::MessageTempoBpm {
+            bpm: format!("{:.1}", bpm),
+        }
+        .say();
     }
 
     pub fn toggle_siren_latch(&mut self) {
@@ -4284,9 +4361,9 @@ impl State {
             self.params.set_bool(ParamId::SIREN_TRIGGER, false);
         }
         self.status = if next {
-            TextKey::SaySirenLatchEnabledFireTogglesThe.into()
+            TextKey::MessageSirenLatchEnabledFireTogglesThe.into()
         } else {
-            TextKey::SaySirenLatchDisabledHoldFireTo.into()
+            TextKey::MessageSirenLatchDisabledHoldFireTo.into()
         };
     }
 
@@ -4297,7 +4374,10 @@ impl State {
         let variants = ParamId::SIREN_WAVEFORM.spec().variants;
         let waveform = (self.params.get_choice(ParamId::SIREN_WAVEFORM) + 1) % variants.len();
         self.params.set(ParamId::SIREN_WAVEFORM, waveform as f32);
-        self.status = say!(TextKey::SaySirenWaveform, variants[waveform]);
+        self.status = say::MessageSirenWaveform {
+            waveform: variants[waveform],
+        }
+        .say();
     }
 
     pub fn cycle_siren_lfo_shape(&mut self) {
@@ -4307,15 +4387,18 @@ impl State {
         let variants = ParamId::SIREN_LFO_SHAPE.spec().variants;
         let shape = (self.params.get_choice(ParamId::SIREN_LFO_SHAPE) + 1) % variants.len();
         self.params.set(ParamId::SIREN_LFO_SHAPE, shape as f32);
-        self.status = say!(TextKey::SaySirenLfo, variants[shape]);
+        self.status = say::MessageSirenLfo {
+            shape: variants[shape],
+        }
+        .say();
     }
 
     pub fn toggle_sampler_through_kills(&mut self) {
         self.toggle_param(ParamId::SAMPLER_THROUGH_KILLS);
         self.status = if self.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
-            TextKey::SaySamplerRoutedThroughTheIsolatorBands.into()
+            TextKey::MessageSamplerRoutedThroughTheIsolatorBands.into()
         } else {
-            TextKey::SaySamplerDirectItBypassesTheIsolator.into()
+            TextKey::MessageSamplerDirectItBypassesTheIsolator.into()
         };
     }
 
@@ -4395,17 +4478,20 @@ impl State {
             return false;
         }
         if self.deck_durations[source_deck] <= 0.0 {
-            self.status = say!(TextKey::StatusDoubleNeedsTrack, source_label);
+            self.status = say::StatusDoubleNeedsTrack { deck: source_label }.say();
             return false;
         }
         if self.engine.is_playing_deck(target) || self.deck_playing[target] {
-            self.status = say!(TextKey::StatusDoubleNeedsPause, target_label);
+            self.status = say::StatusDoubleNeedsPause { deck: target_label }.say();
             return false;
         }
         let summary = match self.engine.instant_double(source_deck) {
             Ok(summary) => summary,
             Err(error) => {
-                self.status = say!(TextKey::SayInstantDoubleFailed, reason(&error));
+                self.status = say::MessageInstantDoubleFailed {
+                    error: reason(&error),
+                }
+                .say();
                 return false;
             }
         };
@@ -4450,11 +4536,11 @@ impl State {
             self.publish_deck_analysis(target, path);
         }
         self.live_zoom_wave_rev[target].bump();
-        self.status = say!(
-            TextKey::SayInstantDoubleDeckDeck,
-            &source_label,
-            &target_label
-        );
+        self.status = say::MessageInstantDoubleDeckDeck {
+            source: &source_label,
+            target: &target_label,
+        }
+        .say();
         true
     }
 
@@ -4596,7 +4682,11 @@ impl State {
     pub fn set_cue(&mut self, deck: usize) {
         let position = self.cue_position(deck, self.deck_positions[deck]);
         self.set_param(ParamId::DECK_CUE_POINTS[deck], position as f32);
-        self.status = say!(TextKey::SayCueSetAt, deck_text(deck), format_time(position));
+        self.status = say::MessageCueSetAt {
+            deck: deck_text(deck),
+            time: format_time(position),
+        }
+        .say();
     }
 
     pub fn jump_to_cue(&mut self, deck: usize) {
@@ -4609,19 +4699,31 @@ impl State {
         self.live_playhead_seconds[d].store(cue.to_bits(), Ordering::Relaxed);
         self.last_zoom_position[d] = cue;
         self.live_zoom_wave_rev[d].bump();
-        self.status = say!(TextKey::SayJumpedToCue, deck_text(deck), format_time(cue));
+        self.status = say::MessageJumpedToCue {
+            deck: deck_text(deck),
+            time: format_time(cue),
+        }
+        .say();
     }
 
     pub fn set_loop_a(&mut self, deck: usize) {
         let position = self.deck_positions[deck];
         self.set_param(ParamId::DECK_LOOP_STARTS[deck], position as f32);
-        self.status = say!(TextKey::SayLoopAAt, deck_text(deck), format_time(position));
+        self.status = say::MessageLoopAAt {
+            deck: deck_text(deck),
+            time: format_time(position),
+        }
+        .say();
     }
 
     pub fn set_loop_b(&mut self, deck: usize) {
         let position = self.deck_positions[deck];
         self.set_param(ParamId::DECK_LOOP_ENDS[deck], position as f32);
-        self.status = say!(TextKey::SayLoopBAt, deck_text(deck), format_time(position));
+        self.status = say::MessageLoopBAt {
+            deck: deck_text(deck),
+            time: format_time(position),
+        }
+        .say();
     }
 
     pub fn toggle_loop_ab(&mut self, deck: usize) {
@@ -4631,9 +4733,15 @@ impl State {
         self.disengage_manual_override();
         self.toggle_param(ParamId::DECK_LOOP_ABS[deck]);
         self.status = if self.params.get_bool(ParamId::DECK_LOOP_ABS[deck]) {
-            say!(TextKey::SayABLoopEnabled, deck_text(deck))
+            say::MessageABLoopEnabled {
+                deck: deck_text(deck),
+            }
+            .say()
         } else {
-            say!(TextKey::SayABLoopDisabled, deck_text(deck))
+            say::MessageABLoopDisabled {
+                deck: deck_text(deck),
+            }
+            .say()
         };
     }
 
@@ -4674,9 +4782,9 @@ impl State {
     pub fn toggle_cue_split(&mut self) {
         self.toggle_param(ParamId::CUE_SPLIT_MONO);
         self.status = if self.params.get_bool(ParamId::CUE_SPLIT_MONO) {
-            TextKey::SayHeadphoneSplitMonoMasterLeftCue.into()
+            TextKey::MessageHeadphoneSplitMonoMasterLeftCue.into()
         } else {
-            TextKey::SayHeadphoneSplitOffNormalStereoMaster.into()
+            TextKey::MessageHeadphoneSplitOffNormalStereoMaster.into()
         };
     }
 
@@ -4721,7 +4829,7 @@ impl State {
     pub fn toggle_auto_dj(&mut self) {
         if self.autodj.config.auto_enabled {
             self.disengage_manual_override();
-            self.status = TextKey::SayAutodjOff.into();
+            self.status = TextKey::MessageAutodjOff.into();
         } else {
             self.auto_crossfade.cancel();
             let mut dj = std::mem::take(&mut self.autodj);
@@ -4733,7 +4841,7 @@ impl State {
                 self.status = reason.into();
             } else {
                 let warning = self.autodj.incoming_fader_warning(&self.params);
-                self.status = warning.unwrap_or_else(|| TextKey::SayAutodjOn.into());
+                self.status = warning.unwrap_or_else(|| TextKey::MessageAutodjOn.into());
             }
         }
     }
@@ -4746,7 +4854,7 @@ impl State {
             &mut self.deck_playing,
         ) {
             self.apply_completed_autodj_target();
-            self.status = TextKey::SayAutoManualTakeover.into();
+            self.status = TextKey::MessageAutoManualTakeover.into();
         }
     }
 
@@ -4816,9 +4924,9 @@ impl State {
         }
         self.params.set(ParamId::CROSSFADER, 0.0);
         self.status = if had_takeover {
-            TextKey::SayAutoManualTakeover.into()
+            TextKey::MessageAutoManualTakeover.into()
         } else {
-            TextKey::SayCrossfaderCentred.into()
+            TextKey::MessageCrossfaderCentred.into()
         };
     }
 
@@ -4842,10 +4950,10 @@ impl State {
         self.disengage_manual_override();
         self.auto_crossfade.start(side);
         self.sound_preset_active = None;
-        self.status = say!(
-            TextKey::SayAutoCrossfadeToDeck,
-            if side < 0.0 { "A" } else { "B" }
-        );
+        self.status = say::MessageAutoCrossfadeToDeck {
+            deck: if side < 0.0 { "A" } else { "B" },
+        }
+        .say();
     }
 
     /// Drives the A/B crossfader buttons: lit while ramping to that side or parked there.
@@ -4869,9 +4977,9 @@ impl State {
         let next = (self.params.get_choice(ParamId::CROSSFADER_CURVE) + 1) % 3;
         self.params.set(ParamId::CROSSFADER_CURVE, next as f32);
         self.status = match next {
-            0 => TextKey::SayCrossfaderCurveBlendEqualPower.into(),
-            1 => TextKey::SayCrossfaderCurveCutSharpDrop.into(),
-            _ => TextKey::SayCrossfaderCurveLinear.into(),
+            0 => TextKey::MessageCrossfaderCurveBlendEqualPower.into(),
+            1 => TextKey::MessageCrossfaderCurveCutSharpDrop.into(),
+            _ => TextKey::MessageCrossfaderCurveLinear.into(),
         };
     }
 
@@ -4900,11 +5008,11 @@ impl State {
             self.autodj = dj;
             if !fired {
                 self.status = if busy {
-                    TextKey::SayMixTransitionAlreadyInProgress.into()
+                    TextKey::MessageMixTransitionAlreadyInProgress.into()
                 } else if self.deck_source_live(0) || self.deck_source_live(1) {
-                    TextKey::SayMixUnavailableWhileADeckIs.into()
+                    TextKey::MessageMixUnavailableWhileADeckIs.into()
                 } else {
-                    TextKey::SayMixUnavailableLoadOrQueueA.into()
+                    TextKey::MessageMixUnavailableLoadOrQueueA.into()
                 };
             }
         } else {
@@ -4915,52 +5023,70 @@ impl State {
     pub fn set_automix_type(&mut self, kind: autodj::AutomixType) {
         self.autodj.config.automix_type = kind;
         self.autodj.invalidate_caches();
-        self.status = say!(TextKey::SayAutodjType, kind.label());
+        self.status = say::MessageAutodjType { kind: kind.label() }.say();
     }
 
     pub fn set_trim_silence(&mut self, enabled: bool) {
         self.autodj.config.trim_silence = enabled;
         self.autodj.invalidate_caches();
         self.status = if enabled {
-            TextKey::SayTrimSilence48DbOn.into()
+            TextKey::MessageTrimSilence48DbOn.into()
         } else {
-            TextKey::SayTrimSilence48DbOff.into()
+            TextKey::MessageTrimSilence48DbOff.into()
         };
     }
 
     pub fn set_transition_style(&mut self, style: autodj::TransitionStyle) {
         self.autodj.config.style = style;
         self.autodj.invalidate_caches();
-        self.status = say!(TextKey::SayMixStyle, style.label());
+        self.status = say::MessageMixStyle {
+            style: style.label(),
+        }
+        .say();
     }
 
     pub fn set_transition_length(&mut self, length: autodj::TransitionLength) {
         self.autodj.config.length = length;
         self.autodj.invalidate_caches();
-        self.status = say!(TextKey::SayMixLength, length.label());
+        self.status = say::MessageMixLength {
+            length: length.label(),
+        }
+        .say();
     }
 
     pub fn set_bpm_match(&mut self, mode: autodj::BpmMatchWindow) {
         self.autodj.config.bpm_window = mode;
         self.autodj.invalidate_caches();
         self.status = match mode {
-            autodj::BpmMatchWindow::Off => say!(TextKey::SayBpmMatch, TextKey::SwitchOff),
-            _ => say!(TextKey::SayBpmMatch, mode.label()),
+            autodj::BpmMatchWindow::Off => say::MessageBpmMatch {
+                state: TextKey::CommonSwitchOff,
+            }
+            .say(),
+            _ => say::MessageBpmMatch {
+                state: mode.label(),
+            }
+            .say(),
         };
     }
 
     pub fn toggle_mix_armed(&mut self) {
         self.autodj.config.mix_armed = !self.autodj.config.mix_armed;
         self.status = if self.autodj.config.mix_armed {
-            say!(TextKey::SayMixArmed, self.autodj.config.style.label())
+            say::MessageMixArmed {
+                style: self.autodj.config.style.label(),
+            }
+            .say()
         } else {
-            TextKey::SayMixDisarmed.into()
+            TextKey::MessageMixDisarmed.into()
         };
     }
 
     pub fn cycle_mix_style(&mut self) {
         self.autodj.config.style = self.autodj.config.style.next();
-        self.status = say!(TextKey::SayMixStyle, self.autodj.config.style.label());
+        self.status = say::MessageMixStyle {
+            style: self.autodj.config.style.label(),
+        }
+        .say();
     }
 
     pub fn set_dropdown_anchor(&mut self, id: DropdownId, rect: [f32; 4]) {
@@ -4995,16 +5121,19 @@ impl State {
             Some(SoundPresetChoice::Factory(index)) => sound_preset_labels()
                 .get(index)
                 .map_or(
-                    TextKey::UiPresetCaps.text(self.settings.locale),
+                    TextKey::CommonPresetCaps.text(self.settings.locale),
                     String::as_str,
                 )
                 .to_owned(),
-            Some(SoundPresetChoice::User) => self
-                .user_preset_name
-                .clone()
-                .unwrap_or_else(|| TextKey::UiUserCaps.text(self.settings.locale).to_owned()),
+            Some(SoundPresetChoice::User) => self.user_preset_name.clone().unwrap_or_else(|| {
+                TextKey::StatusUserCaps
+                    .text(self.settings.locale)
+                    .to_owned()
+            }),
             Some(SoundPresetChoice::File) => self.preset_file_name.clone().unwrap_or_default(),
-            None => TextKey::UiPresetCaps.text(self.settings.locale).to_owned(),
+            None => TextKey::CommonPresetCaps
+                .text(self.settings.locale)
+                .to_owned(),
         }
     }
 
@@ -5014,7 +5143,9 @@ impl State {
             DropdownAction::SelectSampleKit(index) => {
                 let status = sample_kit::KITS
                     .get(index)
-                    .map_or_else(Text::default, |kit| say!(TextKey::SayLoading, kit.0));
+                    .map_or_else(Text::default, |kit| {
+                        say::MessageLoading { kit: kit.0 }.say()
+                    });
                 self.start_kit_load(|| sample_kit::load(index), status);
             }
             DropdownAction::SelectOutput(index) => {
@@ -5091,7 +5222,10 @@ impl State {
                         &mut false,
                     )
                 {
-                    self.status = say!(TextKey::SayCouldNotLoadMidiPreset, error.message);
+                    self.status = say::MessageCouldNotLoadMidiPreset {
+                        error: error.message,
+                    }
+                    .say();
                 }
             }
             DropdownAction::SelectAudioMatrixDevice { slot, index } => {
@@ -5116,7 +5250,7 @@ impl State {
 
     pub fn output_device_label(&self) -> String {
         self.settings.output_device.clone().unwrap_or_else(|| {
-            TextKey::UiSystemDefaultCaps
+            TextKey::StatusSystemDefaultCaps
                 .text(self.settings.locale)
                 .to_owned()
         })
@@ -5133,7 +5267,7 @@ impl State {
         self.sync_cached_audio_devices();
         if scanning {
             self.device_rescan_pending = true;
-            self.status = TextKey::SayScanningAudioDevices.into();
+            self.status = TextKey::MessageScanningAudioDevices.into();
         } else {
             self.device_rescan_pending = false;
             self.finish_device_scan_status();
@@ -5152,13 +5286,13 @@ impl State {
 
     fn finish_device_scan_status(&mut self) {
         self.status = if self.output_devices.is_empty() {
-            TextKey::SayNoAudioOutputDevicesUsingSilent.into()
+            TextKey::MessageNoAudioOutputDevicesUsingSilent.into()
         } else {
-            say!(
-                TextKey::SayFoundOutAndPhonesEndpointS,
-                self.output_devices.len(),
-                self.phones_output_devices.len()
-            )
+            say::MessageFoundOutAndPhonesEndpointS {
+                outputs: self.output_devices.len(),
+                phones: self.phones_output_devices.len(),
+            }
+            .say()
         };
     }
 
@@ -5199,7 +5333,10 @@ impl State {
             self.status = if self.engine.audio_hotplug_state() == HotplugState::Ready {
                 // Launching without the device set the older fields to the fallback.
                 self.settings.mirror_routing_to_legacy_fields();
-                say!(TextKey::SayOutputReconnected, reason(&self.output_status))
+                say::MessageOutputReconnected {
+                    status: reason(&self.output_status),
+                }
+                .say()
             } else {
                 reason(&self.output_status)
             };
@@ -5243,11 +5380,11 @@ impl State {
         self.log_output_fallback();
         self.status = match preset::save_settings(&self.settings) {
             Ok(()) => reason(&selection.note),
-            Err(error) => say!(
-                TextKey::SayCouldNotSaveSettings,
-                reason(&selection.note),
-                reason(&error)
-            ),
+            Err(error) => say::MessageCouldNotSaveSettings {
+                note: reason(&selection.note),
+                error: reason(&error),
+            }
+            .say(),
         };
         self.sync_audio_routing_ui();
     }
@@ -5274,11 +5411,18 @@ impl State {
         let changed = if fell_back {
             reason(&selection.phones_note)
         } else {
-            say!(TextKey::SayPhonesOut, phones_text(&selection.phones_output))
+            say::MessagePhonesOut {
+                output: phones_text(&selection.phones_output),
+            }
+            .say()
         };
         self.status = match preset::save_settings(&self.settings) {
             Ok(()) => changed,
-            Err(error) => say!(TextKey::SayCouldNotSaveSettings, &changed, reason(&error)),
+            Err(error) => say::MessageCouldNotSaveSettings {
+                note: &changed,
+                error: reason(&error),
+            }
+            .say(),
         };
         self.sync_audio_routing_ui();
     }
@@ -5290,7 +5434,7 @@ impl State {
             self.settings.deck_b_input_device.clone()
         };
         saved.unwrap_or_else(|| {
-            TextKey::UiSystemDefaultCaps
+            TextKey::StatusSystemDefaultCaps
                 .text(self.settings.locale)
                 .to_owned()
         })
@@ -5326,14 +5470,15 @@ impl State {
                     self.settings.mirror_routing_to_legacy_fields();
                 }
                 self.status = match preset::save_settings(&self.settings) {
-                    Ok(()) => say!(
-                        TextKey::SayInput,
-                        deck_text(deck),
-                        self.deck_input_device_name(deck)
-                    ),
-                    Err(error) => {
-                        say!(TextKey::SayInputChangedCouldNotSaveSettings, reason(&error))
+                    Ok(()) => say::MessageInput {
+                        deck: deck_text(deck),
+                        device: self.deck_input_device_name(deck),
                     }
+                    .say(),
+                    Err(error) => say::MessageInputChangedCouldNotSaveSettings {
+                        error: reason(&error),
+                    }
+                    .say(),
                 };
                 self.deck_input_status[deck] = self.engine.deck_input_state(deck);
                 self.sync_audio_routing_ui();
@@ -5360,14 +5505,20 @@ impl State {
         let power = !power;
         self.set_deck_input(deck, DeckInput::Live { power, muted });
         if power {
-            self.status = say!(TextKey::SayLiveInputOn, deck_text(deck));
+            self.status = say::MessageLiveInputOn {
+                deck: deck_text(deck),
+            }
+            .say();
         } else {
             self.live_input_waveform[deck].fill(0.0);
             if let Ok(mut shared) = self.live_input_waveform_shared[deck].lock() {
                 shared.fill(0.0);
             }
             self.live_input_wave_rev[deck].bump();
-            self.status = say!(TextKey::SayLiveInputOffStandby, deck_text(deck));
+            self.status = say::MessageLiveInputOffStandby {
+                deck: deck_text(deck),
+            }
+            .say();
         }
     }
 
@@ -5424,11 +5575,11 @@ impl State {
         match result {
             Ok(()) => {
                 self.deck_input_status[deck] = self.engine.deck_input_state(deck);
-                self.status = say!(
-                    TextKey::SaySource,
-                    deck_text(deck),
-                    if live { "LIVE" } else { "FILE" }
-                );
+                self.status = say::MessageSource {
+                    deck: deck_text(deck),
+                    source: if live { "LIVE" } else { "FILE" },
+                }
+                .say();
             }
             Err(failure) => {
                 self.status = Text::from(failure.to_string());
@@ -5450,20 +5601,24 @@ impl State {
         let deck = deck.min(1);
         self.status = match self.deck_input(deck) {
             // FILE decks reject it, so playback is never confused with live-input silence.
-            DeckInput::File => TextKey::SayLiveInputOnly.into(),
-            DeckInput::Live { power: false, .. } => {
-                say!(TextKey::SayLiveInputIsOff, deck_text(deck))
+            DeckInput::File => TextKey::MessageLiveInputOnly.into(),
+            DeckInput::Live { power: false, .. } => say::MessageLiveInputIsOff {
+                deck: deck_text(deck),
             }
+            .say(),
             DeckInput::Live { power, muted } => {
                 let muted = !muted;
                 self.set_deck_input(deck, DeckInput::Live { power, muted });
                 if muted {
-                    say!(
-                        TextKey::SayLiveInputSilencedStreamStaysWarm,
-                        deck_text(deck)
-                    )
+                    say::MessageLiveInputSilencedStreamStaysWarm {
+                        deck: deck_text(deck),
+                    }
+                    .say()
                 } else {
-                    say!(TextKey::SayLiveInputUnmuted, deck_text(deck))
+                    say::MessageLiveInputUnmuted {
+                        deck: deck_text(deck),
+                    }
+                    .say()
                 }
             }
         };
@@ -5479,14 +5634,21 @@ impl State {
             &mut self.live_input_clip[deck],
         );
         self.live_input_stats[deck].set("UR 0 · OR 0");
-        self.status = say!(TextKey::SayInputHealthReset, deck_text(deck));
+        self.status = say::MessageInputHealthReset {
+            deck: deck_text(deck),
+        }
+        .say();
     }
 
     /// Active LIVE device label for the deck header: "IN: <device>" or "IN: NO INPUT".
     pub fn live_input_identity(&self, deck: usize) -> String {
         let deck = deck.min(1);
         self.deck_input_status[deck].device().map_or_else(
-            || TextKey::UiInNoInput.text(self.settings.locale).to_owned(),
+            || {
+                TextKey::StatusInNoInput
+                    .text(self.settings.locale)
+                    .to_owned()
+            },
             |name| format!("IN: {name}"),
         )
     }
@@ -5576,11 +5738,20 @@ impl State {
         let live = self.deck_source_live(deck);
         let armed = toggle_live_save_armed(&mut self.live_preset_save_armed[deck], live);
         self.status = if !live {
-            say!(TextKey::SayIsInFileModeLivePresets, deck_text(deck))
+            say::MessageIsInFileModeLivePresets {
+                deck: deck_text(deck),
+            }
+            .say()
         } else if armed {
-            say!(TextKey::SayLivePresetSaveArmedClickA, deck_text(deck))
+            say::MessageLivePresetSaveArmedClickA {
+                deck: deck_text(deck),
+            }
+            .say()
         } else {
-            say!(TextKey::SayLivePresetSaveCancelled, deck_text(deck))
+            say::MessageLivePresetSaveCancelled {
+                deck: deck_text(deck),
+            }
+            .say()
         };
     }
 
@@ -5615,14 +5786,19 @@ impl State {
             self.live_preset_active[deck] = Some(slot);
         }
         let verb = if recalled { "recalled" } else { "saved" };
-        self.status = say!(
-            TextKey::SayLivePreset,
-            deck_text(deck),
-            slot + 1,
-            &verb,
-            preset.label,
-            live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct, preset.riaa)
-        );
+        self.status = say::MessageLivePreset {
+            deck: deck_text(deck),
+            slot: slot + 1,
+            action: &verb,
+            preset: preset.label,
+            percent: live_preset_values_text(
+                preset.buf_ms,
+                preset.hpf_hz,
+                preset.width_pct,
+                preset.riaa,
+            ),
+        }
+        .say();
     }
 
     /// Whether RESET is available: any live control is off its flat default, or a preset slot
@@ -5667,7 +5843,10 @@ impl State {
         self.engine.set_deck_live_riaa(deck, riaa);
         self.live_preset_active[deck] = active;
         self.refresh_live_input_info(deck);
-        self.status = say!(TextKey::SayLiveControlsResetToFlatDefaults, deck_text(deck));
+        self.status = say::MessageLiveControlsResetToFlatDefaults {
+            deck: deck_text(deck),
+        }
+        .say();
     }
 
     /// Re-applies each deck's source to the engine after a preset or snapshot restore: OFF and
@@ -5700,19 +5879,31 @@ impl State {
         };
         if self.learn.active() {
             self.learn.arm_action(action);
-            self.status = say!(TextKey::SayMidiLearnArmedSendANote, action_label(action));
+            self.status = say::MessageMidiLearnArmedSendANote {
+                action: action_label(action),
+            }
+            .say();
             return;
         }
         self.disengage_manual_override();
         if self.deck_source_live(deck) {
-            self.status = say!(TextKey::SayIsInLiveModeBackspinIs, deck_text(deck));
+            self.status = say::MessageIsInLiveModeBackspinIs {
+                deck: deck_text(deck),
+            }
+            .say();
             return;
         }
         if self.engine.trigger_backspin(deck) {
             self.deck_backspinning[deck] = true;
-            self.status = say!(TextKey::SayBackspinPullUp, deck_text(deck));
+            self.status = say::MessageBackspinPullUp {
+                deck: deck_text(deck),
+            }
+            .say();
         } else if self.deck_durations[deck] <= 0.0 {
-            self.status = say!(TextKey::SayLoadATrackOnFirst, deck_text(deck));
+            self.status = say::MessageLoadATrackOnFirst {
+                deck: deck_text(deck),
+            }
+            .say();
         }
     }
 
@@ -5767,9 +5958,9 @@ impl State {
     pub fn toggle_pad_edit_mode(&mut self) {
         self.pad_edit_mode = !self.pad_edit_mode;
         self.status = if self.pad_edit_mode {
-            TextKey::SayPadEditArmedTouchAnyPad.into()
+            TextKey::MessagePadEditArmedTouchAnyPad.into()
         } else {
-            TextKey::SayPadEditOffPadsReadyTo.into()
+            TextKey::MessagePadEditOffPadsReadyTo.into()
         };
     }
 
@@ -5781,21 +5972,24 @@ impl State {
     pub fn toggle_pad_cue(&mut self, slot: usize) {
         let slot = slot.min(PAD_COUNT - 1);
         if self.sample_names[slot].is_empty() {
-            self.status = say!(TextKey::SayPadIsEmptyLoadASound, format!("{:02}", slot + 1));
+            self.status = say::MessagePadIsEmptyLoadASound {
+                slot: format!("{:02}", slot + 1),
+            }
+            .say();
             return;
         }
         let started = self.engine.toggle_cue_sample(slot);
         self.status = if started {
-            say!(
-                TextKey::SayHeadphoneCuePadHeadphonesOnly,
-                format!("{:02}", slot + 1),
-                &self.sample_names[slot]
-            )
+            say::MessageHeadphoneCuePadHeadphonesOnly {
+                slot: format!("{:02}", slot + 1),
+                name: &self.sample_names[slot],
+            }
+            .say()
         } else {
-            say!(
-                TextKey::SayStoppedHeadphoneCuePad,
-                format!("{:02}", slot + 1)
-            )
+            say::MessageStoppedHeadphoneCuePad {
+                slot: format!("{:02}", slot + 1),
+            }
+            .say()
         };
     }
 
@@ -5811,7 +6005,10 @@ impl State {
         let slot = slot.min(PAD_COUNT - 1);
         if self.pad_edit_mode || self.shift_held {
             self.select_pad(slot);
-            self.status = say!(TextKey::StatusEditingPad, &format!("{:02}", slot + 1));
+            self.status = say::StatusEditingPad {
+                slot: format!("{:02}", slot + 1),
+            }
+            .say();
         } else if self.sample_names[slot].is_empty() {
             self.select_pad(slot);
             ui::actions::choose_sample(tx, slot);
@@ -5932,7 +6129,10 @@ impl State {
             .to_uppercase();
         self.engine.stop_all_samples();
         if let Err(error) = self.put_empty_sample_bank() {
-            self.status = say!(TextKey::SayCouldNotClearPads, reason(&error));
+            self.status = say::MessageCouldNotClearPads {
+                error: reason(&error),
+            }
+            .say();
             return;
         }
         self.sample_kit = None;
@@ -5941,12 +6141,15 @@ impl State {
         self.reset_pad_params_to_defaults();
         let kit_file = self.snapshot_sample_kit(name.clone());
         self.status = match sample_kit::save_file(path, &kit_file) {
-            Ok(()) => say!(
-                TextKey::SayCreatedBlankSamplePresetAt,
-                &name,
-                path.display().to_string()
-            ),
-            Err(error) => say!(TextKey::SayBlankKitActiveCouldNotSave, reason(&error)),
+            Ok(()) => say::MessageCreatedBlankSamplePresetAt {
+                name: &name,
+                path: path.display().to_string(),
+            }
+            .say(),
+            Err(error) => say::MessageBlankKitActiveCouldNotSave {
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -5963,20 +6166,25 @@ impl State {
             Ok(()) => {
                 self.sample_kit = None;
                 self.custom_sample_kit_name = Some(name.clone());
-                self.status = say!(
-                    TextKey::SaySamplePresetSavedTo,
-                    &name,
-                    path.display().to_string()
-                );
+                self.status = say::MessageSamplePresetSavedTo {
+                    name: &name,
+                    path: path.display().to_string(),
+                }
+                .say();
             }
-            Err(error) => self.status = say!(TextKey::SayCouldNotSaveSamplePreset, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotSaveSamplePreset {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
     pub fn load_sample_kit_from(&mut self, path: PathBuf) {
         self.start_kit_load(
             || sample_kit::load_file(path),
-            TextKey::SayLoadingSamplePreset.into(),
+            TextKey::MessageLoadingSamplePreset.into(),
         );
     }
 
@@ -5987,10 +6195,16 @@ impl State {
         self.engine.stop_all_samples();
         self.reset_pad_params_to_defaults();
         if let Some(index) = self.sample_kit {
-            let status = say!(TextKey::SayResetting, sample_kit::KITS[index].0);
+            let status = say::MessageResetting {
+                name: sample_kit::KITS[index].0,
+            }
+            .say();
             self.start_kit_load(|| sample_kit::load(index), status);
         } else if let Err(error) = self.put_empty_sample_bank() {
-            self.status = say!(TextKey::SayCouldNotClearPads, reason(&error));
+            self.status = say::MessageCouldNotClearPads {
+                error: reason(&error),
+            }
+            .say();
         } else {
             self.custom_sample_kit_name = None;
             self.last_hit_pad = None;
@@ -6007,28 +6221,44 @@ impl State {
             self.last_hit_pad = Some(slot);
         }
         self.status = if name.is_empty() {
-            say!(
-                TextKey::SaySampleIsEmptyLoadASound,
-                format!("{:02}", slot + 1)
-            )
+            say::MessageSampleIsEmptyLoadASound {
+                slot: format!("{:02}", slot + 1),
+            }
+            .say()
         } else if self.pad_play_mode(slot) == PadPlayMode::Loop {
             if was_looping {
-                say!(TextKey::SayStoppedLoop, format!("{:02}", slot + 1), &name)
+                say::MessageStoppedLoop {
+                    slot: format!("{:02}", slot + 1),
+                    name: &name,
+                }
+                .say()
             } else {
-                say!(TextKey::SayLoopingSample, format!("{:02}", slot + 1), &name)
+                say::MessageLoopingSample {
+                    slot: format!("{:02}", slot + 1),
+                    name: &name,
+                }
+                .say()
             }
         } else {
-            say!(TextKey::SayFiredSample, format!("{:02}", slot + 1), &name)
+            say::MessageFiredSample {
+                slot: format!("{:02}", slot + 1),
+                name: &name,
+            }
+            .say()
         };
     }
 
     /// The active module preset's display name, with a tweak marker when its parameters drifted.
     pub fn module_preset_label(&self, module: ModuleKind) -> String {
         let Some(index) = self.module_presets[module.index()] else {
-            return TextKey::UiPresetCaps.text(self.settings.locale).to_owned();
+            return TextKey::CommonPresetCaps
+                .text(self.settings.locale)
+                .to_owned();
         };
         let Some(preset) = module.presets().get(index) else {
-            return TextKey::UiPresetCaps.text(self.settings.locale).to_owned();
+            return TextKey::CommonPresetCaps
+                .text(self.settings.locale)
+                .to_owned();
         };
         if self.module_preset_tweaked(module) {
             format!("{} *", preset.name)
@@ -6056,10 +6286,14 @@ impl State {
         self.sound_preset_active = None;
         self.module_presets[module.index()] = Some(index);
         let module = match module {
-            ModuleKind::Mic => slktr_core::i18n::tr("Microphone", "micrófono"),
+            ModuleKind::Mic => TextKey::MessagePresetMicrophone.say(),
             module => module.label().into(),
         };
-        self.status = say!(TextKey::SayPreset, module, &name);
+        self.status = say::MessagePreset {
+            module,
+            name: &name,
+        }
+        .say();
     }
 
     pub fn cycle_module_preset(&mut self, module: ModuleKind, forward: bool) {
@@ -6087,7 +6321,7 @@ impl State {
     pub fn toggle_fx_preset_favorite(&mut self, module: ModuleKind, index: usize) {
         self.settings.toggle_fx_favorite(module, index);
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = say!(TextKey::StatusSettingsSaveFailed, &error.to_string());
+            self.status = say::StatusSettingsSaveFailed { error }.say();
         }
     }
 
@@ -6143,9 +6377,17 @@ impl State {
                 // The persisted layout owns the unseen-crossfader override.
                 self.sync_single_deck_audio();
                 self.sync_preset_sources();
-                self.status = say!(TextKey::SayPresetLoaded, snapshot.preset.name);
+                self.status = say::MessagePresetLoaded {
+                    preset: snapshot.preset.name,
+                }
+                .say();
             }
-            Err(error) => self.status = say!(TextKey::SayCouldNotApplyPreset, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotApplyPreset {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
         if let Some(kit_index) = snapshot.sample_kit {
             let status = self.status.clone();
@@ -6163,9 +6405,17 @@ impl State {
                 self.sync_preset_sources();
                 let _ = self.engine.sync_mic_source();
                 self.mic_input_status = self.engine.mic_input_state();
-                self.status = say!(TextKey::SayPresetLoaded, &preset.name);
+                self.status = say::MessagePresetLoaded {
+                    preset: &preset.name,
+                }
+                .say();
             }
-            Err(error) => self.status = say!(TextKey::SayCouldNotApplyPreset, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotApplyPreset {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
@@ -6199,12 +6449,17 @@ impl State {
             Ok(()) => {
                 self.user_preset_name = Some(preset.name.clone());
                 self.sound_preset_active = Some(SoundPresetChoice::User);
-                self.status = say!(
-                    TextKey::SayPresetSavedTo7,
-                    preset::preset_path().display().to_string()
-                );
+                self.status = say::MessagePresetSavedTo7 {
+                    path: preset::preset_path().display().to_string(),
+                }
+                .say();
             }
-            Err(error) => self.status = say!(TextKey::SayCouldNotSavePreset, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotSavePreset {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
@@ -6216,7 +6471,12 @@ impl State {
                 self.sound_preset_active = Some(SoundPresetChoice::User);
             }
             Ok(None) => self.status = TextKey::StatusNoSavedPreset.into(),
-            Err(error) => self.status = say!(TextKey::SayCouldNotLoadPreset, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotLoadPreset {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
@@ -6269,13 +6529,18 @@ impl State {
             Ok(()) => {
                 self.preset_file_name = Some(name.clone());
                 self.sound_preset_active = Some(SoundPresetChoice::File);
-                self.status = say!(
-                    TextKey::SayCreatedNewPresetAt,
-                    &name,
-                    path.display().to_string()
-                );
+                self.status = say::MessageCreatedNewPresetAt {
+                    name: &name,
+                    path: path.display().to_string(),
+                }
+                .say();
             }
-            Err(error) => self.status = say!(TextKey::SayCouldNotCreatePreset, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotCreatePreset {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
@@ -6297,9 +6562,18 @@ impl State {
             Ok(()) => {
                 self.preset_file_name = Some(name.clone());
                 self.sound_preset_active = Some(SoundPresetChoice::File);
-                self.status = say!(TextKey::SayPresetSavedTo, &name, path.display().to_string());
+                self.status = say::MessagePresetSavedTo {
+                    name: &name,
+                    path: path.display().to_string(),
+                }
+                .say();
             }
-            Err(error) => self.status = say!(TextKey::SayCouldNotSavePreset, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotSavePreset {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
@@ -6319,7 +6593,12 @@ impl State {
                 self.apply_preset(&preset);
                 self.sound_preset_active = Some(SoundPresetChoice::File);
             }
-            Err(error) => self.status = say!(TextKey::SayCouldNotLoadPreset, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotLoadPreset {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
@@ -6328,9 +6607,12 @@ impl State {
         self.mapping = MappingTable::builtin();
         self.on_mapping_changed(Some("8-Fader Console".to_owned()));
         match preset::save_default_mapping(&self.mapping) {
-            Ok(()) => self.status = TextKey::SayBuiltInAkaiMappingRestored.into(),
+            Ok(()) => self.status = TextKey::MessageBuiltInAkaiMappingRestored.into(),
             Err(error) => {
-                self.status = say!(TextKey::SayBuiltInMappingRestoredCouldNot, reason(&error))
+                self.status = say::MessageBuiltInMappingRestoredCouldNot {
+                    error: reason(&error),
+                }
+                .say()
             }
         }
     }
@@ -6339,12 +6621,17 @@ impl State {
         self.learn.clear_armed();
         match preset::save_default_mapping(&self.mapping) {
             Ok(()) => {
-                self.status = say!(
-                    TextKey::SayMappingSavedTo,
-                    preset::mapping_path().display().to_string()
-                )
+                self.status = say::MessageMappingSavedTo {
+                    path: preset::mapping_path().display().to_string(),
+                }
+                .say()
             }
-            Err(error) => self.status = say!(TextKey::SayCouldNotSaveMapping, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotSaveMapping {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
@@ -6358,15 +6645,30 @@ impl State {
                 self.status = TextKey::StatusMidiMappingLoaded.into();
             }
             Ok(None) => self.status = TextKey::StatusNoMidiProfile.into(),
-            Err(error) => self.status = say!(TextKey::SayCouldNotLoadMapping, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotLoadMapping {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
     pub fn export_mapping_to(&mut self, path: &std::path::Path) {
         self.learn.clear_armed();
         match preset::export_mapping(path, &self.mapping) {
-            Ok(()) => self.status = say!(TextKey::SayMappingExportedTo, path.display().to_string()),
-            Err(error) => self.status = say!(TextKey::SayCouldNotExportMapping, reason(&error)),
+            Ok(()) => {
+                self.status = say::MessageMappingExportedTo {
+                    path: path.display().to_string(),
+                }
+                .say()
+            }
+            Err(error) => {
+                self.status = say::MessageCouldNotExportMapping {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
@@ -6378,9 +6680,14 @@ impl State {
                 let name = mapping_preset_name(&self.mapping, Some(path));
                 self.on_mapping_changed(Some(name));
                 let _ = preset::save_default_mapping(&self.mapping);
-                self.status = TextKey::SayMappingProfileImported.into();
+                self.status = TextKey::MessageMappingProfileImported.into();
             }
-            Err(error) => self.status = say!(TextKey::SayCouldNotImportMapping, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotImportMapping {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
 
@@ -6489,12 +6796,12 @@ impl State {
         self.sync_crate_query_selection(deck);
         let reference = self.crate_reference_for(deck);
         self.status = match (enabled, reference.key) {
-            (true, Some(key)) => say!(
-                TextKey::SayKeyMatchFilterOnRelativeCompatible,
-                key.notation(self.settings.key_notation)
-            ),
-            (true, None) => TextKey::SayKeyMatchFilterOnLoadA.into(),
-            (false, _) => TextKey::SayKeyMatchFilterOff.into(),
+            (true, Some(key)) => say::MessageKeyMatchFilterOnRelativeCompatible {
+                notation: key.notation(self.settings.key_notation),
+            }
+            .say(),
+            (true, None) => TextKey::MessageKeyMatchFilterOnLoadA.into(),
+            (false, _) => TextKey::MessageKeyMatchFilterOff.into(),
         };
     }
 
@@ -6511,13 +6818,13 @@ impl State {
         self.sync_crate_query_selection(deck);
         let reference = self.crate_reference_for(deck);
         self.status = match (enabled, reference.bpm) {
-            (true, Some(bpm)) => say!(
-                TextKey::SayBpmWindowOnAroundBpmHalf,
-                format!("{:.0}", DEFAULT_BPM_WINDOW_PCT),
-                format!("{:.1}", bpm)
-            ),
-            (true, None) => TextKey::SayBpmWindowOnLoadAReference.into(),
-            (false, _) => TextKey::SayBpmWindowOff.into(),
+            (true, Some(bpm)) => say::MessageBpmWindowOnAroundBpmHalf {
+                percent: format!("{:.0}", DEFAULT_BPM_WINDOW_PCT),
+                bpm: format!("{:.1}", bpm),
+            }
+            .say(),
+            (true, None) => TextKey::MessageBpmWindowOnLoadAReference.into(),
+            (false, _) => TextKey::MessageBpmWindowOff.into(),
         };
     }
 
@@ -6529,7 +6836,10 @@ impl State {
             query.sort
         };
         self.sync_crate_query_selection(deck);
-        self.status = say!(TextKey::SayCrateSort, crate_sort_description(sort));
+        self.status = say::MessageCrateSort {
+            sort: crate_sort_description(sort),
+        }
+        .say();
     }
 
     pub fn crate_scanning_deck(&self, deck: usize) -> bool {
@@ -6621,17 +6931,17 @@ impl State {
         let deck = deck.min(1);
         let label = deck_text(deck);
         if self.deck_source_live(deck) {
-            return Err(say!(TextKey::UiDeckLiveNoEdits, label));
+            return Err(say::StatusDeckLiveNoEdits { deck: label }.say());
         }
         if self.deck_loading(deck) {
-            return Err(say!(TextKey::UiDeckStillLoading, label));
+            return Err(say::StatusDeckStillLoading { deck: label }.say());
         }
         if self.engine.duration_deck_seconds(deck) <= 0.0 {
-            return Err(say!(TextKey::UiLoadFileTrackFirst, label));
+            return Err(say::StatusLoadFileTrackFirst { deck: label }.say());
         }
         self.deck_track_paths[deck]
             .clone()
-            .ok_or_else(|| say!(TextKey::UiDeckNoFileTrack, label))
+            .ok_or_else(|| say::StatusDeckNoFileTrack { deck: label }.say())
     }
 
     /// Returns the loaded deck's cache path, creating an analysis entry from the file
@@ -6640,10 +6950,10 @@ impl State {
         let path = self.editable_deck_path(deck)?;
         if self.analysis_cache.get(&path).is_none() {
             let fingerprint = FileFingerprint::from_path(&path).ok_or_else(|| {
-                say!(
-                    TextKey::UiCouldNotReadForAnalysis,
-                    path.display().to_string()
-                )
+                say::StatusCouldNotReadForAnalysis {
+                    path: path.display().to_string(),
+                }
+                .say()
             })?;
             self.manual_analysis_edits.remove(&path_cache_key(&path));
             self.analysis_cache
@@ -6699,7 +7009,10 @@ impl State {
             analysis.set_downbeat(playhead)
         });
         if !changed {
-            self.status = say!(TextKey::SayCouldNotSetDownbeat, deck_text(deck));
+            self.status = say::MessageCouldNotSetDownbeat {
+                deck: deck_text(deck),
+            }
+            .say();
             return;
         }
         self.mark_manual_analysis_edit(
@@ -6709,11 +7022,11 @@ impl State {
                 downbeat: true,
                 hot_cues: false,
             },
-            say!(
-                TextKey::UiDownbeatSet,
-                deck_text(deck),
-                format_time(playhead)
-            ),
+            say::StatusDownbeatSet {
+                deck: deck_text(deck),
+                time: format_time(playhead),
+            }
+            .say(),
         );
     }
 
@@ -6736,7 +7049,10 @@ impl State {
             .and_then(|analysis| analysis.beat_grid.as_ref())
             .is_some_and(|grid| !grid.is_empty());
         if !has_grid {
-            self.status = say!(TextKey::SayNoBeatGridIsAvailableOn, deck_text(deck));
+            self.status = say::MessageNoBeatGridIsAvailableOn {
+                deck: deck_text(deck),
+            }
+            .say();
             return;
         }
         let path = match self.ensure_deck_analysis_entry(deck) {
@@ -6756,17 +7072,23 @@ impl State {
             .get_mut(&path)
             .and_then(|analysis| analysis.nudge_beat_grid(delta));
         let Some(applied) = applied else {
-            self.status = say!(TextKey::SayNoBeatGridIsAvailableOn, deck_text(deck));
+            self.status = say::MessageNoBeatGridIsAvailableOn {
+                deck: deck_text(deck),
+            }
+            .say();
             return;
         };
         let message = if applied.abs() < 1.0e-9 {
-            say!(TextKey::SayBeatGridIsAlreadyAt0, deck_text(deck))
+            say::MessageBeatGridIsAlreadyAt0 {
+                deck: deck_text(deck),
+            }
+            .say()
         } else {
-            say!(
-                TextKey::SayBeatGridNudgedMs,
-                deck_text(deck),
-                format!("{:+.0}", applied * 1_000.0)
-            )
+            say::MessageBeatGridNudgedMs {
+                deck: deck_text(deck),
+                ms: format!("{:+.0}", applied * 1_000.0),
+            }
+            .say()
         };
         self.mark_manual_analysis_edit(
             &path,
@@ -6803,7 +7125,10 @@ impl State {
         self.disengage_manual_override();
         let deck = deck.min(1);
         if slot >= HOT_CUE_SLOTS as usize {
-            self.status = say!(TextKey::SayHotCueSlotsAre1, &HOT_CUE_SLOTS);
+            self.status = say::MessageHotCueSlotsAre1 {
+                count: &HOT_CUE_SLOTS,
+            }
+            .say();
             return;
         }
         if let Err(error) = self.editable_deck_path(deck) {
@@ -6815,7 +7140,11 @@ impl State {
             .and_then(|analysis| analysis.hot_cue_for_slot(slot as u8))
             .map(|cue| cue.position_seconds)
         else {
-            self.status = say!(TextKey::SayHotCueIsEmpty, deck_text(deck), slot + 1);
+            self.status = say::MessageHotCueIsEmpty {
+                deck: deck_text(deck),
+                slot: slot + 1,
+            }
+            .say();
             return;
         };
         let duration = self.engine.duration_deck_seconds(deck).max(0.0);
@@ -6827,18 +7156,28 @@ impl State {
             self.live_playhead_seconds[d].store(target.to_bits(), Ordering::Relaxed);
             self.last_zoom_position[d] = target;
             self.live_zoom_wave_rev[d].bump();
-            self.status = say!(
-                if self.engine.is_playing_deck(deck) {
-                    TextKey::UiHotCueAt
-                } else {
-                    TextKey::UiHotCueAtPaused
-                },
-                deck_text(deck),
-                slot + 1,
-                format_time(target)
-            );
+            let (slot, time) = (slot + 1, format_time(target));
+            self.status = if self.engine.is_playing_deck(deck) {
+                say::StatusHotCueAt {
+                    deck: deck_text(deck),
+                    slot,
+                    time,
+                }
+                .say()
+            } else {
+                say::StatusHotCueAtPaused {
+                    deck: deck_text(deck),
+                    slot,
+                    time,
+                }
+                .say()
+            };
         } else {
-            self.status = say!(TextKey::SayCouldNotJumpToHotCue, deck_text(deck), slot + 1);
+            self.status = say::MessageCouldNotJumpToHotCue {
+                deck: deck_text(deck),
+                slot: slot + 1,
+            }
+            .say();
         }
     }
 
@@ -6846,7 +7185,10 @@ impl State {
     pub fn place_hot_cue(&mut self, deck: usize, slot: usize) {
         let deck = deck.min(1);
         if slot >= HOT_CUE_SLOTS as usize {
-            self.status = say!(TextKey::SayHotCueSlotsAre1, &HOT_CUE_SLOTS);
+            self.status = say::MessageHotCueSlotsAre1 {
+                count: &HOT_CUE_SLOTS,
+            }
+            .say();
             return;
         }
         let path = match self.ensure_deck_analysis_entry(deck) {
@@ -6862,7 +7204,11 @@ impl State {
             .get_mut(&path)
             .is_some_and(|analysis| analysis.place_hot_cue(slot as u8, playhead));
         if !placed {
-            self.status = say!(TextKey::SayHotCueAlreadyHasACue, deck_text(deck), slot + 1);
+            self.status = say::MessageHotCueAlreadyHasACue {
+                deck: deck_text(deck),
+                slot: slot + 1,
+            }
+            .say();
             return;
         }
         self.mark_manual_analysis_edit(
@@ -6872,12 +7218,12 @@ impl State {
                 downbeat: false,
                 hot_cues: true,
             },
-            say!(
-                TextKey::UiHotCueSet,
-                deck_text(deck),
-                slot + 1,
-                format_time(playhead)
-            ),
+            say::StatusHotCueSet {
+                deck: deck_text(deck),
+                slot: slot + 1,
+                time: format_time(playhead),
+            }
+            .say(),
         );
     }
 
@@ -6904,7 +7250,11 @@ impl State {
                 downbeat: false,
                 hot_cues: true,
             },
-            say!(TextKey::UiHotCueCleared, deck_text(deck), slot + 1),
+            say::StatusHotCueCleared {
+                deck: deck_text(deck),
+                slot: slot + 1,
+            }
+            .say(),
         );
     }
 
@@ -6964,24 +7314,28 @@ impl State {
             }
         }
         if changed == 0 {
-            self.status = TextKey::SayAnalyzeTheTrackBeforeChangingIts.into();
+            self.status = TextKey::MessageAnalyzeTheTrackBeforeChangingIts.into();
             return;
         }
         self.library.invalidate_indexes();
         self.save_crate();
-        self.status = say!(TextKey::SayBpmOnTrackS, multiplier.label(), &changed);
+        self.status = say::MessageBpmOnTrackS {
+            multiplier: multiplier.label(),
+            count: &changed,
+        }
+        .say();
     }
 
     pub fn set_key_notation(&mut self, notation: KeyNotation) {
         self.settings.key_notation = notation;
         let label = notation.label();
         self.status = match preset::save_settings(&self.settings) {
-            Ok(()) => say!(TextKey::SayKeyNotation, &label),
-            Err(error) => say!(
-                TextKey::SayKeyNotationCouldNotSaveSettings,
-                &label,
-                reason(&error)
-            ),
+            Ok(()) => say::MessageKeyNotation { notation: &label }.say(),
+            Err(error) => say::MessageKeyNotationCouldNotSaveSettings {
+                notation: &label,
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -6995,7 +7349,7 @@ impl State {
         self.played_on_deck = [None, None];
         self.mark_playing_tracks();
         self.rebuild_library_cache();
-        self.status = TextKey::SayPlayedClearedAutodjCanPickThose.into();
+        self.status = TextKey::MessagePlayedClearedAutodjCanPickThose.into();
     }
 
     /// Marks a file as PLAYED once its deck plays it. Loading alone does not count.
@@ -7047,11 +7401,11 @@ impl State {
     /// RELINK: looks below `root` for every missing track, from folders and from imported crates.
     pub fn relink_missing(&mut self, root: PathBuf) {
         if self.library_job_busy() || self.library_writes_paused() {
-            self.status = TextKey::SayWaitForTheLibraryJobTo.into();
+            self.status = TextKey::MessageWaitForTheLibraryJobTo.into();
             return;
         }
         if self.relink_job.is_some() {
-            self.status = TextKey::SayWaitForTheCurrentRelinkTo.into();
+            self.status = TextKey::MessageWaitForTheCurrentRelinkTo.into();
             return;
         }
         let missing: Vec<_> = self
@@ -7071,15 +7425,15 @@ impl State {
             .collect();
         let lists = [&self.crate_a, &self.crate_b];
         if missing.is_empty() && !lists.iter().any(|list| list.has_missing_virtual_tracks()) {
-            self.status = TextKey::SayNoTracksAreMissing.into();
+            self.status = TextKey::MessageNoTracksAreMissing.into();
             return;
         }
         let mut crates = lists.map(CrateList::virtual_relink_snapshots);
         let (sender, receiver) = mpsc::channel();
-        self.status = say!(
-            TextKey::SayLookingForMissingTracksIn,
-            root.display().to_string()
-        );
+        self.status = say::MessageLookingForMissingTracksIn {
+            folder: root.display().to_string(),
+        }
+        .say();
         let spawned = std::thread::Builder::new()
             .name("slktr-relink".to_owned())
             .spawn(move || {
@@ -7109,7 +7463,7 @@ impl State {
             });
         match spawned {
             Ok(_) => self.relink_job = Some(RelinkJob::Searching(receiver)),
-            Err(_) => self.status = TextKey::SayCouldNotStartTheSearchFor.into(),
+            Err(_) => self.status = TextKey::MessageCouldNotStartTheSearchFor.into(),
         }
     }
 
@@ -7126,7 +7480,7 @@ impl State {
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
                 self.relink_job = None;
-                self.status = TextKey::SayTheSearchForMissingTracksStopped.into();
+                self.status = TextKey::MessageTheSearchForMissingTracksStopped.into();
                 return true;
             }
         };
@@ -7164,10 +7518,15 @@ impl State {
         }
         match self.persistence.send(LibraryJob::MoveTracks(moves)) {
             Ok(()) => {
-                self.status = TextKey::SaySavingTheRelinkedTracks.into();
+                self.status = TextKey::MessageSavingTheRelinkedTracks.into();
                 self.relink_job = Some(RelinkJob::Saving(report));
             }
-            Err(error) => self.status = say!(TextKey::SayCouldNotRelink, reason(&error)),
+            Err(error) => {
+                self.status = say::MessageCouldNotRelink {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
         true
     }
@@ -7202,7 +7561,10 @@ impl State {
         let moves = match saved {
             Ok(moves) => moves,
             Err(error) => {
-                self.status = say!(TextKey::SayCouldNotRelinkNothingChanged, reason(&error));
+                self.status = say::MessageCouldNotRelinkNothingChanged {
+                    error: reason(&error),
+                }
+                .say();
                 return;
             }
         };
@@ -7278,14 +7640,14 @@ impl State {
             return;
         }
         self.analysis_worker.cancel_bulk();
-        self.status = TextKey::SayLibraryAnalysisCancelled.into();
+        self.status = TextKey::MessageLibraryAnalysisCancelled.into();
     }
 
     fn start_library_analysis(&mut self, paths: Vec<PathBuf>) {
         self.cancel_bulk_analysis();
         let total_hint = paths.len();
         if paths.is_empty() {
-            self.status = TextKey::SayNoTracksToAnalyze.into();
+            self.status = TextKey::MessageNoTracksToAnalyze.into();
             return;
         }
         let (sender, receiver) = mpsc::channel();
@@ -7322,7 +7684,7 @@ impl State {
                 let _ = sender.send(total);
             });
         if spawned.is_err() {
-            self.status = TextKey::SayCouldNotStartTheBulkAnalysis.into();
+            self.status = TextKey::MessageCouldNotStartTheBulkAnalysis.into();
             return;
         }
         self.bulk_analysis = Some(BulkAnalysisJob {
@@ -7332,7 +7694,7 @@ impl State {
             completed: 0,
             collector_done: false,
         });
-        self.status = say!(TextKey::SayCheckingTracksForAnalysis, &total_hint);
+        self.status = say::MessageCheckingTracksForAnalysis { count: &total_hint }.say();
     }
 
     fn poll_bulk_analysis(&mut self) -> bool {
@@ -7354,9 +7716,12 @@ impl State {
         }
         if job.collector_done && job.completed >= job.total {
             self.status = if job.total == 0 {
-                TextKey::SayNoTracksNeedAnalysis.into()
+                TextKey::MessageNoTracksNeedAnalysis.into()
             } else {
-                say!(TextKey::SayLibraryAnalysisFinishedForTracks, job.completed)
+                say::MessageLibraryAnalysisFinishedForTracks {
+                    count: job.completed,
+                }
+                .say()
             };
             self.rebuild_library_view_cache();
             return true;
@@ -7474,11 +7839,11 @@ impl State {
                     changed = true;
                 }
                 Err(error) => {
-                    self.status = say!(
-                        TextKey::SayAnalysisFailedFor,
-                        outcome.path.display().to_string(),
-                        reason(&error)
-                    );
+                    self.status = say::MessageAnalysisFailedFor {
+                        path: outcome.path.display().to_string(),
+                        error: reason(&error),
+                    }
+                    .say();
                     changed = true;
                 }
             }
@@ -7651,7 +8016,10 @@ impl State {
             }
             LibraryResult::DurationFailed(error) => {
                 self.schedule_library_save();
-                self.status = say!(TextKey::SayCouldNotSaveTrackDuration, reason(&error));
+                self.status = say::MessageCouldNotSaveTrackDuration {
+                    error: reason(&error),
+                }
+                .say();
                 true
             }
             LibraryResult::Saved(version, result) => {
@@ -7714,8 +8082,15 @@ impl State {
             ..DeckLoad::skip(path)
         };
         self.status = match self.request_deck_load(deck, load) {
-            Ok(_) => say!(TextKey::SayLoadingImportedTrackOn, deck_text(deck), &title),
-            Err(error) => say!(TextKey::SayCouldNotLoadImportedTrack, reason(&error)),
+            Ok(_) => say::MessageLoadingImportedTrackOn {
+                deck: deck_text(deck),
+                title: &title,
+            }
+            .say(),
+            Err(error) => say::MessageCouldNotLoadImportedTrack {
+                error: reason(&error),
+            }
+            .say(),
         };
     }
 
@@ -7747,10 +8122,10 @@ impl State {
             (track.path.clone(), title, track.missing)
         };
         if missing {
-            self.status = say!(
-                TextKey::SayMissingImportedFileUseRelinkIn,
-                path.display().to_string()
-            );
+            self.status = say::MessageMissingImportedFileUseRelinkIn {
+                path: path.display().to_string(),
+            }
+            .say();
             return false;
         }
         self.load_virtual_track_for(deck, id, path, title);
@@ -7777,10 +8152,10 @@ impl State {
         self.crate_deck = self.crate_deck_target(deck);
         self.library_visible = true;
         self.sync_crate_query_selection(self.crate_deck);
-        self.status = say!(
-            TextKey::SayEnterLoadsOn,
-            deck_text(self.active_crate_deck())
-        );
+        self.status = say::MessageEnterLoadsOn {
+            deck: deck_text(self.active_crate_deck()),
+        }
+        .say();
     }
 
     fn crate_deck_target(&self, deck: usize) -> usize {
@@ -7852,7 +8227,10 @@ impl State {
         let started = Instant::now();
         let deck = deck.min(1);
         if self.deck_source_live(deck) {
-            self.status = say!(TextKey::SayIsInLiveModeTrackStepping, deck_text(deck));
+            self.status = say::MessageIsInLiveModeTrackStepping {
+                deck: deck_text(deck),
+            }
+            .say();
             return None;
         }
         // Derive the stepping base from any in-flight load so rapid Next/Prev clicks advance
@@ -7879,14 +8257,20 @@ impl State {
                     return self.engine.unsettled_deck_load(deck);
                 }
             } else {
-                self.status = say!(TextKey::SayNoPlayableImportedTrackNextTo, deck_text(deck));
+                self.status = say::MessageNoPlayableImportedTrackNextTo {
+                    deck: deck_text(deck),
+                }
+                .say();
             }
             return None;
         }
         let crate_list = self.crate_for(deck);
         let len = crate_list.entries.len();
         if len == 0 {
-            self.status = say!(TextKey::SayCrateIsEmpty, if deck == 0 { "A" } else { "B" });
+            self.status = say::MessageCrateIsEmpty {
+                crate_name: if deck == 0 { "A" } else { "B" },
+            }
+            .say();
             return None;
         }
         let base = match inflight_source {
@@ -7921,7 +8305,10 @@ impl State {
         self.disengage_manual_override();
         let deck = deck.min(1);
         let Some(entry) = self.crate_for(deck).entries.get(index).cloned() else {
-            self.status = say!(TextKey::SayCrateIsEmpty, if deck == 0 { "A" } else { "B" });
+            self.status = say::MessageCrateIsEmpty {
+                crate_name: if deck == 0 { "A" } else { "B" },
+            }
+            .say();
             return None;
         };
         // Select the crate entry and expand its ancestor folders in O(depth) without rebuilding
@@ -7941,16 +8328,19 @@ impl State {
         };
         match self.request_deck_load(deck, load) {
             Ok(request) => {
-                self.status = say!(
-                    TextKey::SayLoadingCrateTrackOn,
-                    if deck == 0 { "A" } else { "B" },
-                    deck_text(deck),
-                    entry.title
-                );
+                self.status = say::MessageLoadingCrateTrackOn {
+                    crate_name: if deck == 0 { "A" } else { "B" },
+                    deck: deck_text(deck),
+                    title: entry.title,
+                }
+                .say();
                 Some(request)
             }
             Err(error) => {
-                self.status = say!(TextKey::SayCouldNotLoadCrateTrack, reason(&error));
+                self.status = say::MessageCouldNotLoadCrateTrack {
+                    error: reason(&error),
+                }
+                .say();
                 None
             }
         }
@@ -7979,13 +8369,13 @@ impl State {
         }
         self.save_crate();
         self.status = if added == 0 {
-            TextKey::SayNoNewSupportedAudioFilesWere.into()
+            TextKey::MessageNoNewSupportedAudioFilesWere.into()
         } else {
-            say!(
-                TextKey::SayAddedTrackSToCrate,
-                &added,
-                if deck == 0 { "A" } else { "B" }
-            )
+            say::MessageAddedTrackSToCrate {
+                count: &added,
+                crate_name: if deck == 0 { "A" } else { "B" },
+            }
+            .say()
         };
         added
     }
@@ -8045,10 +8435,10 @@ impl State {
     pub fn handle_file_drop(&mut self, target: DropTarget, paths: &[PathBuf]) {
         self.clear_all_drag_hovers();
         if paths.is_empty() {
-            self.status = say!(
-                TextKey::SayNothingWasDroppedOn,
-                reason(&target_label(target))
-            );
+            self.status = say::MessageNothingWasDroppedOn {
+                target: reason(&target_label(target)),
+            }
+            .say();
             return;
         }
         let accepts = match target {
@@ -8083,7 +8473,7 @@ impl State {
             | DropAction::Pad { batch, .. } => batch,
         };
         if self.library_writes_paused() {
-            self.status = TextKey::SayWaitForTheLibraryJobTo.into();
+            self.status = TextKey::MessageWaitForTheLibraryJobTo.into();
             return;
         }
         if batch.audio.len() > 1 {
@@ -8092,12 +8482,18 @@ impl State {
                 move |state, result| match result {
                     Ok(()) => state.apply_file_drop(action, active_deck),
                     Err(error) => {
-                        state.status = say!(TextKey::SayTrackImportCancelled, reason(&error))
+                        state.status = say::MessageTrackImportCancelled {
+                            error: reason(&error),
+                        }
+                        .say()
                     }
                 },
             );
             if let Err(error) = started {
-                self.status = say!(TextKey::SayTrackImportCancelled, reason(&error));
+                self.status = say::MessageTrackImportCancelled {
+                    error: reason(&error),
+                }
+                .say();
             }
         } else {
             self.apply_file_drop(action, active_deck);
@@ -8123,16 +8519,16 @@ impl State {
         self.clear_all_drag_hovers();
         let names = summarize_paths(paths);
         let accepted = match target {
-            DropTarget::SamplePad(_) => TextKey::UiOneAudioFile,
-            _ => TextKey::UiAudioFilesOrFolder,
+            DropTarget::SamplePad(_) => TextKey::StatusOneAudioFile,
+            _ => TextKey::StatusAudioFilesOrFolder,
         };
-        self.status = say!(
-            TextKey::SayCantDropOnExpected,
-            &names,
-            reason(&target_label(target)),
+        self.status = say::MessageCantDropOnExpected {
+            names: &names,
+            target: reason(&target_label(target)),
             accepted,
-            &SUPPORTED_AUDIO_LABEL
-        );
+            extensions: &SUPPORTED_AUDIO_LABEL,
+        }
+        .say();
     }
 
     /// Adds dropped files to `deck`'s list, which `save_crate` mirrors into the Unified Library.
@@ -8200,16 +8596,21 @@ impl State {
         notes: &mut Vec<Text>,
     ) {
         if !folders.is_empty() {
-            notes.push(say!(TextKey::UiNoteIndexing, folders.len()));
+            notes.push(
+                say::StatusNoteIndexing {
+                    count: folders.len(),
+                }
+                .say(),
+            );
         }
         for folder in folders {
             self.queue_folder_scan(deck, folder, user_crate.map(str::to_owned));
         }
         if missing > 0 {
-            notes.push(say!(TextKey::UiNoteNotFound, missing));
+            notes.push(say::StatusNoteNotFound { count: missing }.say());
         }
         if unsupported > 0 {
-            notes.push(say!(TextKey::UiNoteUnsupported, unsupported));
+            notes.push(say::StatusNoteUnsupported { count: unsupported }.say());
         }
     }
 
@@ -8229,10 +8630,15 @@ impl State {
             self.reveal_in_crate(deck, std::slice::from_ref(first));
             self.save_crate();
             if new_extra > 0 {
-                notes.push(say!(TextKey::UiNoteMoreAdded, new_extra));
+                notes.push(say::StatusNoteMoreAdded { count: new_extra }.say());
             }
             if extra.len() > new_extra {
-                notes.push(say!(TextKey::UiNoteMoreThere, extra.len() - new_extra));
+                notes.push(
+                    say::StatusNoteMoreThere {
+                        count: extra.len() - new_extra,
+                    }
+                    .say(),
+                );
             }
         }
         self.finish_drop_batch(
@@ -8252,11 +8658,11 @@ impl State {
                 .pending_deck_drop()
                 .is_some_and(|pending| pending.deck == deck && &pending.path == first);
             if waiting {
-                self.status = say!(
-                    TextKey::SayConfirmToLoadOn,
-                    self.library.title_for_path(first),
-                    deck_text(deck)
-                );
+                self.status = say::MessageConfirmToLoadOn {
+                    title: self.library.title_for_path(first),
+                    deck: deck_text(deck),
+                }
+                .say();
             }
             // A load that lands queues its own analysis and reuses the decoded samples.
             if waiting || !self.deck_loading(deck) {
@@ -8265,7 +8671,10 @@ impl State {
             self.analyze_dropped_audio(extra);
         }
         if self.status.is_empty() {
-            self.status = say!(TextKey::SayNothingWasLoadedOn, deck_text(deck));
+            self.status = say::MessageNothingWasLoadedOn {
+                deck: deck_text(deck),
+            }
+            .say();
         }
         if !notes.is_empty() {
             {
@@ -8290,9 +8699,14 @@ impl State {
             self.save_crate();
             self.analyze_dropped_audio(&files);
             self.select_dropped_rows(&files);
-            notes.push(say!(TextKey::UiNoteAdded, new));
+            notes.push(say::StatusNoteAdded { count: new }.say());
             if files.len() > new {
-                notes.push(say!(TextKey::UiNoteThere, files.len() - new));
+                notes.push(
+                    say::StatusNoteThere {
+                        count: files.len() - new,
+                    }
+                    .say(),
+                );
             }
         }
         self.finish_drop_batch(
@@ -8303,7 +8717,10 @@ impl State {
             batch.unsupported.len(),
             &mut notes,
         );
-        self.status = say!(TextKey::SayLibrary, Text::join(&notes, " · "));
+        self.status = say::MessageLibrary {
+            notes: Text::join(&notes, " · "),
+        }
+        .say();
     }
 
     fn drop_batch_on_user_crate(&mut self, deck: usize, name: String, batch: DropBatch) {
@@ -8313,12 +8730,17 @@ impl State {
             let new = self.register_dropped_audio(deck, &files);
             match self.add_to_user_crate(&name, files.clone()) {
                 Some(added) => {
-                    notes.push(say!(TextKey::UiNoteAdded, added));
+                    notes.push(say::StatusNoteAdded { count: added }.say());
                     if files.len() > added {
-                        notes.push(say!(TextKey::UiNoteThere, files.len() - added));
+                        notes.push(
+                            say::StatusNoteThere {
+                                count: files.len() - added,
+                            }
+                            .say(),
+                        );
                     }
                 }
-                None => notes.push(say!(TextKey::UiNoteCrateGone, new)),
+                None => notes.push(say::StatusNoteCrateGone { count: new }.say()),
             }
             self.save_crate();
             self.analyze_dropped_audio(&files);
@@ -8332,7 +8754,11 @@ impl State {
             batch.unsupported.len(),
             &mut notes,
         );
-        self.status = say!(TextKey::SayCrate, &name, Text::join(&notes, " · "));
+        self.status = say::MessageCrate {
+            crate_name: &name,
+            notes: Text::join(&notes, " · "),
+        }
+        .say();
     }
 
     /// Folders are indexed into the library but not queued: a whole folder could bury the set.
@@ -8346,13 +8772,18 @@ impl State {
             let queued = self.library.prepare.len() - before;
             self.save_crate();
             self.analyze_dropped_audio(&files);
-            notes.push(say!(TextKey::UiNoteAdded, queued));
+            notes.push(say::StatusNoteAdded { count: queued }.say());
             if files.len() > queued {
-                notes.push(say!(TextKey::UiNoteQueued, files.len() - queued));
+                notes.push(
+                    say::StatusNoteQueued {
+                        count: files.len() - queued,
+                    }
+                    .say(),
+                );
             }
         }
         if !batch.folders.is_empty() {
-            notes.push(TextKey::UiNoteFoldersLibrary.into());
+            notes.push(TextKey::StatusNoteFoldersLibrary.into());
         }
         self.finish_drop_batch(
             deck,
@@ -8362,7 +8793,10 @@ impl State {
             batch.unsupported.len(),
             &mut notes,
         );
-        self.status = say!(TextKey::SayQueue, Text::join(&notes, " · "));
+        self.status = say::MessageQueue {
+            notes: Text::join(&notes, " · "),
+        }
+        .say();
     }
 
     fn drop_batch_on_pad(&mut self, pad: usize, deck: usize, batch: DropBatch) {
@@ -8376,14 +8810,19 @@ impl State {
             self.analyze_dropped_audio(&files);
             self.load_sample_async(pad, first);
             if files.len() > 1 {
-                notes.push(say!(TextKey::UiNoteExtraFiles, files.len() - 1));
+                notes.push(
+                    say::StatusNoteExtraFiles {
+                        count: files.len() - 1,
+                    }
+                    .say(),
+                );
             }
             if new > 0 {
-                notes.push(say!(TextKey::UiNoteAddedLibrary, new));
+                notes.push(say::StatusNoteAddedLibrary { count: new }.say());
             }
         }
         if !batch.folders.is_empty() {
-            notes.push(TextKey::UiNoteFoldersPad.into());
+            notes.push(TextKey::StatusNoteFoldersPad.into());
         }
         self.finish_drop_batch(
             deck,
@@ -8394,10 +8833,10 @@ impl State {
             &mut notes,
         );
         if self.status.is_empty() {
-            self.status = say!(
-                TextKey::SayNothingWasLoadedOnSamplePad,
-                format!("{:02}", pad + 1)
-            );
+            self.status = say::MessageNothingWasLoadedOnSamplePad {
+                pad: format!("{:02}", pad + 1),
+            }
+            .say();
         }
         if !notes.is_empty() {
             {
@@ -8420,17 +8859,17 @@ impl State {
             user_crate,
         });
         if let Some(started) = self.begin_next_crate_scan(deck) {
-            self.status = say!(
-                TextKey::SayScanningCrateFolder,
-                if deck == 0 { "A" } else { "B" },
-                started.display().to_string()
-            );
+            self.status = say::MessageScanningCrateFolder {
+                crate_name: if deck == 0 { "A" } else { "B" },
+                folder: started.display().to_string(),
+            }
+            .say();
         } else {
-            self.status = say!(
-                TextKey::SayQueuedCrateFolder,
-                if deck == 0 { "A" } else { "B" },
-                path.display().to_string()
-            );
+            self.status = say::MessageQueuedCrateFolder {
+                crate_name: if deck == 0 { "A" } else { "B" },
+                folder: path.display().to_string(),
+            }
+            .say();
         }
     }
 
@@ -8480,15 +8919,20 @@ impl State {
                             match backed_up {
                                 Ok(()) => state.apply_folder_import(deck, scan),
                                 Err(error) => {
-                                    state.status =
-                                        say!(TextKey::SayFolderImportCancelled, reason(&error))
+                                    state.status = say::MessageFolderImportCancelled {
+                                        error: reason(&error),
+                                    }
+                                    .say()
                                 }
                             }
                             state.advance_folder_import(deck);
                         },
                     );
                     if let Err(error) = started {
-                        self.status = say!(TextKey::SayFolderImportCancelled, reason(&error));
+                        self.status = say::MessageFolderImportCancelled {
+                            error: reason(&error),
+                        }
+                        .say();
                         self.advance_folder_import(deck);
                     }
                 }
@@ -8497,11 +8941,11 @@ impl State {
                     self.advance_folder_import(deck);
                 }
                 Err(error) => {
-                    self.status = say!(
-                        TextKey::SayCrateScanFailed,
-                        if deck == 0 { "A" } else { "B" },
-                        reason(&error)
-                    );
+                    self.status = say::MessageCrateScanFailed {
+                        crate_name: if deck == 0 { "A" } else { "B" },
+                        error: reason(&error),
+                    }
+                    .say();
                     self.advance_folder_import(deck);
                 }
             }
@@ -8521,12 +8965,12 @@ impl State {
         let skipped = scan.skipped;
         let root_error = scan.root_error.clone();
         if let Some(error) = root_error {
-            self.status = say!(
-                TextKey::SayCrateScanCouldNotRead,
-                &crate_name,
-                folder.display().to_string(),
-                reason(&error)
-            );
+            self.status = say::MessageCrateScanCouldNotRead {
+                crate_name: &crate_name,
+                folder: folder.display().to_string(),
+                error: reason(&error),
+            }
+            .say();
         } else {
             self.validate_analysis_cache_under(&folder);
             if had_tracks {
@@ -8541,23 +8985,33 @@ impl State {
             self.save_crate();
             self.start_file_check();
             let mut status = if had_tracks {
-                say!(TextKey::SayCrateScanCompleteNewTrackS, &crate_name, &added)
+                say::MessageCrateScanCompleteNewTrackS {
+                    crate_name: &crate_name,
+                    count: &added,
+                }
+                .say()
             } else {
                 // An explicitly dropped empty folder must not add a dead
                 // `0 TRK` root; explain why the library stayed unchanged.
-                say!(
-                    TextKey::SayCrateNoSupportedAudioInNothing,
-                    &crate_name,
-                    folder.display().to_string(),
-                    &SUPPORTED_AUDIO_LABEL
-                )
+                say::MessageCrateNoSupportedAudioInNothing {
+                    crate_name: &crate_name,
+                    folder: folder.display().to_string(),
+                    extensions: &SUPPORTED_AUDIO_LABEL,
+                }
+                .say()
             };
             match into_crate {
                 Some((name, Some(count))) => {
-                    status.push(say!(TextKey::StatusAddedToCrate, count, name));
+                    status.push(
+                        say::StatusAddedToCrate {
+                            count,
+                            crate_name: name,
+                        }
+                        .say(),
+                    );
                 }
                 Some((name, None)) => {
-                    status.push(say!(TextKey::StatusCrateGone, name));
+                    status.push(say::StatusCrateGone { crate_name: name }.say());
                 }
                 None => {}
             }
@@ -8568,7 +9022,7 @@ impl State {
                 status.push(if skipped == 1 {
                     TextKey::StatusSkippedOne.into()
                 } else {
-                    say!(TextKey::StatusSkippedMany, skipped)
+                    say::StatusSkippedMany { count: skipped }.say()
                 });
             }
             self.status = status;
@@ -8582,7 +9036,7 @@ impl State {
                 || next.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            self.status.push(say!(TextKey::SayNext, &next));
+            self.status.push(say::MessageNext { title: &next }.say());
         }
         self.crate_scanning[deck] =
             self.crate_scan[deck].is_some() || !self.crate_scan_queue[deck].is_empty();
@@ -8598,16 +9052,16 @@ impl State {
         let on = list.auto_next;
         self.schedule_library_save();
         self.status = if on {
-            say!(
-                TextKey::SayCrateAutoNextOnItsNext,
-                if deck == 0 { "A" } else { "B" },
-                deck_text(deck)
-            )
+            say::MessageCrateAutoNextOnItsNext {
+                crate_name: if deck == 0 { "A" } else { "B" },
+                deck: deck_text(deck),
+            }
+            .say()
         } else {
-            say!(
-                TextKey::SayCrateAutoNextOff,
-                if deck == 0 { "A" } else { "B" }
-            )
+            say::MessageCrateAutoNextOff {
+                crate_name: if deck == 0 { "A" } else { "B" },
+            }
+            .say()
         };
     }
 
@@ -8629,11 +9083,18 @@ impl State {
         load.artist = self.resolve_artist_for_path(deck, &load.path);
         match self.request_deck_load(deck, load) {
             Ok(request) => {
-                self.status = say!(TextKey::SayLoadingOn, &label, deck_text(deck));
+                self.status = say::MessageLoadingOn {
+                    name: &label,
+                    deck: deck_text(deck),
+                }
+                .say();
                 Some(request)
             }
             Err(error) => {
-                self.status = say!(TextKey::SayCouldNotLoadThatFile, reason(&error));
+                self.status = say::MessageCouldNotLoadThatFile {
+                    error: reason(&error),
+                }
+                .say();
                 None
             }
         }
@@ -8699,7 +9160,7 @@ impl State {
         if split_now != split {
             self.settings.deck_mixer.split_mono_cue = split_now;
             if let Err(error) = self.save_mixer_choice() {
-                self.status = say!(TextKey::StatusSettingsSaveFailed, &error.to_string());
+                self.status = say::StatusSettingsSaveFailed { error }.say();
             }
         }
         handled
@@ -8747,21 +9208,21 @@ impl State {
                 }
                 let name = &self.deck_names[deck];
                 if !name.is_empty() && name != "No track loaded" {
-                    self.status = say!(
-                        TextKey::SayLoaded,
-                        deck_text(deck),
+                    self.status = say::MessageLoaded {
+                        deck: deck_text(deck),
                         name,
-                        format_time(self.deck_durations[deck])
-                    );
+                        time: format_time(self.deck_durations[deck]),
+                    }
+                    .say();
                 }
                 changed = true;
             }
             if let Some((request, error)) = self.engine.take_deck_load_failure(deck) {
-                let message = say!(
-                    TextKey::SayCouldNotLoadThatFileOn,
-                    deck_text(deck),
-                    reason(&error)
-                );
+                let message = say::MessageCouldNotLoadThatFileOn {
+                    deck: deck_text(deck),
+                    error: reason(&error),
+                }
+                .say();
                 self.status = message.clone();
                 self.deck_last_load_error[deck] = Some(error);
                 // The file may be gone. The check runs on its own thread.
@@ -8936,18 +9397,20 @@ impl State {
                         self.load_virtual_neighbor_for(deck, id);
                     }
                     None => {
-                        self.status =
-                            say!(TextKey::SayAutoNextNoPlayableImportedTrack, deck_text(deck));
+                        self.status = say::MessageAutoNextNoPlayableImportedTrack {
+                            deck: deck_text(deck),
+                        }
+                        .say();
                     }
                 }
                 changed = true;
                 continue;
             }
             if self.crate_for(deck).entries.is_empty() {
-                self.status = say!(
-                    TextKey::SayAutoNextCrateIsEmpty,
-                    if deck == 0 { "A" } else { "B" }
-                );
+                self.status = say::MessageAutoNextCrateIsEmpty {
+                    crate_name: if deck == 0 { "A" } else { "B" },
+                }
+                .say();
             } else {
                 let (base, len) = {
                     let list = self.crate_for(deck);
@@ -9117,11 +9580,11 @@ impl State {
             self.main_ch34_available = self.engine.main_supports_ch34();
             self.output_status = selection.note;
             self.status = if failure.pauses_transport() {
-                say!(
-                    TextKey::StatusOutputLost,
-                    failure.message(),
-                    &self.output_status
-                )
+                say::StatusOutputLost {
+                    message: failure.message(),
+                    status: &self.output_status,
+                }
+                .say()
             } else {
                 failure.message().into()
             };
@@ -9148,13 +9611,17 @@ impl State {
                     let awaits_return =
                         self.deck_source_live(deck) || self.settings.dvs[deck].mode != DvsMode::Int;
                     self.status = if awaits_return {
-                        say!(
-                            TextKey::SayItComesBackWhenYouPlug,
-                            &deck_name,
-                            reason(&failure)
-                        )
+                        say::MessageItComesBackWhenYouPlug {
+                            deck: &deck_name,
+                            failure: reason(&failure),
+                        }
+                        .say()
                     } else {
-                        say!(TextKey::SaySwitchedToFile, &deck_name, reason(&failure))
+                        say::MessageSwitchedToFile {
+                            deck: &deck_name,
+                            failure: reason(&failure),
+                        }
+                        .say()
                     };
                     self.deck_input_status[deck] = failure;
                     changed = true;
@@ -9169,7 +9636,11 @@ impl State {
                         && awaits_return
                         && let Some(device) = self.deck_input_status[deck].device()
                     {
-                        self.status = say!(TextKey::SayInputIsBack, deck_text(deck), &device);
+                        self.status = say::MessageInputIsBack {
+                            deck: deck_text(deck),
+                            device: &device,
+                        }
+                        .say();
                     }
                 }
                 changed |= self.follow_deck_source(deck);
@@ -9660,18 +10131,18 @@ pub fn deck_text(deck: usize) -> Text {
 
 fn phones_text(output: &preset::PhonesOutput) -> Text {
     match output {
-        preset::PhonesOutput::Off => TextKey::UiPhonesOffCaps.into(),
-        preset::PhonesOutput::MainCh34 => TextKey::UiPhonesMainCaps.into(),
+        preset::PhonesOutput::Off => TextKey::StatusPhonesOffCaps.into(),
+        preset::PhonesOutput::MainCh34 => TextKey::StatusPhonesMainCaps.into(),
         device => device.label().into(),
     }
 }
 
 fn crate_sort_description(sort: CrateSort) -> TextKey {
     match sort {
-        CrateSort::CrateOrder => TextKey::UiCrateOrder,
-        CrateSort::BpmAscending => TextKey::UiBpmAscending,
-        CrateSort::BpmDescending => TextKey::UiBpmDescending,
-        CrateSort::KeyCamelot => TextKey::UiCamelotOrder,
+        CrateSort::CrateOrder => TextKey::StatusCrateOrder,
+        CrateSort::BpmAscending => TextKey::StatusBpmAscending,
+        CrateSort::BpmDescending => TextKey::StatusBpmDescending,
+        CrateSort::KeyCamelot => TextKey::StatusCamelotOrder,
     }
 }
 
@@ -9744,22 +10215,30 @@ fn format_analysis_status(
 ) -> String {
     if let Some(job) = bulk {
         if !job.collector_done {
-            return TextKey::UiQueuedCaps.with(locale, &[&job.total_hint.to_string()]);
+            return say::StatusQueuedCaps {
+                key: job.total_hint,
+            }
+            .with(locale);
         }
         if job.total > 0 {
-            return TextKey::UiAnalyzingCaps.with(
-                locale,
-                &[&job.completed.to_string(), &job.total.to_string()],
-            );
+            return say::StatusAnalyzingCaps {
+                done: job.completed,
+                total: job.total,
+            }
+            .with(locale);
         }
     }
     if pending == 0 {
         return String::new();
     }
     if worker_busy {
-        TextKey::UiAnalyzingCaps.with(locale, &[&worker_pending.to_string(), &pending.to_string()])
+        say::StatusAnalyzingCaps {
+            done: worker_pending,
+            total: pending,
+        }
+        .with(locale)
     } else {
-        TextKey::UiQueuedCaps.with(locale, &[&pending.to_string()])
+        say::StatusQueuedCaps { key: pending }.with(locale)
     }
 }
 
@@ -9999,12 +10478,12 @@ fn live_input_info_text(
         return "—".to_owned();
     }
     let Some((sample_rate, channels)) = stream else {
-        return TextKey::UiNoInputCaps.text(locale).to_owned();
+        return TextKey::StatusNoInputCaps.text(locale).to_owned();
     };
     let mode = if channels <= 1 || width_pct <= 0.0 {
-        TextKey::UiMonoCaps.text(locale)
+        TextKey::StatusMonoCaps.text(locale)
     } else {
-        TextKey::UiStereoCaps.text(locale)
+        TextKey::StatusStereoCaps.text(locale)
     };
     let mut text = format!("{} kHz · {mode}", format_khz(sample_rate));
     if buffer_ms.is_finite() && buffer_ms > 0.0 {
@@ -10222,67 +10701,67 @@ fn restore_dev_preset(params: &ParamStore, preset: &SoundPreset) -> Result<(), S
 
 fn action_label(action: MidiAction) -> TextKey {
     match action {
-        MidiAction::DeckARewind => TextKey::UiActionDeckARewind,
-        MidiAction::DeckBRewind => TextKey::UiActionDeckBRewind,
-        MidiAction::PlayPause => TextKey::UiActionPlayPause,
-        MidiAction::DeckPlayPause(0) => TextKey::UiActionDeckAPlayPause,
-        MidiAction::DeckPlayPause(_) => TextKey::UiActionDeckBPlayPause,
-        MidiAction::DeckCue(0) => TextKey::UiActionDeckACue,
-        MidiAction::DeckCue(_) => TextKey::UiActionDeckBCue,
-        MidiAction::ToggleRecord => TextKey::UiActionRecord,
-        MidiAction::AddMarker => TextKey::UiActionRecordingMarker,
-        MidiAction::TapTempo => TextKey::UiActionTapTempo,
-        MidiAction::TriggerPad(_) => TextKey::UiActionSamplePad,
-        MidiAction::CycleFilterMode => TextKey::UiActionFilterMode,
-        MidiAction::CratePrev => TextKey::UiActionCratePrevious,
-        MidiAction::CrateNext => TextKey::UiActionCrateNext,
-        MidiAction::CrateLoadSelected => TextKey::UiActionLoadCrateSelection,
-        MidiAction::CrateToggle => TextKey::UiActionCrateToggle,
-        MidiAction::GlobalStop => TextKey::UiActionGlobalStopPanic,
-        MidiAction::DeckFxHold(0) => TextKey::UiActionDeckAFXHold,
-        MidiAction::DeckFxHold(_) => TextKey::UiActionDeckBFXHold,
-        MidiAction::MicPtt => TextKey::UiActionMicPushToTalk,
-        MidiAction::HotCue { deck: 0, slot: 0 } => TextKey::UiActionDeckAHotCue1,
-        MidiAction::HotCue { deck: 0, slot: 1 } => TextKey::UiActionDeckAHotCue2,
-        MidiAction::HotCue { deck: 0, slot: 2 } => TextKey::UiActionDeckAHotCue3,
-        MidiAction::HotCue { deck: 0, slot: 3 } => TextKey::UiActionDeckAHotCue4,
-        MidiAction::HotCue { deck: 1, slot: 0 } => TextKey::UiActionDeckBHotCue1,
-        MidiAction::HotCue { deck: 1, slot: 1 } => TextKey::UiActionDeckBHotCue2,
-        MidiAction::HotCue { deck: 1, slot: 2 } => TextKey::UiActionDeckBHotCue3,
-        MidiAction::HotCue { deck: 1, slot: 3 } => TextKey::UiActionDeckBHotCue4,
-        MidiAction::HotCue { .. } => TextKey::UiActionHotCue,
+        MidiAction::DeckARewind => TextKey::StatusActionDeckARewind,
+        MidiAction::DeckBRewind => TextKey::StatusActionDeckBRewind,
+        MidiAction::PlayPause => TextKey::StatusActionPlayPause,
+        MidiAction::DeckPlayPause(0) => TextKey::StatusActionDeckAPlayPause,
+        MidiAction::DeckPlayPause(_) => TextKey::StatusActionDeckBPlayPause,
+        MidiAction::DeckCue(0) => TextKey::StatusActionDeckACue,
+        MidiAction::DeckCue(_) => TextKey::StatusActionDeckBCue,
+        MidiAction::ToggleRecord => TextKey::StatusActionRecord,
+        MidiAction::AddMarker => TextKey::StatusActionRecordingMarker,
+        MidiAction::TapTempo => TextKey::StatusActionTapTempo,
+        MidiAction::TriggerPad(_) => TextKey::StatusActionSamplePad,
+        MidiAction::CycleFilterMode => TextKey::StatusActionFilterMode,
+        MidiAction::CratePrev => TextKey::StatusActionCratePrevious,
+        MidiAction::CrateNext => TextKey::StatusActionCrateNext,
+        MidiAction::CrateLoadSelected => TextKey::StatusActionLoadCrateSelection,
+        MidiAction::CrateToggle => TextKey::StatusActionCrateToggle,
+        MidiAction::GlobalStop => TextKey::StatusActionGlobalStopPanic,
+        MidiAction::DeckFxHold(0) => TextKey::StatusActionDeckAFXHold,
+        MidiAction::DeckFxHold(_) => TextKey::StatusActionDeckBFXHold,
+        MidiAction::MicPtt => TextKey::StatusActionMicPushToTalk,
+        MidiAction::HotCue { deck: 0, slot: 0 } => TextKey::StatusActionDeckAHotCue1,
+        MidiAction::HotCue { deck: 0, slot: 1 } => TextKey::StatusActionDeckAHotCue2,
+        MidiAction::HotCue { deck: 0, slot: 2 } => TextKey::StatusActionDeckAHotCue3,
+        MidiAction::HotCue { deck: 0, slot: 3 } => TextKey::StatusActionDeckAHotCue4,
+        MidiAction::HotCue { deck: 1, slot: 0 } => TextKey::StatusActionDeckBHotCue1,
+        MidiAction::HotCue { deck: 1, slot: 1 } => TextKey::StatusActionDeckBHotCue2,
+        MidiAction::HotCue { deck: 1, slot: 2 } => TextKey::StatusActionDeckBHotCue3,
+        MidiAction::HotCue { deck: 1, slot: 3 } => TextKey::StatusActionDeckBHotCue4,
+        MidiAction::HotCue { .. } => TextKey::StatusActionHotCue,
         MidiAction::DeckDvsMode {
             deck: 0,
             mode: slktr_core::audio::dvs::DvsMode::Int,
-        } => TextKey::UiActionDeckADVSINT,
+        } => TextKey::StatusActionDeckADVSINT,
         MidiAction::DeckDvsMode {
             deck: 0,
             mode: slktr_core::audio::dvs::DvsMode::Abs,
-        } => TextKey::UiActionDeckADVSABS,
+        } => TextKey::StatusActionDeckADVSABS,
         MidiAction::DeckDvsMode {
             deck: 0,
             mode: slktr_core::audio::dvs::DvsMode::Rel,
-        } => TextKey::UiActionDeckADVSREL,
+        } => TextKey::StatusActionDeckADVSREL,
         MidiAction::DeckDvsMode {
             deck: 0,
             mode: slktr_core::audio::dvs::DvsMode::Thru,
-        } => TextKey::UiActionDeckADVSTHRU,
+        } => TextKey::StatusActionDeckADVSTHRU,
         MidiAction::DeckDvsMode {
             deck: _,
             mode: slktr_core::audio::dvs::DvsMode::Int,
-        } => TextKey::UiActionDeckBDVSINT,
+        } => TextKey::StatusActionDeckBDVSINT,
         MidiAction::DeckDvsMode {
             deck: _,
             mode: slktr_core::audio::dvs::DvsMode::Abs,
-        } => TextKey::UiActionDeckBDVSABS,
+        } => TextKey::StatusActionDeckBDVSABS,
         MidiAction::DeckDvsMode {
             deck: _,
             mode: slktr_core::audio::dvs::DvsMode::Rel,
-        } => TextKey::UiActionDeckBDVSREL,
+        } => TextKey::StatusActionDeckBDVSREL,
         MidiAction::DeckDvsMode {
             deck: _,
             mode: slktr_core::audio::dvs::DvsMode::Thru,
-        } => TextKey::UiActionDeckBDVSTHRU,
+        } => TextKey::StatusActionDeckBDVSTHRU,
     }
 }
 
@@ -10354,13 +10833,25 @@ fn apply_sample_stage_env(state: &mut State) {
                 Ok(()) => {
                     state.sample_kit = Some(index);
                     state.custom_sample_kit_name = None;
-                    state.status = say!(TextKey::SayLoadedPads, &label, &PAD_COUNT);
+                    state.status = say::MessageLoadedPads {
+                        name: &label,
+                        pads: &PAD_COUNT,
+                    }
+                    .say();
                 }
                 Err(error) => {
-                    state.status = say!(TextKey::SayCouldNotLoadSamplePreset, reason(&error))
+                    state.status = say::MessageCouldNotLoadSamplePreset {
+                        error: reason(&error),
+                    }
+                    .say()
                 }
             },
-            Err(error) => state.status = say!(TextKey::SayCouldNotLoadSamplePreset, reason(&error)),
+            Err(error) => {
+                state.status = say::MessageCouldNotLoadSamplePreset {
+                    error: reason(&error),
+                }
+                .say()
+            }
         }
     }
     #[cfg(debug_assertions)]
@@ -10553,7 +11044,7 @@ fn run_action(state: &mut State, id: ActionId, event: &KeyEvent, tx: &mut Tx) ->
         Id::DeckHotCue { deck, slot } => state.trigger_hot_cue(deck.into(), slot.into()),
         Id::BandKillToggle { deck, band } => {
             if single && deck == 1 {
-                state.status = TextKey::SayDeckBBandKillsAreHidden.into();
+                state.status = TextKey::MessageDeckBBandKillsAreHidden.into();
             } else {
                 let deck = if single { visible } else { deck.into() };
                 state.toggle_band_kill(deck, band.into());
@@ -10955,7 +11446,7 @@ fn app() -> rune::App<State> {
         ],
         scenes: &[("killed", |state| {
             state.params.set_bool(ParamId::BAND_KILL[1], true);
-            state.status = TextKey::SayBassCutThisIsTheSpace.into();
+            state.status = TextKey::MessageBassCutThisIsTheSpace.into();
         })],
         poll: Some(State::poll),
         on_key: Some(on_key),
@@ -12141,7 +12632,7 @@ mod tests {
             state.toggle_auto_dj();
             assert_eq!(
                 state.autodj.block_reason(&state),
-                Some(TextKey::AutoLoopActive)
+                Some(TextKey::AutodjLoopActive)
             );
             assert_eq!(state.autodj.next_label(&state).en(), "AUTO: LOOP ACTIVE");
 
@@ -12314,7 +12805,7 @@ mod tests {
             assert_eq!(state.status.en(), "AUTO: MANUAL TAKEOVER");
             assert_eq!(
                 state.autodj.footer_status(&state),
-                Some((TextKey::AutoTakeover.into(), true))
+                Some((TextKey::AutodjTakeover.into(), true))
             );
 
             // 4) Right-click standby NEXT swaps preloaded track without firing a mix.

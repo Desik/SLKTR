@@ -5,9 +5,9 @@
 use super::{SettingsTab, hairline, pane};
 use crate::State;
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label};
-use crate::ui::tooltip::{TooltipExt, tr};
+use crate::ui::tooltip::TooltipExt;
 use rune::{Color, Cursor, El, Icon, col, el, icon, row};
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 
 /// The three dub stripes in one colour, without the badge behind them.
@@ -48,14 +48,17 @@ fn identity(locale: Locale, p: &Palette) -> El {
         .child(
             icon(&STRIPES, 72.0)
                 .color(p.ink)
-                .label(TextKey::AboutLogo.text(locale))
+                .label(TextKey::SettingsAboutLogo.text(locale))
                 .shrink_by(0.0),
         )
         .child(centered(p, "SLKTR", 52.0, 900.0, Some(p.ink)))
         .child(
             centered(
                 p,
-                &TextKey::AboutVersion.with(locale, &[env!("CARGO_PKG_VERSION")]),
+                &say::SettingsAboutVersion {
+                    version: env!("CARGO_PKG_VERSION"),
+                }
+                .with(locale),
                 13.0,
                 800.0,
                 Some(p.ink),
@@ -65,7 +68,7 @@ fn identity(locale: Locale, p: &Palette) -> El {
         .child(
             centered(
                 p,
-                TextKey::AboutMadeBy.text(locale),
+                TextKey::SettingsAboutMadeBy.text(locale),
                 TYPE_BUTTON_SMALL,
                 500.0,
                 None,
@@ -74,7 +77,7 @@ fn identity(locale: Locale, p: &Palette) -> El {
         )
         .child(centered(
             p,
-            TextKey::AboutLicense.text(locale),
+            TextKey::SettingsAboutLicense.text(locale),
             TYPE_BUTTON_SMALL,
             500.0,
             None,
@@ -91,7 +94,7 @@ fn links(locale: Locale, p: &Palette) -> El {
         .child(
             link(p, "settings-about-website", "slktr.app", p.green)
                 .on_press(|state: &mut State| state.open_external_url("https://slktr.app/"))
-                .text_tooltip(tr("Open the SLKTR website", "Abrir la web de SLKTR"), None),
+                .text_tooltip(TextKey::SettingsAboutOpenTheSlktrWebsite.say(), None),
         )
         .child(
             link(p, "settings-help-manual", "Manual ↗", p.green)
@@ -102,13 +105,13 @@ fn links(locale: Locale, p: &Palette) -> El {
             link(
                 p,
                 "settings-about-check-updates",
-                TextKey::AboutCheckUpdates.text(locale),
+                TextKey::SettingsAboutCheckUpdates.text(locale),
                 p.ink,
             )
             .on_press(State::check_updates_now)
             .tooltip_with_note(
                 TooltipId::CheckUpdatesToggle,
-                tr("Check now.", "Comprobar ahora."),
+                TextKey::SettingsAboutCheckNow.say(),
             ),
         )
 }
@@ -122,7 +125,7 @@ fn artwork(locale: Locale, p: &Palette) -> El {
         .pt(10.0)
         .child(centered(
             p,
-            TextKey::AboutArtwork.text(locale),
+            TextKey::SettingsAboutArtwork.text(locale),
             TYPE_BUTTON_SMALL,
             500.0,
             None,

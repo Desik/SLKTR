@@ -9,7 +9,7 @@ use super::tooltip::TooltipExt;
 use crate::smart_crate::{MatchMode, TextMatchOp, evaluate_smart_crate};
 use crate::{SmartCrateRuleDraft, SmartCrateRuleField, State};
 use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, text_input};
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use slktr_ui::pill::{CycleButton, cycle_button as cycle_face};
@@ -184,7 +184,7 @@ fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRul
                 p,
                 &rule.bpm_min,
                 format!("smart-crate-rule-{index}-bpm-min"),
-                TextKey::UiRuleMinimumBpm.with(locale, &[&(index + 1).to_string()]),
+                say::SmartCrateRuleMinimumBpm { number: index + 1 }.with(locale),
                 TextKey::SmartCrateBpmMinimum.text(locale),
             )
             .w(64.0)
@@ -200,7 +200,7 @@ fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRul
                 p,
                 &rule.bpm_max,
                 format!("smart-crate-rule-{index}-bpm-max"),
-                TextKey::UiRuleMaximumBpm.with(locale, &[&(index + 1).to_string()]),
+                say::SmartCrateRuleMaximumBpm { number: index + 1 }.with(locale),
                 TextKey::SmartCrateBpmMaximum.text(locale),
             )
             .w(64.0)
@@ -248,7 +248,7 @@ fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRul
                 p,
                 &rule.key,
                 format!("smart-crate-rule-{index}-key"),
-                TextKey::UiRuleKeyForExample8aOr.with(locale, &[&(index + 1).to_string()]),
+                say::SmartCrateRuleKeyForExample8aOr { number: index + 1 }.with(locale),
                 TextKey::SmartCrateExampleKey.text(locale),
             )
             .w(74.0)
@@ -290,8 +290,11 @@ fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRul
                 p,
                 format!("smart-crate-rule-{index}-operator"),
                 operator_label,
-                TextKey::UiRuleTextOperatorClickToCycle
-                    .with(locale, &[&(index + 1).to_string(), operator_label]),
+                say::SmartCrateRuleTextOperatorClickToCycle {
+                    number: index + 1,
+                    operator: operator_label,
+                }
+                .with(locale),
                 116.0,
                 p.amber,
                 move |state: &mut State| {
@@ -312,7 +315,7 @@ fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRul
                 p,
                 &rule.value,
                 format!("smart-crate-rule-{index}-value"),
-                TextKey::UiRuleTextValue.with(locale, &[&(index + 1).to_string()]),
+                say::SmartCrateRuleTextValue { number: index + 1 }.with(locale),
                 placeholder,
             )
             .grow(1.0)
@@ -347,7 +350,11 @@ fn rule_row(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRuleDraf
         p,
         format!("smart-crate-rule-{index}-field"),
         caption,
-        TextKey::UiRuleFieldClickToCycle.with(locale, &[&(index + 1).to_string(), caption]),
+        say::SmartCrateRuleFieldClickToCycle {
+            number: index + 1,
+            field: caption,
+        }
+        .with(locale),
         132.0,
         p.ink,
         move |state: &mut State| {
@@ -440,7 +447,7 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
     let preview_text = if match_count == 1 {
         TextKey::SmartCrateSingleMatch.text(locale).to_owned()
     } else {
-        TextKey::SmartCrateMatchCount.with(locale, &[&match_count.to_string()])
+        say::SmartCrateMatchCount { count: match_count }.with(locale)
     };
     let editing = modal.id.is_some();
     let title = if editing {
@@ -556,12 +563,10 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
             p.dim,
         ));
 
-    let count_key = if modal.rules.len() == 1 {
-        TextKey::SmartCrateRuleCount
-    } else {
-        TextKey::SmartCrateRulesCount
-    };
-    let rules_count = count_key.with(locale, &[&modal.rules.len().to_string()]);
+    let rules_count = say::SmartCrateRuleCount {
+        count: modal.rules.len(),
+    }
+    .with(locale);
     let rules_header = row()
         .w_full()
         .items_center()
@@ -677,7 +682,7 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
             modal_button(
                 p,
                 "smart-crate-cancel",
-                TextKey::CancelButton.text(locale),
+                TextKey::CommonCancelButton.text(locale),
                 ModalButtonKind::Neutral,
                 State::close_editor,
             )
@@ -687,7 +692,7 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
             modal_button(
                 p,
                 "smart-crate-save",
-                TextKey::RecordSave.text(locale),
+                TextKey::RecordingSave.text(locale),
                 ModalButtonKind::Primary,
                 State::save_smart_crate_modal,
             )
@@ -832,14 +837,14 @@ pub(crate) fn track_tag_modal(state: &State, window_controls: El) -> Option<El> 
         .child(modal_button(
             p,
             "track-tag-cancel",
-            TextKey::CancelButton.text(locale),
+            TextKey::CommonCancelButton.text(locale),
             ModalButtonKind::Neutral,
             State::close_editor,
         ))
         .child(modal_button(
             p,
             "track-tag-save",
-            TextKey::RecordSave.text(locale),
+            TextKey::RecordingSave.text(locale),
             ModalButtonKind::Primary,
             State::save_track_tag_modal,
         ));
@@ -866,7 +871,7 @@ pub(crate) fn track_tag_modal(state: &State, window_controls: El) -> Option<El> 
         .child(tag_field_row(p, "RIDDIM", riddim))
         .child(tag_field_row(
             p,
-            TextKey::UiTagsCommaSeparatedCaps.text(locale),
+            TextKey::SmartCrateTagsCommaSeparatedCaps.text(locale),
             tags,
         ));
     if let Some(error) = &modal.error {

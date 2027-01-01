@@ -24,7 +24,7 @@ use rune::{
 };
 use slktr_core::actions::ActionId;
 use slktr_core::audio::dvs::{DvsMachineState, DvsMode, LockState};
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use std::cell::RefCell;
@@ -81,7 +81,7 @@ pub(super) fn deck_accent(p: &Palette, deck: usize) -> Color {
 pub(super) fn deck_name(state: &State, deck: usize) -> &str {
     let name = state.deck_names[deck].as_str();
     if name.is_empty() || name == "No track loaded" {
-        TextKey::UiNoTrackCaps.text(state.settings.locale)
+        TextKey::DeckNoTrackCaps.text(state.settings.locale)
     } else {
         name
     }
@@ -150,20 +150,20 @@ impl DvsSignal {
     fn platter_note(self, locale: Locale) -> Option<&'static str> {
         match self {
             Self::Good => None,
-            Self::Acquiring => Some(TextKey::UiAcquiringTimecode.text(locale)),
-            Self::Stopped => Some(TextKey::UiRecordStoppedOrNoSignal.text(locale)),
-            Self::Coasting => Some(TextKey::UiSignalLostRunningAtTheLast.text(locale)),
-            Self::Fallback => Some(TextKey::UiSignalLostFallbackToInt.text(locale)),
+            Self::Acquiring => Some(TextKey::DeckAcquiringTimecode.text(locale)),
+            Self::Stopped => Some(TextKey::DeckRecordStoppedOrNoSignal.text(locale)),
+            Self::Coasting => Some(TextKey::DeckSignalLostRunningAtTheLast.text(locale)),
+            Self::Fallback => Some(TextKey::DeckSignalLostFallbackToInt.text(locale)),
         }
     }
 
     fn platter_status(self, locale: Locale) -> &'static str {
         match self {
-            Self::Good => TextKey::UiTimecodeLocked.text(locale),
-            Self::Acquiring => TextKey::UiAcquiringTimecode2.text(locale),
-            Self::Stopped => TextKey::UiStoppedOrNoSignal.text(locale),
-            Self::Coasting => TextKey::UiSignalLostHoldingLastSpeed.text(locale),
-            Self::Fallback => TextKey::UiSignalLostFallbackToInt2.text(locale),
+            Self::Good => TextKey::DeckTimecodeLocked.text(locale),
+            Self::Acquiring => TextKey::DeckAcquiringTimecode2.text(locale),
+            Self::Stopped => TextKey::DeckStoppedOrNoSignal.text(locale),
+            Self::Coasting => TextKey::DeckSignalLostHoldingLastSpeed.text(locale),
+            Self::Fallback => TextKey::DeckSignalLostFallbackToInt2.text(locale),
         }
     }
 }
@@ -238,11 +238,12 @@ pub(super) fn dvs_wave_alert(state: &State, p: &Palette, deck: usize) -> Option<
     let alert = wave_alert(state, deck);
     let (caption, color) = match alert {
         WaveformAlertState::None => return None,
-        WaveformAlertState::SignalLost => {
-            (TextKey::UiSignalLostCaps.text(state.settings.locale), p.red)
-        }
+        WaveformAlertState::SignalLost => (
+            TextKey::DeckSignalLostCaps.text(state.settings.locale),
+            p.red,
+        ),
         WaveformAlertState::FallbackInt => (
-            TextKey::UiFallbackIntCaps.text(state.settings.locale),
+            TextKey::DeckFallbackIntCaps.text(state.settings.locale),
             p.amber,
         ),
     };
@@ -255,11 +256,11 @@ pub(super) fn dvs_wave_alert(state: &State, p: &Palette, deck: usize) -> Option<
                     color,
                     format!("dj-deck-{deck}-wave-alert-cal"),
                     "CAL",
-                    TextKey::UiOpenDvsScopeAndCalibration.text(state.settings.locale),
+                    TextKey::DeckOpenDvsScopeAndCalibration.text(state.settings.locale),
                 )
                 .tooltip_with_note(
                     TooltipId::DeckDvsCalibrate,
-                    TextKey::UiOpenTheDvsScopeAndCalibration.text(state.settings.locale),
+                    TextKey::DeckOpenTheDvsScopeAndCalibration.text(state.settings.locale),
                 )
                 .on_press(move |state: &mut State| {
                     state.open_settings(crate::ui::settings::SettingsTab::Dvs)
@@ -271,12 +272,12 @@ pub(super) fn dvs_wave_alert(state: &State, p: &Palette, deck: usize) -> Option<
                 slktr_ui::deck::alert_chip(
                     color,
                     format!("dj-deck-{deck}-wave-alert-relock"),
-                    TextKey::UiReLockCaps.text(state.settings.locale),
-                    TextKey::UiReLockTimecode.text(state.settings.locale),
+                    TextKey::DeckReLockCaps.text(state.settings.locale),
+                    TextKey::DeckReLockTimecode.text(state.settings.locale),
                 )
                 .tooltip_with_note(
                     TooltipId::DeckDvsRelock,
-                    TextKey::UiLeaveFallbackIntAndWaitFor.text(state.settings.locale),
+                    TextKey::DeckLeaveFallbackIntAndWaitFor.text(state.settings.locale),
                 )
                 .on_press(move |state: &mut State| state.dvs_relock(deck)),
             );
@@ -285,11 +286,11 @@ pub(super) fn dvs_wave_alert(state: &State, p: &Palette, deck: usize) -> Option<
                     color,
                     format!("dj-deck-{deck}-wave-alert-int"),
                     "INT",
-                    TextKey::UiSwitchDeckToInt.text(state.settings.locale),
+                    TextKey::DeckSwitchDeckToInt.text(state.settings.locale),
                 )
                 .tooltip_with_note(
                     TooltipId::DeckDvsInt,
-                    TextKey::UiUseSLKTRsInternalTransportOnThis.text(state.settings.locale),
+                    TextKey::DeckUseSLKTRsInternalTransportOnThis.text(state.settings.locale),
                 )
                 .on_press(move |state: &mut State| state.dvs_force_int(deck)),
             );
@@ -299,7 +300,11 @@ pub(super) fn dvs_wave_alert(state: &State, p: &Palette, deck: usize) -> Option<
     Some(slktr_ui::deck::wave_alert_strip(
         &state.active_palette,
         format!("dj-deck-{deck}-wave-alert"),
-        TextKey::UiDeckWaveformAlert.with(state.settings.locale, &[letter, caption]),
+        say::DeckWaveformAlert {
+            deck: letter,
+            alert: caption,
+        }
+        .with(state.settings.locale),
         caption,
         color,
         chips,
@@ -318,7 +323,7 @@ pub(super) fn dvs_wave_zero_rpm(state: &State, p: &Palette, deck: usize) -> Opti
     Some(slktr_ui::deck::zero_rpm_readout(
         p,
         format!("dj-deck-{deck}-wave-zero-rpm"),
-        TextKey::UiDeckPlatterStoppedAt0Rpm.with(state.settings.locale, &[letter]),
+        say::DeckPlatterStoppedAt0Rpm { deck: letter }.with(state.settings.locale),
     ))
 }
 
@@ -386,11 +391,11 @@ pub(super) fn record_marker(state: &State, deck: usize, accent: Color, size: f32
         }
     }
     let label_text = if thru {
-        TextKey::UiDeckPlatterVinylThru
+        TextKey::DeckPlatterVinylThru
             .text(state.settings.locale)
             .to_owned()
     } else if live {
-        TextKey::UiDeckPlatterLiveInput
+        TextKey::DeckPlatterLiveInput
             .text(state.settings.locale)
             .to_owned()
     } else if dvs_timecode {
@@ -399,22 +404,21 @@ pub(super) fn record_marker(state: &State, deck: usize, accent: Color, size: f32
         } else {
             "ABS"
         };
-        TextKey::UiTimecodePlatter.with(
-            state.settings.locale,
-            &[mode_label, signal.platter_status(state.settings.locale)],
-        )
+        say::DeckTimecodePlatter {
+            mode: mode_label,
+            state: signal.platter_status(state.settings.locale),
+        }
+        .with(state.settings.locale)
     } else if state.deck_backspinning[deck] {
-        TextKey::UiDeckPlatterBackspin
+        TextKey::DeckPlatterBackspin
             .text(state.settings.locale)
             .to_owned()
     } else if state.deck_playing[deck] {
-        TextKey::UiDeckPlatterPlaying
+        TextKey::DeckPlatterPlaying
             .text(state.settings.locale)
             .to_owned()
     } else {
-        TextKey::UiDeckPlatter
-            .text(state.settings.locale)
-            .to_owned()
+        TextKey::DeckPlatter.text(state.settings.locale).to_owned()
     };
     let interactive = !state.deck_ui_live(deck);
     let mut marker = el()
@@ -1201,7 +1205,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     };
 
     let play_caption = if playing {
-        TextKey::UiPauseCaps.text(state.settings.locale)
+        TextKey::DeckPauseCaps.text(state.settings.locale)
     } else {
         "PLAY"
     };
@@ -1265,7 +1269,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             slktr_ui::deck::compact_rewind_face(
                 p,
                 format!("deck-{deck}-backspin"),
-                TextKey::UiReturnToTrackStart.text(state.settings.locale),
+                TextKey::DeckReturnToTrackStart.text(state.settings.locale),
                 &REWIND,
             )
             .on_press(move |state: &mut State| {
@@ -1285,7 +1289,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
                 accent,
             )
             .px(button_px)
-            .label(TextKey::UiReturnToTrackStart.text(state.settings.locale))
+            .label(TextKey::DeckReturnToTrackStart.text(state.settings.locale))
             .grow(1.0)
             .min_w(0.0)
             .on_press(move |state: &mut State| {
@@ -1296,9 +1300,9 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         )
     };
     let rewind = rewind.dynamic_tooltip(
-        TextKey::UiReturnToStart.text(state.settings.locale),
+        TextKey::DeckReturnToStart.text(state.settings.locale),
         Some(
-            TextKey::UiJumpBackToTheStartOf
+            TextKey::DeckJumpBackToTheStartOf
                 .text(state.settings.locale)
                 .to_owned(),
         ),
@@ -1308,16 +1312,16 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             p,
             format!("deck-{deck}-previous"),
             if single {
-                TextKey::UiPreviousCaps.text(state.settings.locale)
+                TextKey::DeckPreviousCaps.text(state.settings.locale)
             } else {
-                TextKey::UiPrevCaps.text(state.settings.locale)
+                TextKey::DeckPrevCaps.text(state.settings.locale)
             },
             &PREVIOUS_TRACK,
             false,
             accent,
         )
         .px(button_px)
-        .label(TextKey::UiPlayPreviousCrateTrack.text(state.settings.locale))
+        .label(TextKey::DeckPlayPreviousCrateTrack.text(state.settings.locale))
         .on_press(move |state: &mut State| {
             if !state.deck_ui_live(deck) {
                 state.step_crate_playback(deck, -1);
@@ -1326,7 +1330,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     );
 
     let previous = previous.dynamic_tooltip(
-        TextKey::UiPreviousCrateTrack.text(state.settings.locale),
+        TextKey::DeckPreviousCrateTrack.text(state.settings.locale),
         None,
     );
 
@@ -1335,16 +1339,16 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
             p,
             format!("deck-{deck}-next"),
             if single {
-                TextKey::UiNextTrackCaps.text(state.settings.locale)
+                TextKey::DeckNextTrackCaps.text(state.settings.locale)
             } else {
-                TextKey::UiNextCaps.text(state.settings.locale)
+                TextKey::CommonNextCaps.text(state.settings.locale)
             },
             &NEXT_TRACK,
             false,
             accent,
         )
         .px(button_px)
-        .label(TextKey::UiPlayNextCrateTrack.text(state.settings.locale))
+        .label(TextKey::DeckPlayNextCrateTrack.text(state.settings.locale))
         .on_press(move |state: &mut State| {
             if !state.deck_ui_live(deck) {
                 state.step_crate_playback(deck, 1);
@@ -1352,7 +1356,10 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         }),
     );
 
-    let next = next.dynamic_tooltip(TextKey::UiNextCrateTrack.text(state.settings.locale), None);
+    let next = next.dynamic_tooltip(
+        TextKey::DeckNextCrateTrack.text(state.settings.locale),
+        None,
+    );
 
     // The primary transport group is capped at ~60% of the deck row width on wide windows and
     // shrinks cleanly on narrow ones; PLAY takes a slightly larger share while CUE / PREV / NEXT
@@ -1391,7 +1398,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
         p,
         slktr_ui::deck::LoopFaceSpec {
             key: format!("deck-{deck}-loop"),
-            accessible: TextKey::UiAutoLoopBeats.with(state.settings.locale, &[count]),
+            accessible: say::DeckAutoLoopBeats { count }.with(state.settings.locale),
             caption: count,
             glyph: &LOOP,
             accent,
@@ -1401,7 +1408,7 @@ pub(super) fn transport_buttons(state: &State, deck: usize, accent: Color) -> El
     )
     .tooltip_with_note(
         TooltipId::DeckAutoLoop,
-        TextKey::UiShiftToggleLatch.text(state.settings.locale),
+        TextKey::DeckShiftToggleLatch.text(state.settings.locale),
     );
     if !live {
         loop_button = loop_button
@@ -1530,17 +1537,18 @@ pub(super) fn hot_cue_grid_strip(
             None => "+".to_owned(),
         };
         let accessible = match cue {
-            Some(cue) => TextKey::UiDeckHotCueAt.with(
-                state.settings.locale,
-                &[
-                    deck_tag,
-                    &(slot + 1).to_string(),
-                    cue.label.as_deref().unwrap_or("cue"),
-                    &crate::format_time(cue.position_seconds).to_string(),
-                ],
-            ),
-            None => TextKey::UiDeckHotCueEmpty
-                .with(state.settings.locale, &[deck_tag, &(slot + 1).to_string()]),
+            Some(cue) => say::DeckHotCueAt {
+                deck: deck_tag,
+                slot: slot + 1,
+                name: cue.label.as_deref().unwrap_or("cue"),
+                time: crate::format_time(cue.position_seconds).to_string(),
+            }
+            .with(state.settings.locale),
+            None => say::DeckHotCueEmpty {
+                deck: deck_tag,
+                slot: slot + 1,
+            }
+            .with(state.settings.locale),
         };
         let mut pad = slktr_ui::deck::hot_cue_pad_face(
             p,
@@ -1580,11 +1588,11 @@ pub(super) fn hot_cue_grid_strip(
         pad = pad.tooltip_with_note(
             TooltipId::DeckHotCue,
             match cue {
-                Some(cue) => TextKey::UiShiftOrRightClickClear.with(
-                    state.settings.locale,
-                    &[cue.label.as_deref().unwrap_or("cue")],
-                ),
-                None => TextKey::UiEmptyClickToSaveACue
+                Some(cue) => say::DeckShiftOrRightClickClear {
+                    cue: cue.label.as_deref().unwrap_or("cue"),
+                }
+                .with(state.settings.locale),
+                None => TextKey::DeckEmptyClickToSaveACue
                     .text(state.settings.locale)
                     .to_owned(),
             },
@@ -1635,10 +1643,7 @@ pub(super) fn hot_cue_grid_strip(
         .child(
             el().key(format!("deck-{deck}-jump-size"))
                 .role("button")
-                .label(
-                    TextKey::UiBeatJumpSizeBeats
-                        .with(state.settings.locale, &[&jump_size.to_string()]),
-                )
+                .label(say::DeckBeatJumpSizeBeats { size: jump_size }.with(state.settings.locale))
                 .focusable(true)
                 .size(JUMP_SIZE_W, HOT_CUE_STRIP_H)
                 .shrink_by(0.0)
@@ -1655,7 +1660,7 @@ pub(super) fn hot_cue_grid_strip(
                 .opacity(jump_opacity)
                 .tooltip_with_note(
                     TooltipId::DeckBeatJumpSize,
-                    TextKey::UiClick4To8To16RightClickBack.text(state.settings.locale),
+                    TextKey::DeckClick4To8To16RightClickBack.text(state.settings.locale),
                 )
                 .child(label(
                     &jump_size_text,
@@ -1747,9 +1752,9 @@ fn live_clip_pill(state: &State, deck: usize) -> El {
         .border(1.0, if clip { p.red } else { p.line })
         .center()
         .dynamic_tooltip(
-            TextKey::UiLiveInputClip.text(state.settings.locale),
+            TextKey::DeckLiveInputClip.text(state.settings.locale),
             Some(
-                TextKey::UiStaysLitAfterAClipClick
+                TextKey::DeckStaysLitAfterAClipClick
                     .text(state.settings.locale)
                     .to_owned(),
             ),
@@ -1774,10 +1779,10 @@ fn live_health_badge(state: &State, deck: usize) -> El {
             p,
             slktr_ui::deck::LiveHealthSpec {
                 key: format!("deck-{deck}-input-health"),
-                accessible: TextKey::UiLiveInputStandby
+                accessible: TextKey::DeckLiveInputStandby
                     .text(state.settings.locale)
                     .to_owned(),
-                caption: TextKey::UiStandbyCaps
+                caption: TextKey::DeckStandbyCaps
                     .text(state.settings.locale)
                     .to_owned(),
                 tone: slktr_ui::deck::LiveHealthTone::Standby,
@@ -1791,16 +1796,18 @@ fn live_health_badge(state: &State, deck: usize) -> El {
     let caption = if healthy {
         "OK"
     } else {
-        TextKey::UiDropsCaps.text(state.settings.locale)
+        TextKey::DeckDropsCaps.text(state.settings.locale)
     };
     slktr_ui::deck::live_health_badge(
         p,
         slktr_ui::deck::LiveHealthSpec {
             key: format!("deck-{deck}-input-health"),
-            accessible: TextKey::UiLiveInputHealthUnderrunsOverrunsActivate.with(
-                state.settings.locale,
-                &[caption, &underruns.to_string(), &overruns.to_string()],
-            ),
+            accessible: say::DeckLiveInputHealthUnderrunsOverrunsActivate {
+                state: caption,
+                underruns,
+                overruns,
+            }
+            .with(state.settings.locale),
             caption: caption.to_owned(),
             tone: if healthy {
                 slktr_ui::deck::LiveHealthTone::Healthy
@@ -1810,11 +1817,14 @@ fn live_health_badge(state: &State, deck: usize) -> El {
         },
     )
     .dynamic_tooltip(
-        TextKey::UiLiveInputHealth.text(state.settings.locale),
-        Some(TextKey::UiUnderrunsOverrunsClickToResetCounters.with(
-            state.settings.locale,
-            &[&underruns.to_string(), &overruns.to_string()],
-        )),
+        TextKey::DeckLiveInputHealth.text(state.settings.locale),
+        Some(
+            say::DeckUnderrunsOverrunsClickToResetCounters {
+                underruns,
+                overruns,
+            }
+            .with(state.settings.locale),
+        ),
     )
     .on_press(move |state: &mut State| state.reset_live_input_stats(deck))
 }
@@ -1939,9 +1949,9 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
         p,
         format!("deck-{deck}-live-power"),
         if live_on {
-            TextKey::SwitchOn
+            TextKey::CommonSwitchOn
         } else {
-            TextKey::SwitchOff
+            TextKey::CommonSwitchOff
         }
         .text(state.settings.locale),
         live_on,
@@ -1954,15 +1964,15 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
     .shrink_by(0.0)
     .center()
     .label(if live_on {
-        TextKey::UiLiveInputOnActivateToTurn.text(state.settings.locale)
+        TextKey::DeckLiveInputOnActivateToTurn.text(state.settings.locale)
     } else {
-        TextKey::UiLiveInputOffStandbyActivateTo.text(state.settings.locale)
+        TextKey::DeckLiveInputOffStandbyActivateTo.text(state.settings.locale)
     })
     .dynamic_tooltip(
         if live_on {
-            TextKey::UiTurnLiveInputOffStandby.text(state.settings.locale)
+            TextKey::DeckTurnLiveInputOffStandby.text(state.settings.locale)
         } else {
-            TextKey::UiTurnLiveInputOn.text(state.settings.locale)
+            TextKey::DeckTurnLiveInputOn.text(state.settings.locale)
         },
         None,
     );
@@ -1982,19 +1992,19 @@ pub(super) fn live_control_bar(state: &State, deck: usize, accent: Color) -> El 
     .shrink_by(0.0)
     .center()
     .label(if !live_on {
-        TextKey::UiLiveInputOffStandbyTurnOn.text(state.settings.locale)
+        TextKey::DeckLiveInputOffStandbyTurnOn.text(state.settings.locale)
     } else if muted {
-        TextKey::UiLiveInputMutedActivateToUnmute.text(state.settings.locale)
+        TextKey::DeckLiveInputMutedActivateToUnmute.text(state.settings.locale)
     } else {
-        TextKey::UiMuteLiveInput.text(state.settings.locale)
+        TextKey::DeckMuteLiveInput.text(state.settings.locale)
     })
     .dynamic_tooltip(
-        TextKey::UiMuteLiveInput.text(state.settings.locale),
+        TextKey::DeckMuteLiveInput.text(state.settings.locale),
         Some(
             if !live_on {
-                TextKey::UiAvailableWhenTheLiveInputIs.text(state.settings.locale)
+                TextKey::DeckAvailableWhenTheLiveInputIs.text(state.settings.locale)
             } else {
-                TextKey::UiSilenceThisDecksLiveInputWithout.text(state.settings.locale)
+                TextKey::DeckSilenceThisDecksLiveInputWithout.text(state.settings.locale)
             }
             .to_owned(),
         ),
@@ -2182,10 +2192,13 @@ fn live_knob(
     let knob = col()
         .key(key)
         .role("slider")
-        .label(TextKey::UiDeckLive.with(
-            state.settings.locale,
-            &[(if deck == 0 { "A" } else { "B" }), caption],
-        ))
+        .label(
+            say::DeckLive {
+                deck: (if deck == 0 { "A" } else { "B" }),
+                effect: caption,
+            }
+            .with(state.settings.locale),
+        )
         .focusable(true)
         .grow(1.0)
         .min_w(0.0)
@@ -2241,25 +2254,25 @@ fn live_knob(
             .learn_area(super::learn::selection(state, ParamId::DECK_GAINS[deck]))
             .tooltip(TooltipId::MixerChannelGain),
         LiveKnobKind::Hpf => knob.dynamic_tooltip(
-            TextKey::UiLiveLowCut.text(state.settings.locale),
+            TextKey::DeckLiveLowCut.text(state.settings.locale),
             Some(
-                TextKey::UiRemoveTheDeepestSoundsFromThe
+                TextKey::DeckRemoveTheDeepestSoundsFromThe
                     .text(state.settings.locale)
                     .to_owned(),
             ),
         ),
         LiveKnobKind::Width => knob.dynamic_tooltip(
-            TextKey::UiLiveStereoWidth.text(state.settings.locale),
+            TextKey::DeckLiveStereoWidth.text(state.settings.locale),
             Some(
-                TextKey::UiMakeTheLiveInputNarrowerOr
+                TextKey::DeckMakeTheLiveInputNarrowerOr
                     .text(state.settings.locale)
                     .to_owned(),
             ),
         ),
         LiveKnobKind::Buf => knob.dynamic_tooltip(
-            TextKey::UiLiveBuffer.text(state.settings.locale),
+            TextKey::DeckLiveBuffer.text(state.settings.locale),
             Some(
-                TextKey::UiUseLessForLessDelayOr
+                TextKey::DeckUseLessForLessDelayOr
                     .text(state.settings.locale)
                     .to_owned(),
             ),
@@ -2351,7 +2364,7 @@ fn live_riaa_toggle(state: &State, deck: usize) -> El {
             height: LIVE_RIAA_H,
         },
     )
-    .label(TextKey::UiDeckPhonoCorrectionRiaa.with(state.settings.locale, &[tag]))
+    .label(say::DeckPhonoCorrectionRiaa { deck: tag }.with(state.settings.locale))
     .tooltip(TooltipId::DeckLiveRiaa)
     .on_press(move |state: &mut State| {
         let next = !state.live_riaa[deck];
@@ -2406,20 +2419,18 @@ fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
     let subline =
         crate::live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct, preset.riaa);
     let deck_tag = if deck == 0 { "A" } else { "B" };
-    let accessible = TextKey::UiDeckLiveInputPreset.with(
-        state.settings.locale,
-        &[
-            deck_tag,
-            &(slot + 1).to_string(),
-            preset.label,
-            &subline.to_string(),
-            (if save_armed {
-                TextKey::UiSaveArmedClickToOverwriteWith.text(state.settings.locale)
-            } else {
-                ""
-            }),
-        ],
-    );
+    let accessible = say::DeckLiveInputPreset {
+        deck: deck_tag,
+        slot: slot + 1,
+        preset: preset.label,
+        values: &subline,
+        hint: (if save_armed {
+            TextKey::DeckSaveArmedClickToOverwriteWith.text(state.settings.locale)
+        } else {
+            ""
+        }),
+    }
+    .with(state.settings.locale);
     slktr_ui::deck::preset_pad_face(
         p,
         slktr_ui::deck::PresetPadSpec {
@@ -2433,16 +2444,17 @@ fn live_preset_pad(state: &State, deck: usize, slot: usize) -> El {
         },
     )
     .dynamic_tooltip(
-        TextKey::UiLivePreset.with(
-            state.settings.locale,
-            &[&(slot + 1).to_string(), preset.label],
-        ),
+        say::DeckLivePreset {
+            slot: slot + 1,
+            preset: preset.label,
+        }
+        .with(state.settings.locale),
         Some(if save_armed {
-            TextKey::UiOverwriteItWithTheCurrentBuf
+            TextKey::DeckOverwriteItWithTheCurrentBuf
                 .text(state.settings.locale)
                 .to_owned()
         } else {
-            TextKey::UiRecallIt.with(state.settings.locale, &[&subline.to_string()])
+            say::DeckRecallIt { values: subline }.with(state.settings.locale)
         }),
     )
     .on_press(move |state: &mut State| state.press_live_preset(deck, slot))
@@ -2500,7 +2512,7 @@ fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
     };
     let save = action(
         format!("deck-{deck}-live-preset-save"),
-        TextKey::RecordSave.text(state.settings.locale),
+        TextKey::RecordingSave.text(state.settings.locale),
         &super::icons::PRESET,
         save_armed,
         p.amber,
@@ -2512,14 +2524,14 @@ fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
     .px(1.0)
     .py(0.0)
     .center()
-    .label(TextKey::UiSaveCurrentLiveSettingsToA.text(state.settings.locale))
+    .label(TextKey::DeckSaveCurrentLiveSettingsToA.text(state.settings.locale))
     .dynamic_tooltip(
-        TextKey::UiSaveLivePreset.text(state.settings.locale),
+        TextKey::DeckSaveLivePreset.text(state.settings.locale),
         Some(
             if save_armed {
-                TextKey::UiClickAPadToOverwriteIt.text(state.settings.locale)
+                TextKey::DeckClickAPadToOverwriteIt.text(state.settings.locale)
             } else {
-                TextKey::UiTheNextPadClickStoresThe.text(state.settings.locale)
+                TextKey::DeckTheNextPadClickStoresThe.text(state.settings.locale)
             }
             .to_owned(),
         ),
@@ -2542,14 +2554,14 @@ fn live_preset_actions(state: &State, deck: usize, width: f32) -> El {
     .px(1.0)
     .py(0.0)
     .center()
-    .label(TextKey::UiResetLiveKnobsToFlatDefaults.text(state.settings.locale))
+    .label(TextKey::DeckResetLiveKnobsToFlatDefaults.text(state.settings.locale))
     .dynamic_tooltip(
-        TextKey::UiResetLiveKnobs.text(state.settings.locale),
+        TextKey::DeckResetLiveKnobs.text(state.settings.locale),
         Some(
             if can_reset {
-                TextKey::UiGain00DBHpfOff.text(state.settings.locale)
+                TextKey::DeckGain00DBHpfOff.text(state.settings.locale)
             } else {
-                TextKey::UiAvailableWhenAKnobIsChanged.text(state.settings.locale)
+                TextKey::DeckAvailableWhenAKnobIsChanged.text(state.settings.locale)
             }
             .to_owned(),
         ),

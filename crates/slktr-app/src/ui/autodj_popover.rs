@@ -17,7 +17,7 @@ use crate::autodj::{
 use crate::overlays::Popover;
 use crate::{PendingModal, State};
 use rune::{Color, Cursor, El, col, el, row};
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 
 /// Popover card width; right-aligned to the trigger and clamped inside the window. Wide enough
@@ -108,28 +108,28 @@ fn auto_card(state: &State, p: &Palette) -> El {
     let type_list = col()
         .w_full()
         .gap(TYPE_ROW_GAP)
-        .child(popover_section_header(p, TextKey::AutoType.text(locale)))
+        .child(popover_section_header(p, TextKey::AutodjType.text(locale)))
         .children(
             [
                 (
                     AutomixType::Smart,
                     "autodj-type-smart",
-                    TextKey::AutoSmartHelp.text(locale),
+                    TextKey::AutodjSmartHelp.text(locale),
                 ),
                 (
                     AutomixType::TrimIntroOutro,
                     "autodj-type-trim",
-                    TextKey::AutoTrimIntroOutroHelp.text(locale),
+                    TextKey::AutodjTrimIntroOutroHelp.text(locale),
                 ),
                 (
                     AutomixType::FadeOutCutIn,
                     "autodj-type-fade-cut",
-                    TextKey::AutoFadeCutHelp.text(locale),
+                    TextKey::AutodjFadeCutHelp.text(locale),
                 ),
                 (
                     AutomixType::BackToBack,
                     "autodj-type-b2b",
-                    TextKey::AutoBackToBackHelp.text(locale),
+                    TextKey::AutodjBackToBackHelp.text(locale),
                 ),
             ]
             .map(|(option, key, description)| {
@@ -138,8 +138,10 @@ fn auto_card(state: &State, p: &Palette) -> El {
         );
 
     let trim_silence = state.autodj.config.trim_silence;
-    let trim_caption =
-        TextKey::AutoTrimLevel.with(locale, &[&format!("{TRIM_SILENCE_THRESHOLD_DB:.0}")]);
+    let trim_caption = say::AutodjTrimLevel {
+        db: format!("{TRIM_SILENCE_THRESHOLD_DB:.0}"),
+    }
+    .with(locale);
     let trim_row = row()
         .w_full()
         .items_center()
@@ -150,9 +152,9 @@ fn auto_card(state: &State, p: &Palette) -> El {
                 p,
                 "autodj-trim-silence",
                 if trim_silence {
-                    TextKey::SwitchOn
+                    TextKey::CommonSwitchOn
                 } else {
-                    TextKey::SwitchOff
+                    TextKey::CommonSwitchOff
                 }
                 .text(locale),
                 trim_silence,
@@ -161,13 +163,13 @@ fn auto_card(state: &State, p: &Palette) -> El {
             )
             .min_w(44.0)
             .dynamic_tooltip(
-                TextKey::ExportTrimSilence.text(locale),
-                Some(TextKey::AutoTrimSilenceHelp.text(locale).to_owned()),
+                TextKey::RecordingExportTrimSilence.text(locale),
+                Some(TextKey::AutodjTrimSilenceHelp.text(locale).to_owned()),
             ),
         );
 
     let played = state.played_count();
-    let played_caption = TextKey::AutoPlayedCount.with(locale, &[&played.to_string()]);
+    let played_caption = say::AutodjPlayedCount { count: played }.with(locale);
     let clear_played = popover_segmented_button(
         p,
         "autodj-clear-played",
@@ -180,7 +182,7 @@ fn auto_card(state: &State, p: &Palette) -> El {
     let clear_played = if played == 0 {
         clear_played.disabled(true).opacity(0.42).tooltip_with_note(
             TooltipId::QueueClearPlayed,
-            TextKey::AutoNoPlayed.text(locale),
+            TextKey::AutodjNoPlayed.text(locale),
         )
     } else {
         clear_played.tooltip(TooltipId::QueueClearPlayed)
@@ -289,7 +291,7 @@ fn mix_card(state: &State, p: &Palette) -> El {
         .into_iter()
         .map(|(option, key)| {
             let caption = match option {
-                BpmMatchWindow::Off => TextKey::SwitchOff.text(state.settings.locale),
+                BpmMatchWindow::Off => TextKey::CommonSwitchOff.text(state.settings.locale),
                 _ => option.label(),
             };
             popover_segmented_button(
@@ -307,9 +309,9 @@ fn mix_card(state: &State, p: &Palette) -> El {
     );
 
     popover_shell("mix-popover", p, POPOVER_W)
-        .child(section(p, TextKey::AutoMixStyle.text(locale), style_row))
-        .child(section(p, TextKey::AutoLength.text(locale), length_row))
-        .child(section(p, TextKey::AutoBpmMatch.text(locale), bpm_row))
+        .child(section(p, TextKey::AutodjMixStyle.text(locale), style_row))
+        .child(section(p, TextKey::AutodjLength.text(locale), length_row))
+        .child(section(p, TextKey::AutodjBpmMatch.text(locale), bpm_row))
 }
 
 pub(crate) fn overlay(state: &State) -> Option<El> {

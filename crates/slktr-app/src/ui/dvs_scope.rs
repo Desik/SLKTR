@@ -13,8 +13,7 @@ use slktr_core::audio::dvs::{
     DvsCalibrationState, DvsDeckSettings, DvsMode, DvsTelemetrySnapshot, LockState, TimecodeId,
 };
 use slktr_core::i18n::Text;
-use slktr_core::i18n::TextKey;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::{DeckId, DvsCalibrateAction};
@@ -168,12 +167,19 @@ pub(super) fn set_sticker_lock(state: &mut State, deck: usize) {
             next.set_lead_in_offset_secs((raw - f64::from(next.lead_in_seconds())) as f32);
             let applied = next.lead_in_offset_secs();
             state.apply_dvs_settings(deck, next);
-            say!(TextKey::SayStickerLockSetAtS, format!("{:.2}", applied))
+            say::MessageStickerLockSetAtS {
+                seconds: format!("{:.2}", applied),
+            }
+            .say()
         }
-        None => TextKey::SayNoLockedAbsoluteTimecodePositionTo.into(),
+        None => TextKey::MessageNoLockedAbsoluteTimecodePositionTo.into(),
     };
     state.settings_ui.sticker_note[deck.min(1)] = Some(note.clone());
-    state.status = say!(TextKey::StatusDeckDvs, crate::deck_text(deck), note);
+    state.status = say::StatusDeckDvs {
+        deck: crate::deck_text(deck),
+        note,
+    }
+    .say();
 }
 
 /// Clears the Sticker Lock offset so timecode zero returns to the record start.
@@ -181,9 +187,13 @@ pub(super) fn reset_sticker_lock(state: &mut State, deck: usize) {
     let mut next = state.dvs_settings(deck);
     next.set_lead_in_offset_secs(0.0);
     state.apply_dvs_settings(deck, next);
-    let note = Text::from(TextKey::SayStickerLockResetTo000);
+    let note = Text::from(TextKey::MessageStickerLockResetTo000);
     state.settings_ui.sticker_note[deck.min(1)] = Some(note.clone());
-    state.status = say!(TextKey::StatusDeckDvs, crate::deck_text(deck), note);
+    state.status = say::StatusDeckDvs {
+        deck: crate::deck_text(deck),
+        note,
+    }
+    .say();
 }
 
 // ── Building blocks ──────────────────────────────────────────────────────────────────────────
@@ -248,7 +258,13 @@ pub(super) fn level_bar(locale: Locale, p: &Palette, text: &str, db: f32, thresh
         .items_center()
         .gap(4.0)
         .role("meter")
-        .label(TextKey::UiChannelLevel.with(locale, &[text, &level_text(db)]))
+        .label(
+            say::DvsChannelLevel {
+                channel: text,
+                db: level_text(db),
+            }
+            .with(locale),
+        )
         .child(mono(text.to_owned(), TYPE_META, 700.0, p.muted))
         .child(
             el().grow(1.0)
@@ -453,7 +469,7 @@ pub(super) fn level_stepper(
         )
         .tooltip_with_note(
             tooltip,
-            TextKey::UiDragOrScrollToAdjust.text(locale).to_owned(),
+            TextKey::DvsDragOrScrollToAdjust.text(locale).to_owned(),
         )
         .child(mono(face, TYPE_META, 700.0, p.ink));
     row()
@@ -500,8 +516,8 @@ pub(super) fn calibration_control(
         let face = action_chip(
             p,
             format!("dvs-calibrate-start-{deck}"),
-            TextKey::UiAutoCalibrateInput.text(locale),
-            TextKey::UiStartCalibration.text(locale),
+            TextKey::DvsAutoCalibrateInput.text(locale),
+            TextKey::DvsStartCalibration.text(locale),
             enabled,
             move |state| calibrate(state, deck, DvsCalibrateAction::Start),
         )
@@ -519,19 +535,22 @@ pub(super) fn calibration_control(
             let cancel = chip(
                 p,
                 format!("dvs-calibrate-cancel-{deck}"),
-                TextKey::UiCancelCalibration.text(locale),
-                TextKey::UiCancelCalibration2.text(locale),
+                TextKey::DvsCancelCalibration.text(locale),
+                TextKey::DvsCancelCalibration2.text(locale),
                 None,
                 accent,
                 move |state| calibrate(state, deck, DvsCalibrateAction::Cancel),
             )
             .tooltip_with_note(
                 TooltipId::DvsScopeCalibrate,
-                TextKey::UiCancelCalibration3.text(locale),
+                TextKey::DvsCancelCalibration3.text(locale),
             );
             (
                 Some((
-                    TextKey::UiKeepTheRecordPlaying.with(locale, &[&format!("{:.0}", done)]),
+                    say::DvsKeepTheRecordPlaying {
+                        percent: format!("{:.0}", done),
+                    }
+                    .with(locale),
                     p.amber,
                 )),
                 lit(cancel),
@@ -551,21 +570,16 @@ pub(super) fn calibration_control(
             } else {
                 0.0
             };
-            let figures = TextKey::UiGainDBThresholdDBQualityError.with(
-                locale,
-                &[
-                    &format!("{:+.1}", next.input_gain_db()),
-                    &format!("{:.1}", next.threshold_db()),
-                    &format!("{:.0}", unit(signal_quality) * 100.0),
-                    &format!("{:.0}", error),
-                ],
-            );
+            let figures = say::DvsGainDBThresholdDBQualityError {
+                gain: format!("{:+.1}", next.input_gain_db()),
+                threshold: format!("{:.1}", next.threshold_db()),
+                quality: format!("{:.0}", unit(signal_quality) * 100.0),
+                error: format!("{:.0}", error),
+            }
+            .with(locale);
             if next == *settings {
                 (
-                    Some((
-                        TextKey::UiApplied.with(locale, &[&figures.to_string()]),
-                        p.green,
-                    )),
+                    Some((say::DvsApplied { values: figures }.with(locale), p.green)),
                     start(),
                 )
             } else {
@@ -573,8 +587,8 @@ pub(super) fn calibration_control(
                 let apply = chip(
                     p,
                     format!("dvs-calibrate-apply-{deck}"),
-                    TextKey::UiApplyRecommended.text(locale),
-                    TextKey::UiApplyTheRecommendedGainAndThreshold.text(locale),
+                    TextKey::DvsApplyRecommended.text(locale),
+                    TextKey::DvsApplyTheRecommendedGainAndThreshold.text(locale),
                     None,
                     accent,
                     move |state| {
@@ -586,14 +600,14 @@ pub(super) fn calibration_control(
                 )
                 .tooltip_with_note(
                     TooltipId::DvsScopeCalibrate,
-                    TextKey::UiApplyTheRecommendedGainAndThreshold2.text(locale),
+                    TextKey::DvsApplyTheRecommendedGainAndThreshold2.text(locale),
                 );
                 (Some((figures, p.green)), lit(apply))
             }
         }
         DvsCalibrationState::Failed => (
             Some((
-                TextKey::UiNoSteadySignalCheckNeedleCables
+                TextKey::DvsNoSteadySignalCheckNeedleCables
                     .text(locale)
                     .to_owned(),
                 p.red,
@@ -611,12 +625,14 @@ pub(super) fn calibration_control(
                 p,
                 format!("dvs-calibrate-reset-{deck}"),
                 "×",
-                TextKey::UiClearTheCalibrationResult.text(locale).to_owned(),
+                TextKey::DvsClearTheCalibrationResult
+                    .text(locale)
+                    .to_owned(),
                 move |state| calibrate(state, deck, DvsCalibrateAction::Reset),
             )
             .tooltip_with_note(
                 TooltipId::DvsScopeCalibrate,
-                TextKey::UiClearTheCalibrationResult2.text(locale),
+                TextKey::DvsClearTheCalibrationResult2.text(locale),
             )
         });
         row()

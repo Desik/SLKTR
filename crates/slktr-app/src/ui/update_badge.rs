@@ -8,7 +8,7 @@ use super::theme::{HARDWARE_RADIUS, ICON_XS, Palette, TYPE_BUTTON, TYPE_META, la
 use super::tooltip::TooltipExt;
 use crate::State;
 use rune::{Cursor, El, col, icon, row};
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 
 /// Same height as the version badge's neighbours in the header wing.
@@ -34,10 +34,14 @@ pub(super) fn update_available_pill(
     row()
         .key("header-update-available")
         .role("button")
-        .label(TextKey::UpdateAvailableLabel.with(locale, &[&version]))
+        .label(say::UpdateAvailableLabel { version: &version }.with(locale))
         .tooltip_with_note(
             TooltipId::FooterUpdateBadge,
-            TextKey::UpdateAvailableLink.with(locale, &[&version, release_url]),
+            say::UpdateAvailableLink {
+                version: &version,
+                url: release_url,
+            }
+            .with(locale),
         )
         .focusable(true)
         .h(PILL_H)
@@ -75,7 +79,10 @@ pub(super) fn update_section(
     let (status, color) = match latest_version {
         _ if checking => (TextKey::UpdateChecking.text(locale).to_owned(), p.muted),
         Some(latest) if update_available => (
-            TextKey::UpdateAvailableStatus.with(locale, &[&display_version(latest)]),
+            say::UpdateAvailableStatus {
+                version: display_version(latest),
+            }
+            .with(locale),
             p.green,
         ),
         Some(_) => (TextKey::UpdateCurrent.text(locale).to_owned(), p.muted),
@@ -102,9 +109,9 @@ pub(super) fn update_section(
                 p,
                 "settings-update-toggle",
                 if check_enabled {
-                    TextKey::SwitchOn
+                    TextKey::CommonSwitchOn
                 } else {
-                    TextKey::SwitchOff
+                    TextKey::CommonSwitchOff
                 }
                 .text(locale),
                 check_enabled,

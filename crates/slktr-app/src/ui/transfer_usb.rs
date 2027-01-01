@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::transfer::usb::{DriveList, UsbDone, UsbPage, UsbPlanState, UsbShown, UsbStopped};
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::usb_export::{UsbDrive, UsbList as CoreList, UsbStep, UsbStop};
 
 const USB_LINE_H: f32 = 32.0;
@@ -64,7 +64,7 @@ fn count_link(look: Look, key: &str, count: usize, name: &str, color: Color, pag
                 key.to_owned(),
                 name,
                 color,
-                TextKey::LibraryShowCount.with(locale, &[&count.to_string(), name]),
+                say::LibraryShowCount { count, name }.with(locale),
             )
             .on_press(move |state: &mut State| state.usb_show_page(page)),
         )
@@ -80,15 +80,9 @@ fn changed_lists_text(locale: Locale, shown: &UsbShown) -> String {
         .count();
     let all = shown.changed_lists.len();
     if crates == all && crates > 0 {
-        if locale == Locale::En {
-            format!("Serato changed {crates} of these crates.")
-        } else {
-            format!("Serato cambió {crates} de estos crates.")
-        }
-    } else if locale == Locale::En {
-        format!("{all} lists on the drive changed outside SLKTR.")
+        say::TransferUsbSeratoChanged { crates }.with(locale)
     } else {
-        format!("{all} listas de la unidad cambiaron fuera de SLKTR.")
+        say::TransferUsbListsChanged { count: all }.with(locale)
     }
 }
 
@@ -135,14 +129,10 @@ fn space_block(look: Look, shown: &UsbShown) -> El {
         )
     } else {
         (
-            pick(
-                look.locale,
-                format!(
-                    "Not enough space: {} more needed.",
-                    words::bytes(look.locale, more)
-                ),
-                format!("Falta espacio: {} más.", words::bytes(look.locale, more)),
-            ),
+            say::TransferUsbNotEnoughSpaceMoreNeeded {
+                more: words::bytes(look.locale, more),
+            }
+            .with(look.locale),
             p.red,
         )
     };
@@ -369,15 +359,11 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
             })
             .unwrap_or_default()
     } else {
-        pick(
-            look.locale,
-            format!("{} of {} chosen", look.n(export.chosen.len()), look.n(all)),
-            format!(
-                "{} de {} elegidos",
-                look.n(export.chosen.len()),
-                look.n(all)
-            ),
-        )
+        say::TransferUsbOfChosen {
+            chosen: look.n(export.chosen.len()),
+            all: look.n(all),
+        }
+        .with(look.locale)
     };
     let what = |caption, everything: bool| {
         choice(
@@ -541,7 +527,7 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
         page = page.child(amber_box(
             p,
             "usb-engine-trial",
-            TextKey::UsbEngineTrial.text(look.locale),
+            TextKey::TransferUsbEngineTrial.text(look.locale),
             None,
         ));
     }
@@ -687,57 +673,17 @@ pub(super) fn list_title(look: Look, page: UsbPage) -> String {
 
 pub(super) fn list_note(look: Look, page: UsbPage, shown: &UsbShown) -> String {
     match page {
-        UsbPage::New => look
-            .t(
-                "These files are copied to the drive.",
-                "Estos archivos se copian a la unidad.",
-            )
+        UsbPage::New => TextKey::TransferUsbPageNew.text(look.locale).to_owned(),
+        UsbPage::Unchanged => TextKey::TransferUsbPageUnchanged
+            .text(look.locale)
             .to_owned(),
-        UsbPage::Unchanged => look
-            .t(
-                "These files are already on the drive and have not changed.",
-                "Estos archivos ya están en la unidad y no han cambiado.",
-            )
-            .to_owned(),
-        UsbPage::Names => look
-            .t(
-                "Only the copies get another name.",
-                "Solo las copias reciben otro nombre.",
-            )
-            .to_owned(),
-        UsbPage::Newer => {
-            let n = shown.newer;
-            if look.locale == Locale::En {
-                if n == 1 {
-                    "Older players may not play this track. It is copied as it is.".to_owned()
-                } else {
-                    format!(
-                        "Older players may not play these {} tracks. They are copied as they are.",
-                        look.n(n)
-                    )
-                }
-            } else if n == 1 {
-                "Los reproductores antiguos pueden no reproducir esta pista. Se copia tal cual."
-                    .to_owned()
-            } else {
-                format!(
-                    "Los reproductores antiguos pueden no reproducir estas {} pistas. Se copian tal cual.",
-                    look.n(n)
-                )
-            }
+        UsbPage::Names => TextKey::TransferUsbPageNames.text(look.locale).to_owned(),
+        UsbPage::Newer => say::TransferUsbPageNewer {
+            count: words::Grouped(shown.newer),
         }
-        UsbPage::Missing => look
-            .t(
-                "These files are not on this computer, or are too large for the drive.",
-                "Estos archivos no están en esta computadora, o son demasiado grandes para la unidad.",
-            )
-            .to_owned(),
-        UsbPage::Changed => look
-            .t(
-                "Another program changed these copies after SLKTR copied them.",
-                "Otro programa cambió estas copias después de que SLKTR las copiara.",
-            )
-            .to_owned(),
+        .with(look.locale),
+        UsbPage::Missing => TextKey::TransferUsbPageMissing.text(look.locale).to_owned(),
+        UsbPage::Changed => TextKey::TransferUsbPageChanged.text(look.locale).to_owned(),
         UsbPage::Main => String::new(),
     }
 }
@@ -950,7 +896,7 @@ pub(super) fn list_page(state: &State, look: Look, page: UsbPage) -> El {
             p,
             &state.transfer.usb.scroll,
             page_key(page),
-            TextKey::CareTrackScrollbar.text(state.settings.locale),
+            TextKey::LibraryHealthTrackScrollbar.text(state.settings.locale),
             rows,
         ));
     if page == UsbPage::Changed {
@@ -1007,23 +953,17 @@ fn drive_subtitle(drive: &UsbDrive) -> String {
 
 pub(super) fn copying_title(look: Look, drive: &UsbDrive) -> String {
     let place = words::drive_place(drive);
-    pick(
-        look.locale,
-        format!("COPYING TO {place}"),
-        format!("COPIANDO A {place}"),
-    )
+    say::TransferUsbCopyingTo { place }.with(look.locale)
 }
 
 pub(super) fn copying_about(look: Look, shown: &UsbShown) -> String {
     format!(
         "{} · {} · {}",
         drive_subtitle(&shown.drive),
-        words::count(
-            look.locale,
-            shown.new,
-            ("new track", "pista nueva"),
-            ("new tracks", "pistas nuevas"),
-        ),
+        say::TransferUsbNewTracks {
+            count: words::Grouped(shown.new),
+        }
+        .with(look.locale),
         words::bytes(look.locale, shown.needed),
     )
 }
@@ -1144,7 +1084,7 @@ pub(super) fn copying_page(state: &State, look: Look) -> El {
         .child(
             el().key("usb-progress")
                 .role("progressbar")
-                .label(TextKey::UiCopy.with(state.settings.locale, &[&percent.to_string()]))
+                .label(say::TransferCopy { percent }.with(state.settings.locale))
                 .w_full()
                 .h(8.0)
                 .shrink_by(0.0)
@@ -1211,19 +1151,11 @@ pub(super) fn done_about(look: Look, done: &UsbDone) -> String {
 pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
     let p = look.p;
     let mut page = col().w_full().shrink_by(0.0).pt(3.0);
-    let music_note = pick(
-        look.locale,
-        format!(
-            "{} copied, {} unchanged",
-            look.n(done.copied),
-            look.n(done.unchanged)
-        ),
-        format!(
-            "{} copiadas, {} sin cambios",
-            look.n(done.copied),
-            look.n(done.unchanged)
-        ),
-    );
+    let music_note = say::TransferUsbCopiedUnchanged {
+        copied: look.n(done.copied),
+        unchanged: look.n(done.unchanged),
+    }
+    .with(look.locale);
     page = page.child(file_row(
         p,
         TextKey::TransferMusic.text(look.locale),
@@ -1280,17 +1212,10 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
     if done.kept > 0 {
         notes = notes.child(
             label(
-                &pick(
-                    look.locale,
-                    format!(
-                        "{} changed on the drive stay as they are.",
-                        look.n(done.kept)
-                    ),
-                    format!(
-                        "{} cambiadas en la unidad se quedan como están.",
-                        look.n(done.kept)
-                    ),
-                ),
+                &say::TransferUsbChangedOnTheDriveStayAs {
+                    kept: look.n(done.kept),
+                }
+                .with(look.locale),
                 TYPE_BUTTON_SMALL,
                 500.0,
                 p.muted,
@@ -1302,17 +1227,10 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
     if done.earlier > 0 {
         notes = notes.child(
             label(
-                &pick(
-                    look.locale,
-                    format!(
-                        "{} from earlier exports stay on the drive.",
-                        words::tracks(look.locale, done.earlier)
-                    ),
-                    format!(
-                        "{} de exportaciones anteriores se quedan en la unidad.",
-                        words::tracks(look.locale, done.earlier)
-                    ),
-                ),
+                &say::TransferUsbFromEarlierExportsStayOnThe {
+                    earlier: words::tracks(look.locale, done.earlier),
+                }
+                .with(look.locale),
                 TYPE_BUTTON_SMALL,
                 500.0,
                 p.ink,
@@ -1324,11 +1242,10 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
     if !done.kept_lists.is_empty() {
         notes = notes.child(
             label(
-                &pick(
-                    look.locale,
-                    format!("Kept on the drive: {}.", done.kept_lists.join(", ")),
-                    format!("Se conservan en la unidad: {}.", done.kept_lists.join(", ")),
-                ),
+                &say::TransferUsbKeptOnTheDrive {
+                    kept_lists: done.kept_lists.join(", "),
+                }
+                .with(look.locale),
                 TYPE_BUTTON_SMALL,
                 500.0,
                 p.muted,
@@ -1371,7 +1288,7 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
                     "usb-copies".into(),
                     TextKey::TransferCopiesOfTheReplacedLists.text(look.locale),
                     p.muted,
-                    TextKey::UiOpenTheFolderWithTheCopies2
+                    TextKey::TransferOpenTheFolderWithTheCopies2
                         .text(look.locale)
                         .into(),
                 )
@@ -1417,99 +1334,52 @@ pub(super) fn stopped_page(look: Look, stopped: &UsbStopped) -> El {
     let place = words::drive_place(&stopped.drive);
     let title = drive_subtitle(&stopped.drive);
     let of = |n: usize| {
-        pick(
-            l,
-            format!("{} of {}", look.n(n), look.n(stopped.total)),
-            format!("{} de {}", look.n(n), look.n(stopped.total)),
-        )
+        say::TransferUsbCopiedOfTotal {
+            value: look.n(n),
+            total: look.n(stopped.total),
+        }
+        .with(l)
     };
     let count = &stopped.copied;
     let (first, color) = match &stopped.stop {
         UsbStop::Cancelled => (
-            pick(
-                l,
-                format!("{} tracks copied. Your lists did not change.", of(*count)),
-                format!("{} pistas copiadas. Tus listas no cambiaron.", of(*count)),
-            ),
+            say::TransferUsbTracksCopiedYourListsDidNot { count: of(*count) }.with(l),
             p.ink,
         ),
         UsbStop::Removed => (
-            pick(
-                l,
-                format!("The drive was removed. {} tracks were copied.", of(*count)),
-                format!("Se quitó la unidad. Se copiaron {} pistas.", of(*count)),
-            ),
+            say::TransferUsbTheDriveWasRemovedTracksWere { count: of(*count) }.with(l),
             p.red,
         ),
         UsbStop::OtherDrive => (
-            pick(
-                l,
-                format!("Another drive is at {place} now. Nothing was written to it."),
-                format!("Ahora hay otra unidad en {place}. No se escribió nada en ella."),
-            ),
+            say::TransferUsbAnotherDriveIsAtNowNothing { place }.with(l),
             p.red,
         ),
         UsbStop::Full => (
-            pick(
-                l,
-                format!("The drive is full. {} tracks were copied.", of(*count)),
-                format!("La unidad está llena. Se copiaron {} pistas.", of(*count)),
-            ),
+            say::TransferUsbTheDriveIsFullTracksWere { count: of(*count) }.with(l),
             p.red,
         ),
         UsbStop::NotWritable => (
-            pick(
-                l,
-                format!(
-                    "The drive does not let SLKTR write to it. {} tracks were copied.",
-                    of(*count)
-                ),
-                format!(
-                    "La unidad no permite escribir a SLKTR. Se copiaron {} pistas.",
-                    of(*count)
-                ),
-            ),
+            say::TransferUsbTheDriveDoesNotLetSlktr { count: of(*count) }.with(l),
             p.red,
         ),
         UsbStop::Failed(problem) => (
-            pick(
-                l,
-                format!("The copy stopped. {problem}"),
-                format!("La copia se detuvo. {}", reason(problem).get(l)),
-            ),
+            say::TransferUsbCopyStoppedBecause {
+                problem: reason(problem),
+            }
+            .with(l),
             p.red,
         ),
     };
     let second = match &stopped.stop {
-        UsbStop::Cancelled => pick(
-            l,
-            "GO ON keeps what is there and copies the rest.",
-            "CONTINUAR conserva lo que hay y copia el resto.",
-        )
-        .to_owned(),
-        UsbStop::Removed => pick(
-            l,
-            "Connect it again and press GO ON. It keeps what it has.",
-            "Conéctala de nuevo y pulsa CONTINUAR. Conserva lo que tiene.",
-        )
-        .to_owned(),
-        UsbStop::OtherDrive => pick(
-            l,
-            format!("Connect {title} again and press GO ON."),
-            format!("Conecta {title} de nuevo y pulsa CONTINUAR."),
-        ),
-        UsbStop::Full => pick(
-            l,
-            "Free some space and press GO ON. It keeps what it has.",
-            "Libera espacio y pulsa CONTINUAR. Conserva lo que tiene.",
-        )
-        .to_owned(),
-        _ => pick(
-            l,
-            "Press GO ON to try again. It keeps what is there.",
-            "Pulsa CONTINUAR para intentarlo de nuevo. Conserva lo que hay.",
-        )
-        .to_owned(),
+        UsbStop::Cancelled => TextKey::TransferUsbGoOnKeepsWhatIsThere.text(l).to_owned(),
+        UsbStop::Removed => TextKey::TransferUsbConnectItAgainAndPressGo
+            .text(l)
+            .to_owned(),
+        UsbStop::OtherDrive => say::TransferUsbConnectAgainAndPressGoOn { title }.with(l),
+        UsbStop::Full => TextKey::TransferUsbFreeSomeSpaceAndPressGo
+            .text(l)
+            .to_owned(),
+        _ => TextKey::TransferUsbPressGoOnToTryAgain.text(l).to_owned(),
     };
     col()
         .w_full()

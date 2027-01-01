@@ -13,7 +13,7 @@ use crate::autodj::QueuePreloadBadge;
 use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
 use rune::{Color, Cursor, El, Live, ScrollSpec, col, el, row};
 use slktr_core::actions::ActionId;
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
@@ -25,7 +25,7 @@ pub(super) fn splitter(state: &State) -> El {
     queue_drop_target(el())
         .key("queue-splitter")
         .role("separator")
-        .label(TextKey::UiResizeQueueDoubleClickToReset.text(state.settings.locale))
+        .label(TextKey::QueueResizeQueueDoubleClickToReset.text(state.settings.locale))
         .w(6.)
         .h_full()
         .shrink_by(0.)
@@ -121,7 +121,7 @@ fn queue_badge_pill(
                 font: 8.0,
                 weight: 800.0,
                 centered: true,
-                ..Badge::outline(TextKey::UiNextCaps.text(locale), p.muted)
+                ..Badge::outline(TextKey::CommonNextCaps.text(locale), p.muted)
             },
             false,
         ),
@@ -133,7 +133,7 @@ fn queue_badge_pill(
                 font: 8.0,
                 weight: 800.0,
                 centered: true,
-                ..Badge::tinted(TextKey::UiLoadingCaps2.text(locale), p.amber, 0.16, 1.0)
+                ..Badge::tinted(TextKey::CommonLoadingCaps2.text(locale), p.amber, 0.16, 1.0)
             },
             true,
         ),
@@ -145,7 +145,7 @@ fn queue_badge_pill(
                 font: 8.0,
                 weight: 750.0,
                 centered: true,
-                ..Badge::tinted(TextKey::UiReadyACaps.text(locale), p.deck_a, 0.18, 0.75)
+                ..Badge::tinted(TextKey::QueueReadyACaps.text(locale), p.deck_a, 0.18, 0.75)
             },
             false,
         ),
@@ -157,7 +157,7 @@ fn queue_badge_pill(
                 font: 8.0,
                 weight: 750.0,
                 centered: true,
-                ..Badge::tinted(TextKey::UiReadyBCaps.text(locale), p.deck_b, 0.18, 0.75)
+                ..Badge::tinted(TextKey::QueueReadyBCaps.text(locale), p.deck_b, 0.18, 0.75)
             },
             false,
         ),
@@ -392,10 +392,11 @@ fn queue_row(
                 p,
                 format!("queue-row-{index}-load-a"),
                 if single_b { "B" } else { "A" },
-                TextKey::UiLoadToDeck.with(
-                    locale,
-                    &[&item.title.to_string(), (if single_b { "B" } else { "A" })],
-                ),
+                say::QueueLoadToDeck {
+                    title: &item.title,
+                    deck: (if single_b { "B" } else { "A" }),
+                }
+                .with(locale),
                 if single_b { p.deck_b } else { p.deck_a },
                 move |state| {
                     let target = if state.settings.layout == crate::LayoutMode::SingleDeck {
@@ -420,7 +421,7 @@ fn queue_row(
                 p,
                 format!("queue-row-{index}-load-b"),
                 "B",
-                TextKey::UiLoadToDeckB2.with(locale, &[&item.title.to_string()]),
+                say::QueueLoadToDeckB2 { title: &item.title }.with(locale),
                 p.deck_b,
                 move |state| state.queue_load_to_deck(index, 1),
             )
@@ -429,7 +430,7 @@ fn queue_row(
         .child(
             el().key(format!("queue-row-{index}-remove"))
                 .role("button")
-                .label(TextKey::UiRemoveFromQueue.with(locale, &[&item.title.to_string()]))
+                .label(say::QueueRemoveFromQueue { title: &item.title }.with(locale))
                 .tooltip(TooltipId::QueueRemoveItem)
                 .focusable(true)
                 .size(16., 18.)
@@ -473,7 +474,7 @@ pub(crate) fn queue_panel(state: &State) -> El {
         .gap(4.0)
         .child(
             mono(
-                TextKey::QueueCount.with(locale, &[&count.to_string()]),
+                say::QueueCount { count }.with(locale),
                 TYPE_META,
                 800.0,
                 p.ink,
@@ -598,7 +599,7 @@ pub(crate) fn queue_panel(state: &State) -> El {
                 // A track drag shows its insertion line instead of a caption that would hide it.
                 drop_insert
                     .is_none()
-                    .then_some(TextKey::UiDropToQueueCaps.text(locale)),
+                    .then_some(TextKey::QueueDropToQueueCaps.text(locale)),
             )
         }))
 }

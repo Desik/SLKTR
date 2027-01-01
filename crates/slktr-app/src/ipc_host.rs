@@ -28,10 +28,9 @@ use slktr_core::audio::routing::{
 };
 use slktr_core::audio::track::{ENGINE_RATE, ENGINE_RATES};
 use slktr_core::i18n::Text;
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::params::IsolatorMode as CoreIsolatorMode;
-use slktr_core::say;
 use slktr_core::tooltips::{Locale as CoreLocale, TooltipMode as CoreTooltipMode};
 use slktr_ipc::protocol::{
     APP_CLOSING, APP_TIMEOUT, AppMode, AppSetParams, AppSettingsResult, AppStatusResult,
@@ -344,13 +343,19 @@ fn dvs_off_error() -> RpcError {
 
 fn local_failure_notice(error: &IpcError) -> Text {
     match error {
-        IpcError::AlreadyRunning => TextKey::IpcAnotherRuns.into(),
-        error => say!(TextKey::IpcLocalMissing, reason(error)),
+        IpcError::AlreadyRunning => TextKey::RemoteAnotherRuns.into(),
+        error => say::RemoteLocalMissing {
+            error: reason(error),
+        }
+        .say(),
     }
 }
 
 fn tcp_failure_notice(error: &IpcError) -> Text {
-    let message = say!(TextKey::IpcTcpMissing, reason(error));
+    let message = say::RemoteTcpMissing {
+        error: reason(error),
+    }
+    .say();
     eprintln!("slktr ipc: {}", message.en());
     message
 }
@@ -1294,7 +1299,10 @@ impl State {
                 self.settings.locale = locale;
                 self.tooltip.dismiss();
                 if let Err(error) = crate::preset::save_settings(&self.settings) {
-                    self.status = say!(TextKey::StatusSettingsSaveFailed, reason(&error));
+                    self.status = say::StatusSettingsSaveFailed {
+                        error: reason(&error),
+                    }
+                    .say();
                 }
             }
         }
@@ -2296,7 +2304,10 @@ impl State {
             crates: self.library.custom_crates.len(),
             smart_crates: self.library.smart_crates.len(),
         };
-        self.status = say!(TextKey::SayLibraryReloadedTracks, counts.tracks);
+        self.status = say::MessageLibraryReloadedTracks {
+            count: counts.tracks,
+        }
+        .say();
         for caller in flight.callers {
             caller.answer(Ok(Answer::Reply(Reply::Reload(counts))));
         }

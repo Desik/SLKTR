@@ -12,10 +12,10 @@ use crate::transfer::Tab;
 use crate::ui::actions::choose_crate_folder;
 use crate::ui::controls::{tiny_button, tiny_button_tx};
 use crate::ui::theme::{Palette, TYPE_BUTTON_SMALL, TYPE_META, label};
-use crate::ui::tooltip::{TooltipExt, tr};
+use crate::ui::tooltip::TooltipExt;
 use crate::{PendingModal, State};
 use rune::{Color, Cursor, El, col, el, row};
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::button::button_face;
 
@@ -190,16 +190,10 @@ fn folder_row(
             state.ask(PendingModal::RemoveFolder(folder.clone()));
         },
     )
-    .label(TextKey::LibraryRemoveFolder.with(locale, &[&path]))
+    .label(say::LibraryRemoveFolder { path: &path }.with(locale))
     .text_tooltip(
-        tr(
-            "Remove this folder from the library",
-            "Quitar esta carpeta de la biblioteca",
-        ),
-        Some(tr(
-            "The files stay on your disk.",
-            "Los archivos siguen en tu disco.",
-        )),
+        TextKey::SettingsLibraryRemoveThisFolderFromTheLibrary.say(),
+        Some(TextKey::SettingsLibraryTheFilesStayOnYourDisk.say()),
     );
     row()
         .key(format!("settings-folder-{index}"))
@@ -254,7 +248,7 @@ fn folders_section(state: &State, p: &Palette) -> El {
                     p,
                     "settings-analyze",
                     if analyzing {
-                        TextKey::CancelButton.text(locale)
+                        TextKey::CommonCancelButton.text(locale)
                     } else {
                         TextKey::LibraryAnalyze.text(locale)
                     },
@@ -300,7 +294,13 @@ fn health_count(state: &State, p: &Palette, kind: ListKind, name: &'static str) 
     let link = row()
         .key(format!("settings-care-list-{kind:?}"))
         .role("button")
-        .label(TextKey::LibraryShowCount.with(locale, &[&number.to_string(), name]))
+        .label(
+            say::LibraryShowCount {
+                count: number,
+                name,
+            }
+            .with(locale),
+        )
         .focusable(true)
         .press_on_return()
         .focus_border(p.focus_ring)
@@ -370,7 +370,10 @@ fn audit_line(state: &State, p: &Palette) -> El {
                 .child(health_count(state, p, ListKind::Audio, name).grow(1.0))
                 .child(
                     label(
-                        &TextKey::LibraryLastAudit.with(locale, &[&day_and_time(locale, time)]),
+                        &say::LibraryLastAudit {
+                            time: day_and_time(locale, time),
+                        }
+                        .with(locale),
                         TYPE_META,
                         500.0,
                         p.dim,
@@ -385,7 +388,10 @@ fn health_section(state: &State, p: &Palette, busy: bool) -> El {
     let locale = state.settings.locale;
     let last_scan = match state.care.last_scan.as_str() {
         "" => TextKey::LibraryNeverScanned.text(locale).to_owned(),
-        time => TextKey::LibraryLastScan.with(locale, &[&day_and_time(locale, time)]),
+        time => say::LibraryLastScan {
+            time: day_and_time(locale, time),
+        }
+        .with(locale),
     };
     col()
         .key("settings-library-health")

@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::i18n::{Text, tr};
+use crate::i18n::{Text, TextKey, say};
 use serde::{Deserialize, Serialize};
 
 /// Official FlexASIO release page, opened only when the user presses its button.
@@ -130,58 +130,45 @@ pub struct AsioStatusCopy {
 pub fn asio_status_copy(snapshot: Option<&AsioProbeSnapshot>, probing: bool) -> AsioStatusCopy {
     if snapshot.is_some_and(|s| !s.platform_supported) || (snapshot.is_none() && !cfg!(windows)) {
         return AsioStatusCopy {
-            badge: tr("WINDOWS ONLY", "SOLO WINDOWS"),
-            summary: tr(
-                "ASIO works on Windows only.",
-                "ASIO solo funciona en Windows.",
-            ),
+            badge: TextKey::AudioAsioWindowsOnly.say(),
+            summary: TextKey::AudioAsioAsioWorksOnWindowsOnly.say(),
             show_driver_links: false,
         };
     }
     if probing || snapshot.is_none() {
         return AsioStatusCopy {
-            badge: tr("SCANNING", "BUSCANDO"),
-            summary: tr("Looking for ASIO drivers...", "Buscando drivers ASIO..."),
+            badge: TextKey::AudioAsioScanning.say(),
+            summary: TextKey::AudioAsioLookingForAsioDrivers.say(),
             show_driver_links: false,
         };
     }
 
     let s = snapshot.unwrap();
     let count = s.drivers.len();
-    let plural = if count == 1 { "driver" } else { "drivers" };
     let ready_badge = if s.backends.contains(&AudioBackend::AsioNew) {
-        tr("ASIO READY", "ASIO LISTO")
+        TextKey::AudioAsioAsioReady.say()
     } else {
-        tr("ASIO READY (SDK)", "ASIO LISTO (SDK)")
+        TextKey::AudioAsioAsioReadySdk.say()
     };
     match (s.build_enabled(), count > 0) {
         (false, true) => AsioStatusCopy {
-            badge: tr("WASAPI ONLY", "SOLO WASAPI"),
-            summary: tr(
-                format!("This build cannot use ASIO. Drivers: {count}."),
-                format!("Esta versión no admite ASIO. Drivers: {count}."),
-            ),
+            badge: TextKey::AudioAsioWasapiOnly.say(),
+            summary: say::AudioAsioThisBuildCannotUseAsioDrivers { count }.say(),
             show_driver_links: false,
         },
         (false, false) => AsioStatusCopy {
-            badge: tr("WASAPI ONLY", "SOLO WASAPI"),
-            summary: tr(
-                "No drivers. This build uses WASAPI only.",
-                "Sin drivers. Esta versión solo usa WASAPI.",
-            ),
+            badge: TextKey::AudioAsioWasapiOnly.say(),
+            summary: TextKey::AudioAsioNoDriversThisBuildUsesWasapi.say(),
             show_driver_links: true,
         },
         (true, true) => AsioStatusCopy {
             badge: ready_badge,
-            summary: tr(
-                format!("{count} ASIO {plural} ready. To use, press ASIO."),
-                format!("Listos: {count}. Pulsa ASIO para usarlos."),
-            ),
+            summary: say::AudioAsioDriversReady { count }.say(),
             show_driver_links: false,
         },
         (true, false) => AsioStatusCopy {
             badge: ready_badge,
-            summary: tr("No ASIO drivers found.", "No se encontraron drivers ASIO."),
+            summary: TextKey::AudioAsioNoAsioDriversFound.say(),
             show_driver_links: true,
         },
     }

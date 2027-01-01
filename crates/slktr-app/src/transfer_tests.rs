@@ -1,6 +1,6 @@
 //! The IMPORT AND EXPORT window, with made-up places. Nothing here looks at the real computer.
 
-use super::transfer::words::{self, pick};
+use super::transfer::words;
 use super::transfer::{ListKind, Notice, Tab, View};
 use super::*;
 use crate::deck_load_tests::TempDir;
@@ -385,8 +385,9 @@ fn a_line_of_left_out_loses_no_name() {
                 let line = words::warning(locale, warning);
                 let whole = words::whole_warning(locale, warning);
                 assert!(line.chars().count() <= words::LINE, "{line}");
-                let more = pick(locale, " more.", " más.");
-                assert!(line == whole || line.ends_with(more), "{line}");
+                let more = say::TransferWarningMoreNames { names: "", more: 1 }.with(locale);
+                let more = format!(" {}.", more.rsplit(' ').next().unwrap());
+                assert!(line == whole || line.ends_with(&more), "{line}");
                 let count = |text: &str| text.matches(", ").count() + 1;
                 if warning.kind == WarningKind::NotInFormat {
                     assert_eq!(count(&whole), warning.examples.len(), "{whole}");

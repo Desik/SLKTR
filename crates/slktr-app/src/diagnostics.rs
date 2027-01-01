@@ -7,9 +7,8 @@
 
 #![forbid(unsafe_code)]
 
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::Locale;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -194,8 +193,8 @@ impl MidiPortState {
     pub(crate) fn text(&self, locale: Locale) -> String {
         match (&self.active, &self.wanted) {
             (Some(active), _) => active.clone(),
-            (None, Some(wanted)) => TextKey::UiWaitingFor.with(locale, &[wanted]),
-            (None, None) => TextKey::UiNotSelected.text(locale).to_owned(),
+            (None, Some(wanted)) => say::DiagnosticsWaitingFor { device: wanted }.with(locale),
+            (None, None) => TextKey::DiagnosticsNotSelected.text(locale).to_owned(),
         }
     }
 }
@@ -230,36 +229,34 @@ impl DiagnosticSummary {
 
     pub(crate) fn buffer_text(&self, locale: Locale) -> String {
         self.buffer_frames.map_or_else(
-            || TextKey::UiNotReported.text(locale).to_owned(),
+            || TextKey::DiagnosticsNotReported.text(locale).to_owned(),
             |frames| format!("{frames} frames"),
         )
     }
 
     pub(crate) fn latency_text(&self, locale: Locale) -> String {
         self.latency_ms.map_or_else(
-            || TextKey::UiLatencyUnknown.text(locale).to_owned(),
+            || TextKey::DiagnosticsLatencyUnknown.text(locale).to_owned(),
             |ms| format!("{ms:.1} ms"),
         )
     }
 
     pub(crate) fn dropout_text(&self, locale: Locale) -> String {
-        TextKey::UiDropoutCounts.with(
-            locale,
-            &[
-                &self.output_dropouts.to_string(),
-                &self
-                    .input_underruns
-                    .saturating_add(self.input_overruns)
-                    .to_string(),
-            ],
-        )
+        say::DiagnosticsDropoutCounts {
+            outputs: self.output_dropouts,
+            inputs: &self
+                .input_underruns
+                .saturating_add(self.input_overruns)
+                .to_string(),
+        }
+        .with(locale)
     }
 
     pub(crate) fn dvs_text(&self, locale: Locale) -> String {
         if self.dvs_enabled {
             format!("A {}, B {}", self.dvs_modes[0], self.dvs_modes[1])
         } else {
-            TextKey::UiDiagnosticsOff.text(locale).to_owned()
+            TextKey::DiagnosticsOff.text(locale).to_owned()
         }
     }
 }
@@ -531,9 +528,12 @@ impl State {
     pub(crate) fn copy_diagnostic_details(&mut self, tx: &mut Tx) {
         let text = self.diagnostic_report();
         tx.copy_then(text, |state: &mut State, result, _| match result {
-            Ok(()) => state.status = TextKey::SayDiagnosticDetailsCopied.into(),
+            Ok(()) => state.status = TextKey::MessageDiagnosticDetailsCopied.into(),
             Err(error) => {
-                state.status = say!(TextKey::SayCouldNotCopyTheDiagnosticDetails, reason(&error));
+                state.status = say::MessageCouldNotCopyTheDiagnosticDetails {
+                    error: reason(&error),
+                }
+                .say();
                 state
                     .diagnostics_log
                     .warn(LogCategory::Engine, state.status.en());
@@ -554,20 +554,28 @@ impl State {
         tx.save_file(options, |state: &mut State, result, _| match result {
             Ok(Some(path)) => match std::fs::write(&path, state.diagnostic_report()) {
                 Ok(()) => {
-                    state.status = TextKey::SayDiagnosticLogExported.into();
+                    state.status = TextKey::MessageDiagnosticLogExported.into();
                     state
                         .diagnostics_log
                         .info(LogCategory::Config, "Diagnostic log exported.");
                 }
                 Err(error) => {
-                    state.status = say!(TextKey::SayCouldNotExportTheLog, reason(&error));
+                    state.status = say::MessageCouldNotExportTheLog {
+                        error: reason(&error),
+                    }
+                    .say();
                     state
                         .diagnostics_log
                         .error(LogCategory::Config, state.status.en());
                 }
             },
-            Ok(None) => state.status = TextKey::SayLogExportCancelled.into(),
-            Err(error) => state.status = say!(TextKey::SayLogExportError, reason(&error)),
+            Ok(None) => state.status = TextKey::MessageLogExportCancelled.into(),
+            Err(error) => {
+                state.status = say::MessageLogExportError {
+                    error: reason(&error),
+                }
+                .say()
+            }
         });
     }
 
@@ -583,7 +591,10 @@ impl State {
         let opened = std::fs::create_dir_all(&dir)
             .and_then(|()| Command::new(program).arg(&dir).spawn().map(drop));
         if let Err(error) = opened {
-            self.status = say!(TextKey::SayCouldNotOpenTheReportsFolder, reason(&error));
+            self.status = say::MessageCouldNotOpenTheReportsFolder {
+                error: reason(&error),
+            }
+            .say();
         }
     }
 }

@@ -3,8 +3,7 @@
 use super::*;
 use slktr_core::backup::{automatic_snapshot, restore, snapshot};
 use slktr_core::i18n::Text;
-use slktr_core::i18n::TextKey;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 
 type Completion = Box<dyn FnOnce(&mut State) + Send>;
 type Operation = Box<dyn FnOnce(Result<&mut LibraryStore, String>) -> Completion + Send>;
@@ -190,7 +189,11 @@ impl State {
             if job.replaces_library {
                 self.persistence.save = SaveState::Unavailable;
             }
-            self.status = say!(TextKey::SayFailed, job.label, reason(fault));
+            self.status = say::MessageFailed {
+                job: job.label,
+                error: reason(fault),
+            }
+            .say();
         }
     }
 

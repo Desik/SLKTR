@@ -32,3 +32,8 @@ serde_json.workspace = true
 stratum-dsp.workspace = true
 symphonia.workspace = true
 timestretch.workspace = true
+
+# Both are already dependencies above. The build script turns `locales/*.json` into Rust.
+[build-dependencies]
+serde.workspace = true
+serde_json.workspace = true

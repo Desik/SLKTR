@@ -5,8 +5,7 @@ use super::*;
 use crate::importers::TrackMove;
 use slktr_core::backup::{BackupFile, recent};
 use slktr_core::i18n::Text;
-use slktr_core::i18n::TextKey;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -524,7 +523,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 fn save_failed_text(error: Text, seconds: u64) -> Text {
-    say!(TextKey::StatusLibrarySaveRetry, error, seconds)
+    say::StatusLibrarySaveRetry { error, seconds }.say()
 }
 
 impl State {
@@ -595,7 +594,7 @@ impl State {
                 let awaited = self.persistence.save.finish(version, true, Instant::now());
                 let recovered = awaited && std::mem::take(&mut self.persistence.failures) > 0;
                 if recovered {
-                    self.status = TextKey::SayLibrarySaved.into();
+                    self.status = TextKey::MessageLibrarySaved.into();
                 }
                 recovered
             }
@@ -615,9 +614,12 @@ impl State {
         self.status = if self.persistence.save.is_unsaved() {
             let (retry, seconds) = self.persistence.back_off();
             self.persistence.save.abandon(retry);
-            save_failed_text(say!(TextKey::SayTheLibraryWorkerStopped, fault), seconds)
+            save_failed_text(
+                say::MessageTheLibraryWorkerStopped { error: fault }.say(),
+                seconds,
+            )
         } else {
-            say!(TextKey::SayTheLibraryWorkerStoppedItRestarts, &fault)
+            say::MessageTheLibraryWorkerStoppedItRestarts { error: &fault }.say()
         };
         self.fail_ipc_reload("Library worker stopped");
         self.finish_relink(Err("the library worker stopped".into()));
@@ -635,7 +637,7 @@ impl State {
     #[cfg(test)]
     pub(crate) fn flush_library_save_now(&mut self) -> bool {
         if self.library_job_busy() {
-            self.status = TextKey::SayWaitForTheLibraryJobTo.into();
+            self.status = TextKey::MessageWaitForTheLibraryJobTo.into();
             return false;
         }
         if !self.persistence.save.can_save() {

@@ -2,9 +2,8 @@
 
 use crate::State;
 use rune::{FileDialogOptions, Tx};
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
-use slktr_core::say;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::Locale;
 
 fn json_options(locale: Locale, title: TextKey, file_name: &str) -> FileDialogOptions {
@@ -20,8 +19,13 @@ pub(crate) fn new_preset(locale: Locale, tx: &mut Tx) {
     let options = json_options(locale, TextKey::DialogNewPreset, "new-preset.json");
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.create_new_preset_at(&path),
-        Ok(None) => state.status = TextKey::SayNewPresetCancelled.into(),
-        Err(error) => state.status = say!(TextKey::SayNewPresetError, reason(&error)),
+        Ok(None) => state.status = TextKey::MessageNewPresetCancelled.into(),
+        Err(error) => {
+            state.status = say::MessageNewPresetError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }
 
@@ -31,8 +35,13 @@ pub(crate) fn save_preset_as(state: &State, tx: &mut Tx) {
     let options = json_options(locale, TextKey::DialogSavePreset, &suggested);
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.export_preset_to(&path),
-        Ok(None) => state.status = TextKey::SayPresetSaveCancelled.into(),
-        Err(error) => state.status = say!(TextKey::SayPresetSaveError, reason(&error)),
+        Ok(None) => state.status = TextKey::MessagePresetSaveCancelled.into(),
+        Err(error) => {
+            state.status = say::MessagePresetSaveError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }
 
@@ -40,8 +49,13 @@ pub(crate) fn import_preset(locale: Locale, tx: &mut Tx) {
     let options = json_options(locale, TextKey::DialogLoadPreset, "slktr-preset.json");
     tx.open_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.import_preset_from(&path),
-        Ok(None) => state.status = TextKey::SayPresetLoadCancelled.into(),
-        Err(error) => state.status = say!(TextKey::SayPresetLoadError, reason(&error)),
+        Ok(None) => state.status = TextKey::MessagePresetLoadCancelled.into(),
+        Err(error) => {
+            state.status = say::MessagePresetLoadError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }
 
@@ -49,8 +63,13 @@ pub(crate) fn export_mapping(locale: Locale, tx: &mut Tx) {
     let options = json_options(locale, TextKey::DialogExportMap, "slktr-mapping.json");
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.export_mapping_to(&path),
-        Ok(None) => state.status = TextKey::SayMappingExportCancelled.into(),
-        Err(error) => state.status = say!(TextKey::SayMappingExportError, reason(&error)),
+        Ok(None) => state.status = TextKey::MessageMappingExportCancelled.into(),
+        Err(error) => {
+            state.status = say::MessageMappingExportError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }
 
@@ -58,8 +77,13 @@ pub(crate) fn import_mapping(locale: Locale, tx: &mut Tx) {
     let options = json_options(locale, TextKey::DialogImportMap, "slktr-mapping.json");
     tx.open_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.import_mapping_from(&path),
-        Ok(None) => state.status = TextKey::SayMappingImportCancelled.into(),
-        Err(error) => state.status = say!(TextKey::SayMappingImportError, reason(&error)),
+        Ok(None) => state.status = TextKey::MessageMappingImportCancelled.into(),
+        Err(error) => {
+            state.status = say::MessageMappingImportError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }
 
@@ -70,8 +94,13 @@ pub(crate) fn choose_crate_folder(locale: Locale, tx: &mut Tx) {
     };
     tx.open_folder(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.add_crate_folder(path),
-        Ok(None) => state.status = TextKey::SayFolderSelectionCancelled.into(),
-        Err(error) => state.status = say!(TextKey::SayFolderDialogError, reason(&error)),
+        Ok(None) => state.status = TextKey::MessageFolderSelectionCancelled.into(),
+        Err(error) => {
+            state.status = say::MessageFolderDialogError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }
 
@@ -84,8 +113,13 @@ pub(crate) fn relink_crate(locale: Locale, tx: &mut Tx) {
     };
     tx.open_folder(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.relink_missing(path),
-        Ok(None) => state.status = TextKey::SayRelinkFolderSelectionCancelled.into(),
-        Err(error) => state.status = say!(TextKey::SayRelinkFolderDialogError, reason(&error)),
+        Ok(None) => state.status = TextKey::MessageRelinkFolderSelectionCancelled.into(),
+        Err(error) => {
+            state.status = say::MessageRelinkFolderDialogError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }
 
@@ -93,8 +127,13 @@ pub(crate) fn new_sample_kit(locale: Locale, tx: &mut Tx) {
     let options = json_options(locale, TextKey::DialogNewKit, "new-kit.json");
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.create_new_sample_kit_at(&path),
-        Ok(None) => state.status = TextKey::SayNewSamplePresetCancelled.into(),
-        Err(error) => state.status = say!(TextKey::SayNewSamplePresetError, reason(&error)),
+        Ok(None) => state.status = TextKey::MessageNewSamplePresetCancelled.into(),
+        Err(error) => {
+            state.status = say::MessageNewSamplePresetError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }
 
@@ -102,8 +141,13 @@ pub(crate) fn load_sample_kit(locale: Locale, tx: &mut Tx) {
     let options = json_options(locale, TextKey::DialogLoadKit, "sample-kit.json");
     tx.open_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.load_sample_kit_from(path),
-        Ok(None) => state.status = TextKey::SaySamplePresetLoadCancelled.into(),
-        Err(error) => state.status = say!(TextKey::SaySamplePresetLoadError, reason(&error)),
+        Ok(None) => state.status = TextKey::MessageSamplePresetLoadCancelled.into(),
+        Err(error) => {
+            state.status = say::MessageSamplePresetLoadError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }
 
@@ -113,8 +157,13 @@ pub(crate) fn save_sample_kit_as(state: &State, tx: &mut Tx) {
     let options = json_options(locale, TextKey::DialogSaveKit, &suggested);
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.save_sample_kit_to(&path),
-        Ok(None) => state.status = TextKey::SaySamplePresetSaveCancelled.into(),
-        Err(error) => state.status = say!(TextKey::SaySamplePresetSaveError, reason(&error)),
+        Ok(None) => state.status = TextKey::MessageSamplePresetSaveCancelled.into(),
+        Err(error) => {
+            state.status = say::MessageSamplePresetSaveError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }
 
@@ -130,8 +179,16 @@ pub(crate) fn choose_sample(tx: &mut Tx, slot: usize) {
     tx.open_file(options, move |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.load_sample_async(slot, path),
         Ok(None) => {
-            state.status = say!(TextKey::SaySampleLoadCancelled, format!("{:02}", slot + 1))
+            state.status = say::MessageSampleLoadCancelled {
+                slot: format!("{:02}", slot + 1),
+            }
+            .say()
         }
-        Err(error) => state.status = say!(TextKey::SayFileDialogError, reason(&error)),
+        Err(error) => {
+            state.status = say::MessageFileDialogError {
+                error: reason(&error),
+            }
+            .say()
+        }
     });
 }

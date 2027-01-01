@@ -10,11 +10,10 @@ use crate::ui::learn::{
     forget_midi_preset_names, is_saved_midi_preset, learn_target_name, midi_preset_names,
 };
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
-use crate::ui::tooltip::{TooltipExt, tr};
+use crate::ui::tooltip::TooltipExt;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row};
-use slktr_core::i18n::TextKey;
 use slktr_core::i18n::reason;
-use slktr_core::say;
+use slktr_core::i18n::{Text, TextKey, say};
 use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::{MidiPresetLoadParams, MidiPresetSaveParams, MidiSetParams};
@@ -30,7 +29,7 @@ const ENCODER_W: f32 = 180.0;
 const BADGE_W: f32 = 72.0;
 const PORT_LIST_W: f32 = DEVICE_W + BADGE_W + 8.0;
 const PRESET_LIST_W: f32 = 220.0;
-const AUTOMATIC: TextKey = TextKey::UiAutomatic;
+const AUTOMATIC: TextKey = TextKey::SettingsMidiAutomatic;
 
 const ENCODERS: [(Option<RelativeEncoding>, &str); 4] = [
     (None, "Absolute"),
@@ -291,7 +290,10 @@ pub(super) fn header_action(_state: &State, p: &Palette) -> Option<El> {
 
 fn set_midi(state: &mut State, params: MidiSetParams) {
     if let Err(error) = state.ipc_midi_set(params, &mut false) {
-        state.status = say!(TextKey::SayCouldNotChangeTheMidiSetting, error.message);
+        state.status = say::MessageCouldNotChangeTheMidiSetting {
+            error: error.message,
+        }
+        .say();
     }
 }
 
@@ -304,11 +306,11 @@ fn port_badge(
     waiting: bool,
 ) -> El {
     let (text, color) = if connected {
-        (TextKey::UiConnectedCaps.text(locale), p.status_ok)
+        (TextKey::SettingsMidiConnectedCaps.text(locale), p.status_ok)
     } else if waiting {
-        (TextKey::UiWaitingCaps.text(locale), p.status_warn)
+        (TextKey::CommonWaitingCaps.text(locale), p.status_warn)
     } else {
-        (TextKey::SwitchOff.text(locale), p.dim)
+        (TextKey::CommonSwitchOff.text(locale), p.dim)
     };
     row()
         .w(BADGE_W)
@@ -340,8 +342,8 @@ fn device_section(state: &State, p: &Palette) -> El {
     let output = state.midi_host.out.active_port();
     let wanted_out = state.midi_host.out.wanted_port();
     let feedback = state.midi_host.out.enabled();
-    let note = TextKey::UiWantedRestoresLEDsOnReconnect
-        .with(locale, &[wanted_in.unwrap_or(AUTOMATIC.text(locale))]);
+    let wanted = wanted_in.map_or_else(|| AUTOMATIC.say(), Text::from);
+    let note = say::SettingsMidiWantedRestoresLEDsOnReconnect { port: &wanted }.with(locale);
     let shown = |port: Option<&str>, wanted: Option<&str>| {
         port.or(wanted).unwrap_or(AUTOMATIC.text(locale)).to_owned()
     };
@@ -351,7 +353,7 @@ fn device_section(state: &State, p: &Palette) -> El {
         .shrink_by(0.0)
         .gap(6.0)
         .child(label(
-            TextKey::MidiDevice.text(locale),
+            TextKey::SettingsMidiDevice.text(locale),
             TYPE_BUTTON_SMALL,
             700.0,
             p.ink,
@@ -361,13 +363,7 @@ fn device_section(state: &State, p: &Palette) -> El {
                 .truncate()
                 .w_full()
                 .text_tooltip(
-                    tr(
-                        note.clone(),
-                        format!(
-                            "Elegido: {} · Restaura los LED al reconectar",
-                            wanted_in.unwrap_or(AUTOMATIC.text(Locale::Es))
-                        ),
-                    ),
+                    say::SettingsMidiWantedTip { port: wanted }.say(),
                     Some(state.midi.status().into()),
                 ),
         )
@@ -389,13 +385,18 @@ fn device_section(state: &State, p: &Palette) -> El {
                     p,
                     Menu::Input,
                     "settings-midi-input",
-                    TextKey::MidiInputDevice.text(locale),
+                    TextKey::SettingsMidiInputDevice.text(locale),
                     shown(input, wanted_in),
                     DEVICE_W,
                 ))
                 .child(
-                    label(TextKey::MidiInput.text(locale), TYPE_META, 500.0, p.muted)
-                        .shrink_by(0.0),
+                    label(
+                        TextKey::SettingsMidiInput.text(locale),
+                        TYPE_META,
+                        500.0,
+                        p.muted,
+                    )
+                    .shrink_by(0.0),
                 ),
         )
         .child(
@@ -416,14 +417,19 @@ fn device_section(state: &State, p: &Palette) -> El {
                     p,
                     Menu::Output,
                     "settings-midi-output",
-                    TextKey::MidiOutputDevice.text(locale),
+                    TextKey::SettingsMidiOutputDevice.text(locale),
                     shown(output, wanted_out),
                     DEVICE_W,
                 ))
                 .child(
-                    label(TextKey::MidiOutput.text(locale), TYPE_META, 500.0, p.muted)
-                        .grow(1.0)
-                        .min_w(0.0),
+                    label(
+                        TextKey::SettingsMidiOutput.text(locale),
+                        TYPE_META,
+                        500.0,
+                        p.muted,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
                 )
                 .child(
                     toggle_pill(p, "settings-midi-led", "LED", feedback)
@@ -472,7 +478,10 @@ fn load_preset(state: &mut State, index: usize) {
         return;
     };
     if let Err(error) = state.ipc_midi_preset_load(MidiPresetLoadParams { name }, &mut false) {
-        state.status = say!(TextKey::SayCouldNotLoadMidiPreset, error.message);
+        state.status = say::MessageCouldNotLoadMidiPreset {
+            error: error.message,
+        }
+        .say();
     }
 }
 
@@ -490,7 +499,10 @@ impl State {
             overwrite: true,
         };
         if let Err(error) = self.ipc_midi_preset_save(params) {
-            self.status = say!(TextKey::SayCouldNotSaveMidiPreset, error.message);
+            self.status = say::MessageCouldNotSaveMidiPreset {
+                error: error.message,
+            }
+            .say();
         }
     }
 }
@@ -508,8 +520,12 @@ fn delete_preset(state: &mut State) {
     }
     let path = crate::preset::midi_presets_dir().join(format!("{name}.json"));
     state.status = match std::fs::remove_file(&path) {
-        Ok(()) => say!(TextKey::SayDeletedMidiPresetTheMappingStays, &name),
-        Err(error) => say!(TextKey::SayCouldNotDeleteMidiPreset, &name, reason(&error)),
+        Ok(()) => say::MessageDeletedMidiPresetTheMappingStays { name: &name }.say(),
+        Err(error) => say::MessageCouldNotDeleteMidiPreset {
+            name: &name,
+            error: reason(&error),
+        }
+        .say(),
     };
     forget_midi_preset_names();
 }
@@ -527,14 +543,11 @@ fn preset_section(state: &State, p: &Palette) -> El {
             button_face(
                 p,
                 "settings-midi-default",
-                TextKey::MidiDefaultButton.text(locale),
+                TextKey::SettingsMidiDefaultButton.text(locale),
                 false,
             )
             .text_tooltip(
-                tr(
-                    "Restore the built-in mapping; this replaces the current one",
-                    "Restaurar la asignación de fábrica; sustituye la actual",
-                ),
+                TextKey::SettingsMidiRestoreTheBuiltInMappingThis.say(),
                 None,
             )
             .on_press(State::reset_mapping_to_builtin),
@@ -543,39 +556,30 @@ fn preset_section(state: &State, p: &Palette) -> El {
             button_face(
                 p,
                 "settings-midi-save",
-                TextKey::MidiSaveButton.text(locale),
+                TextKey::SettingsMidiSaveButton.text(locale),
                 false,
             )
-            .text_tooltip(tr("Save the mapping", "Guardar la asignación"), None)
+            .text_tooltip(TextKey::SettingsMidiSaveTheMapping.say(), None)
             .on_press(State::save_mapping_and_preset),
         )
         .child(
             button_face(
                 p,
                 "settings-midi-load",
-                TextKey::MidiLoadButton.text(locale),
+                TextKey::SettingsMidiLoadButton.text(locale),
                 false,
             )
-            .text_tooltip(
-                tr("Load the saved mapping", "Cargar la asignación guardada"),
-                None,
-            )
+            .text_tooltip(TextKey::SettingsMidiLoadTheSavedMapping.say(), None)
             .on_press(State::load_mapping_from_config),
         )
         .child(
             button_face(
                 p,
                 "settings-midi-export",
-                TextKey::MidiExportButton.text(locale),
+                TextKey::SettingsMidiExportButton.text(locale),
                 false,
             )
-            .text_tooltip(
-                tr(
-                    "Export the mapping to a file",
-                    "Exportar la asignación a un archivo",
-                ),
-                None,
-            )
+            .text_tooltip(TextKey::SettingsMidiExportTheMappingToAFile.say(), None)
             .on_press(|state: &mut State, tx: &mut Tx| {
                 crate::ui::actions::export_mapping(state.settings.locale, tx)
             }),
@@ -584,16 +588,10 @@ fn preset_section(state: &State, p: &Palette) -> El {
             button_face(
                 p,
                 "settings-midi-import",
-                TextKey::MidiImportButton.text(locale),
+                TextKey::SettingsMidiImportButton.text(locale),
                 false,
             )
-            .text_tooltip(
-                tr(
-                    "Import a mapping from a file",
-                    "Importar una asignación de un archivo",
-                ),
-                None,
-            )
+            .text_tooltip(TextKey::SettingsMidiImportAMappingFromAFile.say(), None)
             .on_press(|state: &mut State, tx: &mut Tx| {
                 crate::ui::actions::import_mapping(state.settings.locale, tx)
             }),
@@ -604,7 +602,7 @@ fn preset_section(state: &State, p: &Palette) -> El {
         .shrink_by(0.0)
         .gap(6.0)
         .child(label(
-            TextKey::UiPresetActions.text(locale),
+            TextKey::SettingsMidiPresetActions.text(locale),
             TYPE_BUTTON_SMALL,
             700.0,
             p.ink,
@@ -621,7 +619,7 @@ fn preset_section(state: &State, p: &Palette) -> El {
                         p,
                         Menu::Preset,
                         "settings-midi-preset",
-                        TextKey::UiMidiPreset.text(locale),
+                        TextKey::SettingsMidiPreset.text(locale),
                         active.to_owned(),
                         PRESET_W,
                     )
@@ -629,15 +627,12 @@ fn preset_section(state: &State, p: &Palette) -> El {
                 )
                 .children(saved.then(|| {
                     let caption = if armed {
-                        TextKey::UiConfirmDelete.text(locale)
+                        TextKey::SettingsMidiConfirmDelete.text(locale)
                     } else {
-                        TextKey::UiDelete.text(locale)
+                        TextKey::SettingsMidiDelete.text(locale)
                     };
                     button_face(p, "settings-midi-delete", caption, armed)
-                        .text_tooltip(
-                            tr("Delete this saved preset", "Borrar este preset guardado"),
-                            None,
-                        )
+                        .text_tooltip(TextKey::SettingsMidiDeleteThisSavedPreset.say(), None)
                         .on_press(delete_preset)
                 })),
         )
@@ -672,11 +667,8 @@ fn behavior_section(state: &State, p: &Palette) -> El {
         .child(
             toggle_pill(p, "settings-midi-14bit", "14-BIT", fine)
                 .text_tooltip(
-                    tr("Learn 14-bit controls", "Aprender controles de 14 bits"),
-                    Some(tr(
-                        "A matching fine message raises a new mapping to 14-bit.",
-                        "Un mensaje fino coincidente sube la asignación a 14 bits.",
-                    )),
+                    TextKey::SettingsMidiLearn14BitControls.say(),
+                    Some(TextKey::SettingsMidiAMatchingFineMessageRaisesA.say()),
                 )
                 .on_press(move |state: &mut State| {
                     state.midi_host.learn_options.fourteen_bit = !fine;
@@ -701,33 +693,30 @@ fn behavior_section(state: &State, p: &Palette) -> El {
         .w_full()
         .shrink_by(0.0)
         .gap(6.0)
-        .child(section_title(p, TextKey::MidiMappingBehavior.text(locale)))
+        .child(section_title(
+            p,
+            TextKey::SettingsMidiMappingBehavior.text(locale),
+        ))
         .child(hairline(p))
         .child(setting_line(
             p,
-            TextKey::MidiNewMappings.text(locale),
+            TextKey::SettingsMidiNewMappings.text(locale),
             pills,
         ))
         .child(hairline(p))
         .child(setting_line(
             p,
-            TextKey::MidiEncoderMode.text(locale),
+            TextKey::SettingsMidiEncoderMode.text(locale),
             field(
                 state,
                 p,
                 Menu::Encoder,
                 "settings-midi-encoder",
-                TextKey::MidiNewEncoder.text(locale),
+                TextKey::SettingsMidiNewEncoder.text(locale),
                 encoder_name.to_owned(),
                 ENCODER_W,
             )
-            .text_tooltip(
-                tr(
-                    "How new knob mappings read an endless encoder",
-                    "Cómo leen un encoder sin fin las nuevas asignaciones",
-                ),
-                None,
-            ),
+            .text_tooltip(TextKey::SettingsMidiHowNewKnobMappingsReadAn.say(), None),
         ))
 }
 
@@ -775,7 +764,7 @@ fn controller_check(state: &State, p: &Palette) -> El {
                 last.control_label(locale),
                 value_text(last),
                 last.target.map_or_else(
-                    || TextKey::UiUnmapped.text(locale).to_owned(),
+                    || TextKey::CommonUnmapped.text(locale).to_owned(),
                     |target| learn_target_name(target).get(locale).to_owned(),
                 ),
                 last.normalized(),
@@ -783,14 +772,14 @@ fn controller_check(state: &State, p: &Palette) -> El {
         },
     );
     let heading = if last.is_some() {
-        TextKey::UiLiveInputCaps.text(locale)
+        TextKey::SettingsMidiLiveInputCaps.text(locale)
     } else {
-        TextKey::UiWaitingForMidiInput.text(locale)
+        TextKey::SettingsMidiWaitingForMidiInput.text(locale)
     };
     let note = if state.settings.midi.soft_takeover {
-        TextKey::UiPickupWaitsForTheKnobTo.text(locale)
+        TextKey::SettingsMidiPickupWaitsForTheKnobTo.text(locale)
     } else {
-        TextKey::UiPickupIsOffAKnobTakes.text(locale)
+        TextKey::SettingsMidiPickupIsOffAKnobTakes.text(locale)
     };
     col()
         .key("settings-midi-check")
@@ -806,18 +795,29 @@ fn controller_check(state: &State, p: &Palette) -> El {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(section_title(p, TextKey::MidiControllerCheck.text(locale)))
+                .child(section_title(
+                    p,
+                    TextKey::SettingsMidiControllerCheck.text(locale),
+                ))
                 .child(label(heading, TYPE_META, 700.0, p.muted).shrink_by(0.0)),
         )
         .child(
             row()
                 .w_full()
                 .gap(8.0)
-                .child(readout(p, TextKey::UiChannel.text(locale), &channel))
-                .child(readout(p, TextKey::UiControl.text(locale), &control))
-                .child(readout(p, TextKey::UiValue.text(locale), &value))
+                .child(readout(
+                    p,
+                    TextKey::SettingsMidiChannel.text(locale),
+                    &channel,
+                ))
+                .child(readout(
+                    p,
+                    TextKey::SettingsMidiControl.text(locale),
+                    &control,
+                ))
+                .child(readout(p, TextKey::SettingsMidiValue.text(locale), &value))
                 .child(
-                    readout(p, TextKey::UiTarget.text(locale), &target)
+                    readout(p, TextKey::SettingsMidiTarget.text(locale), &target)
                         .grow(1.5)
                         .dynamic_tooltip(target.clone(), None),
                 ),

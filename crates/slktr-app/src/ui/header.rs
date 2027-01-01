@@ -10,14 +10,14 @@ use super::learn::{KeyModeControl, LearnControl};
 use super::theme::{
     HARDWARE_RADIUS, HEADER_H, ICON_MD, Palette, TYPE_BRAND, label, mono, panel_col,
 };
-use super::tooltip::{TooltipExt, tr};
+use super::tooltip::TooltipExt;
 use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
 use crate::preset::{ConsoleMode, LayoutMode};
 use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, el, icon, row, text};
 use slktr_core::actions::ActionId;
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, say};
 use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
@@ -127,7 +127,7 @@ fn auto_split_control(state: &State, p: &Palette) -> El {
     let trigger = popover_trigger_face(
         p,
         "auto-settings-trigger",
-        TextKey::UiAutoDJSettings.text(state.settings.locale),
+        TextKey::HeaderAutoDJSettings.text(state.settings.locale),
         open,
         p.green,
     )
@@ -159,20 +159,12 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
     let (tip, help) = if single {
         (
             TooltipId::MixNow,
-            tr(
-                format!("Style: {style} · Right-click: cycle style"),
-                format!("Estilo: {style} · Clic derecho: cambiar estilo"),
-            ),
+            say::HeaderStyleRightClickCycleStyle { style }.say(),
         )
     } else {
         (
             TooltipId::MixToggle,
-            tr(
-                format!("Style: {style} · Left-click: toggle · Right-click: cycle style"),
-                format!(
-                    "Estilo: {style} · Clic: activar o desactivar · Clic derecho: cambiar estilo"
-                ),
-            ),
+            say::HeaderStyleLeftClickToggleRightClick { style }.say(),
         )
     };
     let mix = keycap(p, "mix-toggle", "M I X", None, lit, p.amber, 40.)
@@ -186,7 +178,7 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
     let trigger = popover_trigger_face(
         p,
         "autodj-trigger",
-        TextKey::UiMixSettings.text(state.settings.locale),
+        TextKey::HeaderMixSettings.text(state.settings.locale),
         open,
         p.amber,
     )
@@ -283,7 +275,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         if c {
                             "1"
                         } else {
-                            TextKey::Ui1DeckCaps.text(locale)
+                            TextKey::Common1DeckCaps.text(locale)
                         },
                         None,
                         single,
@@ -301,7 +293,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         if c {
                             "2"
                         } else {
-                            TextKey::Ui2DeckCaps.text(locale)
+                            TextKey::Common2DeckCaps.text(locale)
                         },
                         None,
                         !single,
@@ -354,7 +346,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
             curve_button(p, caption, curve, true)
                 .key("header-crossfader-curve")
                 .role("button")
-                .label(TextKey::UiCrossfaderCurve.with(locale, &[caption]))
+                .label(say::HeaderCrossfaderCurve { curve: caption }.with(locale))
                 .tooltip(TooltipId::MixerCrossfaderCurve)
                 .checked(curve != 0)
                 .focusable(true)
@@ -402,10 +394,12 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
     let fx_lbl = el()
         .key(format!("header-master-deck-{deck}-fx"))
         .role("button")
-        .label(TextKey::UiDeckMasterFxBank.with(
-            state.settings.locale,
-            &[(if deck == 0 { "A" } else { "B" })],
-        ))
+        .label(
+            say::HeaderDeckMasterFxBank {
+                deck: (if deck == 0 { "A" } else { "B" }),
+            }
+            .with(state.settings.locale),
+        )
         .checked(fx_active)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -420,10 +414,12 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
     let iso_lbl = el()
         .key(format!("header-master-deck-{deck}-iso"))
         .role("button")
-        .label(TextKey::UiDeckMasterIsoBank.with(
-            state.settings.locale,
-            &[(if deck == 0 { "A" } else { "B" })],
-        ))
+        .label(
+            say::HeaderDeckMasterIsoBank {
+                deck: (if deck == 0 { "A" } else { "B" }),
+            }
+            .with(state.settings.locale),
+        )
         .checked(!fx_active)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -440,10 +436,12 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
     let mut track = row()
         .key(format!("header-master-deck-{deck}-switch"))
         .role("button")
-        .label(TextKey::UiToggleDeckMasterFxIsoBank.with(
-            state.settings.locale,
-            &[(if deck == 0 { "A" } else { "B" })],
-        ))
+        .label(
+            say::HeaderToggleDeckMasterFxIsoBank {
+                deck: (if deck == 0 { "A" } else { "B" }),
+            }
+            .with(state.settings.locale),
+        )
         .focusable(true)
         .size(28.0, 14.0)
         .px(2.0)
@@ -465,14 +463,11 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
         .key(format!("header-master-deck-{deck}-toggle"))
         .text_tooltip(
             if deck == 0 {
-                tr("Deck A side of Master", "Lado del deck A en el máster")
+                TextKey::HeaderDeckASideOfMaster.say()
             } else {
-                tr("Deck B side of Master", "Lado del deck B en el máster")
+                TextKey::HeaderDeckBSideOfMaster.say()
             },
-            Some(tr(
-                "Show this deck's effect sends or its isolator.",
-                "Muestra los envíos de efectos de este deck o su aislador.",
-            )),
+            Some(TextKey::HeaderShowThisDecksEffectSendsOr.say()),
         )
         .h(22.0)
         .gap(4.0)
@@ -524,7 +519,7 @@ pub(super) fn window_controls(
     } else {
         button(
             &WINDOW_MAXIMIZE,
-            TextKey::UiMaximize.text(locale),
+            TextKey::HeaderMaximize.text(locale),
             TooltipId::WindowMaximize,
         )
     };
@@ -534,7 +529,7 @@ pub(super) fn window_controls(
         .child(
             button(
                 &WINDOW_MINIMIZE,
-                TextKey::UiMinimize.text(locale),
+                TextKey::HeaderMinimize.text(locale),
                 TooltipId::WindowMinimize,
             )
             .on_press(|_: &mut State, tx: &mut rune::Tx| tx.minimize()),
@@ -549,7 +544,7 @@ pub(super) fn window_controls(
         .child(
             button(
                 &CLOSE,
-                TextKey::UiClose.text(locale),
+                TextKey::HeaderClose.text(locale),
                 TooltipId::WindowClose,
             )
             .hover_fill(p.red.alpha(0.4))
@@ -579,7 +574,7 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
         .child(
             workspace_key(
                 "dj-library-toggle",
-                TextKey::UiLibraryCaps.text(state.settings.locale),
+                TextKey::HeaderLibraryCaps.text(state.settings.locale),
                 &icons::LIBRARY,
                 state.library_visible,
                 p.deck_b,
@@ -590,11 +585,8 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
             )
             .keyed_tooltip(
                 ActionId::ToggleLibrary,
-                tr("Show library", "Mostrar la biblioteca"),
-                tr(
-                    "Open or close the track library.",
-                    "Abre o cierra la biblioteca de pistas.",
-                ),
+                TextKey::HeaderShowLibrary.say(),
+                TextKey::HeaderOpenOrCloseTheTrackLibrary.say(),
             )
             .on_press(State::toggle_dj_library)
             .learn_press(state, MidiAction::CrateToggle)
@@ -603,7 +595,7 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
         .child(
             workspace_key(
                 "console-toggle",
-                TextKey::UiConsoleCaps.text(state.settings.locale),
+                TextKey::HeaderConsoleCaps.text(state.settings.locale),
                 &icons::CONSOLE,
                 state.fx_visible,
                 p.amber,
@@ -611,11 +603,8 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
             )
             .keyed_tooltip(
                 ActionId::ToggleFxConsole,
-                tr("Show console", "Mostrar la consola"),
-                tr(
-                    "Open or close the console and effects rack.",
-                    "Abre o cierra la consola y el rack de efectos.",
-                ),
+                TextKey::HeaderShowConsole.say(),
+                TextKey::HeaderOpenOrCloseTheConsoleAnd.say(),
             )
             .on_press(State::toggle_fx_console)
             .key_mode_press(state, ActionId::ToggleFxConsole),
@@ -653,11 +642,8 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                     .inert()
             }))
             .text_tooltip(
-                tr("Show microphone", "Mostrar el micrófono"),
-                Some(tr(
-                    "Open or close the microphone controls.",
-                    "Abre o cierra los controles del micrófono.",
-                )),
+                TextKey::HeaderShowMicrophone.say(),
+                Some(TextKey::HeaderOpenOrCloseTheMicrophoneControls.say()),
             )
             .on_press(State::toggle_mic_panel)
             .key_mode_press(state, ActionId::ToggleMicPanel),

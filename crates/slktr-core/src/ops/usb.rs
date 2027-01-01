@@ -291,9 +291,10 @@ pub fn export_with(
         report.finish(&done);
     }
     if args.lists.contains(&UsbList::EngineDj) {
-        report
-            .warnings
-            .insert(0, TextKey::UsbEngineTrial.text(Locale::En).to_owned());
+        report.warnings.insert(
+            0,
+            TextKey::TransferUsbEngineTrial.text(Locale::En).to_owned(),
+        );
     }
     Ok(report)
 }

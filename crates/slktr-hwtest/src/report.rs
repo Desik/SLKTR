@@ -108,7 +108,7 @@ fn not_tested_titles(newest: &[&ResultRecord]) -> Vec<&'static str> {
         .iter()
         .filter(|test| audience_visible(test.audience))
         .filter(|test| !done.iter().any(|id| id.eq_ignore_ascii_case(test.id)))
-        .map(|test| test.title.en)
+        .map(|test| test.title.en())
         .collect()
 }
 
@@ -651,7 +651,7 @@ pub fn build_report(results: &[ResultRecord], gear: &Gear, now_ms: u64) -> Repor
             continue;
         };
         let title = catalog::find(&result.id)
-            .map(|test| test.title.en.to_owned())
+            .map(|test| test.title.en().to_owned())
             .unwrap_or_else(|| result.id.clone());
         lines.push(format!("{label}  {}", clean_text(&title)));
         let finished = clean_text(&result.finished);
