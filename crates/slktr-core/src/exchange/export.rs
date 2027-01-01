@@ -6,6 +6,7 @@ use super::m3u8::{self, PathMode, Rendered};
 use super::model::{ExchangeFormat, ExchangePlaylist, LibraryExchange};
 use super::warning::{WarningKind, Warnings};
 use super::{ExportReport, rekordbox, serato, traktor};
+use crate::track_meta::same_name_key;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -202,7 +203,7 @@ fn playlists(
         }
         let mut name = base.clone();
         let mut number = 1;
-        while !taken.insert(name.to_lowercase()) {
+        while !taken.insert(same_name_key(&name)) {
             number += 1;
             name = format!("{base} ({number})");
         }

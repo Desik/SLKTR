@@ -334,3 +334,37 @@ fn a_cue_before_the_start_moves_to_the_start() {
         run_export(&exchange, &target, &[], &lab.dir.0.join("backups")).unwrap();
     }
 }
+
+/// Greek has two small letters for one capital. On Windows `σασ` and `ΣΑΣ` are one file, and the
+/// second playlist used to take the place of the first.
+#[test]
+fn playlists_with_equal_names_each_get_a_file() {
+    let dir = TempDir::new();
+    let mut exchange = LibraryExchange::new(ExchangeFormat::Slktr, "Names");
+    exchange.tracks.push(ExchangeTrack {
+        path: dir.0.join("a.mp3"),
+        ..ExchangeTrack::default()
+    });
+    for name in ["ΣΑΣ", "σας", "σασ"] {
+        let mut playlist = ExchangePlaylist::new(name);
+        playlist.tracks = vec![0];
+        exchange.playlists.push(playlist);
+    }
+    let out = dir.0.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let serato = out.join("_Serato_");
+    for (format, path, folder) in [
+        (ExchangeFormat::M3u8, &out, out.clone()),
+        (ExchangeFormat::Serato, &serato, serato.join("Subcrates")),
+    ] {
+        let target = ExportTarget {
+            format,
+            path: path.clone(),
+            relative: false,
+        };
+        run_export(&exchange, &target, &[], &dir.0.join("backups")).unwrap();
+        let files = std::fs::read_dir(&folder).unwrap();
+        let files = files.filter(|entry| entry.as_ref().unwrap().path().is_file());
+        assert_eq!(files.count(), 3, "{format:?}");
+    }
+}

@@ -5,6 +5,7 @@
 //! checksum.
 
 use super::names;
+use crate::track_meta::same_name_key;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -109,7 +110,7 @@ impl Manifest {
         let mut paths = HashSet::new();
         manifest
             .lists
-            .retain(|list| paths.insert(list.path.to_lowercase()));
+            .retain(|list| paths.insert(same_name_key(&list.path)));
         let mut engine = HashSet::new();
         manifest.engine.retain(|id| engine.insert(id.clone()));
         let mut pending = HashSet::new();
@@ -159,7 +160,7 @@ impl Manifest {
 }
 
 pub(super) fn same_path(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    same_name_key(a) == same_name_key(b)
 }
 
 pub(super) fn is_music(path: &str) -> bool {

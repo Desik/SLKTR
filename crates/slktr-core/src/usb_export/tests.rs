@@ -2791,3 +2791,164 @@ fn a_mount_of_the_root_file_system_is_refused() {
         Path::new("/private/tmp/slktr-usb-export-1/drive")
     ));
 }
+
+/// The rules of Windows, macOS, Linux, FAT32 and exFAT, written apart from the code that is tested.
+fn name_works_everywhere(name: &str) -> bool {
+    let base = name.split('.').next().unwrap().trim_end().to_uppercase();
+    let port = base.strip_prefix("COM").or(base.strip_prefix("LPT"));
+    let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&&*base)
+        || port.is_some_and(|n| "0123456789¹²³".contains(n) && n.chars().count() == 1);
+    !name.is_empty()
+        && !device
+        && !name.starts_with(['.', ' '])
+        && !name.ends_with(['.', ' '])
+        && name.encode_utf16().count() <= 255
+        && name.len() <= 255
+        && !name
+            .chars()
+            .any(|c| (c as u32) < 32 || r#"<>:"/\|?*"#.contains(c))
+}
+
+#[test]
+fn no_name_can_break_a_drive() {
+    // Parts that cause trouble, put together in many ways. The same ones in every run.
+    let parts = [
+        "CON",
+        "nul",
+        "COM1",
+        "lpt9",
+        "COM¹",
+        "aux",
+        "CONIN$",
+        ".",
+        "..",
+        " ",
+        "/",
+        "\\",
+        "../",
+        "..\\",
+        ":",
+        "C:",
+        "*",
+        "?",
+        "\"",
+        "<",
+        ">",
+        "|",
+        "\0",
+        "\n",
+        "\u{7f}",
+        "\u{202e}",
+        "\u{200d}",
+        "é",
+        "e\u{301}",
+        "Σ",
+        "ς",
+        "ß",
+        "İ",
+        "ı",
+        "日本語",
+        "😀",
+        "👩\u{200d}🎤",
+        "عربي",
+        "a",
+        "B",
+        "1",
+        " (2)",
+        "mp3",
+        "~1",
+        "$",
+        "%",
+        "track",
+    ];
+    let mut seed = 0x2545_F491_u32;
+    let mut pick = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize % below
+    };
+    for _ in 0..20_000 {
+        let mut made = || -> String {
+            let count = pick(9) * if pick(20) == 0 { 30 } else { 1 };
+            (0..count).map(|_| parts[pick(parts.len())]).collect()
+        };
+        let (artist, stem, extension) = (made(), made(), made());
+        let folder = names::folder(&artist);
+        assert!(name_works_everywhere(&folder), "{artist:?} gave {folder:?}");
+        for number in [1, 2, 10_000] {
+            let file = names::file(&stem, &extension, number);
+            assert!(
+                name_works_everywhere(&file),
+                "{stem:?} . {extension:?} gave {file:?}"
+            );
+            let path = format!("SLKTR/Music/{folder}/{file}");
+            assert!(path.encode_utf16().count() < 200, "{path:?}");
+            // The next run must still see it as SLKTR's own.
+            assert!(manifest::is_music(&path), "{path:?}");
+        }
+    }
+}
+
+#[test]
+fn names_that_one_drive_sees_as_equal_all_arrive() {
+    let temp = TempDir::new();
+    let long = "x".repeat(120);
+    let stems = [
+        "ΟΔΟΣ",
+        "οδος",
+        "οδοσ",
+        "SONG",
+        "song",
+        "Song (2)",
+        "Straße",
+        "STRASSE",
+        "😀",
+        "👩\u{200d}🎤",
+        "Caf\u{e9}",
+        "Cafe\u{301}",
+        "CAFÉ",
+        "日本語",
+        &long,
+    ];
+    let mut tracks = Vec::new();
+    for (at, stem) in stems.iter().enumerate() {
+        // Each in a folder of its own, because this drive may see them as equal too.
+        let file = temp.write(&format!("music/{at}/{stem}.mp3"), format!("sound {at}"));
+        tracks.push(track(&file, "Artist", stem));
+    }
+    let everything: Vec<usize> = (0..tracks.len()).collect();
+    let lists = || {
+        vec![
+            list("ΣΑΣ", &everything),
+            list("σας", &everything),
+            list("σασ", &[0]),
+        ]
+    };
+    let root = temp.join("drive");
+    fs::create_dir_all(&root).unwrap();
+    let d = drive(&root, "exFAT");
+    let options = options_with(&[UsbList::Serato]);
+    // macOS sees the two forms of é as equal. SLKTR notices it during the copy, so the second run
+    // gives that track a number.
+    let runs = if cfg!(target_os = "macos") { 2 } else { 1 };
+    let mut report = UsbReport::default();
+    for _ in 0..runs {
+        let plan = plan_ok(library(tracks.clone(), lists()), &d, &options);
+        report = run_ok(&plan, &temp.join("backups"));
+        assert_eq!(report.stopped, None);
+    }
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+    let manifest = manifest_of(&root);
+    assert_eq!(manifest.music.len(), stems.len());
+    for (at, track) in tracks.iter().enumerate() {
+        let key = manifest::key(&track.path);
+        let music = manifest.music.iter().find(|m| m.key == key).unwrap();
+        let copy = fs::read_to_string(super::place(&root, &music.path)).unwrap();
+        assert_eq!(copy, format!("sound {at}"), "{}", music.path);
+    }
+    for (folder, count) in [("SLKTR/Playlists", 3), ("_Serato_/Subcrates", 3)] {
+        assert_eq!(files_in(&at(&root, folder)).len(), count, "{folder}");
+    }
+}

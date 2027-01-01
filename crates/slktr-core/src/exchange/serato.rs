@@ -14,7 +14,7 @@ use super::location::{LocationError, is_stream, parse_location};
 use super::model::{ExchangeFormat, ExchangePlaylist, ExchangeTrack, LibraryExchange, file_title};
 use super::warning::{WarningKind, Warnings};
 use super::{ExportReport, Lists, check_unchanged, source_info};
-use crate::track_meta::{MusicalKey, is_valid_bpm, path_cache_key};
+use crate::track_meta::{MusicalKey, is_valid_bpm, path_cache_key, same_name_key};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -680,7 +680,7 @@ impl Plan<'_> {
         let mut number = 1;
         while !self
             .taken
-            .insert(format!("{prefix}{chosen}").to_lowercase())
+            .insert(same_name_key(&format!("{prefix}{chosen}")))
         {
             number += 1;
             chosen = format!("{name} ({number})");
@@ -803,7 +803,7 @@ fn existing(subcrates: &Path) -> Result<HashMap<String, PathBuf>, String> {
         if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
             && is_crate
         {
-            found.insert(stem.to_lowercase(), path.clone());
+            found.insert(same_name_key(stem), path.clone());
         }
     }
     Ok(found)
@@ -948,7 +948,7 @@ fn prepare(exchange: &LibraryExchange, folder: &Path) -> Result<Prepared, String
         if bytes.len() as u64 > MAX_CRATE || total as u64 > MAX_DATABASE {
             return Err(format!("The crate \"{}\" is too large.", list.stem));
         }
-        let old = present.get(&list.stem.to_lowercase());
+        let old = present.get(&same_name_key(&list.stem));
         let target = old
             .cloned()
             .unwrap_or_else(|| subcrates.join(format!("{}.crate", list.stem)));

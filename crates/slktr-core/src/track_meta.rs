@@ -672,6 +672,25 @@ impl FileFingerprint {
     }
 }
 
+/// Two names with the same key can be one file on a drive that ignores capital letters.
+/// `to_lowercase` is not enough: it writes the Greek `Σ` in two ways, `σ` or `ς`, depending on the
+/// letters around it, and no drive does that.
+pub(crate) fn same_name_key(name: &str) -> String {
+    /// A drive changes one letter into one letter, so `ß` does not become `SS`.
+    fn one(mut letters: impl Iterator<Item = char>, or: char) -> char {
+        letters
+            .next()
+            .filter(|_| letters.next().is_none())
+            .unwrap_or(or)
+    }
+    name.chars()
+        .map(|c| {
+            let upper = one(c.to_uppercase(), c);
+            one(upper.to_lowercase(), upper)
+        })
+        .collect()
+}
+
 /// Normalized in-memory cache key for a track path.
 ///
 /// This is a pure string identity and never touches the filesystem, so it is safe to call while

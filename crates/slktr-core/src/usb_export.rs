@@ -26,6 +26,7 @@ use crate::exchange::{
     ExchangeFormat, ExchangePlaylist, ExchangeTrack, LibraryExchange, Lists, Warnings,
     crates_for_drive, engine_dj, engine_dj_write, playlists_for_drive, rekordbox,
 };
+use crate::track_meta::same_name_key;
 use copy::{Fault, Target, checksum};
 use manifest::{CRATES, ENGINE, MUSIC, Manifest, PLAYLISTS, REKORDBOX, Read, same_path};
 use std::collections::{HashMap, HashSet};
@@ -402,12 +403,12 @@ pub fn plan_with(
     let used: HashSet<String> = plan
         .tracks
         .iter()
-        .map(|track| track.place.to_lowercase())
+        .map(|track| same_name_key(&track.place))
         .collect();
     plan.earlier = old
         .music
         .iter()
-        .filter(|music| !used.contains(&music.path.to_lowercase()))
+        .filter(|music| !used.contains(&same_name_key(&music.path)))
         .filter(|music| place(root, &music.path).is_file())
         .count();
 
@@ -499,7 +500,7 @@ fn plan_tracks(
         .iter()
         .map(|key| {
             let music = &old.music[*by_key.get(key)?];
-            taken.insert(music.path.to_lowercase()).then_some(music)
+            taken.insert(same_name_key(&music.path)).then_some(music)
         })
         .collect();
     let file_system = drive.file_system();
@@ -605,7 +606,7 @@ fn new_place(
         let name = names::file(&stem, &extension, number);
         let path = format!("{MUSIC}/{folder}/{name}");
         number += 1;
-        if taken.contains(&path.to_lowercase()) {
+        if taken.contains(&same_name_key(&path)) {
             continue;
         }
         let at = place(root, &path);
@@ -617,7 +618,7 @@ fn new_place(
             }
             Some(_) => continue,
         };
-        taken.insert(path.to_lowercase());
+        taken.insert(same_name_key(&path));
         return (path, action);
     }
 }
@@ -753,7 +754,7 @@ fn text_lists(
             let mut number = 1;
             let clean = loop {
                 let candidate = names::file(stem, extension, number);
-                if taken.insert(candidate.to_lowercase()) {
+                if taken.insert(same_name_key(&candidate)) {
                     break candidate;
                 }
                 number += 1;
