@@ -1754,3 +1754,69 @@ fn plays_add_up_and_survive_every_save() {
     assert_eq!(db.load().unwrap().library.entries[0].title, "New title");
     assert_eq!(history(&dir), (2, Some(2_000)));
 }
+
+// ── Files of the version before ───────────────────────────────────────────────────────────
+
+/// `tests/fixtures/0.2.4` was made by the code of 0.2.4 from the same `fixture()`.
+#[test]
+fn a_library_and_settings_of_0_2_4_open_without_loss() {
+    use slktr_core::preset::{AppSettings, SoundPreset};
+    use std::io::Read;
+    let dir = TempDir::new("from-0-2-4");
+    let mut bytes = Vec::new();
+    let packed: &[u8] = include_bytes!("fixtures/0.2.4/library.db.gz");
+    flate2::read::GzDecoder::new(packed)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    std::fs::write(dir.file("library.db"), bytes).unwrap();
+    let version = |conn: &Connection| {
+        count(
+            conn,
+            "SELECT user_version FROM pragma_user_version WHERE ?1 <> ''",
+            "x",
+        )
+    };
+    assert_eq!(version(&raw(&dir)), 1, "the version of 0.2.4");
+
+    // As `fixture()` came back in 0.2.4: what belongs to one run is not saved.
+    let wanted = {
+        let now = TempDir::new("made-now");
+        let mut db = open(&now);
+        db.sync(&empty(), &fixture()).unwrap();
+        db.load().unwrap()
+    };
+    for round in 0..2 {
+        let db = open(&dir);
+        assert_same(&db.load().unwrap(), &wanted);
+        assert_eq!(version(&raw(&dir)), SCHEMA_VERSION, "round {round}");
+    }
+    // The way back: the saved copy is still a library of 0.2.4, with everything in it.
+    let back = TempDir::new("back-to-0-2-4");
+    let copy = dir.file("library.db.pre-v2").join("library.db");
+    std::fs::copy(copy, back.file("library.db")).unwrap();
+    assert_eq!(version(&raw(&back)), 1, "the copy has the old format");
+    assert_same(&open(&back).load().unwrap(), &wanted);
+
+    let old: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/0.2.4/settings.json")).unwrap();
+    let settings: AppSettings = serde_json::from_value(old.clone()).unwrap();
+    settings.validate().unwrap();
+    let now = serde_json::to_value(&settings).unwrap();
+    for (name, value) in old.as_object().unwrap() {
+        assert_eq!(&now[name], value, "{name}");
+    }
+    assert_eq!(settings.locale, slktr_core::tooltips::Locale::Es);
+
+    let text = include_str!("fixtures/0.2.4/default_preset.json");
+    let preset = SoundPreset::from_json(text).unwrap();
+    let old: serde_json::Value = serde_json::from_str(text).unwrap();
+    let values = old["parameters"].as_object().unwrap();
+    assert_eq!(preset.parameters.len(), values.len());
+    for (name, value) in values {
+        assert_eq!(
+            f64::from(preset.parameters[name]) as f32,
+            value.as_f64().unwrap() as f32,
+            "{name}"
+        );
+    }
+}

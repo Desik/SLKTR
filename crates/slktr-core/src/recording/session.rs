@@ -650,6 +650,105 @@ mod tests {
         assert_eq!(files(&folder), 1);
     }
 
+    /// A crash can leave any length of file, any part of the header wrong, and half a manifest.
+    #[test]
+    fn a_crash_at_any_point_keeps_what_was_recorded() {
+        let folder = Folder::new();
+        let mut take = start(&folder);
+        let recorded: Vec<f32> = (1..=12).map(|n| n as f32).collect();
+        take.write(&recorded).unwrap();
+        take.checkpoint().unwrap();
+        let (audio, manifest) = (take.manifest.audio.clone(), take.manifest_path.clone());
+        take.crash();
+        let (good, listed) = (fs::read(&audio).unwrap(), fs::read(&manifest).unwrap());
+        assert_eq!(good.len(), 118 + 48);
+
+        for length in 0..=good.len() {
+            fs::write(&audio, &good[..length]).unwrap();
+            fs::write(&manifest, &listed).unwrap();
+            fs::write(manifest.with_extension("json.tmp"), &listed[..length]).unwrap();
+            let found = find_unfinished(&folder.0);
+            let frames = length.saturating_sub(118) / 8;
+            assert_eq!(found.len(), usize::from(frames > 0), "{length}");
+            if let Some(take) = found.first() {
+                assert_eq!(take.frames(), frames as u64, "{length}");
+                let bytes = fs::read(take.audio_path()).unwrap();
+                assert!(bytes == good[..length], "{length}: the file was changed");
+            } else {
+                // Nothing was in it.
+                assert!(!audio.exists() && !manifest.exists(), "{length}");
+            }
+        }
+
+        // Bytes of the header that never reached the drive.
+        for at in 0..118 {
+            let mut torn = good.clone();
+            torn[at] ^= 0xFF;
+            fs::write(&audio, &torn).unwrap();
+            fs::write(&manifest, &listed).unwrap();
+            let found = find_unfinished(&folder.0);
+            match found.first() {
+                Some(take) => assert_eq!(take.frames(), 6, "{at}"),
+                // Another ID means another take. It stays as it is.
+                None => assert!((94..110).contains(&at), "{at}"),
+            }
+            assert!(fs::read(&audio).unwrap() == torn, "{at}");
+        }
+    }
+
+    /// A real file that crosses 4 GB. Only the ends are written, and the rest takes no space.
+    #[test]
+    fn a_take_past_four_gigabytes_survives_a_crash() {
+        let folder = Folder::new();
+        let mut take = start(&folder);
+        let audio = take.manifest.audio.clone();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("fsutil")
+                .args(["sparse", "setflag"])
+                .arg(&audio)
+                .output();
+            if !made.is_ok_and(|done| done.status.success()) {
+                eprintln!("not tested: this drive cannot make a sparse file");
+                return;
+            }
+        }
+        // Half a second below the limit, and then one second more.
+        let start_frames = (1_u64 << 29) - 24_000;
+        take.writer.sink().set_len(118 + start_frames * 8).unwrap();
+        take.writer.assume_frames(start_frames);
+        take.checkpoint().unwrap();
+        let samples: Vec<f32> = (0..96_000).map(|n| n as f32).collect();
+        for part in samples.chunks(9_600) {
+            take.write(part).unwrap();
+            take.checkpoint().unwrap();
+        }
+        // These never get a checkpoint.
+        take.write(&[0.25, -0.25]).unwrap();
+        take.crash();
+
+        let found = find_unfinished(&folder.0);
+        assert_eq!(found.len(), 1);
+        let frames = start_frames + 48_001;
+        assert_eq!(found[0].frames(), frames);
+        assert!(frames * 8 > 1 << 32);
+        let mut file = File::open(&audio).unwrap();
+        let header = wav::read_header(&mut file).unwrap();
+        assert!(header.rf64);
+        assert_eq!(header.data_bytes, (frames - 1) * 8, "the last checkpoint");
+        use std::io::Seek as _;
+        file.seek(io::SeekFrom::Start(118 + start_frames * 8))
+            .unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        let wanted: Vec<u8> = samples
+            .iter()
+            .chain(&[0.25, -0.25])
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        assert!(bytes == wanted, "the audio around 4 GB");
+    }
+
     #[test]
     fn owned_and_foreign_files_are_left_alone() {
         let folder = Folder::new();

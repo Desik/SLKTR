@@ -920,3 +920,60 @@ fn measure_mp3_quality() {
         }
     }
 }
+
+/// Three hours and eight minutes, more than 4 GB, as every kind of file. It needs 9 GB of space.
+/// `scripts/verify.ps1 -Package slktr-core -Filter measure_an_export_past_four_gigabytes -Measure`
+#[test]
+#[ignore = "needs 9 GB and some minutes, run it with -Measure"]
+fn measure_an_export_past_four_gigabytes() {
+    let folder = Folder::new();
+    let mut source = folder.take(48_000, 2, &[0.0; 2]);
+    let frames = (1_u64 << 29) + 4_800_000;
+    // Silence with a second of tone every ten minutes and at the end.
+    let tone: Vec<u8> = (0..48_000)
+        .flat_map(|n| {
+            let sample = (0.5 * (TAU * 440.0 * f64::from(n) / 48_000.0).sin()) as f32;
+            [sample, -sample]
+        })
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut file = File::options().write(true).open(&source.path).unwrap();
+        let starts = (0..frames - 48_000).step_by(48_000 * 600);
+        for start in starts.chain([frames - 48_000]) {
+            file.seek(SeekFrom::Start(HEAD as u64 + start * 8)).unwrap();
+            file.write_all(&tone).unwrap();
+        }
+    }
+    source.frames = frames;
+    for (label, wanted) in [
+        ("WAV float", choices(MainFormat::Wav32Float, None)),
+        ("FLAC", choices(MainFormat::Flac, None)),
+        ("MP3 V0", choices(MainFormat::Off, Some(Mp3Preset::V0))),
+    ] {
+        let started = Instant::now();
+        let mut request = folder.request(wanted);
+        request.name = label.into();
+        // The export reads each file back and compares its length.
+        let report = export(&source, &request, &ExportControl::new()).unwrap();
+        let size = fs::metadata(&report.files[0]).unwrap().len();
+        println!(
+            "{label}: {:.0} s, {size} bytes",
+            started.elapsed().as_secs_f64()
+        );
+        if label == "WAV float" {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = File::open(&report.files[0]).unwrap();
+            let info = crate::recording::wav::read_header(&mut file).unwrap();
+            assert!(info.rf64);
+            assert_eq!(info.data_bytes, frames * 8);
+            file.seek(SeekFrom::Start(info.data_offset + (frames - 48_000) * 8))
+                .unwrap();
+            let mut end = Vec::new();
+            file.read_to_end(&mut end).unwrap();
+            assert!(end == tone, "the last second");
+        }
+        fs::remove_file(&report.files[0]).unwrap();
+    }
+}

@@ -1,0 +1,153 @@
+{
+  "schema_version": 2,
+  "theme": "matte",
+  "layout": "single_deck",
+  "console_mode": "dj",
+  "sampler_hidden": true,
+  "output_device": "Made-up Output",
+  "deck_a_input_device": null,
+  "deck_b_input_device": null,
+  "mic_input_device": "Made-up Mic",
+  "phones_output": "off",
+  "audio_routing": {
+    "master": {
+      "pair": "1/2"
+    },
+    "booth_gain_tenth_db": 0,
+    "decks": [
+      {
+        "pair": "1/2",
+        "mode": "live"
+      },
+      {
+        "pair": "3/4",
+        "mode": "live"
+      }
+    ],
+    "mic": {
+      "pair": "1/2",
+      "mode": "live"
+    }
+  },
+  "dvs": [
+    {
+      "mode": "int",
+      "format": "serato_vinyl_a",
+      "riaa": "line",
+      "input_gain_tenths_db": 0,
+      "threshold_tenths_db": -420,
+      "lead_in_tenths_sec": 0,
+      "swap_channels": false,
+      "on_signal_loss": "fallback_int",
+      "hold_ms": 300,
+      "auto_relock": true,
+      "lead_in_offset_secs": 0.0
+    },
+    {
+      "mode": "int",
+      "format": "serato_vinyl_a",
+      "riaa": "line",
+      "input_gain_tenths_db": 0,
+      "threshold_tenths_db": -420,
+      "lead_in_tenths_sec": 0,
+      "swap_channels": false,
+      "on_signal_loss": "fallback_int",
+      "hold_ms": 300,
+      "auto_relock": true,
+      "lead_in_offset_secs": 0.0
+    }
+  ],
+  "dvs_enabled": true,
+  "check_for_updates": false,
+  "recording_folder": "/made-up/recordings",
+  "midi": {
+    "input_port": "Made-up Controller",
+    "output_port": null,
+    "feedback_enabled": true,
+    "soft_takeover": true,
+    "active_preset": "Made-up",
+    "learn_fourteen_bit": true,
+    "learn_relative": null
+  },
+  "key_notation": "standard",
+  "library_sidebar_width": 301,
+  "queue_panel_width": 333,
+  "tooltip_mode": "detailed",
+  "locale": "es",
+  "fx_preset_favorites": {
+    "echo": [
+      "Default"
+    ]
+  },
+  "waveform_view": "mono",
+  "waveform_shape": "bars",
+  "waveform_color_preset": "rgb_classic",
+  "waveform_custom_colors": {
+    "made-up": [
+      [
+        1,
+        2,
+        3
+      ],
+      [
+        4,
+        5,
+        6
+      ],
+      [
+        7,
+        8,
+        9
+      ],
+      [
+        10,
+        11,
+        12
+      ]
+    ]
+  },
+  "waveform_ghost_opacity_pct": 41,
+  "isolator_mode": "sound_system",
+  "deck_knob_mode": [
+    "gain",
+    "gain"
+  ],
+  "skin_id": "made-up-skin",
+  "deck_mixer": {
+    "custom_crossovers": null,
+    "default_pitch_range": "pct8",
+    "crossfader_curve": "blend",
+    "crossfader_cut_in_pct": 7.5,
+    "vinyl_start_ms": 444,
+    "vinyl_brake_ms": 555,
+    "split_mono_cue": true
+  },
+  "layout_config": {
+    "mirrored_decks": false,
+    "unit_slots": [
+      "tape_echo",
+      "reverb",
+      "dub_filter",
+      "aux_punch",
+      "dub_siren",
+      "mic"
+    ],
+    "full_rows": [
+      "library",
+      "fx_rack",
+      "sampler"
+    ],
+    "show_fx_rack": true,
+    "show_sampler": true,
+    "show_library": true,
+    "show_mic": false
+  },
+  "keybinds": {
+    "overrides": {}
+  },
+  "performance": {
+    "waveform_fps_cap": "fps60",
+    "reduce_when_minimized": true,
+    "pause_hidden_previews": true
+  }
+}

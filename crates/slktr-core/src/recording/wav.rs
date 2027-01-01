@@ -474,6 +474,63 @@ mod tests {
         assert_eq!(writer.sink.length, 118 + (last + 1) * 8);
     }
 
+    /// A program that ends at any write leaves a header that can be read, also while the take
+    /// becomes RF64. The sizes are those of before or after.
+    #[test]
+    fn a_crash_at_any_write_around_four_gigabytes_leaves_a_readable_header() {
+        struct Crash {
+            file: Virtual,
+            writes_left: usize,
+        }
+        impl Write for Crash {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.writes_left == 0 {
+                    return Err(io::ErrorKind::Other.into());
+                }
+                self.writes_left -= 1;
+                self.file.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Crash {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                self.file.seek(to)
+            }
+        }
+
+        let last = (u64::from(u32::MAX) - 1 - 110) / 8;
+        let mut finished = false;
+        for writes in 0..32 {
+            let sink = Crash {
+                file: Virtual::new(u64::MAX),
+                writes_left: usize::MAX,
+            };
+            let mut writer = TakeWriter::new(sink, stereo(), ID).unwrap();
+            writer.assume_frames(last);
+            writer.update_header().unwrap();
+            writer.sink.writes_left = writes;
+            writer.write(&[0.5; 20]).unwrap();
+            let whole = writer.flush().and_then(|()| writer.update_header()).is_ok();
+
+            let info = read_header(&mut writer.sink.file).unwrap();
+            assert_eq!(
+                (info.take_id, info.data_offset),
+                (Some(ID), 118),
+                "{writes}"
+            );
+            let (before, after) = (last * 8, (last + 10) * 8);
+            assert!(
+                info.data_bytes == before || info.data_bytes == after,
+                "{writes}: {info:?}"
+            );
+            assert!(!whole || (info.rf64 && info.data_bytes == after));
+            finished = whole;
+        }
+        assert!(finished, "the last round had room for every write");
+    }
+
     #[test]
     fn six_channel_take_is_extensible_rf64_from_the_start() {
         let format = TakeFormat {

@@ -1232,6 +1232,148 @@ fn measure_multitrack_cost() {
     }
 }
 
+/// Mixes at the speed of a real sound card: alone, and while a multitrack take goes to the drive and
+/// another take is exported. SLKTR itself does not record during an export, so this is harder than
+/// a real set. `scripts/verify.ps1 -Package slktr -Filter measure_mixing_next_to -Measure`
+#[test]
+#[ignore = "timing, run it with -Measure"]
+fn measure_mixing_next_to_a_recording_and_an_export() {
+    use slktr_core::recording::export::{
+        ExportChoices, ExportControl, ExportRequest, Mp3Preset, export,
+    };
+    use slktr_core::recording::{ActiveTake, NewTake, TakeFormat};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const SECONDS: u64 = 20;
+    let dir = std::env::temp_dir().join(format!("slktr-mixing-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    let take = |channels: u16| {
+        ActiveTake::create(NewTake {
+            manifest_dir: dir.clone(),
+            audio_dir: dir.clone(),
+            format: TakeFormat {
+                sample_rate: 48_000,
+                channels,
+            },
+        })
+        .unwrap()
+    };
+    let mut old = take(2);
+    let mut noise = 0x2545_F491_u32;
+    for _ in 0..600 {
+        let second: Vec<f32> = (0..96_000)
+            .map(|_| {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                (noise as f32 / u32::MAX as f32 - 0.5) * 0.5
+            })
+            .collect();
+        old.write(&second).unwrap();
+    }
+    let (old, error) = old.finish();
+    assert_eq!(error, None);
+
+    let period = Duration::from_secs_f64(BLOCK_FRAMES as f64 / 48_000.0);
+    let blocks = SECONDS as usize * 48_000 / BLOCK_FRAMES;
+    for busy in [false, true] {
+        let (mut mixer, mut block) = live_mixer(48_000);
+        busy_graph(mixer.params());
+        let mic = mic_tone();
+        let done = AtomicBool::new(false);
+        let control = ExportControl::gentle();
+        let mut times = Vec::with_capacity(blocks);
+        let mut capture = busy.then(|| mixer.begin_capture(true, 480_000));
+        std::thread::scope(|scope| {
+            let writer = capture.as_mut().map(|capture| {
+                let (done, mut new) = (&done, take(6));
+                scope.spawn(move || {
+                    let mut frames = 0;
+                    loop {
+                        let last = done.load(Ordering::Acquire);
+                        let samples = capture.read();
+                        new.write(&samples).unwrap();
+                        frames += samples.len() / 6;
+                        new.checkpoint().unwrap();
+                        if last {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    assert_eq!(capture.counts(), (frames as u64, 0), "nothing is lost");
+                    let (new, error) = new.finish();
+                    assert_eq!((new.frames(), error), (frames as u64, None));
+                    new.discard().unwrap();
+                })
+            });
+            let exporter = busy.then(|| {
+                let request = ExportRequest {
+                    folder: dir.join("out"),
+                    name: "long".into(),
+                    choices: ExportChoices {
+                        mp3: Some(Mp3Preset::V0),
+                        ..ExportChoices::default()
+                    },
+                    encoder: Default::default(),
+                    replace: true,
+                };
+                let (source, control, done) = (old.source(), &control, &done);
+                // Again and again, so that an export runs the whole time.
+                scope.spawn(move || {
+                    let mut finished = 0;
+                    while !done.load(Ordering::Acquire) {
+                        match export(&source, &request, control) {
+                            Ok(_) => finished += 1,
+                            Err(error) => {
+                                assert!(done.load(Ordering::Acquire), "{error:?}");
+                            }
+                        }
+                    }
+                    finished
+                })
+            });
+            let started = Instant::now();
+            for n in 0..blocks {
+                let due = started + period * n as u32;
+                while Instant::now() < due {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                mixer.push_mic(&mic);
+                let start = Instant::now();
+                mixer.render_block(&mut block);
+                times.push(start.elapsed());
+            }
+            // No check before this: the other threads wait for it.
+            done.store(true, Ordering::Release);
+            control.cancel();
+            if let Some(exporter) = exporter {
+                println!("exports finished meanwhile: {}", exporter.join().unwrap());
+            }
+            if let Some(writer) = writer {
+                writer.join().unwrap();
+            }
+        });
+        let late = times.iter().filter(|time| **time > period).count();
+        times.sort();
+        let at = |part: f64| times[((blocks - 1) as f64 * part) as usize].as_secs_f64() * 1e3;
+        println!(
+            "{}: middle {:.3} ms, 99.9 % {:.3} ms, slowest {:.3} ms of {:.3} ms, {late} late of {blocks}",
+            if busy {
+                "recording and exporting"
+            } else {
+                "alone"
+            },
+            at(0.5),
+            at(0.999),
+            at(1.0),
+            period.as_secs_f64() * 1e3,
+        );
+    }
+    drop(old);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The live render loop must never take a blocking mutex: optional key-lock slots use
 /// `try_lock`, the recorder uses lock-free rings, and the core DSP has no locks at all.
 #[test]

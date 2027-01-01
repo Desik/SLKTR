@@ -1029,3 +1029,70 @@ fn a_mark_that_cannot_be_used_is_not_one_that_was_removed() {
         assert_eq!(dropped.warnings.count(kind), 1);
     }
 }
+
+/// A library far larger than usual goes through everything once.
+/// `scripts/verify.ps1 -Package slktr-core -Filter measure_a_large_library -Measure`
+#[test]
+#[ignore = "takes long, run it with -Measure"]
+fn measure_a_large_library() {
+    const TRACKS: usize = 50_000;
+    let mut lab = Lab::new();
+    let mut started = std::time::Instant::now();
+    let mut step = |name: &str| {
+        println!("{name}: {:.1} s", started.elapsed().as_secs_f64());
+        started = std::time::Instant::now();
+    };
+    let tracks = (0..TRACKS)
+        .map(|n| full(lab.song(&format!("{}/{n}.mp3", n % 500)), &n.to_string()))
+        .collect();
+    step("make the files");
+    let mut source = lab.source("large.xml", tracks);
+    for n in 0..1_000 {
+        let mut list = ExchangePlaylist::new(format!("List {n}"));
+        list.tracks = (0..200).map(|at| (n * 131 + at * 7) % TRACKS).collect();
+        source.playlists.push(list);
+    }
+    let added = lab.merge(&source).summary.added;
+    assert_eq!(added, TRACKS);
+    step("first import");
+    let again = lab.merge(&source).summary;
+    assert_eq!((again.added, again.updated), (0, 0));
+    step("the same import again");
+    let config = lab.dir.0.join("config");
+    let backup = crate::backup::snapshot(&config, &lab.dir.0.join("backups"), true).unwrap();
+    step("backup as ZIP");
+    let before = lab.db.load().unwrap();
+    step("load");
+    lab.run("DELETE FROM tracks WHERE rowid % 2 = 0");
+    crate::backup::restore(&config, &backup).unwrap();
+    step("restore");
+    let after = LibraryDb::open(&config.join("library.db")).unwrap();
+    let back = after.load().unwrap();
+    assert_eq!(back.library.entries.len(), TRACKS);
+    assert!(back.library.entries == before.library.entries);
+    assert!(back.library.virtual_crates == before.library.virtual_crates);
+    assert!(back.analysis == before.analysis);
+    step("compare");
+    let everything = ExportSelection::Everything;
+    let library = export_library(&after, "SLKTR", &everything, GO).unwrap();
+    assert_eq!(library.tracks.len(), TRACKS);
+    let backups = lab.dir.0.join("backups");
+    for (format, name) in [
+        (ExchangeFormat::Rekordbox, "out.xml"),
+        (ExchangeFormat::Traktor, "out.nml"),
+        (ExchangeFormat::Serato, "out/_Serato_"),
+        (ExchangeFormat::M3u8, "lists"),
+    ] {
+        let path = lab.dir.0.join(name);
+        if path.extension().is_none() {
+            std::fs::create_dir_all(&path).unwrap();
+        }
+        let target = ExportTarget {
+            format,
+            path,
+            relative: false,
+        };
+        run_export(&library, &target, &[], &backups).unwrap();
+        step(&format!("export {format:?}"));
+    }
+}
