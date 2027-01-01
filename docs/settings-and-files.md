@@ -55,7 +55,7 @@ Open Settings and choose **Appearance**.
 Under **INTERFACE**:
 
 - **TOOLTIPS:** **DETAILED** shows the name, an explanation and the shortcut. **SIMPLE** leaves out the explanation. **OFF** shows nothing.
-- **EN** or **ES:** English or Spanish. This changes the tooltips only. The buttons stay in English.
+- **EN** or **ES:** English or Spanish. The language changes while SLKTR is open. Common booth labels such as Cue, Loop, BPM and Sync keep their usual names.
 - **Key notation:** how the library and decks show musical keys. **Standard** shows names such as Am, **Camelot** shows numbers such as 8A, and **Open Key** shows numbers such as 1m.
 
 **Reset appearance** puts back the normal skin, waveforms, tooltips, language and key names.
