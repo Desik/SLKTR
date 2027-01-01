@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### USB drives
+
+- Copy music and M3U8 playlists to a USB drive. Add Rekordbox XML, Serato crates or both. Check space, changed names and player compatibility before copying. Resume after a stop without copying unchanged tracks again.
+
 ### Recording
 
 - **Record sets of any length.** The three-minute limit is gone. SLKTR writes to the drive while you play, until the drive is almost full.

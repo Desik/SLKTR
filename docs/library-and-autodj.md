@@ -139,6 +139,16 @@ Serato keeps hot cues and loops inside the music files. **Cues in music files** 
 
 The last page shows the result for each file.
 
+## Copy crates to a USB drive
+
+1. Open **IMPORT AND EXPORT**, choose **EXPORT**, then **USB DRIVE**. Choose everything or select crates.
+2. Check the drive name and free space. Use **SEARCH AGAIN** if the drive is missing. SLKTR leaves out the system drive. A fixed external disk must be identified as USB.
+3. M3U8 playlists come with the music. Check **REKORDBOX XML**, **SERATO** or both for extra lists. An existing Serato library from another program disables **SERATO**. Rekordbox XML leaves the PIONEER folder alone.
+4. Open the counts under **CHECK** to see missing tracks, renamed files and tracks that older players may skip. SLKTR does not convert the music. FAT32 cannot hold a file of 4 GB or more.
+5. Choose **COPY**. **HIDE** leaves the copy running. After **CANCEL** or a disconnection, reconnect the same drive and choose **GO ON**.
+
+SLKTR reads your originals and checks each copy. It skips unchanged tracks and leaves earlier copies on the drive when you drop a crate. Keep changes made by another program unless you want to replace them. Replacing a track loses edits on the drive. SLKTR saves copies of replaced lists on the computer. Wait for **COPY COMPLETE** before ejecting the drive through your operating system.
+
 ## Check your library
 
 Open Settings, choose **Library** and click **RUN SCAN** under **LIBRARY HEALTH**. The scan shows when it last ran and counts missing files, empty or unreadable files, groups of identical audio files, library records that point to missing entries, and unreadable copies of saved cover art. The scan changes nothing.

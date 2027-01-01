@@ -266,7 +266,7 @@ Linux:
 }
 ```
 
-The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, and tooltip mode and language; start, stop, mark and check a recording; check for updates; scan, analyze, search, tag, check, back up and restore your library; import from and export to other DJ programs; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, recording, tooltip settings and update tools need SLKTR to be open. Library tools work without it. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) for all 57 tools and 3 resources.
+The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, and tooltip mode and language; start, stop, mark and check a recording; check for updates; scan, analyze, search, tag, check, back up and restore your library; copy crates to a USB drive, import from and export to other DJ programs; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, recording, tooltip settings and update tools need SLKTR to be open. Library tools work without it. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) for all 58 tools and 3 resources.
 
 It comes with some safeguards:
 

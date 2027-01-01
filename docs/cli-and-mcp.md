@@ -333,6 +333,19 @@ slktr-cli smart-crates list
 slktr-cli smart-crates eval "140 Steppers" --limit 50
 ```
 
+### Copy crates to a USB drive
+
+Run `slktr-cli usb export --list-drives` to list drives. Check the drive and crate first, then repeat with `--apply` to copy.
+
+```text
+slktr-cli usb export E:/ --crate "Roots" --rekordbox --serato
+slktr-cli usb export E:/ --crate "Roots" --rekordbox --serato --apply
+```
+
+Without `--crate`, the command selects everything. M3U8 is always included. Use `--replace-lists` or `--replace-tracks` only after reviewing changes on the drive. Replacing tracks loses edits made to those copies. Only the CLI offers `--engine-dj`. It creates an experimental database that no real player has confirmed. Use a spare drive.
+
+The assistant tool `slktr_usb_export` checks first. Its optional `lists` are `rekordbox` and `serato`. Copying needs `apply: true`. Replacing changed lists or tracks needs separate permission through `replace_lists` or `replace_tracks`.
+
 ### Back up, import and export
 
 Use `--dry-run` first. It shows what would change and changes nothing. Then run the same command without it.
@@ -427,7 +440,7 @@ By default, SLKTR uses a local per-user pipe/socket with no open network port. T
 | `slktr://crates` | Static crates and their track counts. |
 | `slktr://smart-crates` | Smart Crates, their rules, and live matching track counts. |
 
-### MCP tools (57 total)
+### MCP tools (58 total)
 
 Every tool validates arguments strictly (unknown keys are refused) and declares read/change/overwrite annotations.
 
@@ -445,7 +458,7 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 | **MIDI presets** | `slktr_midi_preset_list`, `slktr_midi_preset_load`, `slktr_midi_preset_save` |
 | **Recording** | `slktr_record_start`, `slktr_record_stop`, `slktr_record_status`, `slktr_record_marker` |
 | **Equipment tests** | `slktr_test_list`, `slktr_test_start`, `slktr_test_view`, `slktr_test_answer`, `slktr_test_wait`, `slktr_test_finish` |
-| **Library** | `slktr_library_search`, `slktr_library_tag`, `slktr_library_scan`, `slktr_library_analyze`, `slktr_library_health`, `slktr_library_backup`, `slktr_library_backups`, `slktr_library_restore`, `slktr_library_import`, `slktr_library_export` |
+| **Library** | `slktr_library_search`, `slktr_library_tag`, `slktr_library_scan`, `slktr_library_analyze`, `slktr_library_health`, `slktr_library_backup`, `slktr_library_backups`, `slktr_library_restore`, `slktr_library_import`, `slktr_library_export`, `slktr_usb_export` |
 | **Crates & Smart Crates** | `slktr_crates_list`, `slktr_crates_show`, `slktr_smart_crates_list`, `slktr_smart_crates_eval`, `slktr_smart_crates_save` |
 
 ### Safeguards and background tools
