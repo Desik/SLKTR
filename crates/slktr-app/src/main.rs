@@ -2095,6 +2095,7 @@ impl State {
             dvs::apply_dvs_preview_env(&mut state);
             staging::apply_smart_crate_stage_env(&mut state);
             staging::apply_footer_stage_env(&mut state);
+            staging::apply_ask_stage_env(&mut state);
             staging::apply_export_stage_env(&mut state);
             staging::apply_transfer_stage_env(&mut state);
             #[cfg(debug_assertions)]
@@ -9608,7 +9609,7 @@ impl State {
         }
 
         let latest_mic_state = self.engine.mic_input_state();
-        if latest_mic_state != self.mic_input_status {
+        if latest_mic_state != self.mic_input_status && !mic_stage_enabled() {
             self.mic_input_status = latest_mic_state;
             changed = true;
         }
@@ -10777,6 +10778,16 @@ fn action_label(action: MidiAction) -> TextKey {
             mode: slktr_core::audio::dvs::DvsMode::Thru,
         } => TextKey::StatusActionDeckBDVSTHRU,
     }
+}
+
+#[cfg(debug_assertions)]
+fn mic_stage_enabled() -> bool {
+    staging::mic_stage_enabled()
+}
+
+#[cfg(not(debug_assertions))]
+fn mic_stage_enabled() -> bool {
+    false
 }
 
 #[cfg(debug_assertions)]

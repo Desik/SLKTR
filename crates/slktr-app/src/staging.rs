@@ -78,6 +78,26 @@ pub(crate) fn apply_live_preview_env(state: &mut State) {
     state.live_preset_active[0] = Some(3);
 }
 
+/// True while `SLKTR_STAGE_MIC=fallback` shows a made-up microphone, so the real state does not
+/// replace it. Headless only.
+pub(crate) fn mic_stage_enabled() -> bool {
+    rune::is_headless() && std::env::var("SLKTR_STAGE_MIC").is_ok_and(|value| value == "fallback")
+}
+
+/// `SLKTR_STAGE_ASK=exit` shows the question before SLKTR closes, and `SLKTR_STAGE_MIC=fallback` a
+/// microphone that took the place of another one. Headless only.
+pub(crate) fn apply_ask_stage_env(state: &mut State) {
+    if !rune::is_headless() {
+        return;
+    }
+    if mic_stage_enabled() {
+        state.mic_input_status = CaptureState::open("USB Microphone", false, true);
+    }
+    if std::env::var("SLKTR_STAGE_ASK").is_ok_and(|value| value == "exit") {
+        state.ask(PendingModal::Exit);
+    }
+}
+
 /// Snapshot / verification hook: `SLKTR_DJ_STAGE=1` launches headless in DJ Mode with both
 /// decks populated (140 BPM / 8A + 71.5 BPM / 8B), beatgrids, colored hot cues, loop overlay,
 /// realistic GR/meters and independent L/R clip state. Headless only.
