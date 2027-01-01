@@ -24,14 +24,6 @@ impl ChevronDirection {
             Self::Down => &CHEVRON_DOWN,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Left => "Previous preset",
-            Self::Right => "Next preset",
-            Self::Down => "Open preset menu",
-        }
-    }
 }
 
 pub fn chevron(direction: ChevronDirection, size: f32, color: Color) -> El {

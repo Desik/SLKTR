@@ -20,8 +20,10 @@ use slktr_core::exchange::{
     apply_import, export_library, library_hosts, plan_export, plan_marks, preview_import,
     read_for_import, recognize, recorded_sources, run_export, source_key, write_file_marks,
 };
-use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
 use slktr_core::i18n::tr;
+use slktr_core::say;
 use slktr_ui::scrollbar::ScrollBarState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -617,7 +619,7 @@ impl State {
             return;
         }
         if self.editor().is_some() {
-            self.status = "Close the open window first.".into();
+            self.status = TextKey::SayCloseTheOpenWindowFirst.into();
             return;
         }
         if !self.transfer.in_footer() {
@@ -979,12 +981,14 @@ impl State {
 
     fn start_search(&mut self) {
         self.transfer_job(|state| {
-            state.start_library_read("Reading imports", recorded_sources, |state, sources| {
-                match sources {
+            state.start_library_read(
+                TextKey::JobReadingImports,
+                recorded_sources,
+                |state, sources| match sources {
                     Ok(sources) => state.start_detection(sources),
                     Err(error) => state.transfer_job_refused(error),
-                }
-            })
+                },
+            )
         });
     }
 
@@ -1099,15 +1103,19 @@ impl State {
     fn start_read(&mut self) {
         let run = self.transfer.run;
         self.transfer_job(|state| {
-            state.start_library_read("Reading library", library_hosts, move |state, hosts| {
-                if state.transfer.run != run {
-                    return;
-                }
-                match hosts {
-                    Ok(hosts) => state.spawn_read(hosts),
-                    Err(error) => state.transfer.fail(Tab::Import, error),
-                }
-            })
+            state.start_library_read(
+                TextKey::JobReadingLibrary,
+                library_hosts,
+                move |state, hosts| {
+                    if state.transfer.run != run {
+                        return;
+                    }
+                    match hosts {
+                        Ok(hosts) => state.spawn_read(hosts),
+                        Err(error) => state.transfer.fail(Tab::Import, error),
+                    }
+                },
+            )
         });
     }
 
@@ -1150,7 +1158,7 @@ impl State {
         let (run, cancel) = (self.transfer.run, self.transfer.cancel.clone());
         self.transfer_job(|state| {
             state.start_library_read(
-                "Comparing libraries",
+                TextKey::JobComparing,
                 move |db| {
                     let cancelled = || cancel.load(Ordering::Relaxed);
                     preview_import(db, (*exchange).clone(), &options, &cancelled)
@@ -1300,7 +1308,7 @@ impl State {
         let agreed = import.agreed;
         self.transfer_job(|state| {
             state.start_checked_library_mutation(
-                "Importing library",
+                TextKey::JobImporting,
                 move |db| {
                     let mut preview = preview_import(db, (*exchange).clone(), &options, &|| false)?;
                     let now = Review::of(&preview);
@@ -1357,7 +1365,7 @@ impl State {
                 }
             }
             Err(error) => {
-                self.log_library_fault("Import failed", &error);
+                self.log_library_fault(TextKey::SayImportFailed, &error);
                 self.transfer.fail(Tab::Import, error);
                 self.tell_when_hidden("The import stopped.", "La importación se detuvo.");
             }
@@ -1366,10 +1374,15 @@ impl State {
 
     pub(crate) fn choose_import_file(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions::new()
-            .filter("DJ libraries", &ExchangeFormat::import_extensions())
-            .filter_label("DJ libraries");
+            .filter(
+                TextKey::DialogDjLibraries.text(self.settings.locale),
+                &ExchangeFormat::import_extensions(),
+            )
+            .filter_label(TextKey::DialogDjLibraries.text(self.settings.locale));
         let options = FileDialogOptions {
-            title: "Choose the library of a DJ program".into(),
+            title: TextKey::DialogChooseDjFile
+                .text(self.settings.locale)
+                .into(),
             ..options
         };
         tx.open_file(options, State::import_dialog_closed);
@@ -1377,7 +1390,9 @@ impl State {
 
     pub(crate) fn choose_import_folder(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions {
-            title: "Choose the folder of a DJ program".into(),
+            title: TextKey::DialogChooseDjFolder
+                .text(self.settings.locale)
+                .into(),
             ..Default::default()
         };
         tx.open_folder(options, State::import_dialog_closed);
@@ -1493,7 +1508,7 @@ impl State {
         let in_use = export.has_cues().then(|| self.files_in_use(false));
         self.transfer_job(|state| {
             state.start_library_read(
-                "Planning export",
+                TextKey::JobPlanningExport,
                 move |db| plan(db, &target, &selection, in_use).map(|(_, planned, _)| planned),
                 move |state, planned| {
                     let export = &mut state.transfer.export;
@@ -1561,7 +1576,7 @@ impl State {
         self.transfer_job(|state| {
             let wanted = target.clone();
             state.start_library_read(
-                "Preparing export",
+                TextKey::JobPreparingExport,
                 move |db| plan(db, &wanted, &selection, in_use),
                 move |state, plan| match plan {
                     Err(error) => state.transfer.fail(Tab::Export, error),
@@ -1643,16 +1658,14 @@ impl State {
         let export = &self.transfer.export;
         let format = export.format;
         let title = match format {
-            ExchangeFormat::Rekordbox => "Save as Rekordbox XML",
-            ExchangeFormat::Traktor => "Save as Traktor NML",
-            ExchangeFormat::Serato => {
-                "Choose the Music folder or the drive with your _Serato_ folder"
-            }
-            _ => "Choose a folder for the playlist files",
+            ExchangeFormat::Rekordbox => TextKey::UiSaveRekordbox,
+            ExchangeFormat::Traktor => TextKey::UiSaveTraktor,
+            ExchangeFormat::Serato => TextKey::UiChooseSerato,
+            _ => TextKey::UiChoosePlaylistFolder,
         };
         let start = export.path().and_then(|path| path.parent());
         let options = FileDialogOptions {
-            title: title.into(),
+            title: title.text(self.settings.locale).into(),
             directory: start.filter(|folder| folder.is_dir()).map(Path::to_owned),
             ..Default::default()
         };
@@ -1694,7 +1707,7 @@ impl State {
             _ => done.folder().to_owned(),
         };
         if let Err(error) = recording::export::show_folder(&folder) {
-            self.status = Text::from(format!("Could not open the folder: {error}"));
+            self.status = say!(TextKey::SayCouldNotOpenTheFolder, reason(&error));
         }
     }
 }

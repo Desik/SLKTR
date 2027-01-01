@@ -18,7 +18,7 @@ use crate::overlays::Popover;
 use crate::{PendingModal, State};
 use rune::{Color, Cursor, El, col, el, row};
 use slktr_core::i18n::TextKey;
-use slktr_core::tooltips::TooltipId;
+use slktr_core::tooltips::{Locale, TooltipId};
 
 /// Popover card width; right-aligned to the trigger and clamped inside the window. Wide enough
 /// for the AUTO type-list descriptions to read on one line while keeping the MIX rows balanced.
@@ -46,17 +46,19 @@ fn section(p: &Palette, caption: &str, body: El) -> El {
 /// One row of the AUTO popover's automation-type list. Selection is carried by a tinted fill,
 /// a crisp full-perimeter amber border and amber title — never a vertical side-accent strip.
 fn type_row(
+    locale: Locale,
     p: &Palette,
     key: &'static str,
     option: AutomixType,
     description: &'static str,
     active: bool,
 ) -> El {
+    let title = option.label().text(locale);
     col()
         .key(key)
         .role("button")
-        .label(option.label())
-        .dynamic_tooltip(option.label(), Some(description.to_owned()))
+        .label(title)
+        .dynamic_tooltip(title, Some(description.to_owned()))
         .checked(active)
         .focusable(true)
         .w_full()
@@ -82,7 +84,7 @@ fn type_row(
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| state.set_automix_type(option))
         .child(label(
-            option.label(),
+            title,
             TYPE_TITLE_FONT,
             800.0,
             if active { p.amber } else { p.ink },
@@ -131,7 +133,7 @@ fn auto_card(state: &State, p: &Palette) -> El {
                 ),
             ]
             .map(|(option, key, description)| {
-                type_row(p, key, option, description, automix == option)
+                type_row(locale, p, key, option, description, automix == option)
             }),
         );
 
@@ -193,11 +195,16 @@ fn auto_card(state: &State, p: &Palette) -> El {
 
     let next_label = state.autodj.next_label(state);
     let footer = row().w_full().items_center().gap(6.0).child(
-        mono(next_label.clone(), 9.0, 700.0, p.ink)
-            .dynamic_tooltip(next_label, None)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
+        mono(
+            next_label.get(state.settings.locale).to_owned(),
+            9.0,
+            700.0,
+            p.ink,
+        )
+        .text_tooltip(next_label, None)
+        .truncate()
+        .grow(1.0)
+        .min_w(0.0),
     );
 
     popover_shell("auto-popover", p, POPOVER_W)
@@ -281,17 +288,21 @@ fn mix_card(state: &State, p: &Palette) -> El {
         ]
         .into_iter()
         .map(|(option, key)| {
+            let caption = match option {
+                BpmMatchWindow::Off => TextKey::SwitchOff.text(state.settings.locale),
+                _ => option.label(),
+            };
             popover_segmented_button(
                 p,
                 key,
-                option.label(),
+                caption,
                 bpm_window == option,
                 p.green,
                 move |state: &mut State| state.set_bpm_match(option),
             )
             .grow(1.0)
             .min_w(0.0)
-            .tooltip_with_note(TooltipId::MixSettings, option.label())
+            .tooltip_with_note(TooltipId::MixSettings, caption)
         }),
     );
 

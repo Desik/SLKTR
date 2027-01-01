@@ -1,10 +1,11 @@
 //! Dates and failure reasons as a person would say them.
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{Text, TextKey, reason};
+use slktr_core::say;
 use slktr_core::tooltips::Locale;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-const SEE_LOG: &str = "Open Diagnostics to see the details.";
+const SEE_LOG: TextKey = TextKey::SayOpenDiagnosticsToSeeTheDetails;
 
 thread_local! {
     /// Today's local date and when it was read. SLKTR can stay open past midnight.
@@ -47,23 +48,23 @@ fn relative_to(locale: Locale, saved: &str, today: &str) -> String {
 }
 
 /// One plain sentence for an error that may name files, internal steps or system codes.
-pub(super) fn plain_reason(error: &str) -> String {
+pub(super) fn plain_reason(error: &str) -> Text {
     // A failed rollback leaves the originals somewhere only this error knows.
     if let Some((_, folder)) = error.split_once("Recovery folder: ") {
-        return format!("Your original files are in {folder}. {SEE_LOG}");
+        return say!(TextKey::SayYourOriginalFilesAreIn, folder, SEE_LOG);
     }
-    if let Some(reason) = system_code(error).and_then(system_reason) {
-        return reason.to_owned();
+    if let Some(known) = system_code(error).and_then(system_reason) {
+        return known.into();
     }
     let lower = error.to_lowercase();
     if lower.contains("restart slktr") {
-        return "Restart SLKTR before you make changes.".into();
+        return TextKey::SayRestartSlktrBeforeYouMakeChanges.into();
     }
     if lower.contains("database is locked") || lower.contains("lock configuration") {
-        return "Another program is using the library. Close it and try again.".into();
+        return TextKey::SayAnotherProgramIsUsingTheLibrary.into();
     }
     if lower.contains("database or disk is full") {
-        return "The drive is full.".into();
+        return TextKey::SayTheDriveIsFull.into();
     }
     if [
         "integrity",
@@ -74,7 +75,7 @@ pub(super) fn plain_reason(error: &str) -> String {
     .iter()
     .any(|sign| lower.contains(sign))
     {
-        return "The library file is damaged or is not from SLKTR.".into();
+        return TextKey::SayTheLibraryFileIsDamagedOr.into();
     }
     // Messages written for people have no "step: cause" chain and name no internals.
     let technical = error.is_empty()
@@ -86,7 +87,7 @@ pub(super) fn plain_reason(error: &str) -> String {
     }
     let mut letters = error.trim_end_matches('.').chars();
     let first = letters.next().into_iter().flat_map(char::to_uppercase);
-    format!("{}.", first.chain(letters).collect::<String>())
+    reason(&format!("{}.", first.chain(letters).collect::<String>()))
 }
 
 fn system_code(error: &str) -> Option<i32> {
@@ -94,16 +95,14 @@ fn system_code(error: &str) -> Option<i32> {
     code.split_once(')')?.0.parse().ok()
 }
 
-fn system_reason(code: i32) -> Option<&'static str> {
+fn system_reason(code: i32) -> Option<TextKey> {
     Some(match (cfg!(windows), code) {
-        (true, 2 | 3) | (false, 2) => "A file or folder could not be found.",
-        (true, 5) | (false, 1 | 13) => "SLKTR is not allowed to use that file or folder.",
-        (true, 19) | (false, 30) => "The drive is write-protected.",
-        (true, 21) => "The drive is not ready.",
-        (true, 32 | 33) | (false, 16) => {
-            "Another program is using the file. Close it and try again."
-        }
-        (true, 39 | 112) | (false, 28) => "The drive is full.",
+        (true, 2 | 3) | (false, 2) => TextKey::SayAFileOrFolderCouldNot,
+        (true, 5) | (false, 1 | 13) => TextKey::SaySlktrIsNotAllowedToUse,
+        (true, 19) | (false, 30) => TextKey::SayTheDriveIsWriteProtected,
+        (true, 21) => TextKey::SayTheDriveIsNotReady,
+        (true, 32 | 33) | (false, 16) => TextKey::SayAnotherProgramIsUsingTheFile,
+        (true, 39 | 112) | (false, 28) => TextKey::SayTheDriveIsFull,
         _ => return None,
     })
 }
@@ -131,7 +130,7 @@ mod tests {
 
         #[cfg(windows)]
         assert_eq!(
-            plain_reason("create backup destination: The device is not ready. (os error 21)"),
+            plain_reason("create backup destination: The device is not ready. (os error 21)").en(),
             "The drive is not ready."
         );
         for (error, shown) in [
@@ -155,14 +154,21 @@ mod tests {
                 "lock configuration for backup or restore: held",
                 "Another program is using the library. Close it and try again.",
             ),
-            ("prepare snapshot: odd (os error 9999)", SEE_LOG),
-            ("Unexpected size for C:\\x", SEE_LOG),
-            ("", SEE_LOG),
+            (
+                "prepare snapshot: odd (os error 9999)",
+                SEE_LOG.text(Locale::En),
+            ),
+            ("Unexpected size for C:\\x", SEE_LOG.text(Locale::En)),
+            ("", SEE_LOG.text(Locale::En)),
         ] {
-            assert_eq!(plain_reason(error), shown, "{error}");
+            assert_eq!(plain_reason(error).en(), shown, "{error}");
         }
         let rollback =
             plain_reason("disk. Rollback failed: x (os error 5). Recovery folder: C:\\keep");
-        assert!(rollback.starts_with("Your original files are in C:\\keep."));
+        assert!(
+            rollback
+                .en()
+                .starts_with("Your original files are in C:\\keep.")
+        );
     }
 }

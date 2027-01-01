@@ -2,6 +2,8 @@
 use super::*;
 use crate::library_io::LibraryJob;
 use slktr_core::backup::{self, BackupPreview};
+use slktr_core::i18n::TextKey;
+use slktr_core::say;
 use slktr_core::track_meta::path_cache_key;
 use std::path::Path;
 
@@ -48,13 +50,15 @@ impl State {
 
     pub(crate) fn care_backup(&mut self, tx: &mut rune::Tx) {
         if self.library_job_busy() {
-            self.care_status("Wait for the current library job to finish.");
+            self.care_status(TextKey::SayWaitForTheCurrentLibraryJob);
             return;
         }
 
         let zipped = self.care.zipped;
         let options = rune::FileDialogOptions {
-            title: "Choose where to save the backup".into(),
+            title: TextKey::SayChooseWhereToSaveTheBackup
+                .text(self.settings.locale)
+                .into(),
             ..Default::default()
         };
         tx.open_folder(options, move |state: &mut State, result, _| match result {
@@ -62,36 +66,47 @@ impl State {
                 let result =
                     state.start_library_backup(destination, zipped, |state, result| match result {
                         Ok(path) => {
-                            state.care_status(format!("Backup saved to {}.", path.display()));
+                            state.care_status(say!(
+                                TextKey::SayBackupSavedTo,
+                                path.display().to_string()
+                            ));
                             state.remember_backup_folder(&path);
                         }
-                        Err(error) => state.care_fault("Backup failed", &error),
+                        Err(error) => state.care_fault(TextKey::SayBackupFailed, &error),
                     });
-                state.care_job_status(result, "Creating backup…", "Backup failed");
+                state.care_job_status(result, TextKey::SayCreatingBackup, TextKey::SayBackupFailed);
             }
-            Ok(None) => state.care_status("Backup cancelled."),
-            Err(error) => state.care_fault("Could not choose a backup destination", &error),
+            Ok(None) => state.care_status(TextKey::SayBackupCancelled),
+            Err(error) => state.care_fault(TextKey::SayCouldNotChooseABackupDestination, &error),
         });
     }
 
     pub(crate) fn care_restore(&mut self, zipped: bool, tx: &mut rune::Tx) {
         if self.library_job_busy() {
-            self.care_status("Wait for the current library job to finish.");
+            self.care_status(TextKey::SayWaitForTheCurrentLibraryJob);
             return;
         }
 
         let dialog = rune::FileDialogOptions {
-            title: "Choose a backup to restore".into(),
+            title: TextKey::SayChooseABackupToRestore
+                .text(self.settings.locale)
+                .into(),
             ..Default::default()
         };
         let chosen =
             |state: &mut State, result: rune::FileDialogResult, _: &mut rune::Tx| match result {
                 Ok(Some(source)) => state.preview_care_restore(source),
-                Ok(None) => state.care_status("Backup selection cancelled."),
-                Err(error) => state.care_fault("Could not choose a backup", &error),
+                Ok(None) => state.care_status(TextKey::SayBackupSelectionCancelled),
+                Err(error) => state.care_fault(TextKey::SayCouldNotChooseABackup, &error),
             };
         if zipped {
-            tx.open_file(dialog.filter("ZIP archives", &["zip"]), chosen);
+            tx.open_file(
+                dialog.filter(
+                    TextKey::CareZipArchives.text(self.settings.locale),
+                    &["zip"],
+                ),
+                chosen,
+            );
         } else {
             tx.open_folder(dialog, chosen);
         }
@@ -101,26 +116,34 @@ impl State {
     pub(crate) fn preview_care_restore(&mut self, source: PathBuf) {
         let preview_source = source.clone();
         let result = self.start_library_read(
-            "Checking backup",
+            TextKey::SayCheckingBackup,
             move |_| backup::preview(&preview_source),
             move |state, result| match result {
                 Ok(preview) => {
                     let review = restore_review(&source, preview);
-                    state.care_status("Backup ready to review.");
+                    state.care_status(TextKey::SayBackupReadyToReview);
                     state.show_review(review, Action::Restore(source));
                 }
-                Err(error) => state.care_fault("Could not read backup", &error),
+                Err(error) => state.care_fault(TextKey::SayCouldNotReadBackup, &error),
             },
         );
-        self.care_job_status(result, "Checking backup…", "Could not read backup");
+        self.care_job_status(
+            result,
+            TextKey::SayCheckingBackupNow,
+            TextKey::SayCouldNotReadBackup,
+        );
     }
 
     pub(super) fn apply_restore(&mut self, source: PathBuf) {
         let result = self.start_library_restore(source, |state, result| match result {
-            Ok(()) => state.care_status("Backup restored."),
-            Err(error) => state.care_fault("Restore failed", &error),
+            Ok(()) => state.care_status(TextKey::SayBackupRestored),
+            Err(error) => state.care_fault(TextKey::SayRestoreFailed, &error),
         });
-        self.care_job_status(result, "Restoring backup…", "Restore failed");
+        self.care_job_status(
+            result,
+            TextKey::SayRestoringBackup,
+            TextKey::SayRestoreFailed,
+        );
     }
 }
 
@@ -129,38 +152,44 @@ fn restore_review(source: &std::path::Path, preview: BackupPreview) -> Review {
     let folders = preview.folder_count;
     let (settings, warning) = if preview.has_settings {
         (
-            "Included",
-            "Replaces your current library, app settings and custom keybinds.",
+            TextKey::CareIncluded,
+            TextKey::SayReplacesYourCurrentLibraryAppSettings,
         )
     } else {
-        ("Absent", "Replaces your current library.")
+        (TextKey::CareAbsent, TextKey::SayReplacesYourCurrentLibrary)
     };
     Review {
         kind: Kind::Restore,
-        title: "REVIEW BACKUP RESTORE".into(),
-        subtitle: "Check the backup and what it will replace.".into(),
+        title: TextKey::SayReviewBackupRestore.into(),
+        subtitle: TextKey::SayCheckTheBackupAndWhatIt.into(),
         path: source.display().to_string(),
         detail: preview.saved_at.unwrap_or_default(),
         rows: vec![
             ReviewRow {
-                name: "Library database".into(),
-                target: format!(
-                    "{tracks} {} · {folders} {}",
-                    if tracks == 1 { "track" } else { "tracks" },
-                    if folders == 1 { "folder" } else { "folders" },
-                ),
+                name: TextKey::SayLibraryDatabase.into(),
+                target: {
+                    let mut target =
+                        repair::counted(tracks, TextKey::CareTrackOne, TextKey::CareTrackMany);
+                    target.push(" · ");
+                    target.push(repair::counted(
+                        folders,
+                        TextKey::CareFolderOne,
+                        TextKey::CareFolderMany,
+                    ));
+                    target
+                },
                 ..Default::default()
             },
             ReviewRow {
-                name: "App settings and custom keybinds".into(),
+                name: TextKey::SayAppSettingsAndCustomKeybinds.into(),
                 target: settings.into(),
                 ..Default::default()
             },
         ],
-        summary: String::new(),
+        summary: Text::default(),
         warning: warning.into(),
-        footer: "Audio files stay on disk.".into(),
-        apply: "RESTORE BACKUP".into(),
+        footer: TextKey::SayAudioFilesStayOnDisk.into(),
+        apply: TextKey::SayRestoreBackup.into(),
         enabled: true,
     }
 }

@@ -3,6 +3,8 @@
 use super::*;
 use slktr_core::backup::{automatic_snapshot, restore, snapshot};
 use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::say;
 
 type Completion = Box<dyn FnOnce(&mut State) + Send>;
 type Operation = Box<dyn FnOnce(Result<&mut LibraryStore, String>) -> Completion + Send>;
@@ -10,7 +12,7 @@ type Operation = Box<dyn FnOnce(Result<&mut LibraryStore, String>) -> Completion
 pub(super) struct Maintenance {
     operation: Option<Operation>,
     replaces_library: bool,
-    label: &'static str,
+    label: TextKey,
 }
 
 impl Maintenance {
@@ -92,7 +94,7 @@ impl State {
 
     fn start_maintenance<T: Send + 'static>(
         &mut self,
-        label: &'static str,
+        label: TextKey,
         replaces_library: bool,
         work: impl FnOnce(&mut LibraryStore) -> Result<T, String> + Send + 'static,
         done: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
@@ -127,7 +129,11 @@ impl State {
             replaces_library,
             label,
         });
-        self.status = Text::from(format!("{label}…"));
+        self.status = {
+            let mut working = Text::from(label);
+            working.push("…");
+            working
+        };
         self.view_dirty = true;
         Ok(())
     }
@@ -184,7 +190,7 @@ impl State {
             if job.replaces_library {
                 self.persistence.save = SaveState::Unavailable;
             }
-            self.status = Text::from(format!("{} failed: {fault}", job.label));
+            self.status = say!(TextKey::SayFailed, job.label, reason(fault));
         }
     }
 
@@ -197,7 +203,7 @@ impl State {
     ) -> Result<(), String> {
         let file = self.library_file()?;
         self.start_maintenance(
-            "Backing up library",
+            TextKey::JobBackingUp,
             false,
             move |_| snapshot(config_dir(&file)?, &destination, zipped),
             done,
@@ -207,7 +213,7 @@ impl State {
     /// Runs a read-only operation against the flushed database, e.g. a health scan.
     pub(crate) fn start_library_read<T: Send + 'static>(
         &mut self,
-        label: &'static str,
+        label: TextKey,
         work: impl FnOnce(&LibraryDb) -> Result<T, String> + Send + 'static,
         done: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
     ) -> Result<(), String> {
@@ -218,7 +224,7 @@ impl State {
     /// can finish some writes before failing. Use a transaction for all-or-nothing changes.
     pub(crate) fn start_library_mutation<T: Send + 'static>(
         &mut self,
-        label: &'static str,
+        label: TextKey,
         work: impl FnOnce(&mut LibraryDb) -> Result<T, String> + Send + 'static,
         done: impl FnOnce(&mut Self, Result<T, String>) + Send + 'static,
     ) -> Result<(), String> {
@@ -250,7 +256,7 @@ impl State {
         N: Send + 'static,
     >(
         &mut self,
-        label: &'static str,
+        label: TextKey,
         check: impl FnOnce(&LibraryDb) -> Result<Checked<P, N>, String> + Send + 'static,
         work: impl FnOnce(&mut LibraryDb, P) -> Result<T, String> + Send + 'static,
         done: impl FnOnce(&mut Self, Result<Checked<T, N>, String>) + Send + 'static,
@@ -293,7 +299,7 @@ impl State {
         let file = self.library_file()?;
         let reload_settings = file == LibraryDb::default_path();
         self.start_maintenance(
-            "Restoring library",
+            TextKey::JobRestoring,
             true,
             move |store| {
                 let dir = config_dir(&file)?;
@@ -337,7 +343,7 @@ impl State {
 
     pub(crate) fn snapshot_before_library_change(
         &mut self,
-        label: &'static str,
+        label: TextKey,
         done: impl FnOnce(&mut Self, Result<(), String>) + Send + 'static,
     ) -> Result<(), String> {
         // In-memory tests have no durable library to protect.

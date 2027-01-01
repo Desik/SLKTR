@@ -15,7 +15,8 @@ use crate::params::{ParamId, format_gain_db};
 use crate::{DropdownId, State};
 use rune::{Color, Cursor, Drag, El, Live, col, el, row};
 use slktr_core::actions::ActionId;
-use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::say;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use std::path::PathBuf;
@@ -230,14 +231,14 @@ fn sample_pad(state: &State, index: usize) -> El {
             if loaded {
                 format!("Pad {:02}: {name}", index + 1)
             } else {
-                format!("Pad {:02}: empty", index + 1)
+                TextKey::UiPadEmpty.with(state.settings.locale, &[&format!("{:02}", index + 1)])
             },
         )
         .role("button")
         .label(if loaded {
             format!("Pad {:02}: {name}", index + 1)
         } else {
-            format!("Pad {:02}: empty", index + 1)
+            TextKey::UiPadEmpty.with(state.settings.locale, &[&format!("{:02}", index + 1)])
         })
         .focusable(true)
         .w(0.0)
@@ -304,7 +305,7 @@ fn sample_pad(state: &State, index: usize) -> El {
         .on_secondary_press(
             move |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
                 state.select_pad(index);
-                state.status = Text::from(format!("Editing pad {:02}.", index + 1));
+                state.status = say!(TextKey::StatusEditingPad, format!("{:02}", index + 1));
             },
         )
         .learn_arm(state, MidiAction::TriggerPad(index))
@@ -318,11 +319,11 @@ fn sample_pad(state: &State, index: usize) -> El {
                 .child(
                     label(
                         if loading {
-                            "LOADING…"
+                            TextKey::UiLoadingCaps.text(state.settings.locale)
                         } else if loaded {
                             name
                         } else {
-                            "+ LOAD"
+                            TextKey::UiLoadCaps.text(state.settings.locale)
                         },
                         TYPE_META,
                         550.0,
@@ -377,7 +378,7 @@ fn inspector_header(state: &State, p: &Palette, selected: usize) -> El {
     let loading = state.sample_loads.pad_is_loading(selected);
     let cueing = state.pad_cue_active == Some(selected);
     let (caption, color) = if loading {
-        ("LOADING…", p.amber)
+        (TextKey::UiLoadingCaps.text(state.settings.locale), p.amber)
     } else if name.is_empty() {
         ("empty", p.dim)
     } else {
@@ -421,23 +422,31 @@ fn inspector_header(state: &State, p: &Palette, selected: usize) -> El {
                         state.toggle_pad_cue(selected)
                     })
                     .dynamic_tooltip(
-                        "Cue pad",
-                        Some("Hear this pad in your headphones.".to_owned()),
+                        TextKey::UiCuePad.text(state.settings.locale),
+                        Some(
+                            TextKey::UiHearThisPadInYourHeadphones
+                                .text(state.settings.locale)
+                                .to_owned(),
+                        ),
                     ),
                 )
                 .child(
                     bay_button_tx(
                         p,
                         "load-pad",
-                        "LOAD",
+                        TextKey::LibraryColumnLoad.text(state.settings.locale),
                         false,
                         p.green,
                         false,
                         move |state, tx| choose_sample(tx, state.selected_pad),
                     )
                     .dynamic_tooltip(
-                        "Load sample",
-                        Some("Choose a sound file for this pad.".to_owned()),
+                        TextKey::UiLoadSample.text(state.settings.locale),
+                        Some(
+                            TextKey::UiChooseASoundFileForThis
+                                .text(state.settings.locale)
+                                .to_owned(),
+                        ),
                     ),
                 )
                 .child(
@@ -500,7 +509,7 @@ fn waveform(state: &State, p: &Palette) -> El {
     let mut well = el()
         .key("pad-waveform")
         .role("slider")
-        .label(format!("Pad {:02} start", selected + 1))
+        .label(TextKey::UiPadStart.with(state.settings.locale, &[&format!("{:02}", selected + 1)]))
         .focusable(true)
         .w_full()
         .min_w(0.0)
@@ -600,7 +609,10 @@ fn waveform(state: &State, p: &Palette) -> El {
                     .fill(p.bg.alpha(0.85))
                     .inert()
                     .child(mono(
-                        format!("START {}", start_readout(duration, ratio)),
+                        TextKey::UiStartCaps.with(
+                            state.settings.locale,
+                            &[&(start_readout(duration, ratio)).to_string()],
+                        ),
                         8.5,
                         750.0,
                         p.amber,
@@ -628,7 +640,7 @@ fn waveform(state: &State, p: &Palette) -> El {
                     .center()
                     .inert()
                     .child(el().px(6.0).py(1.0).fill(p.bg).child(label(
-                        "DROP OR CLICK TO LOAD SAMPLE",
+                        TextKey::UiDropOrClickToLoadSample.text(state.settings.locale),
                         9.0,
                         650.0,
                         p.muted,
@@ -701,8 +713,12 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
             )
             .learn_arm(state, play_mode)
             .dynamic_tooltip(
-                "One shot",
-                Some("Play the sound once per press.".to_owned()),
+                TextKey::UiOneShot.text(state.settings.locale),
+                Some(
+                    TextKey::UiPlayTheSoundOncePerPress
+                        .text(state.settings.locale)
+                        .to_owned(),
+                ),
             ),
         )
         .child(
@@ -711,8 +727,12 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
             })
             .learn_arm(state, play_mode)
             .dynamic_tooltip(
-                "Loop",
-                Some("Repeat the sound until you stop it.".to_owned()),
+                TextKey::UiLoop.text(state.settings.locale),
+                Some(
+                    TextKey::UiRepeatTheSoundUntilYouStop
+                        .text(state.settings.locale)
+                        .to_owned(),
+                ),
             ),
         )
         .learn_face(super::learn::selection(state, play_mode));
@@ -729,7 +749,7 @@ fn edit_bay(state: &State, p: &Palette, width: f32, extra_height: f32) -> El {
     let start = inspector_knob(
         state,
         "pad-start",
-        "START",
+        TextKey::UiStartCaps2.text(state.settings.locale),
         ParamId::SAMPLE_START[selected],
         amber_accent,
         knob_size,
@@ -802,27 +822,49 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
         .fill(p.well)
         .border(1.0, p.line)
         .child(
-            seg_button(p, "sampler-direct", "DIRECT", !through, p.amber, |state| {
-                if state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
-                    state.toggle_sampler_through_kills();
-                }
-            })
+            seg_button(
+                p,
+                "sampler-direct",
+                TextKey::UiDirectCaps.text(state.settings.locale),
+                !through,
+                p.amber,
+                |state| {
+                    if state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
+                        state.toggle_sampler_through_kills();
+                    }
+                },
+            )
             .learn_arm(state, ParamId::SAMPLER_THROUGH_KILLS)
             .dynamic_tooltip(
-                "Direct",
-                Some("Send samples past the isolator cuts.".to_owned()),
+                TextKey::UiDirect.text(state.settings.locale),
+                Some(
+                    TextKey::UiSendSamplesPastTheIsolatorCuts
+                        .text(state.settings.locale)
+                        .to_owned(),
+                ),
             ),
         )
         .child(
-            seg_button(p, "sampler-thru", "THRU KILLS", through, p.amber, |state| {
-                if !state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
-                    state.toggle_sampler_through_kills();
-                }
-            })
+            seg_button(
+                p,
+                "sampler-thru",
+                TextKey::UiThruKillsCaps.text(state.settings.locale),
+                through,
+                p.amber,
+                |state| {
+                    if !state.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
+                        state.toggle_sampler_through_kills();
+                    }
+                },
+            )
             .learn_arm(state, ParamId::SAMPLER_THROUGH_KILLS)
             .dynamic_tooltip(
-                "Through kills",
-                Some("Send samples through the isolator cuts.".to_owned()),
+                TextKey::UiThroughKills.text(state.settings.locale),
+                Some(
+                    TextKey::UiSendSamplesThroughTheIsolatorCuts
+                        .text(state.settings.locale)
+                        .to_owned(),
+                ),
             ),
         )
         .learn_face(super::learn::selection(
@@ -860,45 +902,61 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                             bay_button_tx(
                                 p,
                                 "sample-kit-new",
-                                "NEW",
+                                TextKey::UiNewCaps.text(state.settings.locale),
                                 false,
                                 p.green,
                                 false,
-                                |_, tx| super::actions::new_sample_kit(tx),
+                                |state, tx| {
+                                    super::actions::new_sample_kit(state.settings.locale, tx)
+                                },
                             )
                             .dynamic_tooltip(
-                                "New sample kit",
-                                Some("Start an empty set of pads.".to_owned()),
+                                TextKey::UiNewSampleKit.text(state.settings.locale),
+                                Some(
+                                    TextKey::UiStartAnEmptySetOfPads
+                                        .text(state.settings.locale)
+                                        .to_owned(),
+                                ),
                             ),
                         )
                         .child(
                             bay_button_tx(
                                 p,
                                 "sample-kit-load",
-                                "LOAD",
+                                TextKey::LibraryColumnLoad.text(state.settings.locale),
                                 false,
                                 p.blue,
                                 false,
-                                |_, tx| super::actions::load_sample_kit(tx),
+                                |state, tx| {
+                                    super::actions::load_sample_kit(state.settings.locale, tx)
+                                },
                             )
                             .dynamic_tooltip(
-                                "Load sample kit",
-                                Some("Open a saved set of pads.".to_owned()),
+                                TextKey::UiLoadSampleKit.text(state.settings.locale),
+                                Some(
+                                    TextKey::UiOpenASavedSetOfPads
+                                        .text(state.settings.locale)
+                                        .to_owned(),
+                                ),
                             ),
                         )
                         .child(
                             bay_button_tx(
                                 p,
                                 "sample-kit-save",
-                                "SAVE",
+                                TextKey::RecordSave.text(state.settings.locale),
                                 false,
                                 p.blue,
                                 false,
                                 |state, tx| super::actions::save_sample_kit_as(state, tx),
                             )
                             .dynamic_tooltip(
-                                "Save sample kit",
-                                Some("Save these pads as a kit.".to_owned()),
+                                TextKey::UiSaveSampleKit.text(state.settings.locale),
+                                Some(
+                                    TextKey::UiSaveThesePadsAsAKit
+                                        .text(state.settings.locale)
+                                        .to_owned(),
+                                ),
                             ),
                         )
                         .child(
@@ -912,8 +970,12 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                                 State::reset_sample_kit,
                             )
                             .dynamic_tooltip(
-                                "Reset sample kit",
-                                Some("Go back to the built-in pads.".to_owned()),
+                                TextKey::UiResetSampleKit.text(state.settings.locale),
+                                Some(
+                                    TextKey::UiGoBackToTheBuiltIn
+                                        .text(state.settings.locale)
+                                        .to_owned(),
+                                ),
                             ),
                         ),
                 )
@@ -921,20 +983,24 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
                     bay_button(
                         p,
                         "sampler-edit-mode",
-                        "EDIT PAD",
+                        TextKey::UiEditPadCaps.text(state.settings.locale),
                         state.pad_edit_mode,
                         p.amber,
                         true,
                         State::toggle_pad_edit_mode,
                     )
                     .dynamic_tooltip(
-                        "Edit pads",
-                        Some("Touch a pad to select it without playing it.".to_owned()),
+                        TextKey::UiEditPads.text(state.settings.locale),
+                        Some(
+                            TextKey::UiTouchAPadToSelectIt
+                                .text(state.settings.locale)
+                                .to_owned(),
+                        ),
                     ),
                 )
                 .child(label(
                     if state.pad_edit_mode {
-                        "TOUCH PAD TO SELECT"
+                        TextKey::UiTouchPadToSelectCaps.text(state.settings.locale)
                     } else {
                         "16 PADS"
                     },
@@ -947,21 +1013,30 @@ pub(crate) fn sampler_panel(state: &State, extra_height: f32, edit_width: f32) -
             row()
                 .items_center()
                 .gap(8.0)
-                .child(label("ROUTE", TYPE_META, 700.0, p.dim))
+                .child(label(
+                    TextKey::UiRouteCaps.text(state.settings.locale),
+                    TYPE_META,
+                    700.0,
+                    p.dim,
+                ))
                 .child(route_switch)
                 .child(
                     bay_button(
                         p,
                         "sampler-stop-all",
-                        "STOP PADS",
+                        TextKey::UiStopPadsCaps.text(state.settings.locale),
                         false,
                         p.red,
                         true,
                         State::stop_all_samples,
                     )
                     .dynamic_tooltip(
-                        "Stop all pads",
-                        Some("Stop every pad that is playing.".to_owned()),
+                        TextKey::KeyActionStopPads.text(state.settings.locale),
+                        Some(
+                            TextKey::UiStopEveryPadThatIsPlaying
+                                .text(state.settings.locale)
+                                .to_owned(),
+                        ),
                     )
                     .key_mode_press(state, ActionId::SamplerStopPads),
                 ),

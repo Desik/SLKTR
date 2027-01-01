@@ -24,6 +24,7 @@ use slktr_core::exchange::{
     TrackAction, Warnings,
 };
 use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -185,7 +186,7 @@ fn tall(state: &State, scroll: &ScrollBarState, height: f32, content: El) -> El 
         p,
         scroll,
         "transfer-page",
-        "Import and export scroll bar",
+        TextKey::UiImportAndExportScrollBar.text(state.settings.locale),
         col()
             .key("transfer-page")
             .w_full()
@@ -235,12 +236,12 @@ fn source_row(look: Look, name: &str, detail: &str, end: impl IntoIterator<Item 
 }
 
 fn review_button(look: Look, key: String, format: ExchangeFormat, path: &Path, tone: Tone) -> El {
+    let locale = look.locale;
     let path = path.to_owned();
     small_button(look.p, key, TextKey::TransferReview.text(look.locale), tone)
-        .label(format!(
-            "Review {} {}",
-            program(look.locale, format),
-            path.display()
+        .label(TextKey::UiReview.with(
+            locale,
+            &[(program(look.locale, format)), &path.display().to_string()],
         ))
         .tooltip(TooltipId::TransferReview)
         .on_press(move |state: &mut State| state.import_source(format, path.clone(), false))
@@ -481,6 +482,7 @@ fn bar() -> El {
 
 /// One number of the review. It opens its list when there is something in it.
 fn figure(look: Look, count: usize, name: &str, color: Color, list: Option<ListKind>) -> El {
+    let locale = look.locale;
     let p = look.p;
     let color = if count == 0 { p.muted } else { color };
     let cell = row()
@@ -496,7 +498,7 @@ fn figure(look: Look, count: usize, name: &str, color: Color, list: Option<ListK
                 format!("transfer-list-{kind:?}"),
                 name,
                 color,
-                format!("Show {count} {name}"),
+                TextKey::LibraryShowCount.with(locale, &[&count.to_string(), name]),
             )
             .on_press(move |state: &mut State| state.show_import_tracks(kind)),
         ),
@@ -960,7 +962,7 @@ fn track_list(state: &State, look: Look, list: &Listing) -> El {
             p,
             &state.transfer.list_scroll,
             "transfer-tracks",
-            "Track list scroll bar",
+            TextKey::CareTrackScrollbar.text(state.settings.locale),
             rows,
         ))
 }
@@ -1445,7 +1447,9 @@ fn exported_page(state: &State, look: Look, done: &Exported) -> El {
                     "transfer-copies".into(),
                     TextKey::TransferCopiesOfTheReplacedCrates.text(look.locale),
                     p.muted,
-                    "Open the folder with the copies of the replaced crates".into(),
+                    TextKey::UiOpenTheFolderWithTheCopies
+                        .text(state.settings.locale)
+                        .into(),
                 )
                 .on_press(|state: &mut State| state.open_transfer_folder(true)),
             ),
@@ -1516,7 +1520,7 @@ fn exported_page(state: &State, look: Look, done: &Exported) -> El {
         p,
         &state.transfer.list_scroll,
         "transfer-results",
-        "Result scroll bar",
+        TextKey::UiResultScrollBar.text(state.settings.locale),
         list,
     ))
 }
@@ -1662,7 +1666,7 @@ fn crate_list(state: &State, look: Look, setup: &Setup) -> El {
                     p,
                     &state.transfer.crate_scroll,
                     "transfer-crates",
-                    "Crate list scroll bar",
+                    TextKey::UiCrateListScrollBar.text(state.settings.locale),
                     list,
                 )),
         )
@@ -1950,7 +1954,7 @@ fn export_footer(look: Look, setup: &Setup) -> El {
         let text = TextKey::TransferChooseAtLeastOneCrate.text(look.locale);
         (text.into(), p.amber)
     } else if let Plan::Failed(error) = &setup.plan {
-        (error.clone(), p.amber)
+        (reason(error).get(look.locale).to_owned(), p.amber)
     } else if many > 0 {
         let what = replaced_name(look, setup, many);
         let text = pick(
@@ -2092,7 +2096,7 @@ pub(super) fn cues_question(state: &State) -> (String, String, String) {
         alone.push(format!(
             "{} {}",
             number(locale, on_deck),
-            pick(locale, "on a deck", "en un deck")
+            pick(locale, "on a deck", "en un plato")
         ));
     }
     if missing > 0 {
@@ -2106,7 +2110,7 @@ pub(super) fn cues_question(state: &State) -> (String, String, String) {
         locale,
         "SLKTR writes hot cues and loops into them. A cue in the same slot is replaced. Sound and \
          other tags stay the same. There is no undo.",
-        "SLKTR escribe en ellos hot cues y loops. Un cue en el mismo lugar se reemplaza. El sonido \
+        "SLKTR escribe en ellos hot cues y loops. Un cue con el mismo número se reemplaza. El sonido \
          y las demás etiquetas no cambian. No se puede deshacer.",
     )
     .to_owned();
@@ -2168,7 +2172,7 @@ pub(super) fn usb_tracks_question(state: &State) -> (String, String, String) {
         locale,
         "Changes another program made to these copies are lost. The music on this computer stays as it is."
             .to_owned(),
-        "Se pierden los cambios que otro programa hizo en estas copias. La música de este equipo sigue igual."
+        "Se pierden los cambios que otro programa hizo en estas copias. La música de esta computadora sigue igual."
             .to_owned(),
     );
     let caption = pick(
@@ -2236,7 +2240,10 @@ pub(super) fn footer_chip(state: &State) -> Option<El> {
         row()
             .key("transfer-footer")
             .role("button")
-            .label(format!("{text}. Open the import and export window"))
+            .label(
+                TextKey::UiOpenTheImportAndExportWindow
+                    .with(state.settings.locale, &[&text.to_string()]),
+            )
             .focusable(true)
             .press_on_return()
             .h(22.0)
@@ -2561,7 +2568,7 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
         .child(footer);
     Some(editor_overlay(
         "transfer-overlay",
-        "Import and export",
+        TextKey::UiImportAndExport.text(state.settings.locale),
         card,
         window_controls,
     ))

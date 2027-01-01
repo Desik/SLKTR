@@ -5,6 +5,8 @@ use super::*;
 use crate::importers::TrackMove;
 use slktr_core::backup::{BackupFile, recent};
 use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::say;
 use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -521,8 +523,8 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "unknown fault".into())
 }
 
-fn save_failed_text(error: &str, seconds: u64) -> String {
-    format!("Could not save library: {error}. Trying again in {seconds} s.")
+fn save_failed_text(error: Text, seconds: u64) -> Text {
+    say!(TextKey::StatusLibrarySaveRetry, error, seconds)
 }
 
 impl State {
@@ -580,7 +582,7 @@ impl State {
             Err(error) => {
                 let (retry, seconds) = self.persistence.back_off();
                 self.persistence.save.abandon(retry);
-                self.status = Text::from(save_failed_text(&error, seconds));
+                self.status = save_failed_text(reason(&error), seconds);
                 false
             }
         }
@@ -593,14 +595,14 @@ impl State {
                 let awaited = self.persistence.save.finish(version, true, Instant::now());
                 let recovered = awaited && std::mem::take(&mut self.persistence.failures) > 0;
                 if recovered {
-                    self.status = "Library saved.".into();
+                    self.status = TextKey::SayLibrarySaved.into();
                 }
                 recovered
             }
             Err(error) => {
                 let (retry, seconds) = self.persistence.back_off();
                 self.persistence.save.finish(version, false, retry);
-                self.status = Text::from(save_failed_text(error, seconds));
+                self.status = save_failed_text(reason(&error), seconds);
                 true
             }
         }
@@ -610,13 +612,13 @@ impl State {
     /// a save that always crashes cannot spin.
     fn library_worker_died(&mut self, fault: &str) {
         eprintln!("slktr library: worker stopped: {fault}");
-        self.status = Text::from(if self.persistence.save.is_unsaved() {
+        self.status = if self.persistence.save.is_unsaved() {
             let (retry, seconds) = self.persistence.back_off();
             self.persistence.save.abandon(retry);
-            save_failed_text(&format!("the library worker stopped ({fault})"), seconds)
+            save_failed_text(say!(TextKey::SayTheLibraryWorkerStopped, fault), seconds)
         } else {
-            format!("The library worker stopped ({fault}). It restarts when needed.")
-        });
+            say!(TextKey::SayTheLibraryWorkerStoppedItRestarts, &fault)
+        };
         self.fail_ipc_reload("Library worker stopped");
         self.finish_relink(Err("the library worker stopped".into()));
         self.fail_library_maintenance(fault);
@@ -633,7 +635,7 @@ impl State {
     #[cfg(test)]
     pub(crate) fn flush_library_save_now(&mut self) -> bool {
         if self.library_job_busy() {
-            self.status = "Wait for the library job to finish.".into();
+            self.status = TextKey::SayWaitForTheLibraryJobTo.into();
             return false;
         }
         if !self.persistence.save.can_save() {

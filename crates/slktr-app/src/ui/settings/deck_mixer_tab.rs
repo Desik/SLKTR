@@ -15,8 +15,10 @@ use crate::ui::theme::{
 };
 use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Cursor, Drag, El, Phase, Shape, Tx, WheelEvent, canvas_with, col, el, row};
-use slktr_core::i18n::{Text, TextKey};
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
+use slktr_core::say;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::knob::{KnobArc, KnobSpec, knob_dial};
 use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
 
@@ -42,7 +44,7 @@ const SCALE_H: f32 = 12.0;
 
 fn persist(state: &mut State) {
     if let Err(error) = state.save_mixer_choice() {
-        state.status = Text::from(format!("Could not save settings: {error}"));
+        state.status = say!(TextKey::StatusSettingsSaveFailed, reason(&error));
     }
 }
 
@@ -50,6 +52,7 @@ fn persist(state: &mut State) {
 /// `set` gets the new value and whether to save it now.
 #[allow(clippy::too_many_arguments)]
 fn stepper(
+    locale: Locale,
     p: &Palette,
     key: &'static str,
     name: &'static str,
@@ -63,7 +66,7 @@ fn stepper(
     row()
         .key(key)
         .role("slider")
-        .label(format!("{name} {text}"))
+        .label(format!("{} {text}", tr(name, spanish).get(locale)))
         .focusable(true)
         .w(FIELD_W)
         .h(26.0)
@@ -232,6 +235,7 @@ fn crossover_row(state: &State, p: &Palette) -> El {
             .gap(3.0)
             .child(unit(p, captions[band]))
             .child(stepper(
+                state.settings.locale,
                 p,
                 keys[band],
                 names[band].0,
@@ -252,7 +256,7 @@ fn crossover_row(state: &State, p: &Palette) -> El {
         segment(
             p,
             "settings-crossover-reset",
-            "Reset",
+            TextKey::UiReset.text(locale),
             false,
             reset_crossovers,
         )
@@ -399,7 +403,10 @@ fn isolator_preview(state: &State, p: &Palette) -> El {
                 .h(KNOB_CELL_H)
                 .shrink_by(0.0)
                 .items_center()
-                .child(gutter_name(p, "KNOBS")),
+                .child(gutter_name(
+                    p,
+                    TextKey::UiKnobsCaps.text(state.settings.locale),
+                )),
         );
     let strips = mode.control_bands().iter().map(|&band| {
         let accent = p.band_colors[band];
@@ -457,7 +464,7 @@ fn isolator_card(state: &State, p: &Palette) -> El {
                 .pt(3.0)
                 .child(section_title(p, TextKey::MixerIsolatorPreview.text(locale)))
                 .child(mono(
-                    format!("UNITY 0 DB / MAX +{:.0} DB", mode.cap_db()),
+                    TextKey::UiUnity0DbMaxDbCaps.with(locale, &[&format!("{:.0}", mode.cap_db())]),
                     TYPE_VALUE,
                     500.0,
                     p.muted,
@@ -619,6 +626,7 @@ fn curve_section(state: &State, p: &Palette) -> El {
             .items_center()
             .gap(4.0)
             .child(stepper(
+                state.settings.locale,
                 p,
                 "settings-cut-in",
                 "Cut-in lag",
@@ -686,6 +694,7 @@ fn vinyl_row(state: &State, p: &Palette) -> El {
         .items_center()
         .gap(4.0)
         .child(stepper(
+            state.settings.locale,
             p,
             "settings-vinyl-start",
             "Vinyl start time",
@@ -698,6 +707,7 @@ fn vinyl_row(state: &State, p: &Palette) -> El {
         ))
         .child(unit(p, "ms"))
         .child(stepper(
+            state.settings.locale,
             p,
             "settings-vinyl-brake",
             "Vinyl brake time",

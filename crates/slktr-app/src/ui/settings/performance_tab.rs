@@ -9,6 +9,7 @@ use crate::preset::{PerformanceSettings, WaveformFpsCap};
 use crate::ui::theme::{Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
 use rune::{Color, El, col, el, row};
 use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::Locale;
 use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
 use slktr_ui::settings::{ToggleSwitchSpec, toggle_switch};
 use std::cell::RefCell;
@@ -67,6 +68,7 @@ fn section(p: &Palette, title: &str) -> El {
 }
 
 fn switch(
+    locale: Locale,
     p: &Palette,
     key: &str,
     name: &str,
@@ -79,8 +81,8 @@ fn switch(
             key: key.to_owned(),
             label: name.to_owned(),
             on,
-            on_label: "ON".to_owned(),
-            off_label: "OFF".to_owned(),
+            on_label: TextKey::SwitchOn.text(locale).to_owned(),
+            off_label: TextKey::SwitchOff.text(locale).to_owned(),
             disabled: false,
             accent: None,
         },
@@ -101,7 +103,11 @@ fn graphics(state: &State, p: &Palette) -> El {
         popover_segmented_button(
             p,
             key,
-            cap.label(),
+            if cap == WaveformFpsCap::DisplayRate {
+                TextKey::PerformanceDisplayRate.text(locale)
+            } else {
+                cap.label()
+            },
             settings.waveform_fps_cap == cap,
             p.muted,
             move |state: &mut State| {
@@ -116,6 +122,7 @@ fn graphics(state: &State, p: &Palette) -> El {
             row().gap(2.0).children(caps),
         ))
         .child(switch(
+            state.settings.locale,
             p,
             "settings-performance-minimized",
             TextKey::PerformanceMinimized.text(locale),
@@ -123,6 +130,7 @@ fn graphics(state: &State, p: &Palette) -> El {
             |performance| performance.reduce_when_minimized ^= true,
         ))
         .child(switch(
+            state.settings.locale,
             p,
             "settings-performance-previews",
             TextKey::PerformanceHiddenPreview.text(locale),
@@ -152,7 +160,7 @@ fn budget(state: &State, p: &Palette) -> El {
     } else {
         // No fixed budget, so the bar is scaled to a 60 Hz frame and never warns.
         (
-            "Display".to_owned(),
+            TextKey::AppearanceDisplay.text(locale).to_owned(),
             WaveformFpsCap::Fps60.frame_budget_ms(),
         )
     };

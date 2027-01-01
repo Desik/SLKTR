@@ -11,6 +11,9 @@ use slktr_core::asio_detect::AudioBackend;
 use slktr_core::audio::routing::{AudioRoutingConfig, ChannelPair, DeviceRef, OutputAssignment};
 use slktr_core::audio::track::{ENGINE_RATE, ENGINE_RATES};
 use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
+use slktr_core::say;
 use slktr_ipc::protocol::{
     AudioDevice, AudioDevicesParams, AudioDevicesResult, AudioSetParams, AudioStatusResult,
     HotplugState,
@@ -54,6 +57,15 @@ impl AudioMatrixSlot {
             Self::DeckA => "deck_a",
             Self::DeckB => "deck_b",
             Self::Mic => "mic",
+        }
+    }
+
+    /// The name of the slot in both languages.
+    pub(crate) fn name(self) -> Text {
+        match self {
+            Self::DeckA => TextKey::UiDeckACaps.into(),
+            Self::DeckB => TextKey::UiDeckBCaps.into(),
+            _ => self.caption().into(),
         }
     }
 
@@ -105,8 +117,8 @@ pub(crate) struct AudioRoutingUiState {
     pub(super) backend: AudioBackend,
     /// ASIO drivers being checked, or that failed, by device ID.
     asio_checks: Vec<(String, AsioCheck)>,
-    pub(crate) error: Option<String>,
-    pub(crate) notice: Option<String>,
+    pub(crate) error: Option<Text>,
+    pub(crate) notice: Option<Text>,
 }
 
 /// Every stereo pair of a device. A mono device still has 1/2, which plays or feeds both sides.
@@ -298,7 +310,7 @@ impl AudioRoutingUiState {
     }
 
     /// Set when a slot's connected device lacks the chosen pair.
-    fn missing_pair(&self, slot: Slot) -> Option<String> {
+    fn missing_pair(&self, slot: Slot) -> Option<Text> {
         let (_, pair) = Self::route(&self.draft, slot)?;
         let device = self.device(slot)?;
         if Self::is_unchecked(device) {
@@ -306,11 +318,16 @@ impl AudioRoutingUiState {
         }
         let channels = Self::channels_of(device, slot);
         (!pair_available(pair, channels)).then(|| {
-            format!(
-                "{} is set to {pair}, but {} has {channels} {} channel(s).",
-                slot.caption(),
-                device.name,
-                if slot.is_input() { "input" } else { "output" },
+            say!(
+                if slot.is_input() {
+                    TextKey::UiPairMissingInput
+                } else {
+                    TextKey::UiPairMissingOutput
+                },
+                slot.name(),
+                pair.to_string(),
+                &device.name,
+                channels
             )
         })
     }
@@ -337,19 +354,19 @@ impl AudioRoutingUiState {
     }
 
     /// Why a rate chip cannot be chosen. A saved choice stays available so it can be seen.
-    pub(super) fn rate_blocked_reason(&self, candidate: u32, current: u32) -> Option<String> {
+    pub(super) fn rate_blocked_reason(&self, candidate: u32, current: u32) -> Option<Text> {
         if !ENGINE_RATES.contains(&candidate) {
-            return Some("SLKTR runs at 44.1 or 48 kHz.".to_owned());
+            return Some(TextKey::UiEngineRates.into());
         }
         if candidate == current {
             return None;
         }
         self.master_device_lacking_rate(candidate)
-            .map(|_| format!("This device does not support {}.", rate_label(candidate)))
+            .map(|_| say!(TextKey::UiRateNotSupported, rate_label(candidate)))
     }
 
     /// What the user should know about the chosen rate before APPLY. It does not stop APPLY.
-    pub(super) fn rate_warning(&self) -> Option<String> {
+    pub(super) fn rate_warning(&self) -> Option<Text> {
         let rate = self.draft_rate();
         if !ENGINE_RATES.contains(&rate) {
             return None;
@@ -362,16 +379,16 @@ impl AudioRoutingUiState {
         if !Self::device_supports_rate(device, other) {
             return None;
         }
-        Some(format!(
-            "{} does not support {}. SLKTR will run at {} and keep your choice.",
-            device.name,
+        Some(say!(
+            TextKey::UiRateFallback,
+            &device.name,
             rate_label(rate),
             rate_label(other)
         ))
     }
 
     /// A main device that supports neither engine rate stops APPLY.
-    fn device_rate_error(&self) -> Option<String> {
+    fn device_rate_error(&self) -> Option<Text> {
         let device = self.device(Slot::Master)?;
         if device.sample_rates.is_empty()
             || ENGINE_RATES
@@ -380,24 +397,25 @@ impl AudioRoutingUiState {
         {
             return None;
         }
-        Some(format!(
-            "{} does not support 44.1 or 48 kHz. Choose another output device.",
-            device.name
-        ))
+        Some(say!(TextKey::UiRateNoneSupported, &device.name))
     }
 
     /// What the user should know about channels before APPLY. It does not stop APPLY.
-    pub(super) fn channel_warning(&self) -> Option<String> {
-        let moved: Vec<String> = self
+    pub(super) fn channel_warning(&self) -> Option<Text> {
+        let moved: Vec<Text> = self
             .still_clamped()
-            .map(|(slot, old, new)| format!("{} from {old} to {new}", slot.caption()))
+            .map(|(slot, old, new)| {
+                say!(
+                    TextKey::UiPairMoved,
+                    slot.name(),
+                    old.to_string(),
+                    new.to_string()
+                )
+            })
             .collect();
         let mut lines = Vec::new();
         if !moved.is_empty() {
-            lines.push(format!(
-                "Moved to channels the device has: {}. Press APPLY to save.",
-                moved.join(", ")
-            ));
+            lines.push(say!(TextKey::UiPairsMoved, Text::join(&moved, ", ")));
         }
         lines.extend(
             Slot::OUTPUTS
@@ -406,7 +424,7 @@ impl AudioRoutingUiState {
                 .filter(|slot| !self.touched(*slot))
                 .filter_map(|slot| self.missing_pair(slot)),
         );
-        (!lines.is_empty()).then(|| lines.join(" "))
+        (!lines.is_empty()).then(|| Text::join(&lines, " "))
     }
 
     /// Takes the latest device list after a background scan. The draft and any error stay, and
@@ -427,7 +445,7 @@ impl AudioRoutingUiState {
 
     /// Scans the hardware again. Returns what to say about it, and whether a device came or went.
     /// The first list is not a change to report.
-    fn load_devices(&mut self, state: &State) -> Option<(String, bool)> {
+    fn load_devices(&mut self, state: &State) -> Option<(Text, bool)> {
         let next = state.ipc_audio_devices(AudioDevicesParams { refresh: true });
         let missing_from = |from: &[AudioDevice], other: &[AudioDevice]| -> Vec<String> {
             from.iter()
@@ -447,15 +465,15 @@ impl AudioRoutingUiState {
         let added = missing_from(&next.devices, &self.devices.devices);
         let removed = missing_from(&self.devices.devices, &next.devices);
         let changed = !added.is_empty() || !removed.is_empty();
-        let mut summary = String::new();
+        let mut summary = Text::default();
         if !added.is_empty() {
-            summary = format!("Connected: {}. ", added.join(", "));
+            summary = say!(TextKey::UiConnected, added.join(", "));
         }
         if !removed.is_empty() {
-            summary.push_str(&format!("Disconnected: {}. ", removed.join(", ")));
+            summary.push(say!(TextKey::UiDisconnected, removed.join(", ")));
         }
         if !changed {
-            summary.push_str("No device changes. ");
+            summary.push(TextKey::UiNoDeviceChanges);
         }
         let count = |channels: fn(&AudioDevice) -> u16| {
             next.devices
@@ -463,8 +481,8 @@ impl AudioRoutingUiState {
                 .filter(|device| channels(device) > 0)
                 .count()
         };
-        summary.push_str(&format!(
-            "Available: {} out, {} in.",
+        summary.push(say!(
+            TextKey::UiDevicesAvailable,
             count(|device| device.output_channels),
             count(|device| device.input_channels)
         ));
@@ -592,23 +610,23 @@ impl AudioRoutingUiState {
     }
 
     /// Dropdown rows for a slot: each label in option order, and whether it is the active choice.
-    pub(crate) fn dropdown_options(&self, slot: AudioMatrixSlot) -> Vec<(String, bool)> {
+    pub(crate) fn dropdown_options(&self, slot: AudioMatrixSlot) -> Vec<(Text, bool)> {
         let current = Self::route(&self.draft, slot);
         self.device_options(slot)
             .into_iter()
             .map(|choice| match choice {
-                DeviceChoice::Off => ("Off".to_owned(), current.is_none()),
+                DeviceChoice::Off => (TextKey::UiOff.into(), current.is_none()),
                 DeviceChoice::Default => {
                     let label = if matches!(slot, Slot::Cue | Slot::Booth) {
-                        "Same as Master".to_owned()
+                        TextKey::UiSameAsMaster.into()
                     } else {
                         match self.default_device(slot) {
-                            Some(device) => format!(
-                                "System Default: {} · {} ch",
-                                device.name,
+                            Some(device) => say!(
+                                TextKey::UiSystemDefaultIs,
+                                &device.name,
                                 Self::channels_of(device, slot)
                             ),
-                            None => "System Default".to_owned(),
+                            None => TextKey::UiSystemDefault.into(),
                         }
                     };
                     (label, matches!(current, Some((None, _))))
@@ -621,7 +639,7 @@ impl AudioRoutingUiState {
                         .find(|known| device.matches(Some(&known.id), &known.name));
                     let label = match connected {
                         Some(known) => self.describe(known, slot),
-                        None => device.name.clone(),
+                        None => device.name.clone().into(),
                     };
                     let active = matches!(
                         current,
@@ -681,26 +699,23 @@ impl AudioRoutingUiState {
     ///
     /// A pair the device lacks is only reported for slots the user changed: saved routing for an
     /// unplugged interface must not block an unrelated edit, and the engine handles it.
-    pub(crate) fn validation_error(&self) -> Option<String> {
+    pub(crate) fn validation_error(&self) -> Option<Text> {
         let rate = self.draft_rate();
         if !ENGINE_RATES.contains(&rate) {
-            return Some("SLKTR runs at 44.1 or 48 kHz. Choose one of those rates.".to_owned());
+            return Some(TextKey::UiChooseEngineRate.into());
         }
         if self.needs_driver() {
-            return Some(
-                "Choose an ASIO driver in the OUTPUT row, or switch back to WASAPI.".to_owned(),
-            );
+            return Some(TextKey::UiChooseAsioRow.into());
         }
         if self.touched(Slot::Master)
             && let Some(device) = self.device(Slot::Master)
             && Self::is_unchecked(device)
         {
             return Some(match self.asio_check(&device.id) {
-                Some(AsioCheck::Failed(error)) => format!(
-                    "{} cannot be used: {error}. Choose another driver, or switch back to WASAPI.",
-                    device.name
-                ),
-                _ => format!("Checking {}...", device.name),
+                Some(AsioCheck::Failed(error)) => {
+                    say!(TextKey::UiDriverUnusable, &device.name, reason(error))
+                }
+                _ => say!(TextKey::UiCheckingDevice, &device.name),
             });
         }
         if let Some(problem) = self.device_rate_error() {
@@ -716,7 +731,7 @@ impl AudioRoutingUiState {
         self.resolved()
             .validate()
             .err()
-            .map(|error| format!("{}.", capitalized(&error)))
+            .map(|error| reason(&format!("{}.", capitalized(&error))))
     }
 
     /// How `audio.set` should be told about a device. It looks names and IDs up in the same list,
@@ -903,44 +918,44 @@ impl AudioRoutingUiState {
     // ── Captions ────────────────────────────────────────────────────────────────────────
 
     /// A listed device with its channels, once they are known.
-    fn describe(&self, device: &AudioDevice, slot: Slot) -> String {
+    fn describe(&self, device: &AudioDevice, slot: Slot) -> Text {
         if !Self::is_unchecked(device) {
-            return format!("{} · {} ch", device.name, Self::channels_of(device, slot));
+            return format!("{} · {} ch", device.name, Self::channels_of(device, slot)).into();
         }
         match self.asio_check(&device.id) {
-            Some(AsioCheck::Running) => format!("{} · checking", device.name),
-            Some(AsioCheck::Failed(_)) => format!("{} · not available", device.name),
-            None => device.name.clone(),
+            Some(AsioCheck::Running) => say!(TextKey::UiDeviceChecking, &device.name),
+            Some(AsioCheck::Failed(_)) => say!(TextKey::UiDeviceNotAvailable, &device.name),
+            None => device.name.clone().into(),
         }
     }
 
-    pub(crate) fn device_caption(&self, slot: Slot) -> String {
+    pub(crate) fn device_caption(&self, slot: Slot) -> Text {
         if slot == Slot::Master && self.needs_driver() {
             return if self.device_options(slot).is_empty() {
-                "No ASIO drivers installed".to_owned()
+                TextKey::UiNoAsioDrivers.into()
             } else {
-                "Choose an ASIO driver".to_owned()
+                TextKey::UiChooseAsioDriver.into()
             };
         }
         let Some((wanted, _)) = Self::route(&self.draft, slot) else {
-            return "Off".to_owned();
+            return TextKey::UiOff.into();
         };
         if let Some(wanted) = wanted {
             return match self.device(slot) {
                 Some(device) => self.describe(device, slot),
-                None => format!("{} (not connected)", wanted.name),
+                None => say!(TextKey::UiDeviceNotConnected, &wanted.name),
             };
         }
         if matches!(slot, Slot::Cue | Slot::Booth) {
-            return "Same as Master".to_owned();
+            return TextKey::UiSameAsMaster.into();
         }
         match self.default_device(slot) {
-            Some(device) => format!(
-                "System Default: {} · {} ch",
-                device.name,
+            Some(device) => say!(
+                TextKey::UiSystemDefaultIs,
+                &device.name,
                 Self::channels_of(device, slot)
             ),
-            None => "System Default".to_owned(),
+            None => TextKey::UiSystemDefault.into(),
         }
     }
 }
@@ -949,20 +964,21 @@ pub(super) fn rate_label(rate: u32) -> String {
     format!("{} kHz", f64::from(rate) / 1000.0)
 }
 
-pub(super) fn buffer_hint(frames: Option<u32>, rate: u32) -> String {
+pub(super) fn buffer_hint(frames: Option<u32>, rate: u32) -> Text {
     match frames {
-        None => "Automatic: the device chooses".to_owned(),
-        Some(frames) => format!(
-            "{frames} frames = {:.1} ms",
-            f64::from(frames) * 1000.0 / f64::from(rate)
+        None => TextKey::UiBufferAutomatic.into(),
+        Some(frames) => say!(
+            TextKey::UiBufferFrames,
+            frames,
+            format!("{:.1}", f64::from(frames) * 1000.0 / f64::from(rate))
         ),
     }
 }
 
-pub(super) fn rate_mismatch_note(chosen: u32, real: u32) -> Option<String> {
+pub(super) fn rate_mismatch_note(chosen: u32, real: u32) -> Option<Text> {
     (ENGINE_RATES.contains(&chosen) && chosen != real).then(|| {
-        format!(
-            "The device did not accept {}, so SLKTR runs at {}. Your choice is kept. Check the rate in the device's own settings.",
+        say!(
+            TextKey::UiRateMismatch,
             rate_label(chosen),
             rate_label(real)
         )
@@ -989,7 +1005,7 @@ impl State {
         let result = match ui.validation_error() {
             Some(error) => Err(error),
             None => match ui.build_audio_set_params(&self.ipc_audio_status()) {
-                None => Ok("Audio settings unchanged.".to_owned()),
+                None => Ok(TextKey::UiAudioUnchanged.into()),
                 Some(params) => {
                     let mut changed = false;
                     // Pressing APPLY is the user's go-ahead, also while a deck plays.
@@ -998,8 +1014,8 @@ impl State {
                         ..params
                     };
                     self.ipc_audio_set(params, &mut changed)
-                        .map(|_| format!("Audio settings applied. {}", self.output_status))
-                        .map_err(|error| error.message)
+                        .map(|_| say!(TextKey::UiAudioApplied, reason(&self.output_status)))
+                        .map_err(|error| reason(&error.message))
                 }
             },
         };
@@ -1007,12 +1023,12 @@ impl State {
             Ok(status) => {
                 self.close_dropdown();
                 self.reload_audio_routing_ui();
-                self.status = Text::from(status);
+                self.status = status;
             }
             Err(error) => {
                 self.diagnostics_log.error(
                     crate::diagnostics::LogCategory::Audio,
-                    format!("Audio settings were not applied: {error}"),
+                    format!("Audio settings were not applied: {}", error.en()),
                 );
                 self.audio_routing_ui.error = Some(error);
             }
@@ -1171,7 +1187,7 @@ mod tests {
                 Slot::Master,
                 DeviceChoice::Device(DeviceRef::with_id("phones", "Headphones")),
             );
-            assert!(modal.validation_error().unwrap().contains("CUE"));
+            assert!(modal.validation_error().unwrap().en().contains("CUE"));
         }
 
         // Saved routing for missing channels does not block other edits.
@@ -1182,7 +1198,7 @@ mod tests {
             let mut modal = modal(routing);
             assert_eq!(modal.validation_error(), None);
             modal.set_pair(Slot::DeckB, ChannelPair::CH_3_4);
-            assert!(modal.validation_error().unwrap().contains("DECK B"));
+            assert!(modal.validation_error().unwrap().en().contains("DECK B"));
         }
 
         // Deck B is saved on 3/4 by default, which a stereo interface does not have.
@@ -1194,7 +1210,7 @@ mod tests {
             let mut modal = AudioRoutingUiState::new(AudioRoutingConfig::default(), stereo());
             assert_eq!(modal.draft.decks[1].pair, ChannelPair::CH_1_2);
             assert_eq!(modal.pair_options(Slot::DeckB), [ChannelPair::CH_1_2]);
-            assert!(modal.channel_warning().unwrap().contains("DECK B"));
+            assert!(modal.channel_warning().unwrap().en().contains("DECK B"));
             assert_eq!(modal.validation_error(), None);
             assert!(!modal.has_unapplied_edits(), "the user changed nothing");
             let params = modal.build_audio_set_params(&status(HotplugState::Ready));
@@ -1209,7 +1225,13 @@ mod tests {
             };
             let modal = AudioRoutingUiState::new(routing, stereo());
             assert_eq!(modal.draft.cue.as_ref().unwrap().pair, ChannelPair::CH_3_4);
-            assert!(modal.channel_warning().unwrap().contains("CUE is set to"));
+            assert!(
+                modal
+                    .channel_warning()
+                    .unwrap()
+                    .en()
+                    .contains("CUE is set to")
+            );
             assert_eq!(modal.validation_error(), None);
         }
     }
@@ -1346,16 +1368,16 @@ mod tests {
         {
             let mut modal = asio_modal(AudioRoutingConfig::default());
             assert_eq!(modal.backend, AudioBackend::Wasapi, "WASAPI is the default");
-            let speakers = [
-                ("System Default: Speakers · 2 ch".to_owned(), true),
-                ("Speakers · 2 ch".to_owned(), false),
+            let speakers: [(Text, bool); 2] = [
+                (say!(TextKey::UiSystemDefaultIs, "Speakers", 2), true),
+                ("Speakers · 2 ch".into(), false),
             ];
             assert_eq!(modal.dropdown_options(AudioMatrixSlot::Master), speakers);
             assert!(
                 modal
                     .dropdown_options(AudioMatrixSlot::Cue)
                     .iter()
-                    .all(|(label, _)| !label.contains("ASIO")),
+                    .all(|(label, _)| !label.en().contains("ASIO")),
                 "a second ASIO driver is not offered for Cue"
             );
 
@@ -1363,14 +1385,20 @@ mod tests {
             modal.set_backend(AudioBackend::AsioNew);
             assert_eq!(modal.draft.master.device, None);
             assert_eq!(modal.begin_asio_check(), None);
-            assert_eq!(modal.device_caption(Slot::Master), "Choose an ASIO driver");
-            assert!(modal.validation_error().unwrap().contains("Choose an ASIO"));
+            assert_eq!(
+                modal.device_caption(Slot::Master).en(),
+                "Choose an ASIO driver"
+            );
+            assert!(
+                modal
+                    .validation_error()
+                    .unwrap()
+                    .en()
+                    .contains("Choose an ASIO")
+            );
             assert_eq!(
                 modal.dropdown_options(AudioMatrixSlot::Master),
-                [
-                    ("Studio ASIO".to_owned(), false),
-                    ("Laptop ASIO".to_owned(), false),
-                ]
+                [("Studio ASIO".into(), false), ("Laptop ASIO".into(), false),]
             );
 
             // Only the picked driver is checked, once. APPLY stays off until it answers.
@@ -1382,10 +1410,16 @@ mod tests {
                 None,
                 "the check is already running"
             );
-            assert!(modal.validation_error().unwrap().contains("Checking"));
+            assert!(modal.validation_error().unwrap().en().contains("Checking"));
 
             modal.finish_asio_check("asionew:1", Err("it has no outputs".to_owned()));
-            assert!(modal.validation_error().unwrap().contains("no outputs"));
+            assert!(
+                modal
+                    .validation_error()
+                    .unwrap()
+                    .en()
+                    .contains("no outputs")
+            );
             assert_eq!(
                 modal.begin_asio_check(),
                 None,
@@ -1399,7 +1433,10 @@ mod tests {
 
             modal.finish_asio_check("asionew:1", Ok(checked(8)));
             assert_eq!(modal.validation_error(), None);
-            assert_eq!(modal.device_caption(Slot::Master), "Studio ASIO · 8 ch");
+            assert_eq!(
+                modal.device_caption(Slot::Master).en(),
+                "Studio ASIO · 8 ch"
+            );
             assert_eq!(modal.pair_options(Slot::Master).len(), 4);
 
             modal.set_backend(AudioBackend::Wasapi);
@@ -1417,7 +1454,7 @@ mod tests {
             assert_eq!(modal.draft.master.device, None);
             assert!(modal.dropdown_options(AudioMatrixSlot::Master).is_empty());
             assert_eq!(
-                modal.device_caption(Slot::Master),
+                modal.device_caption(Slot::Master).en(),
                 "No ASIO drivers installed"
             );
             assert!(modal.validation_error().is_some());
@@ -1450,7 +1487,7 @@ mod tests {
             assert_eq!(modal.backend, AudioBackend::Wasapi);
             assert_eq!(modal.draft, gone);
             assert_eq!(
-                modal.device_caption(Slot::Master),
+                modal.device_caption(Slot::Master).en(),
                 "Studio ASIO (not connected)"
             );
         }
@@ -1477,7 +1514,7 @@ mod tests {
             assert_eq!(modal.backend, AudioBackend::AsioLegacy);
             assert_eq!(
                 modal.dropdown_options(AudioMatrixSlot::Master),
-                vec![("Studio ASIO · 8 ch".to_owned(), true)]
+                vec![("Studio ASIO · 8 ch".into(), true)]
             );
         }
     }
@@ -1550,7 +1587,7 @@ mod tests {
             let modal = AudioRoutingUiState::new(routing(44_100), devices());
             assert_eq!(modal.validation_error(), None, "APPLY stays allowed");
             assert_eq!(
-                modal.rate_warning().as_deref(),
+                modal.rate_warning().as_ref().map(Text::en),
                 Some(
                     "Studio ASIO does not support 44.1 kHz. SLKTR will run at 48 kHz and keep your choice."
                 )
@@ -1561,11 +1598,17 @@ mod tests {
                 "the current choice stays visible and selected"
             );
             assert_eq!(
-                modal.rate_blocked_reason(44_100, 48_000).as_deref(),
+                modal
+                    .rate_blocked_reason(44_100, 48_000)
+                    .as_ref()
+                    .map(Text::en),
                 Some("This device does not support 44.1 kHz.")
             );
             assert_eq!(
-                modal.rate_blocked_reason(88_200, 48_000).as_deref(),
+                modal
+                    .rate_blocked_reason(88_200, 48_000)
+                    .as_ref()
+                    .map(Text::en),
                 Some("SLKTR runs at 44.1 or 48 kHz.")
             );
         }
@@ -1590,7 +1633,7 @@ mod tests {
                 },
             );
             assert_eq!(
-                modal.validation_error().as_deref(),
+                modal.validation_error().as_ref().map(Text::en),
                 Some("Legacy Box does not support 44.1 or 48 kHz. Choose another output device.")
             );
             assert_eq!(modal.rate_warning(), None);

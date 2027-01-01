@@ -29,7 +29,7 @@ use slktr_ui::pill::{
 };
 use slktr_ui::popover::{palette_swatches, skin_palette_preview, theme_palette_swatches};
 use slktr_ui::settings::{
-    KeybindCaptureSpec, SelectOption, SelectSpec, SettingRowSpec, SlotKind, SlotReorderSpec,
+    KeybindCaptureSpec, SelectOption, SelectSpec, SettingRowSpec, SlotReorderSpec, SlotWords,
     TabBadgeTone, TabItem, TabOrientation, TabStripSpec, ToggleSwitchSpec, keybind_capture_row,
     nav_section_header, segmented_control, select_control, select_trigger, setting_row,
     settings_card, slot_reorder_row, tab_strip, toggle_switch,
@@ -566,14 +566,20 @@ fn trigger_panel(state: &Gallery, p: &Palette) -> El {
         ),
         (
             drop(DropdownTrigger {
-                face: DropdownFace::Preset { compact: false },
+                face: DropdownFace::Preset {
+                    caption: "PRESET".to_owned(),
+                    compact: false,
+                },
                 ..DropdownTrigger::value("show-dd-preset", "Preset menu", "", p.green)
             }),
             "DROPDOWN · PRESET",
         ),
         (
             drop(DropdownTrigger {
-                face: DropdownFace::Preset { compact: true },
+                face: DropdownFace::Preset {
+                    caption: "PRESET".to_owned(),
+                    compact: true,
+                },
                 ..DropdownTrigger::value("show-dd-preset-compact", "Preset menu", "", p.green)
             }),
             "DROPDOWN · PRESET COMPACT",
@@ -1444,11 +1450,21 @@ fn platter_panel(state: &Gallery, p: &Palette) -> El {
             "BEAT PULSE · SLAVE",
         ),
         (
-            countdown_pill(p, "show-countdown-2".to_owned(), 2),
+            countdown_pill(
+                p,
+                "show-countdown-2".to_owned(),
+                "Handoff countdown: 2".to_owned(),
+                2,
+            ),
             "COUNTDOWN · BEAT 2",
         ),
         (
-            countdown_pill(p, "show-countdown-4".to_owned(), 4),
+            countdown_pill(
+                p,
+                "show-countdown-4".to_owned(),
+                "Handoff countdown: 4".to_owned(),
+                4,
+            ),
             "COUNTDOWN · BEAT 4",
         ),
     ];
@@ -1533,7 +1549,12 @@ fn live_panel(p: &Palette) -> El {
             "WAVE ALERT STRIP · AMBER",
         ),
         (
-            mix_badge(p, "show-mix-badge".to_owned(), "Rockers Dub", 0.62),
+            mix_badge(
+                p,
+                "show-mix-badge".to_owned(),
+                "Mixing to Rockers Dub".to_owned(),
+                0.62,
+            ),
             "MIX BADGE",
         ),
         (zero_well, "0 RPM READOUT"),
@@ -1544,6 +1565,12 @@ fn live_panel(p: &Palette) -> El {
             LiveHealthSpec {
                 key: key.to_owned(),
                 accessible: accessible.to_owned(),
+                caption: match tone {
+                    LiveHealthTone::Standby => "STANDBY",
+                    LiveHealthTone::Healthy => "OK",
+                    LiveHealthTone::Drops => "DROPS",
+                }
+                .to_owned(),
                 tone,
             },
         )
@@ -2134,7 +2161,7 @@ pub(crate) fn settings_body(state: &Gallery, p: &Palette) -> El {
                 key: format!("demo-slot-unit-{idx}"),
                 title: (*title).into(),
                 subtitle: Some((*subtitle).into()),
-                kind: SlotKind::Unit,
+                words: slot_words(title, "UNIT", *visible),
                 visible: *visible,
                 accent,
                 can_move_up: idx > 0,
@@ -2162,7 +2189,7 @@ pub(crate) fn settings_body(state: &Gallery, p: &Palette) -> El {
                 key: format!("demo-slot-full-{idx}"),
                 title: (*title).into(),
                 subtitle: Some((*subtitle).into()),
-                kind: SlotKind::FullRow,
+                words: slot_words(title, "FULL ROW", *visible),
                 visible: *visible,
                 accent: p.blue,
                 can_move_up: idx > 0,
@@ -2200,4 +2227,15 @@ pub(crate) fn settings_body(state: &Gallery, p: &Palette) -> El {
         .child(left_col)
         .child(middle_col)
         .child(right_col)
+}
+
+fn slot_words(title: &str, tag: &str, visible: bool) -> SlotWords {
+    SlotWords {
+        tag: tag.to_owned(),
+        hidden: "hidden".to_owned(),
+        toggle: if visible { "HIDE" } else { "SHOW" },
+        toggle_label: format!("{} {title}", if visible { "Hide" } else { "Show" }),
+        move_up: format!("Move {title} up"),
+        move_down: format!("Move {title} down"),
+    }
 }

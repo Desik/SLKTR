@@ -11,6 +11,9 @@ use crate::midi::mapping::{
 use rune::{Color, Cursor, El, el, row};
 use slktr_core::actions::ActionId;
 use slktr_core::i18n::TextKey;
+use slktr_core::i18n::control_name;
+use slktr_core::say;
+use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::MidiSetParams;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -24,11 +27,13 @@ const PRESET_W: f32 = 128.0;
 /// colour is opaque.
 const IDLE_ALPHA: f32 = 0.7;
 
-pub(super) fn learn_target_name(target: LearnTarget) -> String {
+pub(super) fn learn_target_name(target: LearnTarget) -> Text {
     match target {
-        LearnTarget::Param(id) => id.name().to_owned(),
-        LearnTarget::Action(MidiAction::TriggerPad(slot)) => format!("Sample pad {:02}", slot + 1),
-        LearnTarget::Action(action) => crate::action_label(action).to_owned(),
+        LearnTarget::Param(id) => control_name(id),
+        LearnTarget::Action(MidiAction::TriggerPad(slot)) => {
+            say!(TextKey::UiSamplePadNumber, format!("{:02}", slot + 1))
+        }
+        LearnTarget::Action(action) => crate::action_label(action).into(),
     }
 }
 
@@ -135,11 +140,10 @@ impl LearnControl for El {
 
 /// The key shown for `id`, or `Unbound`.
 fn chord_caption(state: &State, id: ActionId) -> String {
-    state
-        .settings
-        .keybinds
-        .chord_for(id)
-        .map_or_else(|| "Unbound".to_owned(), |chord| chord.to_string())
+    state.settings.keybinds.chord_for(id).map_or_else(
+        || TextKey::UiUnbound.text(state.settings.locale).to_owned(),
+        |chord| chord.to_string(),
+    )
 }
 
 pub(super) trait KeyModeControl {
@@ -171,7 +175,7 @@ impl KeyModeControl for El {
             highlight(color)
                 .key("key-mode-cover")
                 .role("button")
-                .label(format!("{name} shortcut: {chord}"))
+                .label(TextKey::UiActionShortcut.with(state.settings.locale, &[&name, &chord]))
                 .cursor(Cursor::Pointer)
                 .text_tooltip(
                     tr(
@@ -230,7 +234,7 @@ pub(super) fn key_mode_bar(state: &State) -> El {
         );
         (Some(target), detail, help)
     } else if let Some(target) = state.keybind_capture {
-        let detail = "Press a key · Backspace removes it · Esc cancels";
+        let detail = TextKey::UiPressAKeyBackspaceRemovesIt.text(locale);
         let help = tr(detail, "Pulsa una tecla · Retroceso la quita · Esc cancela");
         (Some(target), detail.to_owned(), help)
     } else if state.keybinds_unsaved {
@@ -240,19 +244,19 @@ pub(super) fn key_mode_bar(state: &State) -> El {
             state.status.clone(),
         )
     } else {
-        let detail = "Click a highlighted control, then press its key · Esc exits";
+        let detail = TextKey::UiClickAHighlightedControlThenPress.text(locale);
         let help = tr(
             detail,
             "Haz clic en un control iluminado y pulsa su tecla · Esc sale",
         );
         (None, detail.to_owned(), help)
     };
-    let button = |key: &'static str,
-                  caption: &'static str,
-                  accessible: &'static str,
-                  spanish: &'static str| {
+    let pair_button = |key: &'static str,
+                       caption: &'static str,
+                       accessible: &'static str,
+                       spanish: &'static str| {
         compact_button(tiny_button(p, key, caption, false, p.amber, |_| {}))
-            .label(accessible)
+            .label(tr(accessible, spanish).get(locale))
             .text_tooltip(tr(accessible, spanish), None)
     };
     let mut bar = mode_bar(
@@ -295,18 +299,18 @@ pub(super) fn key_mode_bar(state: &State) -> El {
     if conflict.is_some() {
         bar = bar
             .child(
-                button(
+                pair_button(
                     "key-mode-swap",
-                    "Swap",
+                    TextKey::UiSwapKeys.text(locale),
                     "Swap the two keys",
                     "Intercambiar las dos teclas",
                 )
                 .on_press(State::swap_keybind_conflict),
             )
             .child(
-                button(
+                pair_button(
                     "key-mode-cancel",
-                    "Cancel",
+                    TextKey::UiCancel.text(locale),
                     "Keep the old keys",
                     "Conservar las teclas anteriores",
                 )
@@ -314,9 +318,9 @@ pub(super) fn key_mode_bar(state: &State) -> El {
             );
     }
     bar.child(
-        button(
+        pair_button(
             "key-mode-exit",
-            "EXIT",
+            TextKey::ConfirmExit.text(locale),
             "Exit key mode (Esc)",
             "Salir del modo de teclas (Esc)",
         )
@@ -325,21 +329,22 @@ pub(super) fn key_mode_bar(state: &State) -> El {
 }
 
 /// `CH 1 CC 14 (14-bit)`. A binding without a channel listens on all of them.
-fn source_summary(source: BindingSource) -> String {
-    let channel = source
-        .channel
-        .map_or_else(|| "ANY CH".to_owned(), |channel| format!("CH {channel}"));
+fn source_summary(locale: Locale, source: BindingSource) -> String {
+    let channel = source.channel.map_or_else(
+        || TextKey::UiAnyChCaps.text(locale).to_owned(),
+        |channel| format!("CH {channel}"),
+    );
     let control = match source.kind {
         BindingKind::Cc => format!("CC {}", source.number),
-        BindingKind::Note => format!("NOTE {}", source.number),
+        BindingKind::Note => TextKey::UiNoteCaps.with(locale, &[&source.number.to_string()]),
         BindingKind::PitchBend => "PITCH BEND".to_owned(),
     };
     // Pitch bend is always 14-bit, so saying it adds nothing.
     let detail = if source.encoding.is_some() {
-        " (relative)"
+        TextKey::UiRelative.text(locale)
     } else if source.kind == BindingKind::Cc && source.resolution == BindingResolution::FourteenBit
     {
-        " (14-bit)"
+        TextKey::Ui14Bit.text(locale)
     } else {
         ""
     };
@@ -347,19 +352,22 @@ fn source_summary(source: BindingSource) -> String {
 }
 
 /// The control bound to `target`, and how many more there are.
-fn binding_summary(mapping: &MappingTable, target: LearnTarget) -> Option<String> {
+fn binding_summary(locale: Locale, mapping: &MappingTable, target: LearnTarget) -> Option<String> {
     let mut bindings = mapping
         .bindings()
         .iter()
         .filter(|binding| binding.target() == target);
     let first = bindings.next()?;
-    let summary = source_summary(BindingSource {
-        channel: first.channel,
-        kind: first.kind,
-        number: first.number,
-        resolution: first.resolution,
-        encoding: first.encoding,
-    });
+    let summary = source_summary(
+        locale,
+        BindingSource {
+            channel: first.channel,
+            kind: first.kind,
+            number: first.number,
+            resolution: first.resolution,
+            encoding: first.encoding,
+        },
+    );
     Some(match bindings.count() {
         0 => summary,
         more => format!("{summary} +{more}"),
@@ -374,7 +382,7 @@ pub(super) fn feedback(state: &State) -> Option<El> {
     let p = &state.active_palette;
     let Some(target) = state.learn.selected() else {
         let (detail, help) = if state.status.is_empty() {
-            let detail = "Click a highlighted control, then move a controller · Esc exits";
+            let detail = TextKey::UiClickAHighlightedControlThenMove.text(state.settings.locale);
             let help = tr(
                 detail,
                 "Haz clic en un control iluminado y mueve el controlador · Esc sale",
@@ -397,35 +405,46 @@ pub(super) fn feedback(state: &State) -> Option<El> {
             ),
         );
     };
-    let binding = binding_summary(&state.mapping, target);
+    let binding = binding_summary(state.settings.locale, &state.mapping, target);
     let (badge, color, detail, help, current) = match state.learn.confirmation() {
         None => {
-            let detail = "Move a knob or fader, or press a button";
+            let detail = TextKey::UiMoveAKnobOrFaderOr.text(state.settings.locale);
             (
-                "WAITING",
+                TextKey::UiWaitingCaps.text(state.settings.locale),
                 p.learn,
                 detail.to_owned(),
                 tr(detail, "Mueve un mando o fader, o pulsa un botón"),
-                Some(format!(
-                    "Current: {}",
-                    binding.as_deref().unwrap_or("Unmapped")
-                )),
+                Some(
+                    TextKey::LearnCurrentKey.with(
+                        state.settings.locale,
+                        &[binding
+                            .as_deref()
+                            .unwrap_or(TextKey::UiUnmapped.text(state.settings.locale))],
+                    ),
+                ),
             )
         }
         Some((event, saved)) => {
             // The table knows what the event cannot: a 14-bit upgrade or a relative encoder.
-            let source = binding.unwrap_or_else(|| source_summary(event.into()));
+            let source =
+                binding.unwrap_or_else(|| source_summary(state.settings.locale, event.into()));
             let (result, resultado) = if saved {
                 ("Saved", "Guardado")
             } else {
                 (
                     "Not saved · use Save to retry",
-                    "Sin guardar · usa Save para reintentar",
+                    "Sin guardar · usa Guardar para reintentar",
                 )
             };
             let detail = format!("{source} · {result}");
             let help = tr(detail.clone(), format!("{source} · {resultado}"));
-            ("MAPPED", p.green, detail, help, None)
+            (
+                TextKey::UiMappedCaps.text(state.settings.locale),
+                p.green,
+                detail,
+                help,
+                None,
+            )
         }
     };
     let target_name = learn_target_name(target);
@@ -440,12 +459,12 @@ pub(super) fn feedback(state: &State) -> Option<El> {
                 .shrink_by(0.)
         }))
         .child(
-            label(&target_name, 13., 750., p.ink)
+            label(target_name.get(state.settings.locale), 13., 750., p.ink)
                 // Keyed: the countdown before it comes and goes.
                 .key("learn-target")
                 .truncate()
                 .max_w(220.)
-                .dynamic_tooltip(target_name.clone(), None),
+                .text_tooltip(target_name.clone(), None),
         )
         .children(current.map(|current| {
             mono(current, 12., 650., p.muted)
@@ -464,8 +483,13 @@ pub(super) fn feedback(state: &State) -> Option<El> {
         );
     if state.learn.confirmation().is_some() && state.window_size()[0] >= 1600. {
         bar = bar.child(
-            label("Click again to remap  ·  Esc to exit", 12., 650., p.muted)
-                .key("learn-remap-hint"),
+            label(
+                TextKey::UiClickAgainToRemapEscTo.text(state.settings.locale),
+                12.,
+                650.,
+                p.muted,
+            )
+            .key("learn-remap-hint"),
         );
     }
     Some(bar)
@@ -530,10 +554,7 @@ fn dedup_names(names: &mut Vec<String>) {
 
 fn set_midi(state: &mut State, params: MidiSetParams) {
     if let Err(error) = state.ipc_midi_set(params, &mut false) {
-        state.status = Text::from(format!(
-            "Could not change the MIDI setting: {}",
-            error.message
-        ));
+        state.status = say!(TextKey::SayCouldNotChangeTheMidiSetting, error.message);
     }
 }
 
@@ -544,7 +565,7 @@ fn preset_picker(state: &State, p: &Palette) -> El {
         .iter()
         .map(|name| {
             if name.eq_ignore_ascii_case(active) {
-                format!("{name} (current)")
+                TextKey::UiCurrent.with(state.settings.locale, &[&name.to_string()])
             } else {
                 name.clone()
             }
@@ -554,7 +575,10 @@ fn preset_picker(state: &State, p: &Palette) -> El {
     row()
         .key("learn-preset")
         .role("button")
-        .label(format!("MIDI preset {active}. Choose a controller mapping"))
+        .label(
+            TextKey::UiMidiPresetChooseAControllerMapping
+                .with(state.settings.locale, &[&active.to_string()]),
+        )
         .focusable(true)
         .size(PRESET_W, PILL_H)
         .shrink_by(0.)
@@ -591,6 +615,7 @@ fn preset_picker(state: &State, p: &Palette) -> El {
 /// An on/off pill: solid when lit, outlined in `color` when on but not working, dim when off.
 #[allow(clippy::too_many_arguments)]
 fn toggle_pill(
+    locale: Locale,
     p: &Palette,
     key: &'static str,
     caption: &'static str,
@@ -606,9 +631,10 @@ fn toggle_pill(
         (true, false) => (color.alpha(0.14), color, color),
         (false, _) => (p.panel_hi, p.line, p.dim),
     };
+    let help = tr(help, spanish);
     text_button(
         TextButton {
-            label: help.clone(),
+            label: help.get(locale).to_owned(),
             role: "switch",
             checked: Some(on),
             height: Some(PILL_H),
@@ -626,7 +652,7 @@ fn toggle_pill(
             press_fill: None,
         },
     )
-    .tooltip_with_note(tip, tr(help, spanish))
+    .tooltip_with_note(tip, help)
 }
 
 fn takeover_pill(state: &State, p: &Palette) -> El {
@@ -634,15 +660,16 @@ fn takeover_pill(state: &State, p: &Palette) -> El {
     let (help, spanish) = if on {
         (
             "Pickup ON: a knob or fader waits until it reaches the on-screen value",
-            "Pickup activado: un mando o fader espera hasta alcanzar el valor en pantalla",
+            "Pickup activado: una perilla o un fader espera hasta alcanzar el valor en pantalla",
         )
     } else {
         (
             "Pickup OFF: a knob or fader takes over at once, so values can jump",
-            "Pickup desactivado: un mando o fader actúa al instante y los valores pueden saltar",
+            "Pickup desactivado: una perilla o un fader actúa al instante y los valores pueden saltar",
         )
     };
     toggle_pill(
+        state.settings.locale,
         p,
         "learn-pickup",
         "PICKUP",
@@ -684,6 +711,7 @@ fn led_pill(state: &State, p: &Palette) -> El {
     };
     let color = if port.is_some() { p.green } else { p.amber };
     toggle_pill(
+        state.settings.locale,
         p,
         "learn-led",
         "LED",
@@ -721,14 +749,15 @@ pub(crate) fn learn_bar(state: &State) -> El {
     // Short captions, so each button spells out what it does.
     let named = |button: El, text: &'static str, spanish: &'static str| {
         compact_button(button)
-            .label(text)
+            .label(tr(text, spanish).get(state.settings.locale))
             .text_tooltip(tr(text, spanish), None)
     };
-    let identified = |button: El, text: &'static str, note: Text, tip| {
+    let identified = |button: El, text: &str, note: Text, tip| {
         compact_button(button)
             .label(text)
             .tooltip_with_note(tip, note)
     };
+    let leave = tr("Exit MIDI Learn", "Salir de MIDI Learn");
     // The key that leaves MIDI Learn is the one that opened it.
     let (exit, salir) = match state
         .settings
@@ -751,12 +780,12 @@ pub(crate) fn learn_bar(state: &State) -> El {
             tiny_button(
                 p,
                 "learn-clear",
-                "CLEAR",
+                TextKey::ConfirmClear.text(state.settings.locale),
                 state.learn.armed().is_some(),
                 p.learn,
                 |state| state.clear_armed_mapping(),
             ),
-            "Clear the selected control's mapping",
+            TextKey::UiClearTheSelectedControlsMapping.text(state.settings.locale),
             tr(
                 "Clear the selected control's mapping",
                 "Borrar la asignación del control seleccionado",
@@ -764,45 +793,75 @@ pub(crate) fn learn_bar(state: &State) -> El {
             TooltipId::MidiLearnClearBinding,
         ))
         .child(named(
-            tiny_button(p, "map-default", "Default", false, p.blue, |state| {
-                state.reset_mapping_to_builtin()
-            }),
+            tiny_button(
+                p,
+                "map-default",
+                TextKey::MidiDefaultButton.text(state.settings.locale),
+                false,
+                p.blue,
+                |state| state.reset_mapping_to_builtin(),
+            ),
             "Restore the built-in mapping; this replaces the current one",
             "Restaurar la asignación de fábrica; sustituye la actual",
         ))
         .child(named(
-            tiny_button(p, "map-save", "Save", false, p.blue, |state| {
-                state.save_mapping_and_preset()
-            }),
+            tiny_button(
+                p,
+                "map-save",
+                TextKey::MidiSaveButton.text(state.settings.locale),
+                false,
+                p.blue,
+                |state| state.save_mapping_and_preset(),
+            ),
             "Save the mapping",
             "Guardar la asignación",
         ))
         .child(named(
-            tiny_button(p, "map-load", "Load", false, p.blue, |state| {
-                state.load_mapping_from_config()
-            }),
+            tiny_button(
+                p,
+                "map-load",
+                TextKey::MidiLoadButton.text(state.settings.locale),
+                false,
+                p.blue,
+                |state| state.load_mapping_from_config(),
+            ),
             "Load the saved mapping",
             "Cargar la asignación guardada",
         ))
         .child(named(
-            tiny_button_tx(p, "map-export", "Export", false, p.blue, |_, tx| {
-                super::actions::export_mapping(tx)
-            }),
+            tiny_button_tx(
+                p,
+                "map-export",
+                TextKey::MidiExportButton.text(state.settings.locale),
+                false,
+                p.blue,
+                |state, tx| super::actions::export_mapping(state.settings.locale, tx),
+            ),
             "Export the mapping to a file",
             "Exportar la asignación a un archivo",
         ))
         .child(named(
-            tiny_button_tx(p, "map-import", "Import", false, p.blue, |_, tx| {
-                super::actions::import_mapping(tx)
-            }),
+            tiny_button_tx(
+                p,
+                "map-import",
+                TextKey::MidiImportButton.text(state.settings.locale),
+                false,
+                p.blue,
+                |state, tx| super::actions::import_mapping(state.settings.locale, tx),
+            ),
             "Import a mapping from a file",
             "Importar una asignación de un archivo",
         ))
         .child(identified(
-            tiny_button(p, "learn-exit", "EXIT", false, p.learn, |state| {
-                state.toggle_midi_learn()
-            }),
-            "Exit MIDI Learn",
+            tiny_button(
+                p,
+                "learn-exit",
+                TextKey::ConfirmExit.text(state.settings.locale),
+                false,
+                p.learn,
+                |state| state.toggle_midi_learn(),
+            ),
+            leave.get(state.settings.locale),
             tr(exit, salir),
             TooltipId::MidiLearnExit,
         ))

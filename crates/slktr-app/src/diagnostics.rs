@@ -7,7 +7,10 @@
 
 #![forbid(unsafe_code)]
 
-use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
+use slktr_core::say;
+use slktr_core::tooltips::Locale;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -188,11 +191,11 @@ impl MidiPortState {
         self.wanted.is_some() && self.active.is_none()
     }
 
-    pub(crate) fn text(&self) -> String {
+    pub(crate) fn text(&self, locale: Locale) -> String {
         match (&self.active, &self.wanted) {
             (Some(active), _) => active.clone(),
-            (None, Some(wanted)) => format!("Waiting for {wanted}"),
-            (None, None) => "Not selected".to_owned(),
+            (None, Some(wanted)) => TextKey::UiWaitingFor.with(locale, &[wanted]),
+            (None, None) => TextKey::UiNotSelected.text(locale).to_owned(),
         }
     }
 }
@@ -225,31 +228,38 @@ impl DiagnosticSummary {
         format!("{} Hz", self.sample_rate)
     }
 
-    pub(crate) fn buffer_text(&self) -> String {
+    pub(crate) fn buffer_text(&self, locale: Locale) -> String {
         self.buffer_frames.map_or_else(
-            || "Not reported".to_owned(),
+            || TextKey::UiNotReported.text(locale).to_owned(),
             |frames| format!("{frames} frames"),
         )
     }
 
-    pub(crate) fn latency_text(&self) -> String {
-        self.latency_ms
-            .map_or_else(|| "Unknown".to_owned(), |ms| format!("{ms:.1} ms"))
-    }
-
-    pub(crate) fn dropout_text(&self) -> String {
-        format!(
-            "{} output, {} input",
-            self.output_dropouts,
-            self.input_underruns.saturating_add(self.input_overruns)
+    pub(crate) fn latency_text(&self, locale: Locale) -> String {
+        self.latency_ms.map_or_else(
+            || TextKey::UiLatencyUnknown.text(locale).to_owned(),
+            |ms| format!("{ms:.1} ms"),
         )
     }
 
-    pub(crate) fn dvs_text(&self) -> String {
+    pub(crate) fn dropout_text(&self, locale: Locale) -> String {
+        TextKey::UiDropoutCounts.with(
+            locale,
+            &[
+                &self.output_dropouts.to_string(),
+                &self
+                    .input_underruns
+                    .saturating_add(self.input_overruns)
+                    .to_string(),
+            ],
+        )
+    }
+
+    pub(crate) fn dvs_text(&self, locale: Locale) -> String {
         if self.dvs_enabled {
             format!("A {}, B {}", self.dvs_modes[0], self.dvs_modes[1])
         } else {
-            "Off".to_owned()
+            TextKey::UiDiagnosticsOff.text(locale).to_owned()
         }
     }
 }
@@ -376,16 +386,16 @@ fn report_text(
         ),
         format!("Output status: {}", summary.output_note),
         format!("Sample rate: {}", summary.sample_rate_text()),
-        format!("Buffer size: {}", summary.buffer_text()),
-        format!("Estimated latency: {}", summary.latency_text()),
+        format!("Buffer size: {}", summary.buffer_text(Locale::En)),
+        format!("Estimated latency: {}", summary.latency_text(Locale::En)),
         format!("Output xruns and dropouts: {}", summary.output_dropouts),
         format!(
             "Input underruns: {}, overruns: {}",
             summary.input_underruns, summary.input_overruns
         ),
-        format!("MIDI input: {}", summary.midi_input.text()),
-        format!("MIDI output: {}", summary.midi_output.text()),
-        format!("DVS: {}", summary.dvs_text()),
+        format!("MIDI input: {}", summary.midi_input.text(Locale::En)),
+        format!("MIDI output: {}", summary.midi_output.text(Locale::En)),
+        format!("DVS: {}", summary.dvs_text(Locale::En)),
         format!("Skin: {}", summary.skin_id),
         String::new(),
         "Recent log (UTC):".to_owned(),
@@ -416,17 +426,6 @@ pub(crate) enum TestOutcome {
     Failed,
     NotSure,
     NotTested,
-}
-
-impl TestOutcome {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Passed => "PASSED",
-            Self::Failed => "FAILED",
-            Self::NotSure => "NOT SURE",
-            Self::NotTested => "NOT TESTED",
-        }
-    }
 }
 
 /// The newest result of one test.
@@ -532,10 +531,9 @@ impl State {
     pub(crate) fn copy_diagnostic_details(&mut self, tx: &mut Tx) {
         let text = self.diagnostic_report();
         tx.copy_then(text, |state: &mut State, result, _| match result {
-            Ok(()) => state.status = "Diagnostic details copied.".into(),
+            Ok(()) => state.status = TextKey::SayDiagnosticDetailsCopied.into(),
             Err(error) => {
-                state.status =
-                    Text::from(format!("Could not copy the diagnostic details: {error}"));
+                state.status = say!(TextKey::SayCouldNotCopyTheDiagnosticDetails, reason(&error));
                 state
                     .diagnostics_log
                     .warn(LogCategory::Engine, state.status.en());
@@ -545,28 +543,31 @@ impl State {
 
     pub(crate) fn export_diagnostic_log(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions {
-            title: "Export SLKTR diagnostic log".into(),
+            title: TextKey::DialogExportLog.text(self.settings.locale).into(),
             file_name: Some("slktr-diagnostics.log".into()),
-            filters: vec![("Log file".into(), vec!["log".into(), "txt".into()])],
+            filters: vec![(
+                TextKey::DialogLogFiles.text(self.settings.locale).into(),
+                vec!["log".into(), "txt".into()],
+            )],
             ..Default::default()
         };
         tx.save_file(options, |state: &mut State, result, _| match result {
             Ok(Some(path)) => match std::fs::write(&path, state.diagnostic_report()) {
                 Ok(()) => {
-                    state.status = "Diagnostic log exported.".into();
+                    state.status = TextKey::SayDiagnosticLogExported.into();
                     state
                         .diagnostics_log
                         .info(LogCategory::Config, "Diagnostic log exported.");
                 }
                 Err(error) => {
-                    state.status = Text::from(format!("Could not export the log: {error}"));
+                    state.status = say!(TextKey::SayCouldNotExportTheLog, reason(&error));
                     state
                         .diagnostics_log
                         .error(LogCategory::Config, state.status.en());
                 }
             },
-            Ok(None) => state.status = "Log export cancelled.".into(),
-            Err(error) => state.status = Text::from(format!("Log export error: {error}")),
+            Ok(None) => state.status = TextKey::SayLogExportCancelled.into(),
+            Err(error) => state.status = say!(TextKey::SayLogExportError, reason(&error)),
         });
     }
 
@@ -582,7 +583,7 @@ impl State {
         let opened = std::fs::create_dir_all(&dir)
             .and_then(|()| Command::new(program).arg(&dir).spawn().map(drop));
         if let Err(error) = opened {
-            self.status = Text::from(format!("Could not open the reports folder: {error}"));
+            self.status = say!(TextKey::SayCouldNotOpenTheReportsFolder, reason(&error));
         }
     }
 }

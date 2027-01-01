@@ -8,12 +8,14 @@ use crate::preset::{FullRowId, LayoutConfig, LayoutMode, UnitSlotId};
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_META, label};
 use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cursor, El, Icon, col, el, icon, row};
-use slktr_core::i18n::{Text, TextKey};
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
+use slktr_core::say;
 use slktr_core::tooltips::Locale;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use slktr_ui::icons::{MENU_DOWN, MENU_UP};
 use slktr_ui::settings::{
-    SlotKind, SlotReorderSpec, ToggleSwitchSpec, slot_chip, slot_reorder_row, toggle_switch,
+    SlotReorderSpec, SlotWords, ToggleSwitchSpec, slot_chip, slot_reorder_row, toggle_switch,
 };
 
 const DECKS_WORDS: &str = "decks deck b mirrored mirror symmetrical waveforms";
@@ -32,7 +34,7 @@ fn persist(state: &mut State) {
     layout.show_mic = state.mic_visible;
     layout.show_sampler = !state.settings.sampler_hidden;
     if let Err(error) = crate::preset::save_settings(&state.settings) {
-        state.status = Text::from(format!("Could not save settings: {error}"));
+        state.status = say!(TextKey::StatusSettingsSaveFailed, reason(&error));
     }
 }
 
@@ -182,7 +184,7 @@ fn full_rows(state: &State, p: &Palette, order: &[FullRowId]) -> El {
                         TextKey::LayoutIsolatorHiddenSingle.text(locale).to_owned()
                     }
                 }),
-                kind: SlotKind::FullRow,
+                words: slot_words(locale, title, TextKey::LayoutFullRow, visible),
                 visible,
                 accent,
                 can_move_up: index > 0,
@@ -235,14 +237,30 @@ fn move_button(
         .on_press(on_press)
 }
 
-fn unit_info(p: &Palette, id: UnitSlotId) -> (&'static str, &'static str, Color) {
+fn slot_words(locale: Locale, title: &str, tag: TextKey, visible: bool) -> SlotWords {
+    let (toggle, toggle_label) = if visible {
+        (TextKey::TransferHide, TextKey::LayoutHideSlot)
+    } else {
+        (TextKey::LayoutShowButton, TextKey::LayoutShowSlot)
+    };
+    SlotWords {
+        tag: tag.text(locale).to_owned(),
+        hidden: TextKey::LayoutSlotHidden.text(locale).to_owned(),
+        toggle: toggle.text(locale),
+        toggle_label: toggle_label.with(locale, &[title]),
+        move_up: TextKey::LayoutMoveUp.with(locale, &[title]),
+        move_down: TextKey::LayoutMoveDown.with(locale, &[title]),
+    }
+}
+
+fn unit_info(locale: Locale, p: &Palette, id: UnitSlotId) -> (&'static str, &'static str, Color) {
     match id {
         UnitSlotId::TapeEcho => ("tape-echo", "Tape Echo", p.green),
         UnitSlotId::Reverb => ("reverb", "Reverb", p.violet),
         UnitSlotId::DubFilter => ("dub-filter", "Dub Filter", p.amber),
         UnitSlotId::AuxPunch => ("aux-punch", "Aux Punch", p.green),
         UnitSlotId::DubSiren => ("dub-siren", "Dub Siren", p.red),
-        UnitSlotId::Mic => ("mic", "Mic", p.violet),
+        UnitSlotId::Mic => ("mic", TextKey::UiStemMic.text(locale), p.violet),
     }
 }
 
@@ -251,7 +269,7 @@ fn unit_slots(state: &State, p: &Palette, order: &[UnitSlotId]) -> El {
     let mut list = section(p, TextKey::LayoutRackSlots.text(locale))
         .child(note(p, TextKey::LayoutMicRackHint.text(locale)));
     for (index, &id) in order.iter().enumerate() {
-        let (slug, title, accent) = unit_info(p, id);
+        let (slug, title, accent) = unit_info(locale, p, id);
         let key = format!("settings-layout-unit-{slug}");
         let can_move_up = index > 0;
         let can_move_down = index + 1 < order.len();
@@ -264,7 +282,7 @@ fn unit_slots(state: &State, p: &Palette, order: &[UnitSlotId]) -> El {
                     key,
                     title: title.to_owned(),
                     subtitle: None,
-                    kind: SlotKind::Unit,
+                    words: slot_words(locale, title, TextKey::LayoutUnit, state.mic_visible),
                     visible: state.mic_visible,
                     accent,
                     can_move_up,
@@ -289,8 +307,8 @@ fn unit_slots(state: &State, p: &Palette, order: &[UnitSlotId]) -> El {
                     p,
                     format!("{key}-chip"),
                     title,
-                    SlotKind::Unit,
-                    true,
+                    TextKey::LayoutUnit.text(locale),
+                    None,
                     accent,
                 )))
                 .child(move_button(
@@ -331,7 +349,7 @@ fn reset_row(locale: Locale, p: &Palette) -> El {
     )
     .on_press(reset)
     .text_tooltip(
-        tr("Reset layout", "Restablecer diseño"),
+        tr("Reset layout", "Restablecer la distribución"),
         Some(tr(
             "Put every panel back in its original place.",
             "Devuelve cada panel a su sitio original.",

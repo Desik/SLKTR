@@ -18,6 +18,7 @@ use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, el, icon, row, text};
 use slktr_core::actions::ActionId;
 use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 pub(super) use slktr_ui::button::keycap;
@@ -123,10 +124,15 @@ fn auto_split_control(state: &State, p: &Palette) -> El {
     .tooltip(TooltipId::AutoDjToggle)
     .on_press(State::toggle_auto_dj)
     .key_mode_press(state, ActionId::ToggleAutoDj);
-    let trigger =
-        popover_trigger_face(p, "auto-settings-trigger", "AutoDJ settings", open, p.green)
-            .tooltip(TooltipId::AutoDjSettings)
-            .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Auto));
+    let trigger = popover_trigger_face(
+        p,
+        "auto-settings-trigger",
+        TextKey::UiAutoDJSettings.text(state.settings.locale),
+        open,
+        p.green,
+    )
+    .tooltip(TooltipId::AutoDjSettings)
+    .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Auto));
     row()
         .key("auto-control")
         .items_center()
@@ -177,9 +183,15 @@ fn mix_split_control(state: &State, p: &Palette) -> El {
             |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| state.cycle_mix_style(),
         )
         .key_mode_press(state, ActionId::TriggerMix);
-    let trigger = popover_trigger_face(p, "autodj-trigger", "Mix settings", open, p.amber)
-        .tooltip(TooltipId::MixSettings)
-        .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Mix));
+    let trigger = popover_trigger_face(
+        p,
+        "autodj-trigger",
+        TextKey::UiMixSettings.text(state.settings.locale),
+        open,
+        p.amber,
+    )
+    .tooltip(TooltipId::MixSettings)
+    .on_press(|state: &mut State| state.toggle_header_popover(HeaderPopover::Mix));
     row()
         .key("mix-control")
         .items_center()
@@ -268,7 +280,11 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                     accent_keycap(
                         p,
                         "layout-single",
-                        if c { "1" } else { "1 DECK" },
+                        if c {
+                            "1"
+                        } else {
+                            TextKey::Ui1DeckCaps.text(locale)
+                        },
                         None,
                         single,
                         p.deck_b,
@@ -282,7 +298,11 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                     accent_keycap(
                         p,
                         "layout-dual",
-                        if c { "2" } else { "2 DECK" },
+                        if c {
+                            "2"
+                        } else {
+                            TextKey::Ui2DeckCaps.text(locale)
+                        },
                         None,
                         !single,
                         p.deck_b,
@@ -334,7 +354,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
             curve_button(p, caption, curve, true)
                 .key("header-crossfader-curve")
                 .role("button")
-                .label(format!("Crossfader curve: {caption}"))
+                .label(TextKey::UiCrossfaderCurve.with(locale, &[caption]))
                 .tooltip(TooltipId::MixerCrossfaderCurve)
                 .checked(curve != 0)
                 .focusable(true)
@@ -382,9 +402,9 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
     let fx_lbl = el()
         .key(format!("header-master-deck-{deck}-fx"))
         .role("button")
-        .label(format!(
-            "Deck {} Master FX bank",
-            if deck == 0 { "A" } else { "B" }
+        .label(TextKey::UiDeckMasterFxBank.with(
+            state.settings.locale,
+            &[(if deck == 0 { "A" } else { "B" })],
         ))
         .checked(fx_active)
         .focusable(true)
@@ -400,9 +420,9 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
     let iso_lbl = el()
         .key(format!("header-master-deck-{deck}-iso"))
         .role("button")
-        .label(format!(
-            "Deck {} Master ISO bank",
-            if deck == 0 { "A" } else { "B" }
+        .label(TextKey::UiDeckMasterIsoBank.with(
+            state.settings.locale,
+            &[(if deck == 0 { "A" } else { "B" })],
         ))
         .checked(!fx_active)
         .focusable(true)
@@ -420,9 +440,9 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
     let mut track = row()
         .key(format!("header-master-deck-{deck}-switch"))
         .role("button")
-        .label(format!(
-            "Toggle Deck {} Master FX / ISO bank",
-            if deck == 0 { "A" } else { "B" }
+        .label(TextKey::UiToggleDeckMasterFxIsoBank.with(
+            state.settings.locale,
+            &[(if deck == 0 { "A" } else { "B" })],
         ))
         .focusable(true)
         .size(28.0, 14.0)
@@ -472,7 +492,12 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
 /// Three 22 px buttons with 2 px between them.
 const WINDOW_CONTROLS_W: f32 = 70.0;
 
-pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) -> El {
+pub(super) fn window_controls(
+    locale: Locale,
+    p: &Palette,
+    maximized: bool,
+    fullscreen: bool,
+) -> El {
     let button = |glyph: &'static Icon, caption: &'static str, tip: TooltipId| {
         header_button(
             el().key(glyph.name)
@@ -491,16 +516,28 @@ pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) ->
         )
     };
     let zoom = if maximized || fullscreen {
-        button(&WINDOW_RESTORE, "Restore", TooltipId::WindowMaximize)
+        button(
+            &WINDOW_RESTORE,
+            TextKey::AssistedRestore.text(locale),
+            TooltipId::WindowMaximize,
+        )
     } else {
-        button(&WINDOW_MAXIMIZE, "Maximize", TooltipId::WindowMaximize)
+        button(
+            &WINDOW_MAXIMIZE,
+            TextKey::UiMaximize.text(locale),
+            TooltipId::WindowMaximize,
+        )
     };
     row()
         .gap(2.0)
         .shrink_by(0.0)
         .child(
-            button(&WINDOW_MINIMIZE, "Minimize", TooltipId::WindowMinimize)
-                .on_press(|_: &mut State, tx: &mut rune::Tx| tx.minimize()),
+            button(
+                &WINDOW_MINIMIZE,
+                TextKey::UiMinimize.text(locale),
+                TooltipId::WindowMinimize,
+            )
+            .on_press(|_: &mut State, tx: &mut rune::Tx| tx.minimize()),
         )
         .child(zoom.on_press(move |_: &mut State, tx: &mut rune::Tx| {
             if fullscreen {
@@ -510,18 +547,22 @@ pub(super) fn window_controls(p: &Palette, maximized: bool, fullscreen: bool) ->
             }
         }))
         .child(
-            button(&CLOSE, "Close", TooltipId::WindowClose)
-                .hover_fill(p.red.alpha(0.4))
-                .hover_border(p.red)
-                .on_press(|state: &mut State, tx: &mut rune::Tx| {
-                    // Rune's programmatic close bypasses the user close hook.
-                    if matches!(
-                        crate::on_close_request(state, tx),
-                        rune::CloseResponse::Close
-                    ) {
-                        tx.close_window();
-                    }
-                }),
+            button(
+                &CLOSE,
+                TextKey::UiClose.text(locale),
+                TooltipId::WindowClose,
+            )
+            .hover_fill(p.red.alpha(0.4))
+            .hover_border(p.red)
+            .on_press(|state: &mut State, tx: &mut rune::Tx| {
+                // Rune's programmatic close bypasses the user close hook.
+                if matches!(
+                    crate::on_close_request(state, tx),
+                    rune::CloseResponse::Close
+                ) {
+                    tx.close_window();
+                }
+            }),
         )
 }
 
@@ -538,7 +579,7 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
         .child(
             workspace_key(
                 "dj-library-toggle",
-                "LIBRARY",
+                TextKey::UiLibraryCaps.text(state.settings.locale),
                 &icons::LIBRARY,
                 state.library_visible,
                 p.deck_b,
@@ -559,7 +600,7 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
         .child(
             workspace_key(
                 "console-toggle",
-                "CONSOLE",
+                TextKey::UiConsoleCaps.text(state.settings.locale),
                 &icons::CONSOLE,
                 state.fx_visible,
                 p.amber,

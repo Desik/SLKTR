@@ -1075,11 +1075,11 @@ pub fn beat_pulse_indicator(p: &Palette, spec: BeatPulseSpec<'_>) -> El {
 }
 
 /// Compact per-deck `4 · 3 · 2 · 1` final-bar countdown pill.
-pub fn countdown_pill(p: &Palette, key: String, active_beat: u8) -> El {
+pub fn countdown_pill(p: &Palette, key: String, accessible: String, active_beat: u8) -> El {
     let mut pill = row()
         .key(key)
         .role("img")
-        .label(format!("Handoff countdown: {active_beat}"))
+        .label(accessible)
         .h(20.0)
         .min_h(20.0)
         .items_center()
@@ -1108,8 +1108,8 @@ pub fn countdown_pill(p: &Palette, key: String, active_beat: u8) -> El {
     pill
 }
 
-/// Compact no-flip shadow-deck transition badge: `Mixing to <title>` plus a slim progress track.
-pub fn mix_badge(p: &Palette, key: String, title: &str, progress: f32) -> El {
+/// Compact no-flip shadow-deck transition badge: `line` names the next track, over a slim progress track.
+pub fn mix_badge(p: &Palette, key: String, line: String, progress: f32) -> El {
     let progress = if progress.is_finite() {
         progress.clamp(0.0, 1.0)
     } else {
@@ -1118,7 +1118,7 @@ pub fn mix_badge(p: &Palette, key: String, title: &str, progress: f32) -> El {
     row()
         .key(key)
         .role("status")
-        .label(format!("Mixing to {title}"))
+        .label(line.clone())
         .h(20.0)
         .min_h(20.0)
         .items_center()
@@ -1128,11 +1128,7 @@ pub fn mix_badge(p: &Palette, key: String, title: &str, progress: f32) -> El {
         .radius(HARDWARE_RADIUS)
         .fill(p.amber.alpha(0.14))
         .border(1.0, p.amber.alpha(0.65))
-        .child(
-            mono(format!("Mixing to {title}"), 8.5, 750.0, p.amber)
-                .truncate()
-                .max_w(136.0),
-        )
+        .child(mono(line, 8.5, 750.0, p.amber).truncate().max_w(136.0))
         .child(
             el().w(44.0)
                 .min_w(44.0)
@@ -1246,6 +1242,7 @@ pub enum LiveHealthTone {
 pub struct LiveHealthSpec {
     pub key: String,
     pub accessible: String,
+    pub caption: String,
     pub tone: LiveHealthTone,
 }
 
@@ -1264,11 +1261,10 @@ pub fn live_health_badge(p: &Palette, spec: LiveHealthSpec) -> El {
             .fill(p.well)
             .border(1.0, p.line)
             .center()
-            .child(label("STANDBY", TYPE_META, 800.0, p.dim));
+            .child(label(&spec.caption, TYPE_META, 800.0, p.dim));
     }
     let healthy = spec.tone == LiveHealthTone::Healthy;
     let color = if healthy { p.green } else { p.red };
-    let caption = if healthy { "OK" } else { "DROPS" };
     el().key(spec.key)
         .role("button")
         .label(spec.accessible)
@@ -1287,7 +1283,7 @@ pub fn live_health_badge(p: &Palette, spec: LiveHealthSpec) -> El {
         .hover_border(color)
         .cursor(Cursor::Pointer)
         .center()
-        .child(label(caption, TYPE_META, 800.0, color))
+        .child(label(&spec.caption, TYPE_META, 800.0, color))
 }
 
 // ── LIVE knob dial ───────────────────────────────────────────────────────────────────────────

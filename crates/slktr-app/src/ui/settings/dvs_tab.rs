@@ -20,6 +20,7 @@ use slktr_core::audio::dvs::{
 };
 use slktr_core::i18n::TextKey;
 use slktr_core::say;
+use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::settings::{ToggleSwitchSpec, toggle_switch};
 
@@ -91,6 +92,7 @@ fn toggle_dvs(state: &mut State) {
 }
 
 fn switch(
+    locale: Locale,
     p: &Palette,
     key: String,
     name: String,
@@ -103,8 +105,8 @@ fn switch(
             key,
             label: name,
             on,
-            on_label: "ON".to_owned(),
-            off_label: "OFF".to_owned(),
+            on_label: TextKey::SwitchOn.text(locale).to_owned(),
+            off_label: TextKey::SwitchOff.text(locale).to_owned(),
             disabled: false,
             accent: None,
         },
@@ -124,11 +126,17 @@ fn deck_tab(state: &State, p: &Palette, deck: usize) -> El {
             "settings-dvs-tab-b"
         })
         .role("button")
-        .label(format!(
-            "{}, timecode {}",
-            deck_name(deck),
-            if on { "on" } else { "off" }
-        ))
+        .label(
+            if on {
+                TextKey::UiTimecodeIsOn
+            } else {
+                TextKey::UiTimecodeIsOff
+            }
+            .with(
+                state.settings.locale,
+                &[crate::deck_text(deck).get(state.settings.locale)],
+            ),
+        )
         .checked(active)
         .focusable(true)
         .press_on_return()
@@ -160,7 +168,7 @@ fn deck_tab(state: &State, p: &Palette, deck: usize) -> El {
                 .fill(if on { accent } else { p.dim }),
         )
         .child(label(
-            deck_name(deck),
+            crate::deck_text(deck).get(state.settings.locale),
             TYPE_BUTTON_SMALL,
             if active { 700.0 } else { 500.0 },
             if active { p.ink } else { p.muted },
@@ -175,6 +183,7 @@ fn top_strip(state: &State, p: &Palette, enable: bool) -> El {
         strip = strip
             .child(
                 switch(
+                    state.settings.locale,
                     p,
                     "settings-dvs-enable".to_owned(),
                     TextKey::DvsEnable.text(locale).to_owned(),
@@ -227,17 +236,17 @@ fn scope_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnap
     let (badge, badge_color) = if locked {
         (format!("{:.0}%", quality * 100.0), accent)
     } else if reading {
-        ("WAIT".to_owned(), p.amber)
+        (TextKey::AudioWait.text(locale).to_owned(), p.amber)
     } else {
-        ("OFF".to_owned(), p.dim)
+        (TextKey::SwitchOff.text(locale).to_owned(), p.dim)
     };
     let mut well = el()
         .key(format!("dvs-scope-well-{deck}"))
         .role("img")
-        .label(format!(
-            "{} timecode phase scope, left channel across and right channel up",
-            deck_name(deck)
-        ))
+        .label(
+            TextKey::UiTimecodePhaseScopeLeftChannelAcross
+                .with(locale, &[crate::deck_text(deck).get(locale)]),
+        )
         .size(SCOPE_SIZE, SCOPE_SIZE)
         .shrink_by(0.0)
         .fill(p.well)
@@ -285,8 +294,8 @@ fn scope_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnap
             row()
                 .w_full()
                 .gap(6.0)
-                .child(level_bar(p, "L", snap.level_db[0], threshold))
-                .child(level_bar(p, "R", snap.level_db[1], threshold)),
+                .child(level_bar(locale, p, "L", snap.level_db[0], threshold))
+                .child(level_bar(locale, p, "R", snap.level_db[1], threshold)),
         )
 }
 
@@ -352,11 +361,11 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
     let settings = state.dvs_settings(deck);
     let reading = settings.mode != DvsMode::Int;
     let (status, status_color) = if !reading {
-        ("Off", p.dim)
+        (TextKey::UiOffPlain.text(locale), p.dim)
     } else if snap.lock == LockState::Locked {
-        ("Locked", accent)
+        (TextKey::UiLocked.text(locale), accent)
     } else {
-        ("Waiting", p.amber)
+        (TextKey::UiWaiting.text(locale), p.amber)
     };
     let (health, health_color) = match phase_health(snap) {
         _ if !reading => (TextKey::DvsIntMode, p.muted),
@@ -372,14 +381,20 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
         .w_full()
         .items_center()
         .gap(6.0)
-        .child(label(deck_name(deck), 12.0, 700.0, p.ink))
+        .child(label(
+            crate::deck_text(deck).get(locale),
+            12.0,
+            700.0,
+            p.ink,
+        ))
         .child(mono(status.to_owned(), TYPE_META, 700.0, status_color))
         .child(el().grow(1.0).min_w(0.0))
         .child(
             switch(
+                state.settings.locale,
                 p,
                 format!("settings-dvs-deck-{deck}"),
-                format!("Timecode on {}", deck_name(deck)),
+                TextKey::UiTimecodeOn.with(locale, &[crate::deck_text(deck).get(locale)]),
                 deck_on(state, deck),
                 move |state| set_deck_on(state, deck, !deck_on(state, deck)),
             )
@@ -406,8 +421,8 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
             chip(
                 p,
                 "settings-dvs-routing",
-                "Routing ↗",
-                "Open Audio Routing",
+                TextKey::UiRouting.text(locale),
+                TextKey::UiOpenAudioRouting.text(locale),
                 None,
                 p.deck_a,
                 |state| state.select_settings_tab(SettingsTab::Audio),
@@ -445,11 +460,13 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
                 ))
                 .child(option_row(
                     p,
-                    "RIAA Phono EQ",
+                    TextKey::UiRiaaPhonoEq.text(locale),
                     switch(
+                        state.settings.locale,
                         p,
                         format!("settings-dvs-riaa-{deck}"),
-                        format!("{} RIAA correction", deck_name(deck)),
+                        TextKey::UiRiaaCorrection
+                            .with(locale, &[crate::deck_text(deck).get(locale)]),
                         riaa,
                         move |state| {
                             edit_settings(state, deck, |next| {
@@ -495,18 +512,18 @@ fn stepper(p: &Palette, down: El, value: String, up: El) -> El {
 }
 
 fn step_button(
+    locale: Locale,
     p: &Palette,
     key: String,
     caption: &str,
-    name: String,
-    spanish: String,
+    name: Text,
     edit: impl Fn(&mut DvsDeckSettings) + 'static,
     deck: usize,
 ) -> El {
-    small_chip(p, key, caption, name.clone(), move |state| {
+    small_chip(p, key, caption, name.get(locale).to_owned(), move |state| {
         edit_settings(state, deck, &edit);
     })
-    .text_tooltip(tr(name, spanish), None)
+    .text_tooltip(name, None)
 }
 
 /// One option card: a heading, then rows parted by hairlines.
@@ -535,11 +552,14 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
     let accent = deck_accent(p, deck);
     let lead = |key: &str, caption: &str, delta: f32| {
         step_button(
+            state.settings.locale,
             p,
             format!("settings-dvs-lead-{key}-{deck}"),
             caption,
-            format!("{} lead-in {delta:+.1} s", deck_name(deck)),
-            format!("Lead-in del {}: {delta:+.1} s", plato(deck)),
+            tr(
+                format!("{} lead-in {delta:+.1} s", deck_name(deck)),
+                format!("Lead-in del {}: {delta:+.1} s", plato(deck)),
+            ),
             move |next| next.set_lead_in_seconds(next.lead_in_seconds() + delta),
             deck,
         )
@@ -547,16 +567,19 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
     let hold = |key: &str, caption: &str, longer: bool| {
         let sign = if longer { '+' } else { '-' };
         step_button(
+            state.settings.locale,
             p,
             format!("settings-dvs-hold-{key}-{deck}"),
             caption,
-            format!(
-                "{} signal-loss hold {sign}{HOLD_STEP_MS} ms",
-                deck_name(deck)
-            ),
-            format!(
-                "Espera sin señal del {}: {sign}{HOLD_STEP_MS} ms",
-                plato(deck)
+            tr(
+                format!(
+                    "{} signal-loss hold {sign}{HOLD_STEP_MS} ms",
+                    deck_name(deck)
+                ),
+                format!(
+                    "Espera sin señal del {}: {sign}{HOLD_STEP_MS} ms",
+                    plato(deck)
+                ),
             ),
             move |next| {
                 next.hold_ms = if longer {
@@ -585,8 +608,8 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
             action_chip(
                 p,
                 format!("dvs-sticker-lock-set-{deck}"),
-                "MARK",
-                "Set Sticker Lock to the current locked timecode position",
+                TextKey::UiMarkCaps.text(state.settings.locale),
+                TextKey::UiSetStickerLockToTheCurrent.text(state.settings.locale),
                 true,
                 move |state| set_sticker_lock(state, deck),
             )
@@ -600,7 +623,9 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
                 p,
                 format!("dvs-sticker-lock-reset-{deck}"),
                 "×",
-                "Reset Sticker Lock offset to zero".to_owned(),
+                TextKey::UiResetStickerLockOffsetToZero
+                    .text(state.settings.locale)
+                    .to_owned(),
                 move |state| reset_sticker_lock(state, deck),
             )
             .tooltip(TooltipId::DvsStickerLockReset),
@@ -630,7 +655,7 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
             p,
             format!("dvs-loss-{policy:?}-{deck}"),
             face,
-            accessible,
+            tr(accessible, spanish).get(state.settings.locale),
             Some(settings.on_signal_loss == policy),
             accent,
             move |state| edit_settings(state, deck, |next| next.on_signal_loss = policy),
@@ -640,73 +665,80 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
         .px(5.0)
         .text_tooltip(Text::from(face), Some(tr(accessible, spanish)))
     });
-    card(p, "TRACKING & RECOVERY")
-        .child(option_row(
+    card(
+        p,
+        TextKey::UiTrackingRecoveryCaps.text(state.settings.locale),
+    )
+    .child(option_row(
+        p,
+        "Lead-in",
+        stepper(
             p,
-            "Lead-in",
-            stepper(
-                p,
-                lead("down", "−", -LEAD_IN_STEP_SECS),
-                format!("{:.1} s", settings.lead_in_seconds()),
-                lead("up", "+", LEAD_IN_STEP_SECS),
+            lead("down", "−", -LEAD_IN_STEP_SECS),
+            format!("{:.1} s", settings.lead_in_seconds()),
+            lead("up", "+", LEAD_IN_STEP_SECS),
+        ),
+    ))
+    .child(divider(p))
+    // One slot for the row and its note, so the note never moves the rows below to new
+    // identities.
+    .child(
+        col()
+            .key("settings-dvs-sticker")
+            .w_full()
+            .shrink_by(0.0)
+            .gap(6.0)
+            .child(option_row(p, "Sticker Lock", sticker))
+            .children(state.settings_ui.sticker_note[deck].as_ref().map(|note| {
+                label(note.get(state.settings.locale), TYPE_META, 500.0, p.muted)
+                    .key("settings-dvs-sticker-note")
+                    .wrap()
+                    .w_full()
+                    .shrink_by(0.0)
+            })),
+    )
+    .child(divider(p))
+    .child(option_row(
+        p,
+        TextKey::UiSignalLoss.text(state.settings.locale),
+        row().shrink_by(0.0).gap(2.0).children(loss),
+    ))
+    .child(divider(p))
+    .child(option_row(
+        p,
+        TextKey::UiHoldTime.text(state.settings.locale),
+        stepper(
+            p,
+            hold("down", "−", false),
+            format!("{}ms", settings.hold_ms),
+            hold("up", "+", true),
+        ),
+    ))
+    .child(divider(p))
+    .child(option_row(
+        p,
+        TextKey::UiAutoReLock.text(state.settings.locale),
+        switch(
+            state.settings.locale,
+            p,
+            format!("settings-dvs-relock-{deck}"),
+            TextKey::UiAutoReLock2.with(
+                state.settings.locale,
+                &[crate::deck_text(deck).get(state.settings.locale)],
             ),
-        ))
-        .child(divider(p))
-        // One slot for the row and its note, so the note never moves the rows below to new
-        // identities.
-        .child(
-            col()
-                .key("settings-dvs-sticker")
-                .w_full()
-                .shrink_by(0.0)
-                .gap(6.0)
-                .child(option_row(p, "Sticker Lock", sticker))
-                .children(state.settings_ui.sticker_note[deck].as_ref().map(|note| {
-                    label(note, TYPE_META, 500.0, p.muted)
-                        .key("settings-dvs-sticker-note")
-                        .wrap()
-                        .w_full()
-                        .shrink_by(0.0)
-                })),
+            settings.auto_relock,
+            move |state| {
+                edit_settings(state, deck, |next| next.auto_relock = !next.auto_relock);
+            },
         )
-        .child(divider(p))
-        .child(option_row(
-            p,
-            "Signal Loss",
-            row().shrink_by(0.0).gap(2.0).children(loss),
-        ))
-        .child(divider(p))
-        .child(option_row(
-            p,
-            "Hold Time",
-            stepper(
-                p,
-                hold("down", "−", false),
-                format!("{}ms", settings.hold_ms),
-                hold("up", "+", true),
-            ),
-        ))
-        .child(divider(p))
-        .child(option_row(
-            p,
-            "Auto Re-Lock",
-            switch(
-                p,
-                format!("settings-dvs-relock-{deck}"),
-                format!("{} auto re-lock", deck_name(deck)),
-                settings.auto_relock,
-                move |state| {
-                    edit_settings(state, deck, |next| next.auto_relock = !next.auto_relock);
-                },
-            )
-            .text_tooltip(
-                tr("Auto re-lock", "Reenganche automático"),
-                Some(tr(
-                    "Return to timecode by itself when the signal comes back.",
-                    "Vuelve solo al timecode cuando regresa la señal.",
-                )),
-            ),
-        ))
+        .text_tooltip(
+            tr("Auto re-lock", "Vuelta automática"),
+            Some(tr(
+                "Return to timecode by itself when the signal comes back.",
+                "Vuelve solo al timecode cuando regresa la señal.",
+            )),
+        ),
+    ))
 }
 
 fn calibration_card(state: &State, p: &Palette, deck: usize) -> El {
@@ -720,7 +752,12 @@ fn calibration_card(state: &State, p: &Palette, deck: usize) -> El {
         .items_center()
         .gap(5.0)
         .child(mono(
-            if swapped { "Swapped" } else { "Normal" }.to_owned(),
+            if swapped {
+                TextKey::UiSwapped.text(state.settings.locale)
+            } else {
+                TextKey::UiNormal.text(state.settings.locale)
+            }
+            .to_owned(),
             TYPE_META,
             700.0,
             if swapped { p.amber } else { accent },
@@ -729,8 +766,8 @@ fn calibration_card(state: &State, p: &Palette, deck: usize) -> El {
             chip(
                 p,
                 format!("dvs-swap-channels-{deck}"),
-                "Swap L/R",
-                "Swap left and right channels",
+                TextKey::UiSwapLR.text(state.settings.locale),
+                TextKey::UiSwapLeftAndRightChannels.text(state.settings.locale),
                 Some(swapped),
                 p.amber,
                 move |state| {
@@ -761,53 +798,63 @@ fn calibration_card(state: &State, p: &Palette, deck: usize) -> El {
         level_text(snap.level_db[0]),
         level_text(snap.level_db[1])
     );
-    card(p, "CALIBRATION & INPUT")
-        .child(option_row(p, "Phase", phase))
-        .child(divider(p))
-        .child(option_row(
+    card(
+        p,
+        TextKey::UiCalibrationInputCaps.text(state.settings.locale),
+    )
+    .child(option_row(
+        p,
+        TextKey::UiPhase.text(state.settings.locale),
+        phase,
+    ))
+    .child(divider(p))
+    .child(option_row(
+        p,
+        TextKey::UiInputGain.text(state.settings.locale),
+        level_stepper(
+            state.settings.locale,
             p,
-            "Input Gain",
-            level_stepper(
-                p,
-                "Input gain",
-                "dvs-gain",
-                format!("{:.1} dB", settings.input_gain_db()),
-                TooltipId::DvsScopeGainTrim,
-                Some(0),
-                deck,
-                |next| &mut next.input_gain_tenths_db,
-            ),
-        ))
-        .child(divider(p))
-        .child(option_row(
-            p,
-            "Threshold",
-            level_stepper(
-                p,
-                "Threshold",
-                "dvs-threshold",
-                threshold,
-                TooltipId::DvsScopeNoiseThreshold,
-                None,
-                deck,
-                |next| &mut next.threshold_tenths_db,
-            ),
-        ))
-        .child(divider(p))
-        .child(option_row(
-            p,
-            "Level L / R",
-            mono(levels, TYPE_META, 500.0, p.muted),
-        ))
-        // Anchors the button to the bottom of the card.
-        .child(el().grow(1.0).min_h(0.0))
-        .child(calibration_control(
-            p,
+            TextKey::UiInputGain2.text(state.settings.locale),
+            "dvs-gain",
+            format!("{:.1} dB", settings.input_gain_db()),
+            TooltipId::DvsScopeGainTrim,
+            Some(0),
             deck,
-            &settings,
-            handles.status[deck].calibration(),
-            accent,
-        ))
+            |next| &mut next.input_gain_tenths_db,
+        ),
+    ))
+    .child(divider(p))
+    .child(option_row(
+        p,
+        TextKey::UiThreshold.text(state.settings.locale),
+        level_stepper(
+            state.settings.locale,
+            p,
+            TextKey::UiThreshold.text(state.settings.locale),
+            "dvs-threshold",
+            threshold,
+            TooltipId::DvsScopeNoiseThreshold,
+            None,
+            deck,
+            |next| &mut next.threshold_tenths_db,
+        ),
+    ))
+    .child(divider(p))
+    .child(option_row(
+        p,
+        TextKey::UiLevelLR.text(state.settings.locale),
+        mono(levels, TYPE_META, 500.0, p.muted),
+    ))
+    // Anchors the button to the bottom of the card.
+    .child(el().grow(1.0).min_h(0.0))
+    .child(calibration_control(
+        state.settings.locale,
+        p,
+        deck,
+        &settings,
+        handles.status[deck].calibration(),
+        accent,
+    ))
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {

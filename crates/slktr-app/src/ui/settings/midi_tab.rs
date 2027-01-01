@@ -12,7 +12,10 @@ use crate::ui::learn::{
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
 use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row};
-use slktr_core::i18n::{Text, TextKey};
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
+use slktr_core::say;
+use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::{MidiPresetLoadParams, MidiPresetSaveParams, MidiSetParams};
 use slktr_ui::badge::{Badge, badge};
@@ -27,7 +30,7 @@ const ENCODER_W: f32 = 180.0;
 const BADGE_W: f32 = 72.0;
 const PORT_LIST_W: f32 = DEVICE_W + BADGE_W + 8.0;
 const PRESET_LIST_W: f32 = 220.0;
-const AUTOMATIC: &str = "Automatic";
+const AUTOMATIC: TextKey = TextKey::UiAutomatic;
 
 const ENCODERS: [(Option<RelativeEncoding>, &str); 4] = [
     (None, "Absolute"),
@@ -145,6 +148,7 @@ fn option_list(
 /// The open list, floating over the popup so that the pane never moves. The shell draws it in the
 /// popup's overlay layer, above the scroll area.
 pub(super) fn menu_layer(state: &State, p: &Palette, cx: &Cx<State>) -> Option<El> {
+    let locale = state.settings.locale;
     let menu = state.settings_ui.midi.menu?;
     let (trigger, key, width) = match menu {
         Menu::Input => (
@@ -171,11 +175,16 @@ pub(super) fn menu_layer(state: &State, p: &Palette, cx: &Cx<State>) -> Option<E
     let anchor = cx.window_layout(trigger)?;
     let (options, select): (_, fn(&mut State, usize)) = match menu {
         Menu::Input => (
-            port_options(state.midi.available_ports(), state.midi.wanted_port()),
+            port_options(
+                locale,
+                state.midi.available_ports(),
+                state.midi.wanted_port(),
+            ),
             select_input,
         ),
         Menu::Output => (
             port_options(
+                locale,
                 state.midi_host.out.available_ports(),
                 state.midi_host.out.wanted_port(),
             ),
@@ -282,21 +291,24 @@ pub(super) fn header_action(_state: &State, p: &Palette) -> Option<El> {
 
 fn set_midi(state: &mut State, params: MidiSetParams) {
     if let Err(error) = state.ipc_midi_set(params, &mut false) {
-        state.status = Text::from(format!(
-            "Could not change the MIDI setting: {}",
-            error.message
-        ));
+        state.status = say!(TextKey::SayCouldNotChangeTheMidiSetting, error.message);
     }
 }
 
 /// `connected` is a port that is open. Without one, `waiting` says whether one is expected.
-fn port_badge(p: &Palette, key: &'static str, connected: bool, waiting: bool) -> El {
+fn port_badge(
+    locale: Locale,
+    p: &Palette,
+    key: &'static str,
+    connected: bool,
+    waiting: bool,
+) -> El {
     let (text, color) = if connected {
-        ("CONNECTED", p.status_ok)
+        (TextKey::UiConnectedCaps.text(locale), p.status_ok)
     } else if waiting {
-        ("WAITING", p.status_warn)
+        (TextKey::UiWaitingCaps.text(locale), p.status_warn)
     } else {
-        ("OFF", p.dim)
+        (TextKey::SwitchOff.text(locale), p.dim)
     };
     row()
         .w(BADGE_W)
@@ -304,8 +316,8 @@ fn port_badge(p: &Palette, key: &'static str, connected: bool, waiting: bool) ->
         .child(badge(p, Badge::well(text, color)).key(key))
 }
 
-fn port_options(ports: &[String], wanted: Option<&str>) -> Vec<(String, bool)> {
-    let mut options = vec![(AUTOMATIC.to_owned(), wanted.is_none())];
+fn port_options(locale: Locale, ports: &[String], wanted: Option<&str>) -> Vec<(String, bool)> {
+    let mut options = vec![(AUTOMATIC.text(locale).to_owned(), wanted.is_none())];
     options.extend(ports.iter().map(|port| {
         let active = wanted.is_some_and(|wanted| wanted.eq_ignore_ascii_case(port));
         (port.clone(), active)
@@ -328,12 +340,11 @@ fn device_section(state: &State, p: &Palette) -> El {
     let output = state.midi_host.out.active_port();
     let wanted_out = state.midi_host.out.wanted_port();
     let feedback = state.midi_host.out.enabled();
-    let note = format!(
-        "Wanted: {} · Restores LEDs on reconnect",
-        wanted_in.unwrap_or(AUTOMATIC)
-    );
-    let shown =
-        |port: Option<&str>, wanted: Option<&str>| port.or(wanted).unwrap_or(AUTOMATIC).to_owned();
+    let note = TextKey::UiWantedRestoresLEDsOnReconnect
+        .with(locale, &[wanted_in.unwrap_or(AUTOMATIC.text(locale))]);
+    let shown = |port: Option<&str>, wanted: Option<&str>| {
+        port.or(wanted).unwrap_or(AUTOMATIC.text(locale)).to_owned()
+    };
 
     col()
         .w_full()
@@ -354,7 +365,7 @@ fn device_section(state: &State, p: &Palette) -> El {
                         note.clone(),
                         format!(
                             "Elegido: {} · Restaura los LED al reconectar",
-                            wanted_in.unwrap_or("Automático")
+                            wanted_in.unwrap_or(AUTOMATIC.text(Locale::Es))
                         ),
                     ),
                     Some(state.midi.status().into()),
@@ -367,6 +378,7 @@ fn device_section(state: &State, p: &Palette) -> El {
                 .items_center()
                 .gap(8.0)
                 .child(port_badge(
+                    locale,
                     p,
                     "settings-midi-input-status",
                     input.is_some(),
@@ -393,6 +405,7 @@ fn device_section(state: &State, p: &Palette) -> El {
                 .items_center()
                 .gap(8.0)
                 .child(port_badge(
+                    locale,
                     p,
                     "settings-midi-output-status",
                     feedback && output.is_some(),
@@ -459,7 +472,7 @@ fn load_preset(state: &mut State, index: usize) {
         return;
     };
     if let Err(error) = state.ipc_midi_preset_load(MidiPresetLoadParams { name }, &mut false) {
-        state.status = Text::from(format!("Could not load MIDI preset: {}", error.message));
+        state.status = say!(TextKey::SayCouldNotLoadMidiPreset, error.message);
     }
 }
 
@@ -477,7 +490,7 @@ impl State {
             overwrite: true,
         };
         if let Err(error) = self.ipc_midi_preset_save(params) {
-            self.status = Text::from(format!("Could not save MIDI preset: {}", error.message));
+            self.status = say!(TextKey::SayCouldNotSaveMidiPreset, error.message);
         }
     }
 }
@@ -494,10 +507,10 @@ fn delete_preset(state: &mut State) {
         return;
     }
     let path = crate::preset::midi_presets_dir().join(format!("{name}.json"));
-    state.status = Text::from(match std::fs::remove_file(&path) {
-        Ok(()) => format!("Deleted MIDI preset {name}. The mapping stays loaded."),
-        Err(error) => format!("Could not delete MIDI preset {name}: {error}"),
-    });
+    state.status = match std::fs::remove_file(&path) {
+        Ok(()) => say!(TextKey::SayDeletedMidiPresetTheMappingStays, &name),
+        Err(error) => say!(TextKey::SayCouldNotDeleteMidiPreset, &name, reason(&error)),
+    };
     forget_midi_preset_names();
 }
 
@@ -563,7 +576,9 @@ fn preset_section(state: &State, p: &Palette) -> El {
                 ),
                 None,
             )
-            .on_press(|_: &mut State, tx: &mut Tx| crate::ui::actions::export_mapping(tx)),
+            .on_press(|state: &mut State, tx: &mut Tx| {
+                crate::ui::actions::export_mapping(state.settings.locale, tx)
+            }),
         )
         .child(
             button_face(
@@ -579,14 +594,21 @@ fn preset_section(state: &State, p: &Palette) -> El {
                 ),
                 None,
             )
-            .on_press(|_: &mut State, tx: &mut Tx| crate::ui::actions::import_mapping(tx)),
+            .on_press(|state: &mut State, tx: &mut Tx| {
+                crate::ui::actions::import_mapping(state.settings.locale, tx)
+            }),
         );
 
     col()
         .w_full()
         .shrink_by(0.0)
         .gap(6.0)
-        .child(label("Preset & Actions", TYPE_BUTTON_SMALL, 700.0, p.ink))
+        .child(label(
+            TextKey::UiPresetActions.text(locale),
+            TYPE_BUTTON_SMALL,
+            700.0,
+            p.ink,
+        ))
         .child(
             row()
                 .w_full()
@@ -599,14 +621,18 @@ fn preset_section(state: &State, p: &Palette) -> El {
                         p,
                         Menu::Preset,
                         "settings-midi-preset",
-                        "MIDI preset",
+                        TextKey::UiMidiPreset.text(locale),
                         active.to_owned(),
                         PRESET_W,
                     )
                     .tooltip_with_note(TooltipId::MidiLearnPresetPicker, active),
                 )
                 .children(saved.then(|| {
-                    let caption = if armed { "Confirm delete" } else { "Delete" };
+                    let caption = if armed {
+                        TextKey::UiConfirmDelete.text(locale)
+                    } else {
+                        TextKey::UiDelete.text(locale)
+                    };
                     button_face(p, "settings-midi-delete", caption, armed)
                         .text_tooltip(
                             tr("Delete this saved preset", "Borrar este preajuste guardado"),
@@ -746,23 +772,25 @@ fn controller_check(state: &State, p: &Palette) -> El {
         |last| {
             (
                 format!("{:02}", last.channel),
-                last.control_label(),
+                last.control_label(locale),
                 value_text(last),
-                last.target
-                    .map_or_else(|| "Unmapped".to_owned(), learn_target_name),
+                last.target.map_or_else(
+                    || TextKey::UiUnmapped.text(locale).to_owned(),
+                    |target| learn_target_name(target).get(locale).to_owned(),
+                ),
                 last.normalized(),
             )
         },
     );
     let heading = if last.is_some() {
-        "LIVE INPUT"
+        TextKey::UiLiveInputCaps.text(locale)
     } else {
-        "Waiting for MIDI input…"
+        TextKey::UiWaitingForMidiInput.text(locale)
     };
     let note = if state.settings.midi.soft_takeover {
-        "Pickup waits for the knob to reach the current value."
+        TextKey::UiPickupWaitsForTheKnobTo.text(locale)
     } else {
-        "Pickup is off: a knob takes over at once."
+        TextKey::UiPickupIsOffAKnobTakes.text(locale)
     };
     col()
         .key("settings-midi-check")
@@ -785,11 +813,11 @@ fn controller_check(state: &State, p: &Palette) -> El {
             row()
                 .w_full()
                 .gap(8.0)
-                .child(readout(p, "Channel", &channel))
-                .child(readout(p, "Control", &control))
-                .child(readout(p, "Value", &value))
+                .child(readout(p, TextKey::UiChannel.text(locale), &channel))
+                .child(readout(p, TextKey::UiControl.text(locale), &control))
+                .child(readout(p, TextKey::UiValue.text(locale), &value))
                 .child(
-                    readout(p, "Target", &target)
+                    readout(p, TextKey::UiTarget.text(locale), &target)
                         .grow(1.5)
                         .dynamic_tooltip(target.clone(), None),
                 ),

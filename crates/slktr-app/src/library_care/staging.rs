@@ -1,5 +1,7 @@
 //! Display-only fixtures for debug screenshots. No worker jobs or library writes.
 use super::*;
+use slktr_core::i18n::{TextKey, tr};
+use slktr_core::say;
 
 impl State {
     pub(crate) fn stage_care(&mut self, page: &str) {
@@ -44,27 +46,28 @@ impl State {
             )),
             "audit" => {
                 self.care.auditing = true;
-                self.care_status("Auditing audio… 12 of 24.");
+                self.care_status(say!(TextKey::SayAuditingAudioOf, 12, 24));
             }
             "error" => self.care_fault(
-                "Backup failed",
+                TextKey::SayBackupFailed,
                 &"create backup destination: The device is not ready. (os error 21)",
             ),
             _ => {}
         }
-        let row = |name: &str, detail: &str, target: &str, note: &str, selected| ReviewRow {
+        let row = |name: &str, detail: Text, target: Text, note: Text, selected: bool| ReviewRow {
             name: name.into(),
-            detail: detail.into(),
-            target: target.into(),
-            note: note.into(),
+            detail,
+            target,
+            note,
+            unsure: !selected,
             selected,
             enabled: true,
         };
         self.care.review = match page {
             "relink" => Review {
                 kind: Kind::Relink,
-                title: "REVIEW SMART RELINK".into(),
-                subtitle: "Choose which missing tracks to reconnect.".into(),
+                title: TextKey::SayReviewSmartRelink.into(),
+                subtitle: TextKey::SayChooseWhichMissingTracksToReconnect.into(),
                 path: r"G:\Music\SLKTR Stress".into(),
                 rows: [
                     "Dub/Raw Rewind.wav",
@@ -76,98 +79,119 @@ impl State {
                 .map(|(i, name)| {
                     row(
                         name,
-                        r"D:\Music\SLKTR Stress",
-                        name,
+                        r"D:\Music\SLKTR Stress".into(),
+                        name.into(),
                         if i == 2 {
-                            "Low · name matches, duration differs"
+                            TextKey::SayLowNameMatchesDurationDiffers
                         } else {
-                            "High · name and duration"
-                        },
+                            TextKey::SayHighNameAndDuration
+                        }
+                        .into(),
                         i != 2,
                     )
                 })
                 .collect(),
-                summary: "Paths update for selected tracks. Crates, tags and hot cues stay.".into(),
-                footer: "1 track stays missing.".into(),
-                apply: "RELINK 2 TRACKS".into(),
+                summary: TextKey::SayPathsUpdateForSelectedTracksCrates.into(),
+                footer: TextKey::Say1TrackStaysMissing.into(),
+                apply: say!(TextKey::SayRelinkManyTracks, 2),
                 enabled: true,
                 ..Default::default()
             },
             "merge" => Review {
                 kind: Kind::Merge,
-                title: "REVIEW DUPLICATE MERGE".into(),
-                subtitle: "Choose the library entry to keep. Both audio files stay on disk.".into(),
+                title: TextKey::SayReviewDuplicateMerge.into(),
+                subtitle: TextKey::CareKeepBoth.into(),
                 path: "KING TUBBY — DUB SESSION".into(),
                 detail: "04:18".into(),
                 rows: vec![
                     row(
                         "Dub/Dub Session.wav",
-                        "WAV · 2 crates · 3 tags · hot cues 1, 2",
-                        "KEEP",
-                        "",
+                        tr(
+                            "WAV · 2 crates · 3 tags · hot cues 1, 2",
+                            "WAV · 2 crates · 3 etiquetas · Hot Cues 1, 2",
+                        ),
+                        "".into(),
+                        "".into(),
                         true,
                     ),
                     row(
                         "Dubplates/Dub Session.wav",
-                        "WAV · 1 crate · 2 tags · hot cues 2, 4",
-                        "MERGE INTO KEPT ENTRY",
-                        "",
+                        tr(
+                            "WAV · 1 crate · 2 tags · hot cues 2, 4",
+                            "WAV · 1 crate · 2 etiquetas · Hot Cues 2, 4",
+                        ),
+                        "".into(),
+                        "".into(),
                         false,
                     ),
                 ],
-                summary: "3 crate memberships, 4 unique tags and hot cues 1–4.".into(),
-                warning: "Cue 2 differs. The duplicate’s cue 2 moves to free slot 3.".into(),
-                footer: "1 duplicate library entry will be removed.".into(),
-                apply: "MERGE 1 DUPLICATE".into(),
+                summary: tr(
+                    "3 crate memberships, 4 unique tags and hot cues 1–4.",
+                    "Presencia en 3 crates, 4 etiquetas distintas y Hot Cues 1–4.",
+                ),
+                warning: say!(TextKey::CareCueMovesOne, 2, 3),
+                footer: TextKey::Say1DuplicateLibraryEntryWillBe.into(),
+                apply: say!(TextKey::CareMergeOne, 1),
                 enabled: true,
             },
             "blocked" => Review {
                 kind: Kind::Merge,
-                title: "REVIEW DUPLICATE MERGE".into(),
-                subtitle: "Choose the library entry to keep. Both audio files stay on disk.".into(),
+                title: TextKey::SayReviewDuplicateMerge.into(),
+                subtitle: TextKey::CareKeepBoth.into(),
                 path: "KING TUBBY — DUB SESSION".into(),
                 detail: "04:18".into(),
                 rows: vec![
                     row(
                         "Dub/Dub Session.wav",
-                        "WAV · 2 crates · 3 tags · hot cues 1, 2",
-                        "",
-                        "",
+                        tr(
+                            "WAV · 2 crates · 3 tags · hot cues 1, 2",
+                            "WAV · 2 crates · 3 etiquetas · Hot Cues 1, 2",
+                        ),
+                        "".into(),
+                        "".into(),
                         true,
                     ),
                     row(
                         "Dubplates/Dub Session.wav",
-                        "WAV · 1 crate · 2 tags · hot cues 2, 4",
-                        "",
-                        "",
+                        tr(
+                            "WAV · 1 crate · 2 tags · hot cues 2, 4",
+                            "WAV · 1 crate · 2 etiquetas · Hot Cues 2, 4",
+                        ),
+                        "".into(),
+                        "".into(),
                         false,
                     ),
                 ],
-                summary: "Nothing changes until the entries match.".into(),
-                warning: "These entries differ in genre and title. Make them match, then run Merge Duplicates again.".into(),
-                footer: String::new(),
-                apply: "MERGE 1 DUPLICATE".into(),
+                summary: TextKey::SayNothingChangesUntilTheEntriesMatch.into(),
+                warning: say!(
+                    TextKey::SayTheseEntriesDifferInMakeThem,
+                    tr("genre and title", "género y título")
+                ),
+                footer: Text::default(),
+                apply: say!(TextKey::CareMergeOne, 1),
                 enabled: false,
             },
             "restore" => Review {
                 kind: Kind::Restore,
-                title: "REVIEW BACKUP RESTORE".into(),
-                subtitle: "Check the backup and what it will replace.".into(),
+                title: TextKey::SayReviewBackupRestore.into(),
+                subtitle: TextKey::SayCheckTheBackupAndWhatIt.into(),
                 path: r"G:\SLKTR Backups\SLKTR-backup-2026-12-31-140000.zip".into(),
                 detail: format!("{today} 14:00"),
                 rows: vec![
-                    row("Library database", "", "24 tracks · 4 folders", "", false),
-                    row(
-                        "App settings and custom keybinds",
-                        "",
-                        "Included",
-                        "",
-                        false,
-                    ),
+                    ReviewRow {
+                        name: TextKey::SayLibraryDatabase.into(),
+                        target: tr("24 tracks · 4 folders", "24 pistas · 4 carpetas"),
+                        ..Default::default()
+                    },
+                    ReviewRow {
+                        name: TextKey::SayAppSettingsAndCustomKeybinds.into(),
+                        target: TextKey::CareIncluded.into(),
+                        ..Default::default()
+                    },
                 ],
-                warning: "Replaces your current library, app settings and custom keybinds.".into(),
-                footer: "Audio files stay on disk.".into(),
-                apply: "RESTORE BACKUP".into(),
+                warning: TextKey::SayReplacesYourCurrentLibraryAppSettings.into(),
+                footer: TextKey::SayAudioFilesStayOnDisk.into(),
+                apply: TextKey::SayRestoreBackup.into(),
                 enabled: true,
                 ..Default::default()
             },
@@ -207,13 +231,13 @@ impl State {
     /// `gone` stages missing tracks that left the library after the scan.
     fn stage_results(&mut self, today: &str, gone: bool) {
         use super::list::{AuditResults, Finding, ScanResults, cutoff_reason};
-        let find = |path: &str, reason: &str| Finding::new(path.into(), reason.to_owned());
+        let find = |path: &str, reason: Text| Finding::new(path.into(), reason);
         let mut missing: Vec<_> = [
             r"D:\Music\SLKTR Stress\Dub\Raw Rewind.wav",
             r"D:\Music\SLKTR Stress\Reggae\Ragga Rollers.wav",
             r"D:\Music\SLKTR Stress\Dubplates\Dub Session.wav",
         ]
-        .map(|path| find(path, "File not found"))
+        .map(|path| find(path, TextKey::SayFileNotFound.into()))
         .into();
         missing.extend(
             [
@@ -232,7 +256,7 @@ impl State {
             .map(|name| {
                 find(
                     &format!(r"F:\Gig Drive\Dub\{name}.wav"),
-                    "Drive is not connected",
+                    TextKey::SayDriveIsNotConnected.into(),
                 )
             }),
         );
@@ -244,21 +268,21 @@ impl State {
                 missing,
                 vec![find(
                     r"D:\Music\SLKTR Stress\Dub\Take 3.wav",
-                    "File is empty",
+                    TextKey::SayFileIsEmpty.into(),
                 )],
                 vec![
                     find(
                         r"D:\Music\SLKTR Stress\Dub\Dub Session.wav",
-                        "Identical files · group 1",
+                        say!(TextKey::SayIdenticalFilesGroup, 1),
                     ),
                     find(
                         r"D:\Music\SLKTR Stress\Dubplates\Dub Session.wav",
-                        "Identical files · group 1",
+                        say!(TextKey::SayIdenticalFilesGroup, 1),
                     ),
                 ],
                 Vec::new(),
                 ["a41f.jpg", "c07b.png"]
-                    .map(|name| find(name, "Picture is empty or damaged"))
+                    .map(|name| find(name, TextKey::SayPictureIsEmptyOrDamaged.into()))
                     .into(),
             ],
             groups: 1,
@@ -270,12 +294,7 @@ impl State {
                 (r"Reggae\Zion Sound.wav", 15_000),
                 (r"Dubplates\King Roots.wav", 11_000),
             ]
-            .map(|(name, hz)| {
-                find(
-                    &format!(r"D:\Music\SLKTR Stress\{name}"),
-                    &cutoff_reason(hz),
-                )
-            })
+            .map(|(name, hz)| find(&format!(r"D:\Music\SLKTR Stress\{name}"), cutoff_reason(hz)))
             .into(),
             checked: 24,
             total: 24,

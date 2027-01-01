@@ -128,8 +128,8 @@ pub enum DropdownFace {
     },
     /// Compact skin selector showing only the five-chip palette strip.
     Swatches([Color; 5]),
-    /// Compact `PRESET` button with a chevron, or its icon alone on narrow windows.
-    Preset { compact: bool },
+    /// Compact button with a caption and a chevron, or its icon alone on narrow windows.
+    Preset { caption: String, compact: bool },
 }
 
 /// Visual description of one hardware dropdown trigger field.
@@ -212,13 +212,13 @@ fn dropdown_trigger_impl(p: &Palette, spec: DropdownTrigger, settings: bool) -> 
         })
         .cursor(Cursor::Pointer);
     match spec.face {
-        DropdownFace::Preset { compact } => {
+        DropdownFace::Preset { caption, compact } => {
             let trigger = trigger.justify_center();
             if compact {
                 return trigger.child(icon(&PRESET_MENU, ICON_LG).color(p.muted));
             }
             trigger
-                .child(crate::theme::label("PRESET", 10., 750., p.ink))
+                .child(crate::theme::label(&caption, 10., 750., p.ink))
                 .child(down_chevron(ICON_XS, p.muted))
         }
         DropdownFace::Swatches(colors) => trigger

@@ -271,7 +271,7 @@ fn files_page(locale: Locale, p: &Palette, take: &TakeExport) -> El {
                         locale,
                         &[match stem {
                             Stem::MusicOnly => caption,
-                            _ => stem_name(stem),
+                            _ => stem_name(stem).text(locale),
                         }],
                     ),
                     choices.stems.contains(&stem),
@@ -315,7 +315,10 @@ fn files_page(locale: Locale, p: &Palette, take: &TakeExport) -> El {
         &[
             ("WAV 16-BIT", MainFormat::Wav16),
             ("WAV 24-BIT", MainFormat::Wav24),
-            ("WAV 32-BIT FLOAT", MainFormat::Wav32Float),
+            (
+                TextKey::UiWav32BitFloatCaps.text(locale),
+                MainFormat::Wav32Float,
+            ),
             ("FLAC", MainFormat::Flac),
             (TextKey::SwitchOff.text(locale), MainFormat::Off),
         ],
@@ -432,9 +435,9 @@ fn files_page(locale: Locale, p: &Palette, take: &TakeExport) -> El {
 fn list_row(locale: Locale, p: &Palette, rate: u32, index: usize, entry: &ListRow) -> El {
     let time = clock((entry.frame / u64::from(rate.max(1))) as usize);
     let (caption, color) = match (entry.kind, entry.deck) {
-        (RowKind::Marker(_), _) => ("MARKER", p.amber),
-        (RowKind::Track(_), 0) => ("DECK A", p.deck_a),
-        (RowKind::Track(_), _) => ("DECK B", p.deck_b),
+        (RowKind::Marker(_), _) => (TextKey::UiMarkerCaps.text(locale), p.amber),
+        (RowKind::Track(_), 0) => (TextKey::UiDeckACaps.text(locale), p.deck_a),
+        (RowKind::Track(_), _) => (TextKey::UiDeckBCaps.text(locale), p.deck_b),
     };
     let out = entry.left_out;
     let name = if out {
@@ -530,8 +533,7 @@ fn list_page(locale: Locale, p: &Palette, take: &TakeExport) -> El {
     if take.rows.is_empty() {
         return page.child(
             label(
-                "The tracklist is empty. SLKTR adds a track when the audience has heard it long \
-                 enough. Press MARK while you record to add vinyl and live inputs.",
+                TextKey::UiTheTracklistIsEmptySlktrAdds.text(locale),
                 TYPE_BUTTON_SMALL,
                 500.0,
                 p.muted,

@@ -7,6 +7,7 @@ use slktr_core::exchange::{
     WarningKind,
 };
 use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
 use slktr_core::tooltips::Locale;
 
 pub(crate) fn pick<T>(locale: Locale, en: T, es: T) -> T {
@@ -255,8 +256,8 @@ pub(crate) fn not_changed(locale: Locale, reason: &str) -> String {
 }
 
 /// An application-level reason. Preserve unexpected system and parser details.
-pub(crate) fn failure(locale: Locale, reason: &str) -> String {
-    let detail = reason.trim().trim_end_matches('.');
+pub(crate) fn failure(locale: Locale, problem: &str) -> String {
+    let detail = problem.trim().trim_end_matches('.');
     let key = match detail {
         "Engine DJ has this library open. Close Engine DJ and try again" => {
             TextKey::TransferEngineOpen
@@ -264,7 +265,8 @@ pub(crate) fn failure(locale: Locale, reason: &str) -> String {
         "The library is not available" => TextKey::TransferLibraryUnavailable,
         "SLKTR had a problem. Try again" => TextKey::TransferProblemTryAgain,
         _ => {
-            let mut letters = detail.chars();
+            let detail = reason(detail);
+            let mut letters = detail.get(locale).chars();
             let first: String = letters
                 .next()
                 .into_iter()
@@ -782,7 +784,7 @@ pub(crate) fn player_note(locale: Locale, note: &PlayerNote) -> String {
         text.push_str(pick(
             locale,
             ": few players read it",
-            ": pocos equipos lo leen",
+            ": pocos reproductores lo leen",
         ));
     }
     text
@@ -790,7 +792,11 @@ pub(crate) fn player_note(locale: Locale, note: &PlayerNote) -> String {
 
 pub(crate) fn missing_reason(locale: Locale, reason: Missing) -> &'static str {
     match reason {
-        Missing::NotFound => pick(locale, "Not on this computer", "No está en este equipo"),
+        Missing::NotFound => pick(
+            locale,
+            "Not on this computer",
+            "No está en esta computadora",
+        ),
         Missing::TooLarge => pick(
             locale,
             "4 GB or more: too large for FAT32",
@@ -843,7 +849,7 @@ pub(crate) fn replace_lists_question(
             locale,
             "Changes made in Serato are lost on the drive. SLKTR saves a copy on this computer first."
                 .to_owned(),
-            "Los cambios hechos en Serato se pierden en la unidad. SLKTR guarda antes una copia en este equipo."
+            "Los cambios hechos en Serato se pierden en la unidad. SLKTR guarda antes una copia en esta computadora."
                 .to_owned(),
         )
     } else {
@@ -851,7 +857,7 @@ pub(crate) fn replace_lists_question(
             locale,
             "Changes other programs made to these lists on the drive are lost. SLKTR saves a copy on this computer first."
                 .to_owned(),
-            "Los cambios que otros programas hicieron en estas listas de la unidad se pierden. SLKTR guarda antes una copia en este equipo."
+            "Los cambios que otros programas hicieron en estas listas de la unidad se pierden. SLKTR guarda antes una copia en esta computadora."
                 .to_owned(),
         )
     };

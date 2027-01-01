@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use slktr_core::i18n::reason;
+use slktr_core::say;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::process::Command;
@@ -17,7 +19,7 @@ use crate::ui::theme::{
 };
 use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cursor, El, Shape, canvas_with, col, el, row};
-use slktr_core::i18n::{Text, TextKey};
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
 use slktr_ui::skin::SkinFile;
@@ -251,7 +253,7 @@ fn mode_name(locale: Locale, mode: WaveformMode) -> &'static str {
     match mode {
         WaveformMode::Mono => "Mono",
         WaveformMode::Freq3Band => TextKey::AppearanceThreeBands.text(locale),
-        WaveformMode::StemComposite | WaveformMode::StemSplit => "Stem Split",
+        WaveformMode::StemComposite | WaveformMode::StemSplit => TextKey::UiStemSplit.text(locale),
     }
 }
 
@@ -271,9 +273,16 @@ fn preview(state: &State, p: &Palette) -> El {
         (1, "settings-preview-deck-b", "Deck B"),
     ]
     .map(|(index, key, caption)| {
-        segment(p, key, caption, deck == index, move |_| {
-            PREVIEW_DECK.set(index);
-        })
+        let name = [TextKey::DeckNamedA, TextKey::DeckNamedB][index];
+        segment(
+            p,
+            key,
+            name.text(state.settings.locale),
+            deck == index,
+            move |_| {
+                PREVIEW_DECK.set(index);
+            },
+        )
         .text_tooltip(
             tr(
                 format!("Preview the {caption} colour"),
@@ -357,7 +366,7 @@ fn open_skins_folder(state: &mut State) {
     let opened = std::fs::create_dir_all(&dir)
         .and_then(|()| Command::new(program).arg(&dir).spawn().map(drop));
     if let Err(error) = opened {
-        state.status = Text::from(format!("Could not open the skins folder: {error}"));
+        state.status = say!(TextKey::SayCouldNotOpenTheSkinsFolder, reason(&error));
     }
 }
 
@@ -398,11 +407,18 @@ fn card_caption(skin: &Palette, name: &str, active: bool) -> El {
 }
 
 /// A selectable card drawn in its own skin's colours.
-fn skin_card(p: &Palette, skin: &Palette, key: String, name: &str, active: bool) -> El {
+fn skin_card(
+    locale: Locale,
+    p: &Palette,
+    skin: &Palette,
+    key: String,
+    name: &str,
+    active: bool,
+) -> El {
     swatch_card(p, skin.bg, skin.band_colors, active)
         .key(key)
         .role("button")
-        .label(format!("Skin: {name}"))
+        .label(TextKey::UiSkinName.with(locale, &[name]))
         .checked(active)
         .focusable(true)
         .press_on_return()
@@ -452,15 +468,22 @@ fn skin_section(state: &State, p: &Palette) -> El {
                 first.make_ascii_uppercase();
             }
             let key = format!("settings-skin-{}", theme.key());
-            skin_card(p, palette(theme), key, &shown, selected == theme.key())
-                .on_press(move |state: &mut State| state.set_theme(theme))
-                .text_tooltip(
-                    tr(
-                        format!("Use the {name} skin"),
-                        format!("Usar el tema {name}"),
-                    ),
-                    None,
-                )
+            skin_card(
+                locale,
+                p,
+                palette(theme),
+                key,
+                &shown,
+                selected == theme.key(),
+            )
+            .on_press(move |state: &mut State| state.set_theme(theme))
+            .text_tooltip(
+                tr(
+                    format!("Use the {name} skin"),
+                    format!("Usar el tema {name}"),
+                ),
+                None,
+            )
         })
         .collect();
 
@@ -474,6 +497,7 @@ fn skin_section(state: &State, p: &Palette) -> El {
         Some((file, skin)) => {
             let id = file.id.clone();
             skin_card(
+                locale,
                 p,
                 skin,
                 "settings-skin-custom".to_owned(),
@@ -507,7 +531,7 @@ fn skin_section(state: &State, p: &Palette) -> El {
             .text_tooltip(
                 tr(
                     "Use the next skin file in the Custom card",
-                    "Usar el siguiente archivo de tema en la tarjeta Custom",
+                    "Usar el siguiente archivo de tema en la tarjeta Propio",
                 ),
                 None,
             ),
@@ -610,13 +634,13 @@ fn color_cards(state: &State, p: &Palette) -> El {
         (
             Preset::CoolSpectrum,
             WaveformColorPreset::CoolSpectrum,
-            "Cool",
+            TextKey::UiCool.text(locale),
             "settings-wave-color-cool",
         ),
         (
             Preset::InfraredPop,
             WaveformColorPreset::InfraredPop,
-            "Infrared",
+            TextKey::UiInfrared.text(locale),
             "settings-wave-color-ir",
         ),
     ]
@@ -632,7 +656,7 @@ fn color_cards(state: &State, p: &Palette) -> El {
         swatch_card(p, p.well, swatches, active)
             .key(key)
             .role("button")
-            .label(format!("Waveform colours: {}", colors.name()))
+            .label(TextKey::UiWaveformColours.with(locale, &[colors.name()]))
             .checked(active)
             .focusable(true)
             .press_on_return()
@@ -672,7 +696,7 @@ fn color_cards(state: &State, p: &Palette) -> El {
                     .grow(1.0),
                 )
                 .child(label(
-                    "Pick a palette to switch to color",
+                    TextKey::UiPickAPaletteToSwitchTo.text(locale),
                     TYPE_META,
                     500.0,
                     p.muted,
@@ -731,7 +755,7 @@ fn keys_row(state: &State, p: &Palette) -> El {
             state.settings.key_notation == notation,
             move |state| state.set_key_notation(notation),
         )
-        .label(format!("Key notation: {caption}"))
+        .label(TextKey::UiKeyNotation.with(locale, &[caption]))
         .tooltip(TooltipId::KeyNotation)
     });
     section_row()
@@ -760,7 +784,7 @@ fn reset_appearance(state: &mut State) {
     state.set_tooltip_mode(defaults.tooltip_mode);
     state.set_locale(defaults.locale);
     state.set_key_notation(defaults.key_notation);
-    state.status = "Appearance reset.".into();
+    state.status = TextKey::SayAppearanceReset.into();
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {

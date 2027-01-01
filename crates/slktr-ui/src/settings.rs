@@ -720,21 +720,18 @@ where
 
 // ── Slot reorder ────────────────────────────────────────────────────────────
 
-/// How much room a layout slot takes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SlotKind {
-    #[default]
-    Unit,
-    FullRow,
-}
-
-impl SlotKind {
-    pub fn badge_text(&self) -> &'static str {
-        match self {
-            Self::Unit => "UNIT",
-            Self::FullRow => "FULL ROW",
-        }
-    }
+/// The words of one reorderable slot, in the language of the app.
+#[derive(Clone, Debug)]
+pub struct SlotWords {
+    /// How much room the slot takes, such as `UNIT` or `FULL ROW`.
+    pub tag: String,
+    /// Follows the title in the accessible name of a hidden slot.
+    pub hidden: String,
+    /// The caption of the visibility button, and its accessible name.
+    pub toggle: &'static str,
+    pub toggle_label: String,
+    pub move_up: String,
+    pub move_down: String,
 }
 
 #[derive(Clone, Debug)]
@@ -742,7 +739,7 @@ pub struct SlotReorderSpec {
     pub key: String,
     pub title: String,
     pub subtitle: Option<String>,
-    pub kind: SlotKind,
+    pub words: SlotWords,
     pub visible: bool,
     pub accent: Color,
     pub can_move_up: bool,
@@ -754,15 +751,16 @@ pub fn slot_chip(
     p: &Palette,
     key: impl Into<String>,
     title: &str,
-    kind: SlotKind,
-    visible: bool,
+    tag: &str,
+    hidden: Option<&str>,
     accent: Color,
 ) -> El {
-    let hidden = if visible { "" } else { ", hidden" };
+    let visible = hidden.is_none();
+    let state = hidden.map_or_else(String::new, |hidden| format!(", {hidden}"));
     row()
         .key(key)
         .role("img")
-        .label(format!("{title}, {}{hidden}", kind.badge_text()))
+        .label(format!("{title}, {tag}{state}"))
         .h(CONTROL_H_SMALL)
         .min_h(CONTROL_H_SMALL)
         .min_w(0.0)
@@ -780,7 +778,7 @@ pub fn slot_chip(
                 .min_w(0.0),
         )
         .child(
-            mono(kind.badge_text().to_owned(), 8.5, 700.0, p.dim)
+            mono(tag.to_owned(), 8.5, 700.0, p.dim)
                 .nowrap()
                 .shrink_by(0.0),
         )
@@ -846,18 +844,13 @@ where
             p,
             format!("{}-chip", spec.key),
             &spec.title,
-            spec.kind,
-            spec.visible,
+            &spec.words.tag,
+            (!spec.visible).then_some(spec.words.hidden.as_str()),
             spec.accent,
         )));
     if let Some(subtitle) = &spec.subtitle {
         info = info.child(label(subtitle, 10.0, 500.0, p.dim));
     }
-    let (visibility, verb) = if spec.visible {
-        ("HIDE", "Hide")
-    } else {
-        ("SHOW", "Show")
-    };
     row()
         .key(spec.key.clone())
         .w_full()
@@ -868,8 +861,8 @@ where
         .child(info)
         .child(small_button(
             format!("{}-visible", spec.key),
-            visibility,
-            format!("{verb} {}", spec.title),
+            spec.words.toggle,
+            spec.words.toggle_label,
             TextButtonColors::solid(p, false, spec.accent),
             false,
             on_toggle_visible,
@@ -877,7 +870,7 @@ where
         .child(move_button(
             p,
             format!("{}-up", spec.key),
-            format!("Move {} up", spec.title),
+            spec.words.move_up,
             &MENU_UP,
             spec.can_move_up,
             on_move_up,
@@ -885,7 +878,7 @@ where
         .child(move_button(
             p,
             format!("{}-down", spec.key),
-            format!("Move {} down", spec.title),
+            spec.words.move_down,
             &MENU_DOWN,
             spec.can_move_down,
             on_move_down,

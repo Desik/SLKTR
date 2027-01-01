@@ -2,114 +2,119 @@
 
 use crate::State;
 use rune::{FileDialogOptions, Tx};
-use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
+use slktr_core::say;
+use slktr_core::tooltips::Locale;
 
-fn json_options(title: &str, file_name: &str) -> FileDialogOptions {
+fn json_options(locale: Locale, title: TextKey, file_name: &str) -> FileDialogOptions {
     FileDialogOptions {
-        title: title.into(),
+        title: title.text(locale).into(),
         file_name: Some(file_name.into()),
         filters: vec![("SLKTR JSON".into(), vec!["json".into()])],
         ..Default::default()
     }
 }
 
-pub(crate) fn new_preset(tx: &mut Tx) {
-    let options = json_options("New SLKTR preset", "new-preset.json");
+pub(crate) fn new_preset(locale: Locale, tx: &mut Tx) {
+    let options = json_options(locale, TextKey::DialogNewPreset, "new-preset.json");
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.create_new_preset_at(&path),
-        Ok(None) => state.status = "New preset cancelled.".into(),
-        Err(error) => state.status = Text::from(format!("New preset error: {error}")),
+        Ok(None) => state.status = TextKey::SayNewPresetCancelled.into(),
+        Err(error) => state.status = say!(TextKey::SayNewPresetError, reason(&error)),
     });
 }
 
 pub(crate) fn save_preset_as(state: &State, tx: &mut Tx) {
+    let locale = state.settings.locale;
     let suggested = state.suggested_preset_filename();
-    let options = json_options("Save SLKTR preset as", &suggested);
+    let options = json_options(locale, TextKey::DialogSavePreset, &suggested);
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.export_preset_to(&path),
-        Ok(None) => state.status = "Preset save cancelled.".into(),
-        Err(error) => state.status = Text::from(format!("Preset save error: {error}")),
+        Ok(None) => state.status = TextKey::SayPresetSaveCancelled.into(),
+        Err(error) => state.status = say!(TextKey::SayPresetSaveError, reason(&error)),
     });
 }
 
-pub(crate) fn import_preset(tx: &mut Tx) {
-    let options = json_options("Load SLKTR preset", "slktr-preset.json");
+pub(crate) fn import_preset(locale: Locale, tx: &mut Tx) {
+    let options = json_options(locale, TextKey::DialogLoadPreset, "slktr-preset.json");
     tx.open_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.import_preset_from(&path),
-        Ok(None) => state.status = "Preset load cancelled.".into(),
-        Err(error) => state.status = Text::from(format!("Preset load error: {error}")),
+        Ok(None) => state.status = TextKey::SayPresetLoadCancelled.into(),
+        Err(error) => state.status = say!(TextKey::SayPresetLoadError, reason(&error)),
     });
 }
 
-pub(crate) fn export_mapping(tx: &mut Tx) {
-    let options = json_options("Export SLKTR MIDI map", "slktr-mapping.json");
+pub(crate) fn export_mapping(locale: Locale, tx: &mut Tx) {
+    let options = json_options(locale, TextKey::DialogExportMap, "slktr-mapping.json");
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.export_mapping_to(&path),
-        Ok(None) => state.status = "Mapping export cancelled.".into(),
-        Err(error) => state.status = Text::from(format!("Mapping export error: {error}")),
+        Ok(None) => state.status = TextKey::SayMappingExportCancelled.into(),
+        Err(error) => state.status = say!(TextKey::SayMappingExportError, reason(&error)),
     });
 }
 
-pub(crate) fn import_mapping(tx: &mut Tx) {
-    let options = json_options("Import SLKTR MIDI map", "slktr-mapping.json");
+pub(crate) fn import_mapping(locale: Locale, tx: &mut Tx) {
+    let options = json_options(locale, TextKey::DialogImportMap, "slktr-mapping.json");
     tx.open_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.import_mapping_from(&path),
-        Ok(None) => state.status = "Mapping import cancelled.".into(),
-        Err(error) => state.status = Text::from(format!("Mapping import error: {error}")),
+        Ok(None) => state.status = TextKey::SayMappingImportCancelled.into(),
+        Err(error) => state.status = say!(TextKey::SayMappingImportError, reason(&error)),
     });
 }
 
-pub(crate) fn choose_crate_folder(tx: &mut Tx) {
+pub(crate) fn choose_crate_folder(locale: Locale, tx: &mut Tx) {
     let options = FileDialogOptions {
-        title: "Add a folder to the library".into(),
+        title: TextKey::DialogAddFolder.text(locale).into(),
         ..Default::default()
     };
     tx.open_folder(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.add_crate_folder(path),
-        Ok(None) => state.status = "Folder selection cancelled.".into(),
-        Err(error) => state.status = Text::from(format!("Folder dialog error: {error}")),
+        Ok(None) => state.status = TextKey::SayFolderSelectionCancelled.into(),
+        Err(error) => state.status = say!(TextKey::SayFolderDialogError, reason(&error)),
     });
 }
 
 /// Chooses the folder to search for missing tracks. The directory walk runs on a
 /// `State` worker thread; this callback only forwards the selected folder.
-pub(crate) fn relink_crate(tx: &mut Tx) {
+pub(crate) fn relink_crate(locale: Locale, tx: &mut Tx) {
     let options = FileDialogOptions {
-        title: "Find missing tracks in this folder".into(),
+        title: TextKey::DialogFindMissing.text(locale).into(),
         ..Default::default()
     };
     tx.open_folder(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.relink_missing(path),
-        Ok(None) => state.status = "Relink folder selection cancelled.".into(),
-        Err(error) => state.status = Text::from(format!("Relink folder dialog error: {error}")),
+        Ok(None) => state.status = TextKey::SayRelinkFolderSelectionCancelled.into(),
+        Err(error) => state.status = say!(TextKey::SayRelinkFolderDialogError, reason(&error)),
     });
 }
 
-pub(crate) fn new_sample_kit(tx: &mut Tx) {
-    let options = json_options("New SLKTR sample preset", "new-kit.json");
+pub(crate) fn new_sample_kit(locale: Locale, tx: &mut Tx) {
+    let options = json_options(locale, TextKey::DialogNewKit, "new-kit.json");
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.create_new_sample_kit_at(&path),
-        Ok(None) => state.status = "New sample preset cancelled.".into(),
-        Err(error) => state.status = Text::from(format!("New sample preset error: {error}")),
+        Ok(None) => state.status = TextKey::SayNewSamplePresetCancelled.into(),
+        Err(error) => state.status = say!(TextKey::SayNewSamplePresetError, reason(&error)),
     });
 }
 
-pub(crate) fn load_sample_kit(tx: &mut Tx) {
-    let options = json_options("Load SLKTR sample preset", "sample-kit.json");
+pub(crate) fn load_sample_kit(locale: Locale, tx: &mut Tx) {
+    let options = json_options(locale, TextKey::DialogLoadKit, "sample-kit.json");
     tx.open_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.load_sample_kit_from(path),
-        Ok(None) => state.status = "Sample preset load cancelled.".into(),
-        Err(error) => state.status = Text::from(format!("Sample preset load error: {error}")),
+        Ok(None) => state.status = TextKey::SaySamplePresetLoadCancelled.into(),
+        Err(error) => state.status = say!(TextKey::SaySamplePresetLoadError, reason(&error)),
     });
 }
 
 pub(crate) fn save_sample_kit_as(state: &State, tx: &mut Tx) {
+    let locale = state.settings.locale;
     let suggested = state.suggested_sample_kit_filename();
-    let options = json_options("Save SLKTR sample preset as", &suggested);
+    let options = json_options(locale, TextKey::DialogSaveKit, &suggested);
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.save_sample_kit_to(&path),
-        Ok(None) => state.status = "Sample preset save cancelled.".into(),
-        Err(error) => state.status = Text::from(format!("Sample preset save error: {error}")),
+        Ok(None) => state.status = TextKey::SaySamplePresetSaveCancelled.into(),
+        Err(error) => state.status = say!(TextKey::SaySamplePresetSaveError, reason(&error)),
     });
 }
 
@@ -124,7 +129,9 @@ pub(crate) fn choose_sample(tx: &mut Tx, slot: usize) {
         .filter_label("Audio");
     tx.open_file(options, move |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.load_sample_async(slot, path),
-        Ok(None) => state.status = Text::from(format!("Sample {:02} load cancelled.", slot + 1)),
-        Err(error) => state.status = Text::from(format!("File dialog error: {error}")),
+        Ok(None) => {
+            state.status = say!(TextKey::SaySampleLoadCancelled, format!("{:02}", slot + 1))
+        }
+        Err(error) => state.status = say!(TextKey::SayFileDialogError, reason(&error)),
     });
 }

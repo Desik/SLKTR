@@ -240,7 +240,7 @@ fn backup_row(locale: Locale, p: &Palette, file: &BackupFile, busy: bool) -> El 
                 )
                 .child(
                     label(maker, TYPE_META, 500.0, p.muted)
-                        .w(91.0)
+                        .w(80.0)
                         .shrink_by(0.0),
                 )
                 .child(

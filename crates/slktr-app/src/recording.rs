@@ -563,7 +563,7 @@ mod tests {
         );
         assert_eq!(
             waiting_message(3_725.0, 2).get(Locale::Es),
-            "Hay una grabación sin guardar (1:02:05). Pulsa GUARDAR o × para borrar. Quedan 2 después de esta."
+            "Hay una grabación sin guardar (1:02:05). Pulsa GUARDAR para conservarla o × para borrarla. Quedan 2 después de esta."
         );
     }
 

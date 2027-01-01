@@ -4,6 +4,7 @@ use super::{clock, file_size, local_time, sentence};
 use crate::overlays::Editor;
 use crate::{RecordingUi, State};
 use rune::{TextEdit, Tx};
+use slktr_core::i18n::reason;
 use slktr_core::i18n::{Text, TextKey};
 use slktr_core::recording::TakeFormat;
 use slktr_core::recording::export::{
@@ -93,19 +94,19 @@ pub(crate) struct TakeExport {
     shown: (u32, Option<(usize, FileStage)>),
 }
 
-pub(crate) fn stem_name(stem: Stem) -> &'static str {
+pub(crate) fn stem_name(stem: Stem) -> TextKey {
     match stem {
-        Stem::Master => "Master",
-        Stem::MusicOnly => "Music Only",
-        Stem::Mic => "Mic",
+        Stem::Master => TextKey::UiStemMaster,
+        Stem::MusicOnly => TextKey::UiStemMusicOnly,
+        Stem::Mic => TextKey::UiStemMic,
     }
 }
 
-pub(crate) const fn main_name(main: MainFormat) -> &'static str {
+pub(crate) const fn main_name(locale: Locale, main: MainFormat) -> &'static str {
     match main {
-        MainFormat::Wav16 => "WAV 16-bit",
-        MainFormat::Wav24 => "WAV 24-bit",
-        MainFormat::Wav32Float => "WAV 32-bit float",
+        MainFormat::Wav16 => TextKey::UiWav16.text(locale),
+        MainFormat::Wav24 => TextKey::UiWav24.text(locale),
+        MainFormat::Wav32Float => TextKey::UiWav32.text(locale),
         MainFormat::Flac => "FLAC",
         MainFormat::Off => "Off",
     }
@@ -132,7 +133,7 @@ pub(crate) fn loss_warning(
         .filter(|stem| !saved.iter().any(|file| file.full_quality == Some(**stem)))
         .map(|stem| match stem {
             Stem::MusicOnly => TextKey::ExportMusicStem.text(locale),
-            Stem::Master | Stem::Mic => stem_name(*stem),
+            Stem::Master | Stem::Mic => stem_name(*stem).text(locale),
         })
         .collect();
     if missing.is_empty() {
@@ -171,7 +172,7 @@ pub(crate) fn quick_choices(last: &ExportChoices, sample_rate: u32) -> ExportCho
 pub(crate) fn describe(locale: Locale, choices: &ExportChoices, multitrack: bool) -> String {
     let mut audio = Vec::new();
     if choices.main != MainFormat::Off {
-        audio.push(main_name(choices.main));
+        audio.push(main_name(locale, choices.main));
     }
     match choices.mp3 {
         Some(Mp3Preset::Kbps320) => audio.push("MP3 320"),
@@ -748,9 +749,7 @@ impl State {
         match self.engine.discard_recording(id) {
             Ok(()) => {
                 self.forget_take();
-                self.status = Text::from(format!(
-                    "Original recording deleted. Your files are in {folder}."
-                ));
+                self.status = say!(TextKey::SayOriginalRecordingDeletedYourFilesAre, &folder);
             }
             Err(error) => self.discard_failed(&error),
         }
@@ -767,10 +766,7 @@ impl State {
 
     pub(super) fn discard_failed(&mut self, error: &str) {
         self.forget_take();
-        self.status = Text::from(format!(
-            "Could not delete the recording. {} SLKTR offers it again at the next start.",
-            sentence(error)
-        ));
+        self.status = say!(TextKey::SayCouldNotDeleteTheRecordingSlktr, sentence(error));
     }
 
     pub(crate) fn choose_export_folder(&mut self, tx: &mut Tx) {
@@ -808,7 +804,7 @@ impl State {
             return;
         };
         if let Err(error) = show_folder(&take.folder) {
-            self.status = Text::from(format!("Could not open the folder: {error}"));
+            self.status = say!(TextKey::SayCouldNotOpenTheFolder, reason(&error));
         }
     }
 

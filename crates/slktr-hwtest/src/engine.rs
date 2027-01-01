@@ -342,7 +342,7 @@ impl Engine {
                 }
                 StepKind::Ask { question, .. } => (
                     Phase::Ask {
-                        question: question.to_string(),
+                        question: question.en.to_string(),
                     },
                     ask_choices(step_index),
                 ),
@@ -446,15 +446,15 @@ impl Engine {
         };
         Some(View {
             test_id: def.id.to_string(),
-            title: def.title.to_string(),
-            summary: def.summary.to_string(),
+            title: def.title.en.to_string(),
+            summary: def.summary.en.to_string(),
             number: session.current + 1,
             of,
             step: step_index + 1,
             steps: def.steps.len(),
-            text: step.text.to_string(),
+            text: step.text.en.to_string(),
             hint: self.hint(&def.steps[..=step_index]),
-            expected: step.expected.to_string(),
+            expected: step.expected.en.to_string(),
             findings,
             phase,
             choices,
@@ -521,7 +521,7 @@ impl Engine {
                 StepKind::Ask { good, question } => match input {
                     Input::Yes | Input::No => {
                         let yes = matches!(input, Input::Yes);
-                        let finding = answered(question, if yes { "Yes" } else { "No" });
+                        let finding = answered(question.en, if yes { "Yes" } else { "No" });
                         if by == AnsweredBy::Assistant {
                             finalize_current_step(
                                 session,
@@ -551,7 +551,7 @@ impl Engine {
                         finalize_current_step(
                             session,
                             Outcome::NotSure,
-                            answered(question, "Not sure"),
+                            answered(question.en, "Not sure"),
                             by,
                             BTreeMap::new(),
                         );
@@ -900,7 +900,7 @@ fn measuring_choices() -> Vec<Choice> {
 }
 
 fn step_help(step: &crate::model::Step) -> Vec<String> {
-    step.help.iter().map(|text| (*text).to_string()).collect()
+    step.help.iter().map(|line| line.en.to_string()).collect()
 }
 
 fn map_app_error(error: AppError) -> (String, bool, AnsweredBy) {

@@ -15,6 +15,8 @@ use crate::track_meta::{
     path_cache_key,
 };
 use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::say;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -33,12 +35,12 @@ pub enum AutomixType {
 }
 
 impl AutomixType {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> TextKey {
         match self {
-            Self::Smart => "SMART",
-            Self::TrimIntroOutro => "TRIM INTRO/OUTRO",
-            Self::FadeOutCutIn => "FADE OUT / CUT IN",
-            Self::BackToBack => "BACK-TO-BACK",
+            Self::Smart => TextKey::AutoTypeSmart,
+            Self::TrimIntroOutro => TextKey::AutoTypeTrim,
+            Self::FadeOutCutIn => TextKey::AutoTypeFade,
+            Self::BackToBack => TextKey::AutoTypeBackToBack,
         }
     }
 }
@@ -220,21 +222,18 @@ pub struct DeckHandoffState {
 
 impl DeckHandoffState {
     /// Dynamic tooltip and accessibility label derived from the live handler state.
-    pub fn tooltip(&self, deck: DeckId) -> String {
-        let this_deck = if deck == 0 { "Deck A" } else { "Deck B" };
-        let other_deck = if deck == 0 { "Deck B" } else { "Deck A" };
+    pub fn tooltip(&self, deck: DeckId) -> Text {
+        let (this_deck, other_deck) = (crate::deck_text(deck), crate::deck_text(1 - deck.min(1)));
         match self.arm_state {
-            NextArmState::Mixing => format!("Handing off to {other_deck}"),
+            NextArmState::Mixing => say!(TextKey::UiHandingOffTo, other_deck),
             NextArmState::ArmedWaitingDownbeat | NextArmState::Decoding => {
-                "Cancel armed handoff".to_owned()
+                TextKey::UiCancelArmedHandoff.into()
             }
             NextArmState::Idle if self.is_standby => {
-                format!("{this_deck} is on standby")
+                say!(TextKey::UiDeckIsOnStandby, this_deck)
             }
-            NextArmState::Idle if !self.enabled => {
-                "Handoff unavailable (LIVE input or no track ready)".to_owned()
-            }
-            NextArmState::Idle => format!("Handoff to {other_deck}"),
+            NextArmState::Idle if !self.enabled => TextKey::UiHandoffUnavailable.into(),
+            NextArmState::Idle => say!(TextKey::UiHandoffTo, other_deck),
         }
     }
 }
@@ -1343,11 +1342,11 @@ where
     found
 }
 
-fn format_next_label(candidate: &CandidateInfo) -> String {
+fn format_next_label(candidate: &CandidateInfo) -> Text {
     let title = normalize_title(&candidate.title, &candidate.path);
     match candidate.origin {
-        CandidateOrigin::Prepare => format!("NEXT: {title} (PREPARE)"),
-        CandidateOrigin::Library => format!("NEXT: {title}"),
+        CandidateOrigin::Prepare => say!(TextKey::AutoNextQueue, title),
+        CandidateOrigin::Library => say!(TextKey::AutoNext, title),
     }
 }
 
@@ -1571,8 +1570,8 @@ struct NextLabelCache {
     auto_enabled: bool,
     prepare_len: usize,
     played_len: usize,
-    block_reason: Option<&'static str>,
-    label: String,
+    block_reason: Option<TextKey>,
+    label: Text,
 }
 
 impl NextLabelCache {
@@ -1583,7 +1582,7 @@ impl NextLabelCache {
         auto_enabled: bool,
         prepare_len: usize,
         played_len: usize,
-        block_reason: Option<&'static str>,
+        block_reason: Option<TextKey>,
     ) -> bool {
         self.view_revision == view_revision
             && self.label_generation == label_generation
@@ -1815,7 +1814,7 @@ impl AutoDjEngine {
         self.next_label_cache.borrow_mut().take();
     }
 
-    fn cached_next_label(&self) -> Option<String> {
+    fn cached_next_label(&self) -> Option<Text> {
         self.next_label_cache
             .borrow()
             .as_ref()
@@ -1881,16 +1880,14 @@ impl AutoDjEngine {
     }
 
     /// Warns that the incoming deck's channel fader is turned down. AutoDJ never moves it.
-    pub fn incoming_fader_warning(&self, params: &ParamStore) -> Option<String> {
+    pub fn incoming_fader_warning(&self, params: &ParamStore) -> Option<Text> {
         let target = self.active_transition.as_ref()?.runtime.target_deck;
         let db = params.get(ParamId::DECK_FADERS[target]);
         let deck = if target == 0 { "A" } else { "B" };
         if db <= GAIN_MIN_DB {
-            Some(format!(
-                "AutoDJ: {deck} VOL is all the way down, so Deck {deck} is silent."
-            ))
+            Some(say!(TextKey::AutoFaderSilent, deck))
         } else {
-            (db <= -0.05).then(|| format!("AutoDJ: {deck} VOL is turned down ({db:.0} dB)."))
+            (db <= -0.05).then(|| say!(TextKey::AutoFaderLow, deck, format!("{db:.0}")))
         }
     }
 
@@ -1951,7 +1948,7 @@ impl AutoDjEngine {
     /// Concise status reason when AUTO is enabled but genuinely blocked from scheduling or
     /// firing a transition. Returns `None` when AUTO is off, actively transitioning/preloading,
     /// or armed and ready for the outro window.
-    pub fn block_reason(&self, state: &State) -> Option<&'static str> {
+    pub fn block_reason(&self, state: &State) -> Option<TextKey> {
         if !self.config.auto_enabled
             || self.active_transition.is_some()
             || self.armed_next.is_some()
@@ -1964,39 +1961,39 @@ impl AutoDjEngine {
         let source_deck = self.active_auto_deck(state);
         let target_deck = 1 - source_deck;
         if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
-            return Some("AUTO: LIVE INPUT");
+            return Some(TextKey::AutoLiveInput);
         }
         if state.params.get_bool(ParamId::DECK_LOOPS[source_deck])
             || state.params.get_bool(ParamId::DECK_LOOP_ABS[source_deck])
         {
-            return Some("AUTO: LOOP ACTIVE");
+            return Some(TextKey::AutoLoopActive);
         }
         if !state.engine.is_playing_deck(source_deck) {
-            return Some("AUTO: DECK PAUSED");
+            return Some(TextKey::AutoDeckPaused);
         }
         if self.peek_next_candidate(state).is_none() {
-            return Some("AUTO: NO NEXT TRACK");
+            return Some(TextKey::AutoNoNext);
         }
         None
     }
 
     /// Concise footer badge text when AUTO is blocked or preloading.
-    pub fn footer_status(&self, state: &State) -> Option<(String, bool)> {
+    pub fn footer_status(&self, state: &State) -> Option<(Text, bool)> {
         if self.takeover_notice_secs > 0.0 && !(self.config.auto_enabled && !self.auto_enabled_last)
         {
-            return Some(("AUTO: MANUAL TAKEOVER".to_owned(), true));
+            return Some((TextKey::AutoTakeover.into(), true));
         }
         if let Some(reason) = self.block_reason(state) {
-            return Some((reason.to_owned(), true));
+            return Some((reason.into(), true));
         }
         if let Some(preload) = self.preload.as_ref() {
             let title = normalize_title(&preload.candidate.title, &preload.candidate.path);
             let prefix = if preload.trigger_immediately {
-                "NEXT: PRELOADING"
+                TextKey::AutoPreloadingNext
             } else {
-                "AUTO: PRELOADING"
+                TextKey::AutoPreloading
             };
-            return Some((format!("{prefix} {title}"), false));
+            return Some((say!(prefix, title), false));
         }
         None
     }
@@ -2354,34 +2351,34 @@ impl AutoDjEngine {
         self.invalidate_label_cache();
         // Set last, so nothing on this start path overwrites it.
         if let Some(warning) = self.incoming_fader_warning(&state.params) {
-            state.status = Text::from(warning);
+            state.status = warning;
         }
     }
 
     /// MIX armed A/B trigger. Only valid while MIX is armed and for target Deck A (0) or B (1).
-    pub fn trigger(&mut self, state: &mut State, target: usize) -> Result<(), &'static str> {
+    pub fn trigger(&mut self, state: &mut State, target: usize) -> Result<(), TextKey> {
         if !self.config.mix_armed {
-            return Err("MIX: Not armed");
+            return Err(TextKey::UiMixNotArmed);
         }
         if target > 1 {
-            return Err("MIX: Invalid target deck");
+            return Err(TextKey::UiMixBadDeck);
         }
         if self.is_busy() {
-            return Err("MIX: Transition already in progress");
+            return Err(TextKey::UiMixBusy);
         }
         let target_deck = target;
         let source_deck = 1 - target_deck;
         if state.deck_loading(source_deck) || state.deck_loading(target_deck) {
-            return Err("MIX: Decoder busy (deck loading)");
+            return Err(TextKey::UiMixLoading);
         }
         if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
-            return Err("MIX: Unavailable with LIVE input");
+            return Err(TextKey::UiMixLive);
         }
         if state.engine.duration_deck_seconds(target_deck) <= 0.0 {
-            return Err("MIX: Target deck is empty");
+            return Err(TextKey::UiMixTargetEmpty);
         }
         if state.engine.duration_deck_seconds(source_deck) <= 0.0 {
-            return Err("MIX: Source deck is empty");
+            return Err(TextKey::UiMixSourceEmpty);
         }
         let candidate = self
             .preload
@@ -2458,7 +2455,7 @@ impl AutoDjEngine {
     /// preload onto the opposite deck and fires the instant decode completes.
     pub fn trigger_next_now(&mut self, state: &mut State) -> bool {
         if self.is_busy() {
-            state.status = "NEXT: transition already in progress.".into();
+            state.status = TextKey::SayNextTransitionAlreadyInProgress.into();
             return false;
         }
         self.armed_next = None;
@@ -2467,15 +2464,15 @@ impl AutoDjEngine {
         let source_deck = self.active_auto_deck(state);
         let target_deck = 1 - source_deck;
         if state.deck_source_live(source_deck) || state.deck_source_live(target_deck) {
-            state.status = "NEXT: LIVE INPUT".into();
+            state.status = TextKey::SayNextLiveInput.into();
             return false;
         }
         if state.engine.is_playing_deck(target_deck) {
-            state.status = "NEXT: BOTH DECKS PLAYING".into();
+            state.status = TextKey::SayNextBothDecksPlaying.into();
             return false;
         }
         if state.engine.duration_deck_seconds(source_deck) <= 0.0 {
-            state.status = "NEXT: NO SOURCE TRACK".into();
+            state.status = TextKey::SayNextNoSourceTrack.into();
             return false;
         }
 
@@ -2504,7 +2501,7 @@ impl AutoDjEngine {
         let (candidate, consumed) = self.next_candidate(state);
         let Some(candidate) = candidate else {
             self.consume_prepare(state, consumed);
-            state.status = "NEXT: NO NEXT TRACK".into();
+            state.status = TextKey::SayNextNoNextTrack.into();
             self.invalidate_label_cache();
             return false;
         };
@@ -2617,7 +2614,7 @@ impl AutoDjEngine {
         let (candidate, consumed) = self.next_candidate(state);
         let Some(candidate) = candidate else {
             self.consume_prepare(state, consumed);
-            state.status = "AUTO: NO NEXT TRACK".into();
+            state.status = TextKey::SayAutoNoNextTrack.into();
             self.invalidate_label_cache();
             return true;
         };
@@ -2734,7 +2731,7 @@ impl AutoDjEngine {
         changed
     }
 
-    pub fn next_label(&self, state: &crate::State) -> String {
+    pub fn next_label(&self, state: &crate::State) -> Text {
         let view_revision = state.library_view_revision;
         let auto_enabled = self.config.auto_enabled;
         let prepare_len = state.library.prepare.len();
@@ -2771,16 +2768,12 @@ impl AutoDjEngine {
         label
     }
 
-    fn compute_next_label(
-        &self,
-        state: &crate::State,
-        block_reason: Option<&'static str>,
-    ) -> String {
+    fn compute_next_label(&self, state: &crate::State, block_reason: Option<TextKey>) -> Text {
         if let Some(reason) = block_reason {
-            return reason.to_owned();
+            return reason.into();
         }
         if !self.config.auto_enabled {
-            return "NEXT: IDLE".into();
+            return TextKey::AutoIdle.into();
         }
         let candidate = self
             .preload
@@ -2793,32 +2786,38 @@ impl AutoDjEngine {
             })
             .or_else(|| self.peek_next_candidate(state));
         let Some(candidate) = candidate else {
-            return "NEXT: IDLE".into();
+            return TextKey::AutoIdle.into();
         };
-        let label = format_next_label(&candidate);
+        let mut label = format_next_label(&candidate);
         if candidate.origin == CandidateOrigin::Prepare {
             return label;
         }
         use crate::track_meta::LibrarySidebarSelection::*;
-        let scope = match &state.library_selection {
-            AllTracks | Prepare => "ALL TRACKS".to_owned(),
-            CustomCrate(name) => name.clone(),
+        let scope: Text = match &state.library_selection {
+            AllTracks | Prepare => TextKey::AutoAllTracks.into(),
+            CustomCrate(name) => name.into(),
             SmartCrate(id) => state
                 .library
                 .smart_crate(id)
-                .map_or_else(|| id.clone(), |smart_crate| smart_crate.name.clone()),
+                .map_or_else(|| id.clone(), |smart_crate| smart_crate.name.clone())
+                .into(),
             Folder(path) => path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
-                .into_owned(),
+                .into_owned()
+                .into(),
             ImportedCrate { crate_id, .. } => state
                 .library_imported_items()
                 .into_iter()
                 .find(|item| item.selection == state.library_selection)
-                .map_or_else(|| crate_id.clone(), |item| item.label),
+                .map_or_else(|| crate_id.clone(), |item| item.label)
+                .into(),
         };
-        format!("{label} ({scope})")
+        label.push(" (");
+        label.push(scope);
+        label.push(")");
+        label
     }
 
     /// Clears an armed quantized `NEXT` without firing; an already-started preload stays alive
@@ -2927,7 +2926,7 @@ impl AutoDjEngine {
             let (candidate, consumed) = self.next_candidate(state);
             let Some(candidate) = candidate else {
                 self.consume_prepare(state, consumed);
-                state.status = "NEXT: NO NEXT TRACK".into();
+                state.status = TextKey::SayNextNoNextTrack.into();
                 self.invalidate_label_cache();
                 return false;
             };
@@ -3042,7 +3041,7 @@ impl AutoDjEngine {
                 let (candidate, consumed) = self.next_candidate(state);
                 let Some(candidate) = candidate else {
                     self.consume_prepare(state, consumed);
-                    state.status = "NEXT: NO NEXT TRACK".into();
+                    state.status = TextKey::SayNextNoNextTrack.into();
                     self.invalidate_label_cache();
                     return true;
                 };
@@ -3518,7 +3517,7 @@ impl AutoDjEngine {
             for key in newly_inserted {
                 self.failed_preloads.remove(&key);
             }
-            state.status = "NEXT: NO NEXT TRACK".into();
+            state.status = TextKey::SayNextNoNextTrack.into();
             self.invalidate_label_cache();
             return false;
         };
@@ -4736,7 +4735,7 @@ mod tests {
             assert_eq!(peek.path, PathBuf::from(p_prepare_one));
             assert_eq!(peek.origin, CandidateOrigin::Prepare);
             assert_eq!(prepare.len(), 5, "peek must not drain");
-            assert_eq!(format_next_label(&peek), "NEXT: First Up (PREPARE)");
+            assert_eq!(format_next_label(&peek).en(), "NEXT: First Up (PREPARE)");
 
             // Draining consumes skipped entries and the chosen head, leaving the rest in order.
             let first = select_candidate(
@@ -4762,7 +4761,10 @@ mod tests {
             )
             .expect("prepare second");
             assert_eq!(second.path, PathBuf::from(p_prepare_two));
-            assert_eq!(format_next_label(&second), "NEXT: Fallback Title (PREPARE)");
+            assert_eq!(
+                format_next_label(&second).en(),
+                "NEXT: Fallback Title (PREPARE)"
+            );
             assert!(prepare.is_empty(), "Prepare FIFO fully drained");
 
             // Once Prepare is empty, active filtered library rows are used in table order.
@@ -4777,7 +4779,7 @@ mod tests {
             .expect("row first");
             assert_eq!(first_row.path, PathBuf::from(p_row_one));
             assert_eq!(first_row.origin, CandidateOrigin::Library);
-            assert_eq!(format_next_label(&first_row), "NEXT: Row One");
+            assert_eq!(format_next_label(&first_row).en(), "NEXT: Row One");
 
             // Once a row candidate is loaded on a deck its path becomes active and is skipped.
             let mut active_after_row = active_keys.clone();
@@ -4792,7 +4794,7 @@ mod tests {
             )
             .expect("row second");
             assert_eq!(second_row.path, PathBuf::from(p_row_two));
-            assert_eq!(format_next_label(&second_row), "NEXT: Row Two");
+            assert_eq!(format_next_label(&second_row).en(), "NEXT: Row Two");
 
             // Failed paths are skipped as well; an empty queue reports no candidate / IDLE.
             let mut failed_rows = rows;
@@ -4825,7 +4827,7 @@ mod tests {
             )
             .expect("stem fallback");
             assert_eq!(
-                format_next_label(&fallback),
+                format_next_label(&fallback).en(),
                 "NEXT: Fallback Song (PREPARE)"
             );
         }
@@ -4975,7 +4977,7 @@ mod tests {
             );
             assert!(!cached.matches(7, 2, true, 3, 2, None), "played set length");
             assert!(
-                !cached.matches(7, 2, true, 3, 1, Some("AUTO: LOOP ACTIVE")),
+                !cached.matches(7, 2, true, 3, 1, Some(TextKey::AutoLoopActive)),
                 "block reason"
             );
 
@@ -5492,14 +5494,14 @@ mod tests {
             assert!(!idle.handoff[0].pulsing);
             assert!(!idle.handoff[0].is_standby);
             assert_eq!(idle.handoff[0].arm_state, NextArmState::Idle);
-            assert_eq!(idle.handoff[0].tooltip(0), "Handoff to Deck B");
+            assert_eq!(idle.handoff[0].tooltip(0).en(), "Handoff to Deck B");
 
             assert!(!idle.handoff[1].enabled);
             assert!(!idle.handoff[1].active);
             assert!(!idle.handoff[1].pulsing);
             assert!(idle.handoff[1].is_standby);
             assert_eq!(idle.handoff[1].arm_state, NextArmState::Idle);
-            assert_eq!(idle.handoff[1].tooltip(1), "Deck B is on standby");
+            assert_eq!(idle.handoff[1].tooltip(1).en(), "Deck B is on standby");
 
             // Active transition from Deck A -> Deck B: outgoing Deck A stays lit and pulses while
             // clicks are ignored; incoming Deck B stays dimmed/disabled.
@@ -5521,14 +5523,14 @@ mod tests {
             assert!(mixing.handoff[0].pulsing);
             assert!(!mixing.handoff[0].is_standby);
             assert_eq!(mixing.handoff[0].arm_state, NextArmState::Mixing);
-            assert_eq!(mixing.handoff[0].tooltip(0), "Handing off to Deck B");
+            assert_eq!(mixing.handoff[0].tooltip(0).en(), "Handing off to Deck B");
 
             assert!(!mixing.handoff[1].enabled);
             assert!(!mixing.handoff[1].active);
             assert!(!mixing.handoff[1].pulsing);
             assert!(mixing.handoff[1].is_standby);
             assert_eq!(mixing.handoff[1].arm_state, NextArmState::Idle);
-            assert_eq!(mixing.handoff[1].tooltip(1), "Deck B is on standby");
+            assert_eq!(mixing.handoff[1].tooltip(1).en(), "Deck B is on standby");
 
             // Triggering handoff on either deck while busy is ignored.
             let mut dj = std::mem::take(&mut state.autodj);
@@ -5565,14 +5567,14 @@ mod tests {
             assert!(!after.handoff[0].active);
             assert!(!after.handoff[0].pulsing);
             assert!(after.handoff[0].is_standby);
-            assert_eq!(after.handoff[0].tooltip(0), "Deck A is on standby");
+            assert_eq!(after.handoff[0].tooltip(0).en(), "Deck A is on standby");
 
             assert!(after.handoff[1].enabled);
             assert!(after.handoff[1].active);
             assert!(!after.handoff[1].pulsing);
             assert!(!after.handoff[1].is_standby);
             assert_eq!(after.handoff[1].arm_state, NextArmState::Idle);
-            assert_eq!(after.handoff[1].tooltip(1), "Handoff to Deck A");
+            assert_eq!(after.handoff[1].tooltip(1).en(), "Handoff to Deck A");
         }
     }
 }

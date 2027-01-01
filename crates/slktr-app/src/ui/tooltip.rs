@@ -74,7 +74,7 @@ pub(crate) fn resolve_tooltip(
 
 /// The badge for a control whose keys can be changed, from the user's keys. `None` leaves the
 /// fixed text (Esc, Alt+F4 and controls without a key); `Some(None)` means no key is set.
-fn bound_shortcut(id: TooltipId, map: &KeybindMap) -> Option<Option<String>> {
+fn bound_shortcut(locale: Locale, id: TooltipId, map: &KeybindMap) -> Option<Option<String>> {
     use ActionId as Act;
     use TooltipId as Id;
     let key = |action| map.format_label(action);
@@ -94,7 +94,9 @@ fn bound_shortcut(id: TooltipId, map: &KeybindMap) -> Option<Option<String>> {
         let parts: Vec<_> = parts.into_iter().flatten().collect();
         (!parts.is_empty()).then(|| parts.join("; "))
     };
-    let band = |band: u8| decks_with_band(map, band).map(|keys| format!("{keys}; hold to cut"));
+    let band = |band: u8| {
+        decks_with_band(map, band).map(|keys| TextKey::UiKeysHoldToCut.with(locale, &[&keys]))
+    };
     Some(match id {
         Id::LayoutSingleDeck | Id::LayoutDualDeck => key(Act::ToggleLayoutMode),
         Id::ThemeToggle => key(Act::CycleSkin),
@@ -109,7 +111,7 @@ fn bound_shortcut(id: TooltipId, map: &KeybindMap) -> Option<Option<String>> {
         Id::DeckCue => joined([
             decks(Act::DeckCueJump),
             list(&[Act::DeckCueSet(0), Act::DeckCueSet(1)], ", ")
-                .map(|keys| format!("set: {keys}")),
+                .map(|keys| TextKey::UiKeysSet.with(locale, &[&keys])),
         ]),
         Id::DeckNudgeBack => decks(Act::DeckNudgeBack),
         Id::DeckNudgeForward => decks(Act::DeckNudgeForward),
@@ -118,7 +120,7 @@ fn bound_shortcut(id: TooltipId, map: &KeybindMap) -> Option<Option<String>> {
         Id::DeckAutoLoop => joined([
             decks(Act::DeckAutoLoop),
             list(&[Act::DeckLoopToggle(0), Act::DeckLoopToggle(1)], ", ")
-                .map(|keys| format!("whole track: {keys}")),
+                .map(|keys| TextKey::UiKeysWholeTrack.with(locale, &[&keys])),
         ]),
         Id::DeckInstantDoubles => decks(Act::DeckInstantDouble),
         Id::DeckHandoff => decks(Act::DeckHandoff),
@@ -140,7 +142,7 @@ fn bound_shortcut(id: TooltipId, map: &KeybindMap) -> Option<Option<String>> {
         }
         Id::FxAuxPunch => {
             let parts: Vec<_> = [
-                key(Act::EchoPunchHold).map(|keys| format!("{keys} (echo)")),
+                key(Act::EchoPunchHold).map(|keys| TextKey::UiKeysEcho.with(locale, &[&keys])),
                 key(Act::ReverbPunchHold).map(|keys| format!("{keys} (reverb)")),
             ]
             .into_iter()
@@ -395,7 +397,7 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
     let keybinds = &state.settings.keybinds;
     match state.tooltip.hovered() {
         Some(TooltipTarget::Id(id) | TooltipTarget::IdWithNote { id, .. }) => {
-            if let Some(shortcut) = bound_shortcut(*id, keybinds) {
+            if let Some(shortcut) = bound_shortcut(state.settings.locale, *id, keybinds) {
                 tip.shortcut = shortcut;
             }
         }

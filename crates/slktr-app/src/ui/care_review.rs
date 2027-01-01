@@ -74,7 +74,15 @@ fn heading(p: &Palette, caption: &str) -> El {
     label(caption, META, 750.0, p.muted).shrink_by(0.0)
 }
 
-fn row_choice(p: &Palette, face: El, index: usize, item: &ReviewRow, kind: Kind, busy: bool) -> El {
+fn row_choice(
+    locale: Locale,
+    p: &Palette,
+    face: El,
+    index: usize,
+    item: &ReviewRow,
+    kind: Kind,
+    busy: bool,
+) -> El {
     let enabled = item.enabled && !busy;
     let role = if kind == Kind::Merge {
         "radio"
@@ -84,7 +92,7 @@ fn row_choice(p: &Palette, face: El, index: usize, item: &ReviewRow, kind: Kind,
     let face = face
         .key(format!("care-review-row-{index}"))
         .role(role)
-        .label(item.name.as_str())
+        .label(item.name.get(locale))
         .checked(item.selected);
     if enabled {
         face.focusable(true)
@@ -161,7 +169,7 @@ fn relink_body(locale: Locale, p: &Palette, review: &Review, busy: bool, current
                 },
             )
             .children(item.selected.then(|| label("✓", META, 750.0, p.green)));
-        let note_color = if item.enabled && !item.note.starts_with("Low") {
+        let note_color = if item.enabled && !item.unsure {
             p.green
         } else {
             p.amber
@@ -174,14 +182,30 @@ fn relink_body(locale: Locale, p: &Palette, review: &Review, busy: bool, current
             .gap(8.0)
             .items_center()
             .child(check)
-            .child(file_lines(&item.name, &item.detail, p.ink, p.muted).w(current_width))
-            .child(file_lines(&item.target, &item.note, p.ink, note_color).grow(1.0));
+            .child(
+                file_lines(
+                    item.name.get(locale),
+                    item.detail.get(locale),
+                    p.ink,
+                    p.muted,
+                )
+                .w(current_width),
+            )
+            .child(
+                file_lines(
+                    item.target.get(locale),
+                    item.note.get(locale),
+                    p.ink,
+                    note_color,
+                )
+                .grow(1.0),
+            );
         body = body
-            .child(row_choice(p, face, index, item, review.kind, busy))
+            .child(row_choice(locale, p, face, index, item, review.kind, busy))
             .child(rule(p));
     }
 
-    body.child(review_notes(p, review))
+    body.child(review_notes(locale, p, review))
 }
 
 fn merge_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El {
@@ -199,13 +223,13 @@ fn merge_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El {
         .child(heading(
             p,
             &format!(
-                "{}{} ENTRIES",
+                "{}{}",
                 if review.detail.is_empty() {
                     String::new()
                 } else {
                     format!("{}  ·  ", review.detail)
                 },
-                review.rows.len()
+                TextKey::CareEntries.with(locale, &[&review.rows.len().to_string()])
             ),
         ));
     let mut entries = col()
@@ -230,7 +254,7 @@ fn merge_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El {
                     .then(|| el().size(5.0, 5.0).radius(3.0).fill(p.green)),
             );
         let (status, color) = if item.selected {
-            ("KEEP", p.green)
+            (TextKey::CareKeep.text(locale), p.green)
         } else {
             (TextKey::CareMergeIntoEntry.text(locale), p.muted)
         };
@@ -256,16 +280,24 @@ fn merge_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El {
                 },
             )
             .child(radio)
-            .child(file_lines(&item.name, &item.detail, p.ink, p.muted).grow(1.0))
+            .child(
+                file_lines(
+                    item.name.get(locale),
+                    item.detail.get(locale),
+                    p.ink,
+                    p.muted,
+                )
+                .grow(1.0),
+            )
             .child(label(status, META, 750.0, color).shrink_by(0.0));
-        entries = entries.child(row_choice(p, face, index, item, review.kind, busy));
+        entries = entries.child(row_choice(locale, p, face, index, item, review.kind, busy));
     }
 
     col()
         .w_full()
         .child(group)
         .child(entries)
-        .child(review_notes(p, review))
+        .child(review_notes(locale, p, review))
 }
 
 fn restore_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El {
@@ -287,7 +319,7 @@ fn restore_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El 
             TextKey::CareBackupFolder.text(locale).to_owned()
         }
     } else {
-        review.summary.to_ascii_uppercase()
+        review.summary.get(locale).to_uppercase()
     };
     let backup = col()
         .w_full()
@@ -356,12 +388,20 @@ fn restore_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El 
                 .items_center()
                 .justify_between()
                 .key(format!("care-review-row-{index}"))
-                .child(label(&item.name, COPY, 500.0, p.ink).min_w(0.0).wrap())
-                .child(label(&item.target, COPY, 500.0, p.muted).min_w(0.0).wrap()),
+                .child(
+                    label(item.name.get(locale), COPY, 500.0, p.ink)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    label(item.target.get(locale), COPY, 500.0, p.muted)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
         );
     }
 
-    body.child(review_notes(p, review))
+    body.child(review_notes(locale, p, review))
 }
 
 const LIST_ROW_H: f32 = 37.0;
@@ -441,7 +481,7 @@ fn list_body(state: &State, p: &Palette, review: &Review, reason_x: f32) -> El {
                 )),
         )
         .children((!review.summary.is_empty()).then(|| {
-            label(&review.summary, COPY, 500.0, p.muted)
+            label(review.summary.get(locale), COPY, 500.0, p.muted)
                 .w_full()
                 .wrap()
                 .shrink_by(0.0)
@@ -450,6 +490,7 @@ fn list_body(state: &State, p: &Palette, review: &Review, reason_x: f32) -> El {
 }
 
 fn list_row(state: &State, index: usize, reason_x: f32) -> El {
+    let locale = state.settings.locale;
     let p = &state.active_palette;
     let review = state.care.review();
     let Some(item) = review.rows.get(index) else {
@@ -471,12 +512,17 @@ fn list_row(state: &State, index: usize, reason_x: f32) -> El {
                 .grow(1.0)
                 .items_center()
                 .child(
-                    file_lines(&item.name, &item.detail, p.ink, p.muted)
-                        .w(reason_x)
-                        .pr(12.0),
+                    file_lines(
+                        item.name.get(locale),
+                        item.detail.get(locale),
+                        p.ink,
+                        p.muted,
+                    )
+                    .w(reason_x)
+                    .pr(12.0),
                 )
                 .child(
-                    label(&item.note, META, 500.0, color)
+                    label(item.note.get(locale), META, 500.0, color)
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate(),
@@ -485,16 +531,22 @@ fn list_row(state: &State, index: usize, reason_x: f32) -> El {
         .child(rule(p))
 }
 
-fn review_notes(p: &Palette, review: &Review) -> El {
+fn review_notes(locale: Locale, p: &Palette, review: &Review) -> El {
     let mut notes = col().w_full().pt(10.0).gap(6.0);
     if review.kind != Kind::Restore && !review.summary.is_empty() {
         if review.kind == Kind::Merge {
-            notes = notes.child(heading(p, "AFTER MERGE"));
+            notes = notes.child(heading(p, TextKey::CareAfterMerge.text(locale)));
         }
-        notes = notes.child(label(&review.summary, COPY, 500.0, p.muted).w_full().wrap());
+        notes = notes.child(
+            label(review.summary.get(locale), COPY, 500.0, p.muted)
+                .w_full()
+                .wrap(),
+        );
     }
     if !review.warning.is_empty() {
-        let warning = label(&review.warning, COPY, 500.0, p.amber).w_full().wrap();
+        let warning = label(review.warning.get(locale), COPY, 500.0, p.amber)
+            .w_full()
+            .wrap();
         notes = notes.child(if review.kind == Kind::Restore {
             col()
                 .w_full()
@@ -546,7 +598,7 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
         }
     };
     let is_list = matches!(review.kind, Kind::List(_));
-    let title = review.title.to_ascii_uppercase();
+    let title = review.title.get(locale).to_uppercase();
     let header = col()
         .w_full()
         .shrink_by(0.0)
@@ -566,7 +618,7 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
                 .child(close_button(locale, p)),
         )
         .child(
-            label(&review.subtitle, COPY, 500.0, p.muted)
+            label(review.subtitle.get(locale), COPY, 500.0, p.muted)
                 .w_full()
                 .wrap(),
         );
@@ -577,7 +629,7 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
         .gap(8.0)
         .pt(11.0)
         .child(
-            label(&review.footer, META, 500.0, p.muted)
+            label(review.footer.get(locale), META, 500.0, p.muted)
                 .grow(1.0)
                 .min_w(0.0)
                 .wrap(),
@@ -602,7 +654,7 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
             let apply = button(
                 p,
                 "care-review-apply",
-                &review.apply.to_ascii_uppercase(),
+                &review.apply.get(locale).to_uppercase(),
                 24.0,
                 Some(accent),
                 busy || !review.enabled,
@@ -632,7 +684,7 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
     let card = col()
         .key("care-review-card")
         .role("dialog")
-        .label(review.title.as_str())
+        .label(review.title.get(locale))
         .size(width, height)
         .px(CARD_PADDING)
         .pt(8.0)

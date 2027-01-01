@@ -50,6 +50,7 @@ fn usb_line(p: &Palette, name: &str, control: El, note: Option<(&str, Color)>) -
 
 /// One number of CHECK with its link, which opens its list.
 fn count_link(look: Look, key: &str, count: usize, name: &str, color: Color, page: UsbPage) -> El {
+    let locale = look.locale;
     let p = look.p;
     let color = if count == 0 { p.muted } else { color };
     let number = label(&look.n(count), TYPE_BUTTON_SMALL, 700.0, color).shrink_by(0.0);
@@ -63,7 +64,7 @@ fn count_link(look: Look, key: &str, count: usize, name: &str, color: Color, pag
                 key.to_owned(),
                 name,
                 color,
-                format!("Show {count} {name}"),
+                TextKey::LibraryShowCount.with(locale, &[&count.to_string(), name]),
             )
             .on_press(move |state: &mut State| state.usb_show_page(page)),
         )
@@ -222,10 +223,15 @@ fn checks(state: &State, look: Look) -> (El, f32) {
         UsbPlanState::Failed(error) => {
             height += 30.0;
             page = page.child(
-                label(error, TYPE_BUTTON_SMALL, 500.0, p.amber)
-                    .wrap()
-                    .w_full()
-                    .pt(7.0),
+                label(
+                    reason(error).get(look.locale),
+                    TYPE_BUTTON_SMALL,
+                    500.0,
+                    p.amber,
+                )
+                .wrap()
+                .w_full()
+                .pt(7.0),
             );
         }
         UsbPlanState::Ready(ready) => {
@@ -333,7 +339,7 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
             let body = page.child(rule(p).mt(5.0)).child(centered(
                 look,
                 TextKey::TransferCouldNotAskTheSystemForIts.text(look.locale),
-                error,
+                reason(error).get(look.locale),
             ));
             return tall(state, &state.transfer.page_scroll, 120.0, body);
         }
@@ -613,7 +619,7 @@ pub(super) fn export_footer(state: &State, look: Look) -> El {
             p.amber,
         )
     } else if let UsbPlanState::Failed(error) = &usb.plan {
-        (error.clone(), p.amber)
+        (reason(error).get(look.locale).to_owned(), p.amber)
     } else if ready.is_some_and(|ready| !ready.shown.fits) {
         (
             TextKey::TransferChooseFewerCratesOrAnotherDrive
@@ -711,11 +717,11 @@ pub(super) fn list_note(look: Look, page: UsbPage, shown: &UsbShown) -> String {
                     )
                 }
             } else if n == 1 {
-                "Los equipos antiguos pueden no reproducir esta pista. Se copia tal cual."
+                "Los reproductores antiguos pueden no reproducir esta pista. Se copia tal cual."
                     .to_owned()
             } else {
                 format!(
-                    "Los equipos antiguos pueden no reproducir estas {} pistas. Se copian tal cual.",
+                    "Los reproductores antiguos pueden no reproducir estas {} pistas. Se copian tal cual.",
                     look.n(n)
                 )
             }
@@ -723,7 +729,7 @@ pub(super) fn list_note(look: Look, page: UsbPage, shown: &UsbShown) -> String {
         UsbPage::Missing => look
             .t(
                 "These files are not on this computer, or are too large for the drive.",
-                "Estos archivos no están en este equipo, o son demasiado grandes para la unidad.",
+                "Estos archivos no están en esta computadora, o son demasiado grandes para la unidad.",
             )
             .to_owned(),
         UsbPage::Changed => look
@@ -944,7 +950,7 @@ pub(super) fn list_page(state: &State, look: Look, page: UsbPage) -> El {
             p,
             &state.transfer.usb.scroll,
             page_key(page),
-            "Track list scroll bar",
+            TextKey::CareTrackScrollbar.text(state.settings.locale),
             rows,
         ));
     if page == UsbPage::Changed {
@@ -1138,7 +1144,7 @@ pub(super) fn copying_page(state: &State, look: Look) -> El {
         .child(
             el().key("usb-progress")
                 .role("progressbar")
-                .label(format!("Copy {percent}%"))
+                .label(TextKey::UiCopy.with(state.settings.locale, &[&percent.to_string()]))
                 .w_full()
                 .h(8.0)
                 .shrink_by(0.0)
@@ -1365,7 +1371,9 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
                     "usb-copies".into(),
                     TextKey::TransferCopiesOfTheReplacedLists.text(look.locale),
                     p.muted,
-                    "Open the folder with the copies of the replaced lists".into(),
+                    TextKey::UiOpenTheFolderWithTheCopies2
+                        .text(look.locale)
+                        .into(),
                 )
                 .on_press(|state: &mut State| state.open_usb_copies()),
             ),
@@ -1463,11 +1471,11 @@ pub(super) fn stopped_page(look: Look, stopped: &UsbStopped) -> El {
             ),
             p.red,
         ),
-        UsbStop::Failed(reason) => (
+        UsbStop::Failed(problem) => (
             pick(
                 l,
-                format!("The copy stopped. {reason}"),
-                format!("La copia se detuvo. {reason}"),
+                format!("The copy stopped. {problem}"),
+                format!("La copia se detuvo. {}", reason(problem).get(l)),
             ),
             p.red,
         ),

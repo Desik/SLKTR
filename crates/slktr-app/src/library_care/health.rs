@@ -2,7 +2,9 @@ use super::list::{AuditResults, Finding, ScanResults, cutoff_reason};
 use super::*;
 use slktr_core::crate_list::MediaKind;
 use slktr_core::health::{self, DeepAuditOutcome};
+use slktr_core::i18n::TextKey;
 use slktr_core::relink::detect_duplicates;
+use slktr_core::say;
 use std::collections::VecDeque;
 
 /// One audio audit. Each track is its own library job, so edits are saved and STOP works between
@@ -23,7 +25,7 @@ impl State {
             .to_path_buf();
         let cancel = self.care_cancel_flag();
         let result = self.start_library_read(
-            "Scanning library health",
+            TextKey::SayScanningLibraryHealth,
             move |db| {
                 let cancelled = || cancel.load(Ordering::Relaxed);
                 let report = health::scan_library(db, &art_root, &cancelled)?;
@@ -38,23 +40,27 @@ impl State {
                     }
                     state.care.scan = Some(results);
                     state.care.last_scan = scanned_at;
-                    state.care_status(format!("Library scan complete. Checked {checked} tracks."));
+                    state.care_status(say!(TextKey::SayLibraryScanCompleteCheckedTracks, &checked));
                 }
-                Err(error) => state.care_fault("Library scan failed", &error),
+                Err(error) => state.care_fault(TextKey::SayLibraryScanFailed, &error),
             },
         );
-        self.care_job_status(result, "Scanning library health…", "Library scan failed");
+        self.care_job_status(
+            result,
+            TextKey::SayScanningLibraryNow,
+            TextKey::SayLibraryScanFailed,
+        );
     }
 
     /// Starts the audio audit, or stops the one that is running.
     pub(crate) fn care_audit(&mut self) {
         if self.care.auditing {
             self.cancel_library_care();
-            self.care_status("Stopping the audio audit…");
+            self.care_status(TextKey::SayStoppingTheAudioAudit);
             return;
         }
         if self.library_job_busy() {
-            self.care_status("Wait for the current library job to finish.");
+            self.care_status(TextKey::SayWaitForTheCurrentLibraryJob);
             return;
         }
         let waiting: VecDeque<_> = self
@@ -65,7 +71,7 @@ impl State {
             .map(|entry| entry.path.clone())
             .collect();
         if waiting.is_empty() {
-            self.care_status("The library has no audio tracks to audit.");
+            self.care_status(TextKey::SayTheLibraryHasNoAudioTracks);
             return;
         }
         let cancel = self.care_cancel_flag();
@@ -88,15 +94,14 @@ impl State {
         };
         let Some(path) = next else {
             self.care.auditing = false;
-            let mut message = format!(
-                "Audio audit {}. Checked {} of {} tracks. Possible bandwidth limits in {}.",
-                if stopped { "stopped" } else { "complete" },
-                audit.checked,
-                audit.total,
-                audit.flagged.len(),
-            );
+            let sentence = if stopped {
+                TextKey::CareAuditStopped
+            } else {
+                TextKey::CareAuditComplete
+            };
+            let mut message = say!(sentence, audit.checked, audit.total, audit.flagged.len());
             if audit.failed != 0 {
-                message.push_str(&format!(" Could not audit {} tracks.", audit.failed));
+                message.push(say!(TextKey::SayCouldNotAuditTracks, audit.failed));
             }
             self.mark_in_library(&mut audit.flagged);
             self.care.audit = Some(AuditResults {
@@ -110,11 +115,11 @@ impl State {
         };
         self.care.auditing = true;
         let position = audit.total - audit.waiting.len();
-        let working = format!("Auditing audio… {position} of {}.", audit.total);
+        let working = say!(TextKey::SayAuditingAudioOf, &position, audit.total);
         let cancel = audit.cancel.clone();
         let audited = path.clone();
         let result = self.start_library_read(
-            "Auditing library audio",
+            TextKey::SayAuditingLibraryAudio,
             // A track that cannot be read is counted. It does not stop the audit.
             move |db| {
                 Ok(health::audit_track(db, &path, &|| {
@@ -141,21 +146,21 @@ impl State {
                 }
                 Err(error) => {
                     state.care.auditing = false;
-                    state.care_fault("Audio audit failed", &error);
+                    state.care_fault(TextKey::SayAudioAuditFailed, &error);
                 }
             },
         );
         if result.is_err() {
             self.care.auditing = false;
         }
-        self.care_job_status(result, &working, "Audio audit failed");
+        self.care_job_status(result, &working, TextKey::SayAudioAuditFailed);
     }
 
     pub(super) fn care_job_status(
         &mut self,
         result: Result<(), String>,
-        working: &str,
-        failure: &str,
+        working: impl Into<Text>,
+        failure: impl Into<Text>,
     ) {
         match result {
             Ok(()) => self.care_status(working),

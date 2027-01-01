@@ -13,6 +13,7 @@ use crate::preset::LayoutMode;
 use crate::{MasterSideMode, State};
 use rune::{Color, Cursor, Drag, El, Phase, TextStyle, col, el, row, text};
 use slktr_core::actions::ActionId;
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::button::{TextButton, TextButtonColors, fx_hold_paddle_face, text_button};
 
@@ -76,9 +77,9 @@ fn fx_hold_paddle(state: &State, p: &Palette, deck: usize, accent: Color) -> El 
         p,
         format!("dj-master-deck-{deck}-hold"),
         if deck == 0 {
-            "Deck A FX HOLD (momentary)"
+            TextKey::UiDeckAFxHoldMomentary.text(state.settings.locale)
         } else {
-            "Deck B FX HOLD (momentary)"
+            TextKey::UiDeckBFxHoldMomentary.text(state.settings.locale)
         },
         state.fx_hold_active(deck),
         accent,
@@ -104,7 +105,12 @@ fn side_column_header(state: &State, p: &Palette, deck: usize) -> El {
 
     let fx_badge = text_button(
         TextButton {
-            label: if deck == 0 { "Deck A FX" } else { "Deck B FX" }.to_owned(),
+            label: if deck == 0 {
+                TextKey::UiDeckAFx.text(state.settings.locale)
+            } else {
+                TextKey::UiDeckBFx.text(state.settings.locale)
+            }
+            .to_owned(),
             width: Some(22.0),
             height: Some(20.0),
             font: 9.5,
@@ -129,12 +135,19 @@ fn side_column_header(state: &State, p: &Palette, deck: usize) -> El {
             accent,
         )))
         .child(fx_badge)
-        .child(col().grow(1.0).min_w(0.0).items_start().child(label(
-            if enabled { "ON" } else { "OFF" },
-            9.0,
-            800.0,
-            if enabled { accent } else { p.dim },
-        )));
+        .child(
+            col().grow(1.0).min_w(0.0).items_start().child(label(
+                if enabled {
+                    TextKey::SwitchOn
+                } else {
+                    TextKey::SwitchOff
+                }
+                .text(state.settings.locale),
+                9.0,
+                800.0,
+                if enabled { accent } else { p.dim },
+            )),
+        );
 
     col()
         .w_full()
@@ -330,7 +343,11 @@ fn phones(state: &State, p: &Palette, d: usize) -> El {
         "dj-master-cue-b"
     })
     .role("button")
-    .label(if d == 0 { "Cue deck A" } else { "Cue deck B" })
+    .label(if d == 0 {
+        TextKey::UiCueDeckA.text(state.settings.locale)
+    } else {
+        TextKey::UiCueDeckB.text(state.settings.locale)
+    })
     .tooltip(TooltipId::MixerChannelCue)
     .checked(on)
     .focusable(true)
@@ -363,7 +380,7 @@ fn cue_pills(state: &State, p: &Palette) -> El {
             CUE_PILL_H,
             State::toggle_cue_split_saved,
         )
-        .label("Split cue")
+        .label(TextKey::UiSplitCue.text(state.settings.locale))
         .tooltip(TooltipId::MixerSplitCue)
         .w(44.)
         .learn_press(state, ParamId::CUE_SPLIT_MONO)

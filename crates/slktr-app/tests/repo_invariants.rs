@@ -423,3 +423,237 @@ fn ui_uses_only_the_slktr_tooltip_overlay() {
         });
     }
 }
+
+/// A string literal in Rust source.
+struct Literal {
+    line: usize,
+    /// As written, without the line breaks that `\` continues.
+    text: String,
+    /// The call it is a direct argument of, such as `label`. Empty inside a tuple, list or block.
+    call: String,
+}
+
+/// Every string literal of `source`, without comments.
+fn string_literals(source: &str) -> Vec<Literal> {
+    let bytes = source.as_bytes();
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut found = Vec::new();
+    let mut open: Vec<String> = Vec::new();
+    let (mut at, mut line, mut counted) = (0, 1, 0);
+    while at < bytes.len() {
+        let rest = &source[at..];
+        if rest.starts_with("//") {
+            at += rest.find('\n').unwrap_or(rest.len());
+            continue;
+        }
+        if rest.starts_with("/*") {
+            at += rest.find("*/").map_or(rest.len(), |end| end + 2);
+            continue;
+        }
+        // `r"…"`, `r#"…"#` and so on.
+        if rest.starts_with('r') && (at == 0 || !word(bytes[at - 1])) {
+            let hashes = rest[1..].bytes().take_while(|byte| *byte == b'#').count();
+            if rest[1 + hashes..].starts_with('"') {
+                let close = format!("\"{}", "#".repeat(hashes));
+                let start = 2 + hashes;
+                let end = rest[start..].find(&close).expect("raw string ends");
+                at += start + end + close.len();
+                continue;
+            }
+        }
+        let byte = bytes[at];
+        match byte {
+            b'"' => {
+                let start = at + 1;
+                let mut end = start;
+                while bytes[end] != b'"' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                let mut text = String::new();
+                let mut lines = source[start..end].split("\\\n");
+                text.push_str(lines.next().unwrap_or_default());
+                lines.for_each(|line| text.push_str(line.trim_start()));
+                // `format!` only builds the text for the call around it.
+                let call = open.iter().rev().find(|call| *call != "format!");
+                line += source[counted..at].matches('\n').count();
+                counted = at;
+                found.push(Literal {
+                    line,
+                    text,
+                    call: call.cloned().unwrap_or_default(),
+                });
+                at = end;
+            }
+            b'\'' => {
+                // A character, and not a lifetime.
+                let mut chars = rest[1..].char_indices();
+                let first = chars.next().map(|(_, first)| first);
+                let end = if first == Some('\\') {
+                    rest[3..].find('\'').map(|end| end + 3)
+                } else {
+                    chars
+                        .next()
+                        .filter(|(_, next)| *next == '\'')
+                        .map(|(end, _)| end + 1)
+                };
+                at += end.unwrap_or(0);
+            }
+            b'(' => {
+                let before = source[..at].trim_end();
+                let name = before
+                    .bytes()
+                    .rev()
+                    .take_while(|byte| word(*byte) || *byte == b'!')
+                    .count();
+                open.push(before[before.len() - name..].to_owned());
+            }
+            b'[' | b'{' => open.push(String::new()),
+            b')' | b']' | b'}' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        at += source[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    found
+}
+
+/// Text that is drawn must come from the catalog, or sit beside its Spanish. This reads the text
+/// that the screen code gives straight to a function or a method. It does not see text that a
+/// constant, a tuple or a `match` arm hands on.
+#[test]
+fn the_screen_code_has_no_text_in_one_language() {
+    // These take both languages.
+    const PAIRS: &[&str] = &[
+        "tr",
+        "pick",
+        "t",
+        "named",
+        "identified",
+        "stepper",
+        "of",
+        "pair_button",
+        "step_button",
+    ];
+    // These do not draw.
+    const NOT_DRAWN: &[&str] = &[
+        "Named",
+        "Other",
+        "concat!",
+        "contains",
+        "debug_assert!",
+        "ends_with",
+        "eq_ignore_ascii_case",
+        "eprintln!",
+        "error",
+        "expect",
+        "features",
+        "filter",
+        "filter_label",
+        "key",
+        "log",
+        "shows",
+        "starts_with",
+        "strip_prefix",
+        "strip_suffix",
+        "unreachable!",
+        "warn",
+    ];
+    // Names, and words that equipment shows in English everywhere.
+    const SAME: &[&str] = &[
+        "Absolute",
+        "Booth",
+        "Dub / Steppers",
+        "Lead-in",
+        "MIDI Learn",
+        "Manual ↗",
+        "Riddim",
+        "Roots, Steppers, Dub",
+        "Sleng Teng",
+        "Sticker Lock",
+        "Timecode",
+        "© 2026 Eclecty",
+        // A key, not text.
+        "transfer-list-Gone",
+    ];
+
+    let mut faults = Vec::new();
+    visit_rs_files(
+        &app_root().join("crates/slktr-app/src/ui"),
+        &mut |path, source| {
+            let end = source.find("\n#[cfg(test)]\nmod ").unwrap_or(source.len());
+            for Literal { line, text, call } in string_literals(&source[..end]) {
+                let skipped = call.is_empty()
+                    || PAIRS.contains(&call.as_str())
+                    || NOT_DRAWN.contains(&call.as_str())
+                    || SAME.contains(&text.as_str());
+                // Without the values, a sentence or a word still has small letters, and a space
+                // or a capital letter. Keys and roles have neither.
+                let mut fixed = String::new();
+                let mut depth = 0;
+                for letter in text.chars() {
+                    match letter {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ if depth == 0 => fixed.push(letter),
+                        _ => {}
+                    }
+                }
+                let small = fixed
+                    .as_bytes()
+                    .windows(2)
+                    .any(|pair| pair.iter().all(u8::is_ascii_lowercase));
+                let worded = fixed.contains(char::is_uppercase)
+                    || fixed.trim().contains(char::is_whitespace);
+                // A switch says SÍ or NO in Spanish, however its word gets to the screen.
+                let switch = ["ON", "OFF", "On", "Off"].contains(&text.as_str());
+                if switch || (!skipped && small && worded) {
+                    faults.push(format!("{}:{line}: {call}({text:?})", path.display()));
+                }
+            }
+        },
+    );
+    assert!(
+        faults.is_empty(),
+        "give these a `TextKey`, or their Spanish beside them:\n{}",
+        faults.join("\n")
+    );
+}
+
+/// `reason` finds Spanish by the English sentence, so a changed sentence would lose it silently.
+#[test]
+fn every_translated_reason_is_still_said_somewhere() {
+    use std::collections::HashSet;
+
+    // `{error}`, `{}` and `{0}` are the same place.
+    fn shape(text: &str) -> String {
+        let mut shape = String::new();
+        let mut parts = text.split('{');
+        shape.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            shape.push_str("{}");
+            shape.push_str(part.split_once('}').map_or("", |(_, rest)| rest));
+        }
+        shape.replace("\\\"", "\"")
+    }
+
+    let mut said = HashSet::new();
+    for part in ["core", "app", "hwtest", "ipc"] {
+        let root = app_root().join(format!("crates/slktr-{part}/src"));
+        visit_rs_files(&root, &mut |path, source| {
+            if !path.ends_with("reasons.rs") {
+                said.extend(
+                    string_literals(source)
+                        .iter()
+                        .map(|literal| shape(&literal.text)),
+                );
+            }
+        });
+    }
+    let lost: Vec<_> = slktr_core::i18n::REASONS
+        .iter()
+        .map(|(english, _)| english)
+        .filter(|english| !said.contains(&shape(english)))
+        .collect();
+    assert!(lost.is_empty(), "nothing says these any more: {lost:#?}");
+}

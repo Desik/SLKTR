@@ -7,7 +7,9 @@
 use super::{Setup, View};
 use crate::{PendingModal, State};
 use slktr_core::exchange::{LibraryExchange, Warnings, export_library};
-use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
+use slktr_core::say;
 use slktr_core::usb_export::{
     self, Action, LeftOut, Missing, PlayerNote, RenameReason, UsbDrive, UsbList, UsbOptions,
     UsbPlan, UsbProgress, UsbReport, UsbStop, UsbTrack,
@@ -677,7 +679,7 @@ impl State {
         let identity = self.transfer.usb_identity.clone();
         self.transfer_job(|state| {
             state.start_library_read(
-                "Planning USB export",
+                TextKey::JobPlanningUsb,
                 move |db| export_library(db, "SLKTR", &selection, &|| false),
                 move |state, result| {
                     if state.transfer.usb.revision != revision {
@@ -1085,7 +1087,7 @@ impl State {
             return;
         };
         if let Err(error) = crate::recording::export::show_folder(&copies) {
-            self.status = Text::from(format!("Could not open the folder: {error}"));
+            self.status = say!(TextKey::SayCouldNotOpenTheFolder, reason(&error));
         }
     }
 
@@ -1167,7 +1169,7 @@ impl State {
             done.drive.root.clone()
         };
         if let Err(error) = crate::recording::export::show_folder(&folder) {
-            self.status = Text::from(format!("Could not open the folder: {error}"));
+            self.status = say!(TextKey::SayCouldNotOpenTheFolder, reason(&error));
         }
     }
 }

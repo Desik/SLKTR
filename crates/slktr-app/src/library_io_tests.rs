@@ -133,8 +133,8 @@ fn audit_and_merge_run_as_library_jobs_and_closing_stops_an_audit() {
     state.care_open_list(ListKind::Missing);
     let list = state.care_review().unwrap();
     assert_eq!(list.rows.len(), 1);
-    assert_eq!(list.rows[0].name, "lost");
-    assert_eq!(list.rows[0].note, "File not found");
+    assert_eq!(list.rows[0].name.en(), "lost");
+    assert_eq!(list.rows[0].note.en(), "File not found");
     state.care_open_list(ListKind::Duplicates);
     assert_eq!(state.care_review().unwrap().rows.len(), 2);
 

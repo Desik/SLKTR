@@ -4,6 +4,9 @@
 #![forbid(unsafe_code)]
 
 use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
+use slktr_core::say;
 use std::path::{Path, PathBuf};
 
 use rune::{FileDialogOptions, Tx};
@@ -21,7 +24,7 @@ use slktr_ui::theme::{MATTE, Palette};
 use crate::diagnostics::LogCategory;
 use crate::preset::{self, AppSettings, Theme, config_dir, normalize_skin_id};
 use crate::ui::settings::SettingsTab;
-use crate::{MasterSideMode, State, deck_label, dvs};
+use crate::{MasterSideMode, State, deck_text, dvs};
 
 /// Where the user's own skin files are kept.
 pub(crate) fn skins_dir() -> PathBuf {
@@ -147,7 +150,7 @@ impl State {
     /// Saves the settings and reports a failure.
     pub(crate) fn save_settings(&mut self) {
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = Text::from(format!("Could not save settings: {error}"));
+            self.status = say!(TextKey::StatusSettingsSaveFailed, reason(&error));
             self.diagnostics_log
                 .error(LogCategory::Config, self.status.en());
         }
@@ -203,11 +206,11 @@ impl State {
         let wanted = self.settings.effective_skin_id();
         let fell_back =
             builtin_theme(&wanted).is_none() && self.active_skin_name == Theme::Matte.label();
-        self.status = Text::from(if fell_back {
-            format!("Could not load skin {wanted}; showing Matte. See Diagnostics.")
+        self.status = if fell_back {
+            say!(TextKey::SayCouldNotLoadSkinShowingMatte, &wanted)
         } else {
-            format!("Skin: {}.", self.active_skin_name)
-        });
+            say!(TextKey::SaySkin, &self.active_skin_name)
+        };
         self.save_settings();
     }
 
@@ -258,35 +261,53 @@ impl State {
 
     pub(crate) fn export_portable_settings(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions {
-            title: "Export SLKTR settings".into(),
+            title: TextKey::DialogExportSettings
+                .text(self.settings.locale)
+                .into(),
             file_name: Some("slktr-settings.json".into()),
-            filters: vec![("SLKTR settings".into(), vec!["json".into()])],
+            filters: vec![(
+                TextKey::DialogSettingsFiles
+                    .text(self.settings.locale)
+                    .into(),
+                vec!["json".into()],
+            )],
             ..Default::default()
         };
         tx.save_file(options, |state: &mut State, result, _| match result {
             Ok(Some(path)) => state.write_portable_settings(&path),
-            Ok(None) => state.status = "Settings export cancelled.".into(),
-            Err(error) => state.portable_failed(format!("Settings export error: {error}")),
+            Ok(None) => state.status = TextKey::SaySettingsExportCancelled.into(),
+            Err(error) => {
+                state.portable_failed(say!(TextKey::SaySettingsExportError, reason(&error)))
+            }
         });
     }
 
     pub(crate) fn import_portable_settings(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions {
-            title: "Import SLKTR settings".into(),
-            filters: vec![("SLKTR settings".into(), vec!["json".into()])],
+            title: TextKey::DialogImportSettings
+                .text(self.settings.locale)
+                .into(),
+            filters: vec![(
+                TextKey::DialogSettingsFiles
+                    .text(self.settings.locale)
+                    .into(),
+                vec!["json".into()],
+            )],
             ..Default::default()
         };
         tx.open_file(options, |state: &mut State, result, _| match result {
             Ok(Some(path)) => state.read_portable_settings(&path),
-            Ok(None) => state.status = "Settings import cancelled.".into(),
-            Err(error) => state.portable_failed(format!("Settings import error: {error}")),
+            Ok(None) => state.status = TextKey::SaySettingsImportCancelled.into(),
+            Err(error) => {
+                state.portable_failed(say!(TextKey::SaySettingsImportError, reason(&error)))
+            }
         });
     }
 
-    fn portable_failed(&mut self, message: String) {
+    fn portable_failed(&mut self, message: Text) {
         self.diagnostics_log
-            .error(LogCategory::Config, message.clone());
-        self.status = Text::from(message);
+            .error(LogCategory::Config, message.en());
+        self.status = message;
     }
 
     pub(crate) fn adopt_restored_settings(&mut self, mut settings: AppSettings) {
@@ -315,11 +336,13 @@ impl State {
         });
         match written {
             Ok(()) => {
-                self.status = "Settings exported.".into();
+                self.status = TextKey::SaySettingsExported.into();
                 self.diagnostics_log
                     .info(LogCategory::Config, self.status.en());
             }
-            Err(error) => self.portable_failed(format!("Could not export the settings: {error}")),
+            Err(error) => {
+                self.portable_failed(say!(TextKey::SayCouldNotExportTheSettings, reason(&error)))
+            }
         }
     }
 
@@ -328,7 +351,9 @@ impl State {
             .and_then(|bundle| import_into_config_dir(&config_dir(), &bundle));
         match imported {
             Ok(summary) => self.reload_imported_files(&summary),
-            Err(error) => self.portable_failed(format!("Could not import the settings: {error}")),
+            Err(error) => {
+                self.portable_failed(say!(TextKey::SayCouldNotImportTheSettings, reason(&error)))
+            }
         }
     }
 
@@ -346,7 +371,10 @@ impl State {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.portable_failed(format!("Imported settings could not be read: {error}"));
+                    self.portable_failed(say!(
+                        TextKey::SayImportedSettingsCouldNotBeRead,
+                        reason(&error)
+                    ));
                     return;
                 }
             }
@@ -368,31 +396,25 @@ impl State {
         // A replaced skin file may be the selected one.
         self.reload_active_palette();
         self.report_broken_skins(&skins_dir());
-        let mut status = format!(
-            "Settings imported: {} MIDI preset(s), {} skin(s). Earlier files are in {}.",
+        let mut status = say!(
+            TextKey::SaySettingsImportedMidiPresetSSkin,
             summary.midi_presets,
             summary.skins,
-            summary.backup_dir.display()
+            summary.backup_dir.display().to_string()
         );
         if let Some(routing) = audio.pending
             && self.stage_imported_routing(routing)
         {
-            status.push_str(" Press APPLY in Audio Routing to use the imported audio setup.");
+            status.push(TextKey::StatusImportedAudioWaits);
         }
         for deck in (0..2).filter(|&deck| audio.held[deck]) {
-            let warning = format!(
-                "{} is playing, so its input and DVS settings stay as they were. \
-                 Stop it and import again.",
-                deck_label(deck)
-            );
-            self.diagnostics_log
-                .warn(LogCategory::Config, warning.clone());
+            let warning = say!(TextKey::SayIsPlayingSoItsInputAnd, deck_text(deck));
+            self.diagnostics_log.warn(LogCategory::Config, warning.en());
             status.push(' ');
-            status.push_str(&warning);
+            status.push(warning);
         }
-        self.diagnostics_log
-            .info(LogCategory::Config, status.clone());
-        self.status = Text::from(status);
+        self.diagnostics_log.info(LogCategory::Config, status.en());
+        self.status = status;
     }
 
     /// Shows an imported routing as unapplied edits on Audio Routing, so APPLY measures it
@@ -411,10 +433,7 @@ impl State {
         ui.set_backend(backend);
         let pending = ui.has_unapplied_edits();
         if pending {
-            ui.notice = Some(
-                "Imported audio setup. Press APPLY to use it, or REVERT to keep this one."
-                    .to_owned(),
-            );
+            ui.notice = Some(TextKey::UiImportedAudioSetup.into());
         }
         pending
     }

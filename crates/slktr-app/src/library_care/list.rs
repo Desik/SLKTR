@@ -1,9 +1,11 @@
 //! The tracks behind each scan and audit result.
 use super::*;
 use slktr_core::health::HealthIssue;
+use slktr_core::i18n::{TextKey, tr};
 use slktr_core::relink::DuplicateGroup;
+use slktr_core::say;
+use slktr_core::tooltips::Locale;
 use slktr_core::track_meta::path_cache_key;
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// One result on the Library page. The first five are in the order the scan counts them.
@@ -19,13 +21,13 @@ pub(crate) enum ListKind {
 
 pub(super) struct Finding {
     pub path: PathBuf,
-    pub reason: Cow<'static, str>,
+    pub reason: Text,
     /// Was in the library when it was found. It leaves the list when it leaves the library.
     pub in_library: bool,
 }
 
 impl Finding {
-    pub fn new(path: PathBuf, reason: impl Into<Cow<'static, str>>) -> Self {
+    pub fn new(path: PathBuf, reason: impl Into<Text>) -> Self {
         Self {
             path,
             reason: reason.into(),
@@ -57,36 +59,38 @@ impl ScanResults {
                             .entry(root)
                             .or_insert_with_key(|root: &PathBuf| root.exists());
                     let reason = if connected {
-                        "File not found"
+                        TextKey::SayFileNotFound
                     } else {
-                        "Drive is not connected"
+                        TextKey::SayDriveIsNotConnected
                     };
                     (ListKind::Missing, path, reason)
                 }
-                HealthIssue::EmptyFile(path) => (ListKind::Unreadable, path, "File is empty"),
+                HealthIssue::EmptyFile(path) => {
+                    (ListKind::Unreadable, path, TextKey::SayFileIsEmpty)
+                }
                 HealthIssue::UnreadableHeader(path) => {
-                    (ListKind::Unreadable, path, "File cannot be read")
+                    (ListKind::Unreadable, path, TextKey::SayFileCannotBeRead)
                 }
                 HealthIssue::OrphanedReference {
                     table, path_key, ..
                 } => {
                     let reason = match table.as_str() {
-                        "track_tags" => "Tags without a library track",
-                        "crate_tracks" => "Crate entry without a library track",
-                        "prepare_tracks" => "Queue entry without a library track",
-                        "deck_tracks" => "Deck list entry without a library track",
-                        _ => "Deck track that is not in its list",
+                        "track_tags" => TextKey::SayTagsWithoutALibraryTrack,
+                        "crate_tracks" => TextKey::SayCrateEntryWithoutALibraryTrack,
+                        "prepare_tracks" => TextKey::SayQueueEntryWithoutALibraryTrack,
+                        "deck_tracks" => TextKey::SayDeckListEntryWithoutALibrary,
+                        _ => TextKey::SayDeckTrackThatIsNotIn,
                     };
                     (ListKind::Orphans, path_key.into(), reason)
                 }
                 HealthIssue::DeadArtEntry(path) => {
-                    (ListKind::Artwork, path, "Picture is empty or damaged")
+                    (ListKind::Artwork, path, TextKey::SayPictureIsEmptyOrDamaged)
                 }
             };
             results.findings[kind as usize].push(Finding::new(path, reason));
         }
         for (index, group) in groups.into_iter().enumerate() {
-            let reason = format!("Identical files · group {}", index + 1);
+            let reason = say!(TextKey::SayIdenticalFilesGroup, index + 1);
             results.findings[ListKind::Duplicates as usize].extend(
                 group
                     .paths
@@ -108,13 +112,13 @@ pub(super) struct AuditResults {
 }
 
 /// `16 kHz`, or `15.5 kHz` when the audit was that precise.
-pub(super) fn cutoff_reason(cutoff_hz: u32) -> String {
+pub(super) fn cutoff_reason(cutoff_hz: u32) -> Text {
     let tenths = (cutoff_hz + 50) / 100;
     let khz = match tenths % 10 {
         0 => (tenths / 10).to_string(),
         rest => format!("{}.{rest}", tenths / 10),
     };
-    format!("Little sound above {khz} kHz")
+    say!(TextKey::SayLittleSoundAboveKhz, &khz)
 }
 
 impl State {
@@ -179,9 +183,9 @@ impl State {
                     name: title
                         .filter(|title| !title.is_empty())
                         .map_or(file, |title| title)
-                        .to_owned(),
-                    detail: folder.to_owned(),
-                    note: finding.reason.to_string(),
+                        .into(),
+                    detail: folder.into(),
+                    note: finding.reason.clone(),
                     ..ReviewRow::default()
                 })
             })
@@ -194,45 +198,48 @@ impl State {
     fn list_review(&self, kind: ListKind, rows: Vec<ReviewRow>) -> Review {
         let count = rows.len();
         let last_scan = || {
-            format!(
-                "Last scan {}.",
-                day_and_time(self.settings.locale, &self.care.last_scan)
+            say!(
+                TextKey::CareLastScan,
+                tr(
+                    day_and_time(Locale::En, &self.care.last_scan),
+                    day_and_time(Locale::Es, &self.care.last_scan)
+                )
             )
         };
         let (title, subtitle, footer, apply) = match kind {
             ListKind::Missing => (
-                "MISSING FILES",
+                TextKey::TransferMissingFiles3,
                 match count {
-                    0 => "Tracks that point to a file SLKTR cannot find.".to_owned(),
-                    1 => "1 track points to a file SLKTR cannot find.".to_owned(),
-                    _ => format!("{count} tracks point to a file SLKTR cannot find."),
+                    0 => TextKey::SayTracksThatPointToAFile.into(),
+                    1 => TextKey::Say1TrackPointsToAFile.into(),
+                    _ => say!(TextKey::SayTracksPointToAFileSlktr, &count),
                 },
-                "Tags, crates and hot cues are kept.".to_owned(),
-                "SMART RELINK",
+                TextKey::SayTagsCratesAndHotCuesAre.into(),
+                Some(TextKey::LibrarySmartRelink),
             ),
             ListKind::Unreadable => (
-                "EMPTY OR UNREADABLE FILES",
-                "SLKTR cannot read the audio in these files.".to_owned(),
-                "Try them in another player, or copy them again.".to_owned(),
-                "",
+                TextKey::SayEmptyOrUnreadableFiles,
+                TextKey::SaySlktrCannotReadTheAudioIn.into(),
+                TextKey::SayTryThemInAnotherPlayerOr.into(),
+                None,
             ),
             ListKind::Duplicates => (
-                "DUPLICATE FILES",
-                "Library entries whose files are identical.".to_owned(),
-                "You review each group before anything changes.".to_owned(),
-                "MERGE DUPLICATES",
+                TextKey::SayDuplicateFiles,
+                TextKey::SayLibraryEntriesWhoseFilesAreIdentical.into(),
+                TextKey::SayYouReviewEachGroupBeforeAnything.into(),
+                Some(TextKey::LibraryMergeDuplicates),
             ),
             ListKind::Orphans => (
-                "ORPHANED RECORDS",
-                "Library records that have lost their track.".to_owned(),
+                TextKey::SayOrphanedRecords,
+                TextKey::SayLibraryRecordsThatHaveLostTheir.into(),
                 last_scan(),
-                "",
+                None,
             ),
             ListKind::Artwork => (
-                "STALE ARTWORK ENTRIES",
-                "Saved cover pictures that SLKTR cannot show.".to_owned(),
-                "Your music files are not affected.".to_owned(),
-                "",
+                TextKey::SayStaleArtworkEntries,
+                TextKey::SaySavedCoverPicturesThatSlktrCannot.into(),
+                TextKey::SayYourMusicFilesAreNotAffected.into(),
+                None,
             ),
             ListKind::Audio => {
                 let (checked, total) = self
@@ -241,10 +248,10 @@ impl State {
                     .as_ref()
                     .map_or((0, 0), |audit| (audit.checked, audit.total));
                 (
-                    "POSSIBLE BANDWIDTH LIMITS",
-                    "These tracks have little sound above the frequency shown.".to_owned(),
-                    format!("Checked {checked} of {total} tracks."),
-                    "",
+                    TextKey::SayPossibleBandwidthLimits,
+                    TextKey::SayTheseTracksHaveLittleSoundAbove.into(),
+                    say!(TextKey::SayCheckedOfTracks, &checked, &total),
+                    None,
                 )
             }
         };
@@ -254,19 +261,18 @@ impl State {
             title: title.into(),
             subtitle,
             summary: match kind {
-                ListKind::Audio if !empty => {
-                    "This can be normal for old recordings. It does not mean a file is damaged."
-                        .into()
-                }
-                _ => String::new(),
+                ListKind::Audio if !empty => TextKey::SayThisCanBeNormalForOld.into(),
+                _ => Text::default(),
             },
             footer: if empty && kind != ListKind::Audio {
                 last_scan()
             } else {
                 footer
             },
-            apply: if empty { String::new() } else { apply.into() },
-            enabled: !empty && !apply.is_empty(),
+            enabled: !empty && apply.is_some(),
+            apply: apply
+                .filter(|_| !empty)
+                .map_or_else(Text::default, Text::from),
             rows,
             ..Review::default()
         }

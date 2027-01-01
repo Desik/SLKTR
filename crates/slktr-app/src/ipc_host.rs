@@ -28,7 +28,10 @@ use slktr_core::audio::routing::{
 };
 use slktr_core::audio::track::{ENGINE_RATE, ENGINE_RATES};
 use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
 use slktr_core::params::IsolatorMode as CoreIsolatorMode;
+use slktr_core::say;
 use slktr_core::tooltips::{Locale as CoreLocale, TooltipMode as CoreTooltipMode};
 use slktr_ipc::protocol::{
     APP_CLOSING, APP_TIMEOUT, AppMode, AppSetParams, AppSettingsResult, AppStatusResult,
@@ -339,18 +342,16 @@ fn dvs_off_error() -> RpcError {
     )
 }
 
-fn local_failure_notice(error: &IpcError) -> String {
+fn local_failure_notice(error: &IpcError) -> Text {
     match error {
-        IpcError::AlreadyRunning => {
-            "Another SLKTR is already running; the command line and MCP control that one".into()
-        }
-        error => format!("Command line and MCP control not available: {error}"),
+        IpcError::AlreadyRunning => TextKey::IpcAnotherRuns.into(),
+        error => say!(TextKey::IpcLocalMissing, reason(error)),
     }
 }
 
-fn tcp_failure_notice(error: &IpcError) -> String {
-    let message = format!("TCP remote control not available: {error}");
-    eprintln!("slktr ipc: {message}");
+fn tcp_failure_notice(error: &IpcError) -> Text {
+    let message = say!(TextKey::IpcTcpMissing, reason(error));
+    eprintln!("slktr ipc: {}", message.en());
     message
 }
 
@@ -560,20 +561,32 @@ impl State {
 
     /// Says on screen what remote control is missing, without hiding a startup error: that stays
     /// first in the status line.
-    fn show_ipc_notices(&mut self, notices: &[String]) {
+    fn show_ipc_notices(&mut self, notices: &[Text]) {
         if notices.is_empty() {
             return;
         }
-        let notice = notices.join(". ");
+        let mut notice = Text::default();
+        for (index, line) in notices.iter().enumerate() {
+            if index > 0 {
+                notice.push(". ");
+            }
+            notice.push(line);
+        }
         let output = self.engine.output_status();
         let failed_start = self.ipc.library_error.is_some()
             || output.starts_with("Silent output")
             || output.starts_with("Audio unavailable");
-        self.status = Text::from(if failed_start {
-            format!("{} {notice}.", self.status.en())
+        self.status = if failed_start {
+            let mut status = self.status.clone();
+            status.push(" ");
+            status.push(notice);
+            status.push(".");
+            status
         } else {
-            format!("{notice}. {}", self.status.en())
-        });
+            notice.push(". ");
+            notice.push(&self.status);
+            notice
+        };
     }
 
     pub(crate) fn start_ipc(&mut self, endpoint: Endpoint) -> Result<(), IpcError> {
@@ -1281,7 +1294,7 @@ impl State {
                 self.settings.locale = locale;
                 self.tooltip.dismiss();
                 if let Err(error) = crate::preset::save_settings(&self.settings) {
-                    self.status = Text::from(format!("Could not save settings: {error}"));
+                    self.status = say!(TextKey::StatusSettingsSaveFailed, reason(&error));
                 }
             }
         }
@@ -2283,7 +2296,7 @@ impl State {
             crates: self.library.custom_crates.len(),
             smart_crates: self.library.smart_crates.len(),
         };
-        self.status = Text::from(format!("Library reloaded: {} tracks.", counts.tracks));
+        self.status = say!(TextKey::SayLibraryReloadedTracks, counts.tracks);
         for caller in flight.callers {
             caller.answer(Ok(Answer::Reply(Reply::Reload(counts))));
         }

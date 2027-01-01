@@ -1,6 +1,7 @@
 //! Types shared by every part of the suite.
 
 use serde::{Deserialize, Serialize};
+use slktr_core::tooltips::Locale;
 use slktr_ipc::protocol::{DeckId, DvsMode, IsolatorMode};
 use std::collections::BTreeMap;
 
@@ -49,6 +50,30 @@ pub enum Need {
     OldMapping,
 }
 
+/// One sentence of a test in every language. The compiler asks for both.
+///
+/// The terminal, assistants, reports and the documentation use `en`. The window of SLKTR shows
+/// [`Line::get`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub en: &'static str,
+    pub es: &'static str,
+}
+
+/// English, then Spanish.
+pub(crate) const fn t(en: &'static str, es: &'static str) -> Line {
+    Line { en, es }
+}
+
+impl Line {
+    pub fn get(self, locale: Locale) -> &'static str {
+        match locale {
+            Locale::En => self.en,
+            Locale::Es => self.es,
+        }
+    }
+}
+
 /// One test, in the order its steps run.
 #[derive(Clone, Copy, Debug)]
 pub struct TestDef {
@@ -57,9 +82,9 @@ pub struct TestDef {
     pub group: Group,
     pub audience: Audience,
     /// Short and plain, e.g. `Sound dropouts`.
-    pub title: &'static str,
+    pub title: Line,
     /// One or two sentences: what happens and what is checked.
-    pub summary: &'static str,
+    pub summary: Line,
     pub added_in: &'static str,
     pub minutes: u16,
     pub needs: &'static [Need],
@@ -69,12 +94,12 @@ pub struct TestDef {
 #[derive(Clone, Copy, Debug)]
 pub struct Step {
     /// What the person does, in plain words.
-    pub text: &'static str,
+    pub text: Line,
     /// What should happen. Also printed in the documentation.
-    pub expected: &'static str,
+    pub expected: Line,
     pub kind: StepKind,
     /// What to try when it does not work.
-    pub help: &'static [&'static str],
+    pub help: &'static [Line],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -82,7 +107,7 @@ pub enum StepKind {
     /// The person does something that SLKTR cannot see, then goes on.
     Do,
     /// Only eyes or ears can tell. `good` is the answer that passes.
-    Ask { question: &'static str, good: YesNo },
+    Ask { question: Line, good: YesNo },
     /// SLKTR measures it.
     Check(Check),
     /// SLKTR changes something, after a yes.

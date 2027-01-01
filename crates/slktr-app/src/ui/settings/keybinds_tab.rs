@@ -3,14 +3,16 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(debug_assertions, test))]
 use super::SettingsTab;
 use super::hairline;
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
 use crate::{KeybindShow, State, preset};
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text_input};
 use slktr_core::actions::{ActionCategory, ActionId, KeyChord, all_actions};
-use slktr_core::i18n::{Text, TextKey};
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
+#[cfg(any(debug_assertions, test))]
+use slktr_core::say;
 use slktr_core::tooltips::Locale;
 use slktr_ui::settings::KeybindCaptureSpec;
 
@@ -137,7 +139,7 @@ impl State {
         let saved = preset::save_settings(&self.settings);
         self.keybinds_unsaved = saved.is_err();
         if let Err(error) = saved {
-            self.status = Text::from(format!("Could not save shortcuts: {error}"));
+            self.status = say!(TextKey::SayCouldNotSaveShortcuts, reason(&error));
         }
     }
 
@@ -548,7 +550,7 @@ fn action_row(state: &State, p: &Palette, id: ActionId) -> El {
     let chip = row()
         .key(format!("{}-chord", spec.key))
         .role("button")
-        .label(format!("{} shortcut: {caption}", spec.action_label))
+        .label(TextKey::UiShortcutOf.with(locale, &[&spec.action_label, caption]))
         .checked(spec.armed)
         .focusable(true)
         .press_on_return()
@@ -582,8 +584,8 @@ fn action_row(state: &State, p: &Palette, id: ActionId) -> El {
                 button(
                     p,
                     format!("{}-swap", spec.key),
-                    "Swap",
-                    "Swap the two keys",
+                    TextKey::UiSwapKeys.text(locale),
+                    TextKey::UiSwapTheTwoKeys.text(locale),
                     true,
                 )
                 .on_press(State::swap_keybind_conflict),
@@ -592,8 +594,8 @@ fn action_row(state: &State, p: &Palette, id: ActionId) -> El {
                 button(
                     p,
                     format!("{}-cancel", spec.key),
-                    "Cancel",
-                    "Keep the old keys",
+                    TextKey::UiCancel.text(locale),
+                    TextKey::UiKeepTheOldKeys.text(locale),
                     false,
                 )
                 .on_press(State::cancel_keybind_capture),
@@ -603,8 +605,8 @@ fn action_row(state: &State, p: &Palette, id: ActionId) -> El {
             button(
                 p,
                 format!("{}-reset", spec.key),
-                "Reset",
-                &format!("Reset {} shortcut", spec.action_label),
+                TextKey::UiReset.text(locale),
+                &TextKey::UiResetShortcut.with(locale, &[&spec.action_label.to_string()]),
                 false,
             )
             .on_press(move |state: &mut State| state.reset_keybind(id)),
@@ -673,7 +675,7 @@ fn action_list(state: &State, p: &Palette) -> El {
     }
     if empty {
         list = list.child(label(
-            "No matching shortcuts.",
+            TextKey::UiNoMatchingShortcuts.text(locale),
             TYPE_BUTTON_SMALL,
             500.0,
             p.muted,
@@ -717,7 +719,7 @@ fn footer(state: &State, p: &Palette) -> El {
             button(
                 p,
                 "keybind-reset-confirm".to_owned(),
-                "Reset",
+                TextKey::UiReset.text(locale),
                 TextKey::KeybindRestoreAction.text(locale),
                 true,
             )
@@ -727,7 +729,7 @@ fn footer(state: &State, p: &Palette) -> El {
             button(
                 p,
                 "keybind-reset-cancel".to_owned(),
-                "Cancel",
+                TextKey::UiCancel.text(locale),
                 TextKey::KeybindKeepAction.text(locale),
                 false,
             )

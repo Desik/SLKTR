@@ -208,9 +208,9 @@ fn list_at(place: &Place, app: &mut dyn App, has: &[Need]) -> Result<Value, Tool
         let mut item = serde_json::Map::new();
         item.insert("id".into(), json!(test.id));
         if let Some(def) = slktr_hwtest::catalog::find(test.id) {
-            item.insert("title".into(), json!(def.title));
+            item.insert("title".into(), json!(def.title.en));
             item.insert("group".into(), to_value(&def.group)?);
-            item.insert("summary".into(), json!(def.summary));
+            item.insert("summary".into(), json!(def.summary.en));
             item.insert("minutes".into(), json!(def.minutes));
         }
         item.insert("ready".into(), json!(test.ready));
@@ -1018,7 +1018,7 @@ mod tests {
             .iter()
             .find(|test| {
                 test.steps.iter().any(|step| {
-                    matches!(step.kind, StepKind::Ask { question, good: YesNo::No } if question.to_lowercase().contains("click"))
+                    matches!(step.kind, StepKind::Ask { question, good: YesNo::No } if question.en.to_lowercase().contains("click"))
                 })
             })
             .expect("the catalog has the isolator click question");

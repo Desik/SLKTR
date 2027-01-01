@@ -153,7 +153,7 @@ fn folders_heading(locale: Locale, p: &Palette, paused: bool) -> El {
         TextKey::LibraryAddFolder.text(locale),
         false,
         p.green,
-        |_, tx| choose_crate_folder(tx),
+        |state, tx| choose_crate_folder(state.settings.locale, tx),
     ))
     .tooltip(TooltipId::LibraryAddFolder);
     col()

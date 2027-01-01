@@ -16,7 +16,9 @@ use slktr_core::asio_detect::{
     ASIO4ALL_URL, AudioBackend, FLEXASIO_URL, SLKTR_ASIO_GUIDE_URL, asio_status_copy,
 };
 use slktr_core::audio::track::ENGINE_RATE;
-use slktr_core::i18n::{Text, TextKey};
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::reason;
+use slktr_core::say;
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ipc::protocol::{AudioStatusResult, HotplugState};
 use slktr_ui::badge::{Badge, badge};
@@ -80,14 +82,16 @@ fn button(
 }
 
 fn device_button(state: &State, p: &Palette, ui: &AudioRoutingUiState, slot: Slot) -> El {
+    let locale = state.settings.locale;
     let id = DropdownId::AudioMatrix(slot);
     let caption = ui.device_caption(slot);
+    let caption = caption.get(locale);
     device_face(
         p,
         DeviceButton {
             key: format!("audio-settings-{}-device", slot.id()),
-            label: format!("{} device: {caption}", slot.caption()),
-            value: caption.clone(),
+            label: TextKey::UiSlotDevice.with(locale, &[slot.name().get(locale), caption]),
+            value: caption.to_owned(),
             open: state.dropdown_is_open(id),
             off: AudioRoutingUiState::route(&ui.draft, slot).is_none(),
             accent: p.deck_a,
@@ -151,12 +155,17 @@ fn backend_segment(
 
 /// Compact `WASAPI | ASIO` switch on the backend row, with `ASIO SDK` when both ASIO backends are
 /// compiled in. ASIO is locked in WASAPI-only builds.
-fn backend_switcher(p: &Palette, ui: &AudioRoutingUiState, compiled: &[AudioBackend]) -> El {
+fn backend_switcher(
+    locale: Locale,
+    p: &Palette,
+    ui: &AudioRoutingUiState,
+    compiled: &[AudioBackend],
+) -> El {
     let wasapi = backend_segment(
         p,
         "audio-settings-backend-wasapi",
         "WASAPI",
-        "WASAPI audio backend",
+        TextKey::UiWasapiAudioBackend.text(locale),
         ui.backend == AudioBackend::Wasapi,
         TooltipId::AudioBackendWasapi,
         false,
@@ -171,9 +180,9 @@ fn backend_switcher(p: &Palette, ui: &AudioRoutingUiState, compiled: &[AudioBack
         "audio-settings-backend-asio",
         "ASIO",
         if first.is_some() {
-            "ASIO audio backend"
+            TextKey::UiAsioAudioBackend.text(locale)
         } else {
-            "ASIO audio backend, unavailable in this build"
+            TextKey::UiAsioAudioBackendUnavailableInThis.text(locale)
         },
         ui.backend == primary,
         if first.is_some() {
@@ -189,7 +198,7 @@ fn backend_switcher(p: &Palette, ui: &AudioRoutingUiState, compiled: &[AudioBack
             p,
             "audio-settings-backend-asio-sdk",
             sdk.caption(),
-            "ASIO audio backend through the Steinberg SDK",
+            TextKey::UiAsioAudioBackendThroughTheSteinberg.text(locale),
             ui.backend == sdk,
             TooltipId::AudioBackendAsioSdk,
             false,
@@ -225,7 +234,7 @@ fn asio_section(p: &Palette, state: &State) -> El {
     let copy = asio_status_copy(probe, probing);
     let status = copy.badge;
     let status_hint = copy.summary;
-    let status_ink = match copy.badge {
+    let status_ink = match status.en() {
         "WINDOWS ONLY" => p.dim,
         "SCANNING" => p.muted,
         "ASIO READY" | "ASIO READY (SDK)" => p.green,
@@ -234,7 +243,7 @@ fn asio_section(p: &Palette, state: &State) -> El {
     let show_install_links = copy.show_driver_links;
 
     let drivers_text = if probing || probe.is_none() {
-        "Scanning...".to_owned()
+        TextKey::UiScanning.text(locale).to_owned()
     } else if drivers.is_empty() {
         TextKey::AudioNoAsio.text(locale).to_owned()
     } else {
@@ -328,8 +337,9 @@ fn asio_section(p: &Palette, state: &State) -> El {
         actions
     };
 
-    let status_badge = badge(p, Badge::well(status, status_ink)).key("audio-settings-asio-status");
-    let status_text = label(&status_hint, TYPE_META, 500.0, p.dim)
+    let status_badge =
+        badge(p, Badge::well(status.get(locale), status_ink)).key("audio-settings-asio-status");
+    let status_text = label(status_hint.get(locale), TYPE_META, 500.0, p.dim)
         .truncate()
         .grow(1.0)
         .min_w(0.0);
@@ -443,7 +453,7 @@ fn device_section(
                     .truncate(),
                 )
                 .child(active_badge(locale, p, state.audio_engine_state(), status))
-                .child(backend_switcher(p, ui, AudioBackend::compiled())),
+                .child(backend_switcher(locale, p, ui, AudioBackend::compiled())),
         )
         .child(
             row()
@@ -479,7 +489,9 @@ fn rate_section(
     let locale = state.settings.locale;
     let latency = match status.output_latency_ms {
         Some(ms) => TextKey::AudioEstimatedLatency.with(locale, &[&format!("{ms:.1}")]),
-        None => buffer_hint(ui.draft.buffer_frames, ui.draft_rate()),
+        None => buffer_hint(ui.draft.buffer_frames, ui.draft_rate())
+            .get(locale)
+            .to_owned(),
     };
     row()
         .w_full()
@@ -531,7 +543,7 @@ fn booth_control(state: &State, p: &Palette) -> El {
     let track = el()
         .key("settings-booth-gain")
         .role("slider")
-        .label(format!("Booth gain {db:+.1} dB"))
+        .label(TextKey::UiBoothGainDB.with(state.settings.locale, &[&format!("{:+.1}", db)]))
         .w(SLIDER_W)
         .h(16.0)
         .shrink_by(0.0)
@@ -596,7 +608,7 @@ impl State {
         }
         self.settings.deck_mixer.split_mono_cue = on;
         if let Err(error) = self.save_mixer_choice() {
-            self.status = Text::from(format!("Could not save settings: {error}"));
+            self.status = say!(TextKey::StatusSettingsSaveFailed, reason(&error));
         }
     }
 }
@@ -613,8 +625,8 @@ fn split_control(state: &State, p: &Palette) -> El {
             key: "settings-split-mono".to_owned(),
             label: TextKey::AudioSplitMono.text(locale).to_owned(),
             on,
-            on_label: "ON".to_owned(),
-            off_label: "OFF".to_owned(),
+            on_label: TextKey::SwitchOn.text(locale).to_owned(),
+            off_label: TextKey::SwitchOff.text(locale).to_owned(),
             disabled: false,
             accent: None,
         },
@@ -634,9 +646,14 @@ fn split_control(state: &State, p: &Palette) -> El {
         .justify_end()
         .gap(8.0)
         .child(
-            label("Split-Mono", TYPE_BUTTON_SMALL, 500.0, p.muted)
-                .min_w(0.0)
-                .truncate(),
+            label(
+                TextKey::UiSplitMono.text(locale),
+                TYPE_BUTTON_SMALL,
+                500.0,
+                p.muted,
+            )
+            .min_w(0.0)
+            .truncate(),
         )
         .child(switch)
 }
@@ -664,14 +681,14 @@ fn capture_of(state: &State, slot: Slot) -> Option<&CaptureState> {
     }
 }
 
-fn slot_name(slot: Slot) -> &'static str {
+fn slot_name(locale: Locale, slot: Slot) -> &'static str {
     match slot {
-        Slot::Master => "Master",
-        Slot::Cue => "Cue / Phones",
+        Slot::Master => TextKey::UiStemMaster.text(locale),
+        Slot::Cue => TextKey::AudioCuePhones.text(locale),
         Slot::Booth => "Booth",
-        Slot::DeckA => "Deck A",
-        Slot::DeckB => "Deck B",
-        Slot::Mic => "Mic",
+        Slot::DeckA => TextKey::DeckNamedA.text(locale),
+        Slot::DeckB => TextKey::DeckNamedB.text(locale),
+        Slot::Mic => TextKey::UiStemMic.text(locale),
     }
 }
 
@@ -686,9 +703,14 @@ fn route_row(state: &State, p: &Palette, ui: &AudioRoutingUiState, slot: Slot) -
         .items_center()
         .gap(4.0)
         .child(
-            label(slot_name(slot), TYPE_BUTTON_SMALL, 500.0, p.muted)
-                .min_w(0.0)
-                .truncate(),
+            label(
+                slot_name(state.settings.locale, slot),
+                TYPE_BUTTON_SMALL,
+                500.0,
+                p.muted,
+            )
+            .min_w(0.0)
+            .truncate(),
         )
         .children(badge);
     // A bus that is off has no channels to pick, but keeps its column so the devices line up.
@@ -743,10 +765,10 @@ fn banner(
     let locale = state.settings.locale;
     let mut lines = Vec::new();
     if let Some(error) = &ui.error {
-        lines.push((p.red, error.clone()));
+        lines.push((p.red, error.get(locale).to_owned()));
     }
     if let Some(error) = &status.last_error {
-        lines.push((p.red, error.clone()));
+        lines.push((p.red, reason(error).get(locale).to_owned()));
     }
     let problem = ui.validation_error();
     if let Some(problem) = &problem {
@@ -756,7 +778,7 @@ fn banner(
         } else {
             p.red
         };
-        lines.push((ink, problem.clone()));
+        lines.push((ink, problem.get(locale).to_owned()));
     }
     match status.hotplug {
         HotplugState::Ready => {}
@@ -777,10 +799,8 @@ fn banner(
             waiting = true;
             lines.push((
                 p.amber,
-                format!(
-                    "{} · In {pair}: waiting for input. Check the cable or input pair.",
-                    slot_name(slot)
-                ),
+                TextKey::UiInWaitingForInputCheckThe
+                    .with(locale, &[slot_name(locale, slot), &pair.to_string()]),
             ));
         }
     }
@@ -792,10 +812,16 @@ fn banner(
     if status.running
         && let Some(note) = rate_mismatch_note(saved_rate, status.engine_sample_rate)
     {
-        lines.push((p.amber, note));
+        lines.push((p.amber, note.get(locale).to_owned()));
     }
-    lines.extend(ui.rate_warning().map(|note| (p.amber, note)));
-    lines.extend(ui.channel_warning().map(|note| (p.amber, note)));
+    lines.extend(
+        ui.rate_warning()
+            .map(|note| (p.amber, note.get(locale).to_owned())),
+    );
+    lines.extend(
+        ui.channel_warning()
+            .map(|note| (p.amber, note.get(locale).to_owned())),
+    );
     if status.device_generation != ui.devices.generation {
         lines.push((
             p.amber,
@@ -803,7 +829,7 @@ fn banner(
         ));
     }
     if let Some(notice) = &ui.notice {
-        lines.push((p.muted, notice.clone()));
+        lines.push((p.muted, notice.get(locale).to_owned()));
     }
     let pending = !ui.changed_params().is_empty();
     let retry = status.hotplug != HotplugState::Ready;
@@ -840,12 +866,12 @@ fn banner(
             button(
                 p,
                 "settings-audio-diagnostics",
-                "Diagnostics ↗",
+                TextKey::UiDiagnostics.text(locale),
                 false,
                 true,
                 |state| state.select_settings_tab(SettingsTab::Diagnostics),
             )
-            .text_tooltip(tr("Open Diagnostics", "Abrir Diagnostics"), None),
+            .text_tooltip(tr("Open Diagnostics", "Abrir Diagnóstico"), None),
         );
     }
     actions = actions.child(el().grow(1.0).min_w(0.0));

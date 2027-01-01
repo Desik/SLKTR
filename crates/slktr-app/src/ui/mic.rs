@@ -21,6 +21,8 @@ use crate::midi::mapping::MidiAction;
 use crate::params::ParamId;
 use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
 use slktr_core::actions::ActionId;
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 
@@ -40,15 +42,15 @@ const METER_BAR_H: f32 = STACK_H - 12.0;
 const CARD_METER_W: f32 = 16.0;
 const MIC_CARD_METER_W: f32 = 12.0;
 
-fn capture_badge(p: &Palette, state: &CaptureState) -> (&'static str, Color) {
+fn capture_badge(locale: Locale, p: &Palette, state: &CaptureState) -> (&'static str, Color) {
     match state {
-        CaptureState::Off => ("OFF", p.dim),
-        CaptureState::Open { fallback: true, .. } => ("FALLBACK", p.amber),
-        CaptureState::Open { shared: true, .. } => ("SHARED", p.green),
+        CaptureState::Off => (TextKey::SwitchOff.text(locale), p.dim),
+        CaptureState::Open { fallback: true, .. } => (TextKey::AudioFallback.text(locale), p.amber),
+        CaptureState::Open { shared: true, .. } => (TextKey::UiSharedCaps.text(locale), p.green),
         CaptureState::Open { .. } => ("LIVE", p.green),
-        CaptureState::NoDevice => ("NO DEV", p.amber),
+        CaptureState::NoDevice => (TextKey::UiNoDevCaps.text(locale), p.amber),
         CaptureState::Failed(_) => ("ERR", p.red),
-        CaptureState::Lost(_) => ("LOST", p.red),
+        CaptureState::Lost(_) => (TextKey::UiLostCaps.text(locale), p.red),
     }
 }
 
@@ -100,7 +102,8 @@ fn power_group(state: &State, p: &Palette) -> El {
 }
 
 fn capture_status(state: &State, p: &Palette) -> El {
-    let (badge_text, badge_color) = capture_badge(p, &state.mic_input_status);
+    let (badge_text, badge_color) =
+        capture_badge(state.settings.locale, p, &state.mic_input_status);
     let badge = status_badge(p, badge_text, badge_color).key("mic-capture-badge");
     if !matches!(state.mic_input_status, CaptureState::Open { .. })
         || !state.params.get_bool(ParamId::MIC_TALKOVER_ENABLED)
@@ -287,7 +290,13 @@ pub(crate) fn mic_card(state: &State) -> El {
             .color(p.amber)
             .live_text(&state.live_talkover_duck)
     } else {
-        mono("IDLE".to_owned(), 7.5, 700.0, p.dim).key("mic-talkover-duck")
+        mono(
+            TextKey::UiIdleCaps.text(state.settings.locale).to_owned(),
+            7.5,
+            700.0,
+            p.dim,
+        )
+        .key("mic-talkover-duck")
     };
     let status_box = el()
         .w_full()
@@ -326,7 +335,7 @@ pub(crate) fn mic_card(state: &State) -> El {
     let clip_led = el()
         .key("mic-clip-led")
         .role("button")
-        .label("Reset microphone clip hold")
+        .label(TextKey::UiResetMicrophoneClipHold.text(state.settings.locale))
         .text_tooltip(
             tr(
                 "Reset microphone clip hold",
@@ -573,7 +582,10 @@ pub(crate) fn mic_strip(state: &State) -> El {
         .items_center()
         .justify_center()
         .gap(5.0)
-        .child(section_tag("MIC LEVEL", p.muted))
+        .child(section_tag(
+            TextKey::UiMicLevelCaps.text(state.settings.locale),
+            p.muted,
+        ))
         .child(level_meter(state, p, 88.0))
         .child(mono("RMS / PEAK".to_owned(), 8.0, 600.0, p.dim));
 

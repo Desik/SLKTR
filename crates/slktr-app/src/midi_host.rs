@@ -2,6 +2,10 @@
 //! MIDI Learn timeout/upgrade handling, preset management, and `midi.*` IPC handlers.
 
 use crate::{ParamId, RecordingUi, State, Tx, action_label};
+use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::i18n::control_name;
+use slktr_core::i18n::reason;
 use slktr_core::midi::feedback::{FeedbackEngine, FeedbackSnapshot};
 use slktr_core::midi::mapping::{
     BindingKey, BindingKind, BindingMode, BindingResolution, BindingSource, Dispatch, LearnTarget,
@@ -12,6 +16,8 @@ use slktr_core::midi::presets::{builtin_presets, find_builtin_preset, validate_p
 use slktr_core::midi::{AssembledEvent, Cc14Assembler, MidiEvent, MidiHub};
 use slktr_core::params::{IsolatorMode, ParamKind};
 use slktr_core::preset::{self, MidiSettings};
+use slktr_core::say;
+use slktr_core::tooltips::Locale;
 use slktr_ipc::protocol::{
     INVALID_PARAMS, MidiLearnBindParams, MidiLearnStartParams, MidiLearnStatusResult,
     MidiMonitorEvent, MidiMonitorParams, MidiMonitorResult, MidiPortsResult, MidiPresetInfo,
@@ -142,18 +148,18 @@ impl MidiActivity {
         }
     }
 
-    pub(crate) fn control_label(&self) -> String {
+    pub(crate) fn control_label(&self, locale: Locale) -> String {
         match self.kind {
             BindingKind::Cc => format!("CC {}", self.number),
-            BindingKind::Note => format!("Note {}", self.number),
-            BindingKind::PitchBend => "Pitch bend".to_owned(),
+            BindingKind::Note => TextKey::UiNoteNumber.with(locale, &[&self.number.to_string()]),
+            BindingKind::PitchBend => TextKey::UiPitchBend.text(locale).to_owned(),
         }
     }
 
-    pub(crate) fn target_label(&self) -> Option<&'static str> {
+    pub(crate) fn target_label(&self) -> Option<Text> {
         self.target.map(|target| match target {
-            LearnTarget::Param(id) => id.name(),
-            LearnTarget::Action(action) => action_label(action),
+            LearnTarget::Param(id) => control_name(id),
+            LearnTarget::Action(action) => action_label(action).into(),
         })
     }
 
@@ -560,7 +566,7 @@ impl State {
         }
         if self.learn.is_expired() {
             self.learn.clear_armed();
-            self.status = "MIDI learn timed out.".into();
+            self.status = TextKey::SayMidiLearnTimedOut.into();
             changed = true;
         }
         let learn_timeout_secs = self
@@ -623,10 +629,8 @@ impl State {
             });
             self.on_mapping_binding_changed(upgraded);
             self.status = match saved {
-                Ok(()) => "MIDI bound (14-bit high-resolution CC).".into(),
-                Err(error) => {
-                    format!("MIDI bound (14-bit); could not save mapping: {error}").into()
-                }
+                Ok(()) => TextKey::SayMidiBound14BitHighResolution.into(),
+                Err(error) => say!(TextKey::SayMidiBound14BitCouldNot, reason(&error)),
             };
             return true;
         }
@@ -640,18 +644,18 @@ impl State {
             }
             let options = self.learn_options();
             learn_mapping(&mut self.mapping, target, event, options);
-            let name = match target {
-                LearnTarget::Param(id) => id.name(),
-                LearnTarget::Action(action) => action_label(action),
+            let name: Text = match target {
+                LearnTarget::Param(id) => control_name(id),
+                LearnTarget::Action(action) => action_label(action).into(),
             };
             let saved = persist_default_mapping(&self.mapping);
             self.learn.confirm(event, saved.is_ok());
             let new_key = self.mapping.binding_key_for_target(target);
             self.on_mapping_binding_changed(new_key);
             self.status = match saved {
-                Ok(()) => format!("MIDI bound to {name}.").into(),
+                Ok(()) => say!(TextKey::SayMidiBoundTo, &name),
                 Err(error) => {
-                    format!("MIDI bound to {name}; could not save mapping: {error}").into()
+                    say!(TextKey::SayMidiBoundToCouldNotSave, &name, reason(&error))
                 }
             };
             learned = true;
@@ -1018,14 +1022,14 @@ impl State {
                 format!("{} cannot be MIDI learned", target.canonical_key()),
             ));
         }
-        self.status = format!("MIDI learn armed for {}.", target.canonical_key()).into();
+        self.status = say!(TextKey::SayMidiLearnArmedFor, target.canonical_key());
         *changed = true;
         Ok(self.ipc_midi_learn_status())
     }
 
     pub(crate) fn ipc_midi_learn_cancel(&mut self, changed: &mut bool) -> MidiLearnStatusResult {
         self.learn.exit();
-        self.status = "MIDI learn cancelled.".into();
+        self.status = TextKey::SayMidiLearnCancelled.into();
         *changed = true;
         self.ipc_midi_learn_status()
     }
@@ -1125,7 +1129,7 @@ impl State {
             },
         };
         self.learn.clear_armed();
-        self.status = format!("MIDI bound to {}.", target.canonical_key()).into();
+        self.status = say!(TextKey::SayMidiBoundTo, target.canonical_key());
         *changed = true;
 
         Ok(MidiLearnStatusResult {
@@ -1191,7 +1195,7 @@ impl State {
             let _ = preset::save_default_mapping(&self.mapping);
         }
         self.sync_midi_feedback();
-        self.status = format!("Loaded MIDI preset {name}.").into();
+        self.status = say!(TextKey::SayLoadedMidiPreset, &name);
         *changed = true;
         Ok(self.ipc_midi_status())
     }

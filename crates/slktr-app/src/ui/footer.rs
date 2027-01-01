@@ -18,7 +18,7 @@ use crate::recording::{clock, space_is_low};
 use crate::{RecordingUi, State};
 use rune::{Cursor, El, col, el, icon, row, text};
 use slktr_core::actions::ActionId;
-use slktr_core::i18n::TextKey;
+use slktr_core::i18n::{TextKey, reason};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -105,7 +105,11 @@ fn recording_controls(state: &State, p: &Palette) -> El {
     keycap(
         p,
         "record",
-        if active { "END" } else { "REC" },
+        if active {
+            TextKey::UiEndCaps.text(locale)
+        } else {
+            "REC"
+        },
         Some(if active { &STOP } else { &RECORD }),
         active,
         p.red,
@@ -292,6 +296,7 @@ pub(crate) fn footer(state: &State) -> El {
     let autodj_status = state.autodj.footer_status(state);
     let duplicate_status = autodj_status.as_ref().is_some_and(|(autodj_text, _)| {
         autodj_text
+            .get(locale)
             .trim()
             .eq_ignore_ascii_case(state.status.get(locale).trim())
     });
@@ -306,10 +311,10 @@ pub(crate) fn footer(state: &State) -> El {
                 .radius(HARDWARE_RADIUS)
                 .fill(colour.alpha(0.14))
                 .child(
-                    mono(autodj_text.clone(), TYPE_META, 750.0, colour)
+                    mono(autodj_text.get(locale).to_owned(), TYPE_META, 750.0, colour)
                         .max_w(220.0)
                         .truncate()
-                        .dynamic_tooltip(autodj_text, None),
+                        .text_tooltip(autodj_text, None),
                 ),
         );
     }
@@ -377,12 +382,7 @@ pub(crate) fn footer(state: &State) -> El {
         status
     };
     bar = bar.child(left);
-    let output_status = if let Some(rest) = state.output_status.strip_prefix("Audio engine running")
-    {
-        format!("{}{rest}", TextKey::FooterEngineRunning.text(locale))
-    } else {
-        state.output_status.clone()
-    };
+    let output_status = reason(&state.output_status).get(locale).to_owned();
     if learning {
         bar = bar.child(learn_bar(state));
     } else {

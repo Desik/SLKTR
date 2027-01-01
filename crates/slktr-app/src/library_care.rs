@@ -83,10 +83,12 @@ pub(crate) enum Kind {
 
 #[derive(Default, Clone)]
 pub(crate) struct ReviewRow {
-    pub name: String,
-    pub detail: String,
-    pub target: String,
-    pub note: String,
+    pub name: Text,
+    pub detail: Text,
+    pub target: Text,
+    pub note: Text,
+    /// Found with less certainty. The note then shows as a warning.
+    pub unsure: bool,
     pub selected: bool,
     pub enabled: bool,
 }
@@ -94,16 +96,16 @@ pub(crate) struct ReviewRow {
 #[derive(Default, Clone)]
 pub(crate) struct Review {
     pub kind: Kind,
-    pub title: String,
-    pub subtitle: String,
+    pub title: Text,
+    pub subtitle: Text,
     pub path: String,
     /// Track length for a merge, or the date of a backup.
     pub detail: String,
     pub rows: Vec<ReviewRow>,
-    pub summary: String,
-    pub warning: String,
-    pub footer: String,
-    pub apply: String,
+    pub summary: Text,
+    pub warning: Text,
+    pub footer: Text,
+    pub apply: Text,
     pub enabled: bool,
 }
 
@@ -119,19 +121,26 @@ impl State {
     }
 
     /// Shows what failed and why in plain words. The technical detail goes to the log.
-    fn care_fault(&mut self, failure: &str, error: &dyn std::fmt::Display) {
+    fn care_fault(&mut self, failure: impl Into<Text>, error: &dyn std::fmt::Display) {
         let message = self.log_library_fault(failure, error);
         self.care_status(message);
         self.care.failed = true;
     }
 
-    pub(crate) fn log_library_fault(&self, failure: &str, error: &dyn std::fmt::Display) -> String {
+    pub(crate) fn log_library_fault(
+        &self,
+        failure: impl Into<Text>,
+        error: &dyn std::fmt::Display,
+    ) -> Text {
+        let mut message = failure.into();
         let error = error.to_string();
         self.diagnostics_log.error(
             crate::diagnostics::LogCategory::Library,
-            format!("{failure}: {error}"),
+            format!("{}: {error}", message.en()),
         );
-        format!("{failure}. {}", plain_reason(&error))
+        message.push(". ");
+        message.push(plain_reason(&error));
+        message
     }
 
     fn care_status(&mut self, message: impl Into<Text>) {

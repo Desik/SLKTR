@@ -13,6 +13,9 @@ use slktr_core::audio::dvs::{
     DvsCalibrationState, DvsDeckSettings, DvsMode, DvsTelemetrySnapshot, LockState, TimecodeId,
 };
 use slktr_core::i18n::Text;
+use slktr_core::i18n::TextKey;
+use slktr_core::say;
+use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::{DeckId, DvsCalibrateAction};
 
@@ -159,18 +162,18 @@ pub(super) fn locked_raw_seconds(snap: &DvsTelemetrySnapshot) -> Option<f64> {
 /// from the end of the lead-in, which the decoder machine already takes off.
 pub(super) fn set_sticker_lock(state: &mut State, deck: usize) {
     let snap = state.engine.dvs_telemetry_snapshot(deck);
-    let note = match locked_raw_seconds(&snap) {
+    let note: Text = match locked_raw_seconds(&snap) {
         Some(raw) => {
             let mut next = state.dvs_settings(deck);
             next.set_lead_in_offset_secs((raw - f64::from(next.lead_in_seconds())) as f32);
             let applied = next.lead_in_offset_secs();
             state.apply_dvs_settings(deck, next);
-            format!("Sticker Lock set at {applied:.2} s.")
+            say!(TextKey::SayStickerLockSetAtS, format!("{:.2}", applied))
         }
-        None => "No locked absolute timecode position to capture.".to_owned(),
+        None => TextKey::SayNoLockedAbsoluteTimecodePositionTo.into(),
     };
     state.settings_ui.sticker_note[deck.min(1)] = Some(note.clone());
-    state.status = Text::from(format!("{} DVS: {note}", crate::deck_label(deck)));
+    state.status = say!(TextKey::StatusDeckDvs, crate::deck_text(deck), note);
 }
 
 /// Clears the Sticker Lock offset so timecode zero returns to the record start.
@@ -178,9 +181,9 @@ pub(super) fn reset_sticker_lock(state: &mut State, deck: usize) {
     let mut next = state.dvs_settings(deck);
     next.set_lead_in_offset_secs(0.0);
     state.apply_dvs_settings(deck, next);
-    let note = "Sticker Lock reset to 0.00 s.".to_owned();
+    let note = Text::from(TextKey::SayStickerLockResetTo000);
     state.settings_ui.sticker_note[deck.min(1)] = Some(note.clone());
-    state.status = Text::from(format!("{} DVS: {note}", crate::deck_label(deck)));
+    state.status = say!(TextKey::StatusDeckDvs, crate::deck_text(deck), note);
 }
 
 // ── Building blocks ──────────────────────────────────────────────────────────────────────────
@@ -217,7 +220,7 @@ pub(super) fn action_chip(
 }
 
 /// Compact level meter with a threshold tick: `L [====|   ]`.
-pub(super) fn level_bar(p: &Palette, text: &str, db: f32, threshold_db: f32) -> El {
+pub(super) fn level_bar(locale: Locale, p: &Palette, text: &str, db: f32, threshold_db: f32) -> El {
     // RMS levels: a full-scale sine reads -3 dB.
     let color = if db >= -3.0 {
         p.red
@@ -245,7 +248,7 @@ pub(super) fn level_bar(p: &Palette, text: &str, db: f32, threshold_db: f32) -> 
         .items_center()
         .gap(4.0)
         .role("meter")
-        .label(format!("{text} level: {}", level_text(db)))
+        .label(TextKey::UiChannelLevel.with(locale, &[text, &level_text(db)]))
         .child(mono(text.to_owned(), TYPE_META, 700.0, p.muted))
         .child(
             el().grow(1.0)
@@ -394,6 +397,7 @@ fn set_level(
 /// dragging the value up or down turns it. A double click sets `reset` when there is one.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn level_stepper(
+    locale: Locale,
     p: &Palette,
     text: &'static str,
     key: &'static str,
@@ -447,7 +451,10 @@ pub(super) fn level_stepper(
                 }
             },
         )
-        .tooltip_with_note(tooltip, "Drag or scroll to adjust.".to_owned())
+        .tooltip_with_note(
+            tooltip,
+            TextKey::UiDragOrScrollToAdjust.text(locale).to_owned(),
+        )
         .child(mono(face, TYPE_META, 700.0, p.ink));
     row()
         .key(format!("{key}-{deck}"))
@@ -472,6 +479,7 @@ pub(super) fn level_stepper(
 /// The one calibration button, which starts, cancels or applies as the run goes, with the state
 /// of the run above it.
 pub(super) fn calibration_control(
+    locale: Locale,
     p: &Palette,
     deck: usize,
     settings: &DvsDeckSettings,
@@ -492,8 +500,8 @@ pub(super) fn calibration_control(
         let face = action_chip(
             p,
             format!("dvs-calibrate-start-{deck}"),
-            "Auto-Calibrate Input",
-            "Start calibration",
+            TextKey::UiAutoCalibrateInput.text(locale),
+            TextKey::UiStartCalibration.text(locale),
             enabled,
             move |state| calibrate(state, deck, DvsCalibrateAction::Start),
         )
@@ -511,15 +519,21 @@ pub(super) fn calibration_control(
             let cancel = chip(
                 p,
                 format!("dvs-calibrate-cancel-{deck}"),
-                "Cancel Calibration",
-                "Cancel calibration",
+                TextKey::UiCancelCalibration.text(locale),
+                TextKey::UiCancelCalibration2.text(locale),
                 None,
                 accent,
                 move |state| calibrate(state, deck, DvsCalibrateAction::Cancel),
             )
-            .tooltip_with_note(TooltipId::DvsScopeCalibrate, "Cancel calibration.");
+            .tooltip_with_note(
+                TooltipId::DvsScopeCalibrate,
+                TextKey::UiCancelCalibration3.text(locale),
+            );
             (
-                Some((format!("Keep the record playing: {done:.0}%"), p.amber)),
+                Some((
+                    TextKey::UiKeepTheRecordPlaying.with(locale, &[&format!("{:.0}", done)]),
+                    p.amber,
+                )),
                 lit(cancel),
             )
         }
@@ -537,21 +551,30 @@ pub(super) fn calibration_control(
             } else {
                 0.0
             };
-            let figures = format!(
-                "Gain {:+.1} dB, threshold {:.1} dB, quality {:.0}%, error {error:.0}°",
-                next.input_gain_db(),
-                next.threshold_db(),
-                unit(signal_quality) * 100.0,
+            let figures = TextKey::UiGainDBThresholdDBQualityError.with(
+                locale,
+                &[
+                    &format!("{:+.1}", next.input_gain_db()),
+                    &format!("{:.1}", next.threshold_db()),
+                    &format!("{:.0}", unit(signal_quality) * 100.0),
+                    &format!("{:.0}", error),
+                ],
             );
             if next == *settings {
-                (Some((format!("Applied. {figures}"), p.green)), start())
+                (
+                    Some((
+                        TextKey::UiApplied.with(locale, &[&figures.to_string()]),
+                        p.green,
+                    )),
+                    start(),
+                )
             } else {
                 let (gain, threshold) = (next.input_gain_tenths_db, next.threshold_tenths_db);
                 let apply = chip(
                     p,
                     format!("dvs-calibrate-apply-{deck}"),
-                    "Apply Recommended",
-                    "Apply the recommended gain and threshold",
+                    TextKey::UiApplyRecommended.text(locale),
+                    TextKey::UiApplyTheRecommendedGainAndThreshold.text(locale),
                     None,
                     accent,
                     move |state| {
@@ -563,14 +586,16 @@ pub(super) fn calibration_control(
                 )
                 .tooltip_with_note(
                     TooltipId::DvsScopeCalibrate,
-                    "Apply the recommended gain and threshold.",
+                    TextKey::UiApplyTheRecommendedGainAndThreshold2.text(locale),
                 );
                 (Some((figures, p.green)), lit(apply))
             }
         }
         DvsCalibrationState::Failed => (
             Some((
-                "No steady signal. Check needle, cables and preamp.".to_owned(),
+                TextKey::UiNoSteadySignalCheckNeedleCables
+                    .text(locale)
+                    .to_owned(),
                 p.red,
             )),
             start(),
@@ -586,12 +611,12 @@ pub(super) fn calibration_control(
                 p,
                 format!("dvs-calibrate-reset-{deck}"),
                 "×",
-                "Clear the calibration result".to_owned(),
+                TextKey::UiClearTheCalibrationResult.text(locale).to_owned(),
                 move |state| calibrate(state, deck, DvsCalibrateAction::Reset),
             )
             .tooltip_with_note(
                 TooltipId::DvsScopeCalibrate,
-                "Clear the calibration result.",
+                TextKey::UiClearTheCalibrationResult2.text(locale),
             )
         });
         row()
@@ -705,7 +730,11 @@ mod tests {
             // Without a locked timecode position, SET gives feedback and changes nothing.
             set_sticker_lock(&mut state, 0);
             assert_eq!(state.dvs_settings(0).lead_in_offset_secs, 0.0);
-            assert!(note(&state).contains("No locked"), "{}", note(&state));
+            assert!(
+                note(&state).en().contains("No locked"),
+                "{}",
+                note(&state).en()
+            );
 
             // Capture the exact raw record position, not the offset effective position.
             // Retry briefly with yield in case the live audio thread overwrites the synthetic
@@ -727,7 +756,7 @@ mod tests {
                 }
             });
             assert!(captured, "expected sticker lock to capture 25.25 s");
-            assert!(note(&state).contains("25.25"), "{}", note(&state));
+            assert!(note(&state).en().contains("25.25"), "{}", note(&state).en());
 
             reset_sticker_lock(&mut state, 0);
             assert_eq!(state.dvs_settings(0).lead_in_offset_secs, 0.0);

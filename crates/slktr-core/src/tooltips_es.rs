@@ -77,7 +77,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Alt+F4",
         )),
         Id::AudioMatrix => Some(tip(
-            "Enrutamiento de audio",
+            "Ruteo de audio",
             "Elige qué dispositivos y canales de sonido usa SLKTR.",
         )),
         Id::DvsScopeOpen => Some(tip(
@@ -101,7 +101,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Abre el manual de SLKTR en tu navegador.",
         )),
         Id::CareScan => Some(tip(
-            "Analizar biblioteca",
+            "Revisar biblioteca",
             "Comprueba los archivos, los enlaces y las carátulas guardadas.",
         )),
         Id::CareAudit => Some(tip(
@@ -109,11 +109,11 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Comprueba el ancho de banda sin cambiar los archivos.",
         )),
         Id::CareMerge => Some(tip(
-            "Combinar duplicados",
-            "Revisa las entradas duplicadas antes de combinar sus datos.",
+            "Unir duplicados",
+            "Revisa las entradas duplicadas antes de unir sus datos.",
         )),
         Id::CareRelink => Some(tip(
-            "Reconectar pistas",
+            "Buscar archivos",
             "Busca las pistas que faltan en una carpeta y revisa las coincidencias.",
         )),
         Id::CareFormat => Some(tip(
@@ -198,17 +198,17 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Elige cuántos beats mueve cada salto.",
         )),
         Id::DeckAutoLoop => Some(key(
-            "Bucle automático",
+            "Loop automático",
             "Repite la cantidad elegida de beats hasta que lo desactives. Shift+Click repite la pista completa.",
             "N (A), Shift+N (B); whole track: L, O",
         )),
         Id::DeckLoopHalve => Some(tip(
-            "Reducir bucle a la mitad",
-            "Hace el bucle la mitad de largo o mantén Shift para fijar su inicio.",
+            "Reducir el Loop a la mitad",
+            "Hace el Loop la mitad de largo o mantén Shift para fijar su inicio.",
         )),
         Id::DeckLoopDouble => Some(tip(
-            "Duplicar bucle",
-            "Hace el bucle el doble de largo o mantén Shift para fijar su final.",
+            "Duplicar el Loop",
+            "Hace el Loop el doble de largo o mantén Shift para fijar su final.",
         )),
         Id::DeckHotCue => Some(tip(
             "Hot CUE",
@@ -253,11 +253,11 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckDvsSignal => Some(tip(
             "Señal de timecode",
-            "Muestra la barra de calidad de la señal en vivo cuando el timecode está bloqueado, o una barra apagada cuando está en espera, detenido o se pierde la señal. Haz clic para abrir el osciloscopio DVS y la calibración.",
+            "Muestra la barra de calidad de la señal en vivo cuando SLKTR detecta el timecode, o una barra apagada cuando está en espera, detenido o se pierde la señal. Haz clic para abrir el osciloscopio DVS y la calibración.",
         )),
         Id::DeckDvsRelock => Some(tip(
-            "Volver a bloquear el timecode",
-            "Pulsa RE-LOCK en el aviso de la forma de onda para salir de FALLBACK INT y volver a seguir el vinilo de timecode.",
+            "Buscar de nuevo el timecode",
+            "Pulsa REINTENTAR en el aviso de la forma de onda para salir de VUELTA A INT y volver a seguir el vinilo de timecode.",
         )),
         Id::DeckSwap => Some(tip(
             "Cambiar pista en espera",
@@ -275,7 +275,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckQuantize => Some(tip(
             "Cuantizar",
-            "Alinea los CUE y los bucles con el beat más cercano.",
+            "Alinea los CUE y los Loops con el beat más cercano.",
         )),
         Id::DeckTrimGain => Some(tip(
             "Ajuste de nivel del plato",
@@ -290,7 +290,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Usa esta perilla como volumen del plato, igual que A VOL o B VOL.",
         )),
         Id::DeckHiddenFader => Some(tip(
-            "Fader de canal oculto por debajo de 0 dB",
+            "Fader de canal oculto y bajado",
             "El volumen de este plato está bajado y su fader no está en pantalla. En los auriculares lo sigues oyendo a su nivel normal.",
         )),
         Id::DeckLiveRiaa => Some(tip(
@@ -310,7 +310,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "C (A), Shift+C (B); hold to cut",
         )),
         Id::MixerIsoMidLow => Some(key(
-            "Aislador de medios-graves",
+            "Aislador de graves",
             "Sube o baja los graves.",
             "X (A), Shift+X (B); hold to cut",
         )),
@@ -334,7 +334,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::MixerChannelFader => Some(tip(
             "Fader de canal",
-            "Establece cuánto de este canal va a los altavoces. Funciona después del CUE en auriculares y 0 dB está arriba.",
+            "Establece cuánto de este canal va a los altavoces. No cambia el CUE de los auriculares. 0 dB está arriba.",
         )),
         Id::MixerChannelCue => Some(tip(
             "CUE en auriculares",
@@ -398,7 +398,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Escucha el CUE en un oído y la mezcla principal en el otro.",
         )),
         Id::MixerCrossfader => Some(tip(
-            "Fader cruzado",
+            "Crossfader",
             "Pasa del sonido del plato A al del plato B.",
         )),
         Id::MixerCrossfaderCurve => Some(tip(
@@ -426,12 +426,12 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Enter",
         )),
         Id::LibraryRelink => Some(tip(
-            "Volver a vincular pistas faltantes",
+            "Buscar los archivos que faltan",
             "Elige la carpeta donde ahora está tu música. SLKTR busca cada pista faltante por su nombre de archivo.",
         )),
         Id::LibraryBpmMultiplier => Some(tip(
             "BPM a la mitad o al doble",
-            "Corrige un tempo que SLKTR detectó a la mitad o al doble. La sincronización y los bucles también lo usan.",
+            "Corrige un tempo que SLKTR detectó a la mitad o al doble. La sincronización y los Loops también lo usan.",
         )),
         Id::LibraryQueueToggle => Some(key(
             "Mostrar cola",
@@ -470,8 +470,8 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Quita todas las pistas que esperan en la cola.",
         )),
         Id::QueueClearPlayed => Some(tip(
-            "Borrar pistas reproducidas",
-            "Permite que AutoDJ vuelva a elegir las pistas marcadas como reproducidas.",
+            "Borrar marcas de reproducción",
+            "Permite que AutoDJ vuelva a elegir las pistas marcadas como TOCADA.",
         )),
         Id::QueueRemoveItem => Some(tip("Quitar de la cola", "Saca esta pista de la cola.")),
         Id::SamplerPad => Some(key(
@@ -513,20 +513,20 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Al cambiar el tiempo, las repeticiones se funden sin cambiar de tono.",
         )),
         Id::FxReverbToggle => Some(tip(
-            "Reverberación",
+            "Reverb",
             "Activa o desactiva el efecto de sala que prolonga el sonido.",
         )),
         Id::FxReverbDecay => Some(tip(
-            "Duración de la reverberación",
-            "Establece cuánto dura la cola de la reverberación.",
+            "Duración de la reverb",
+            "Establece cuánto dura la cola de la reverb.",
         )),
         Id::FxReverbDamp => Some(tip(
-            "Amortiguación de la reverberación",
-            "Suaviza los sonidos agudos de la reverberación.",
+            "Amortiguación de la reverb",
+            "Suaviza los sonidos agudos de la reverb.",
         )),
         Id::FxReverbMix => Some(tip(
-            "Nivel de la reverberación",
-            "Establece cuán fuerte suena la reverberación.",
+            "Nivel de la reverb",
+            "Establece cuán fuerte suena la reverb.",
         )),
         Id::FxDubFilterToggle => Some(tip(
             "Filtro dub",
@@ -570,7 +570,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::FxAuxPunch => Some(key(
             "Pulso de efectos",
-            "Mantén pulsado para enviar una ráfaga corta de sonido al eco o a la reverberación.",
+            "Mantén pulsado para enviar una ráfaga corta de sonido al eco o a la reverb.",
             "D (echo), F (reverb)",
         )),
         Id::FxDubSirenTrigger => Some(key(
@@ -607,7 +607,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::FooterRecordSave => Some(tip(
             "Guardar grabación",
-            "Elige qué archivos crear a partir de la grabación. Con Quick Save activado, SLKTR los crea al momento.",
+            "Elige qué archivos crear a partir de la grabación. Con Guardado rápido activado, SLKTR los crea al momento.",
         )),
         Id::FooterRecordDiscard => Some(tip(
             "Descartar grabación",
@@ -615,7 +615,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::FooterRecordMark => Some(key(
             "Marcar este momento",
-            "Añade una marca a la lista de temas. Úsala con vinilos y entradas en vivo.",
+            "Añade una marca a la lista de pistas. Úsala con vinilos y entradas en vivo.",
             "Shift+M",
         )),
         Id::FooterExportProgress => Some(tip(
@@ -651,7 +651,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::TransferNetwork => Some(tip(
             "Archivos de la red",
-            "SLKTR solo abre archivos de otro equipo si aceptas.",
+            "SLKTR solo abre archivos de otra computadora si aceptas.",
         )),
         Id::TransferImport => Some(tip(
             "Importar",
@@ -679,7 +679,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::ExportStems => Some(tip(
             "Audio que exportar",
-            "Music Only y Mic se graban antes de los efectos y del limitador del máster.",
+            "Solo música y Micrófono se graban antes de los efectos y del limitador del máster.",
         )),
         Id::ExportMain => Some(tip(
             "Calidad completa",
@@ -695,7 +695,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::ExportLevel => Some(tip(
             "Nivel más alto",
-            "KEEP solo cambia el nivel para evitar la saturación. Los demás ajustan el momento más fuerte a ese nivel.",
+            "CONSERVAR solo cambia el nivel para evitar la saturación. Los demás ajustan el momento más fuerte a ese nivel.",
         )),
         Id::ExportLists => Some(tip(
             "Archivos de la lista",
@@ -731,7 +731,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::ExportListRemove => Some(tip(
             "Quitar o recuperar",
-            "Quita esta línea de la lista de temas o la recupera. El audio no cambia.",
+            "Quita esta línea de la lista de pistas o la recupera. El audio no cambia.",
         )),
         Id::RecordMultitrack => Some(tip(
             "Multipista",
@@ -742,8 +742,8 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "El original solo se borra cuando todos los archivos están comprobados.",
         )),
         Id::RecordTrackSeconds => Some(tip(
-            "Añadir a la lista de temas tras",
-            "Cuánto tiempo debe oír el público un tema para que entre en la lista.",
+            "Añadir a la lista de pistas tras",
+            "Cuánto tiempo debe oír el público una pista para que entre en la lista.",
         )),
         Id::FooterStopAll => Some(key(
             "Detener todo el audio",
@@ -781,12 +781,12 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Vuelve a los ajustes de audio que se están usando.",
         )),
         Id::AudioSettingsRefresh => Some(tip(
-            "Actualizar dispositivos",
+            "Buscar dispositivos",
             "Busca de nuevo dispositivos de sonido conectados.",
         )),
         Id::AudioAsioRescan => Some(tip(
-            "Buscar controladores ASIO de nuevo",
-            "Vuelve a mirar en el registro de Windows si hay controladores ASIO instalados.",
+            "Buscar drivers ASIO de nuevo",
+            "Vuelve a mirar en el registro de Windows si hay drivers ASIO instalados.",
         )),
         Id::AudioAsioFlexAsio => Some(tip(
             "Guía de FlexASIO",
@@ -842,7 +842,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DvsStickerLockSet => Some(tip(
             "Fijar Sticker Lock",
-            "Usa la posición bloqueada actual del vinilo como punto cero del timecode ABS.",
+            "Usa la posición actual del vinilo como punto cero del timecode ABS.",
         )),
         Id::DvsStickerLockReset => Some(tip(
             "Restablecer Sticker Lock",

@@ -35,6 +35,7 @@ mod update_badge;
 use crate::preset::{FullRowId, LayoutMode};
 use crate::{DropdownId, MIN_WINDOW_SIZE, State};
 use rune::{Color, Cx, El, col, el, row};
+use slktr_core::i18n::TextKey;
 use slktr_ui::layout::SlotClass;
 
 fn dropdown_position(
@@ -216,7 +217,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.dropdowns.set_window([0., 0., width, height]);
     let is_full_screen = cx.is_full_screen();
     let maximized = cx.is_maximized();
-    let window_controls = || header::window_controls(p, maximized, is_full_screen);
+    let window_controls =
+        || header::window_controls(state.settings.locale, p, maximized, is_full_screen);
     let controls = window_controls();
     let compact_header = width < FULL_HEADER_WIDTH;
     let layout = state.settings.layout;
@@ -421,7 +423,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.learn.selected().is_some() {
         root = root.on_background_press(|state: &mut State| {
             state.learn.clear_armed();
-            state.status = "MIDI learn: click a control.".into();
+            state.status = TextKey::SayMidiLearnClickAControl.into();
         });
     }
     if let Some(overlay) = autodj_popover::overlay(state) {

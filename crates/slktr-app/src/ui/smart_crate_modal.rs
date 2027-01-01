@@ -184,7 +184,7 @@ fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRul
                 p,
                 &rule.bpm_min,
                 format!("smart-crate-rule-{index}-bpm-min"),
-                format!("Rule {} minimum BPM", index + 1),
+                TextKey::UiRuleMinimumBpm.with(locale, &[&(index + 1).to_string()]),
                 TextKey::SmartCrateBpmMinimum.text(locale),
             )
             .w(64.0)
@@ -200,7 +200,7 @@ fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRul
                 p,
                 &rule.bpm_max,
                 format!("smart-crate-rule-{index}-bpm-max"),
-                format!("Rule {} maximum BPM", index + 1),
+                TextKey::UiRuleMaximumBpm.with(locale, &[&(index + 1).to_string()]),
                 TextKey::SmartCrateBpmMaximum.text(locale),
             )
             .w(64.0)
@@ -248,7 +248,7 @@ fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRul
                 p,
                 &rule.key,
                 format!("smart-crate-rule-{index}-key"),
-                format!("Rule {} key (for example 8A or Am)", index + 1),
+                TextKey::UiRuleKeyForExample8aOr.with(locale, &[&(index + 1).to_string()]),
                 TextKey::SmartCrateExampleKey.text(locale),
             )
             .w(74.0)
@@ -290,10 +290,8 @@ fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRul
                 p,
                 format!("smart-crate-rule-{index}-operator"),
                 operator_label,
-                format!(
-                    "Rule {} text operator: {operator_label}, click to cycle",
-                    index + 1
-                ),
+                TextKey::UiRuleTextOperatorClickToCycle
+                    .with(locale, &[&(index + 1).to_string(), operator_label]),
                 116.0,
                 p.amber,
                 move |state: &mut State| {
@@ -314,7 +312,7 @@ fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRul
                 p,
                 &rule.value,
                 format!("smart-crate-rule-{index}-value"),
-                format!("Rule {} text value", index + 1),
+                TextKey::UiRuleTextValue.with(locale, &[&(index + 1).to_string()]),
                 placeholder,
             )
             .grow(1.0)
@@ -349,11 +347,7 @@ fn rule_row(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRuleDraf
         p,
         format!("smart-crate-rule-{index}-field"),
         caption,
-        format!(
-            "Rule {} field: {}, click to cycle",
-            index + 1,
-            field.label()
-        ),
+        TextKey::UiRuleFieldClickToCycle.with(locale, &[&(index + 1).to_string(), caption]),
         132.0,
         p.ink,
         move |state: &mut State| {
@@ -864,9 +858,17 @@ pub(crate) fn track_tag_modal(state: &State, window_controls: El) -> Option<El> 
         .shadow(6.0, 24.0, Color::BLACK.alpha(0.55))
         .child(header)
         .child(subtitle)
-        .child(tag_field_row(p, "GENRE", genre))
+        .child(tag_field_row(
+            p,
+            TextKey::SmartCrateGenre.text(locale),
+            genre,
+        ))
         .child(tag_field_row(p, "RIDDIM", riddim))
-        .child(tag_field_row(p, "TAGS (COMMA-SEPARATED)", tags));
+        .child(tag_field_row(
+            p,
+            TextKey::UiTagsCommaSeparatedCaps.text(locale),
+            tags,
+        ));
     if let Some(error) = &modal.error {
         card = card.child(
             label(error, TYPE_BUTTON_SMALL, 600.0, p.red)

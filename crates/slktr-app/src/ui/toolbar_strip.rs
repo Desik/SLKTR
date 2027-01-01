@@ -46,7 +46,7 @@ fn track_count_text(locale: Locale, matched: usize, total: usize) -> String {
 }
 
 fn filter_chip<F>(
-    p: &Palette,
+    state: &State,
     key: &'static str,
     caption: &str,
     (accessible, spanish): (&'static str, &'static str),
@@ -57,9 +57,11 @@ fn filter_chip<F>(
 where
     F: Fn(&mut State) + 'static,
 {
+    let p = &state.active_palette;
+    let locale = state.settings.locale;
     text_button(
         TextButton {
-            label: accessible.to_owned(),
+            label: tr(accessible, spanish).get(locale).to_owned(),
             height: Some(CONTROL_H_SMALL),
             min_height: Some(CONTROL_H_SMALL),
             pad_x: 6.0,
@@ -168,7 +170,7 @@ fn left_panel(state: &State, p: &Palette) -> El {
                 .px(8.0)
                 .child(search_well(state, p))
                 .child(filter_chip(
-                    p,
+                    state,
                     "library-key-match",
                     &key_caption,
                     (
@@ -180,7 +182,7 @@ fn left_panel(state: &State, p: &Palette) -> El {
                     |state| state.library_toggle_key_match(),
                 ))
                 .child(filter_chip(
-                    p,
+                    state,
                     "library-bpm-match",
                     &bpm_caption,
                     (
@@ -300,7 +302,9 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
                 if locale == Locale::Es { 75. } else { 62. },
             )
             .tooltip(TooltipId::LibraryAddFolder)
-            .on_press(|_: &mut State, tx: &mut rune::Tx| choose_crate_folder(tx))
+            .on_press(|state: &mut State, tx: &mut rune::Tx| {
+                choose_crate_folder(state.settings.locale, tx)
+            })
             .key_mode_press(state, ActionId::LibraryAddFolder),
         )
         .child(

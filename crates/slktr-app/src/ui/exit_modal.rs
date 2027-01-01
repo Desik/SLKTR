@@ -245,7 +245,7 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 TextKey::CancelButton.text(locale),
                 None,
             )
-            .label("Cancel closing SLKTR (Esc)")
+            .label(TextKey::UiCancelClosingSlktrEsc.text(locale))
             .tooltip(TooltipId::ExitModalCancel);
             let exit = modal_button(
                 p,
@@ -271,7 +271,7 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             .label(TextKey::ConfirmReplaceCancel.text(locale))
             .tooltip_with_note(
                 TooltipId::PresetReplace,
-                "Keeps the preset you saved before.",
+                TextKey::UiKeepsThePresetYouSavedBefore.text(locale),
             ),
             modal_button(
                 p,
@@ -372,7 +372,7 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 tr("Replace the lists", "Reemplazar las listas"),
                 Some(tr(
                     "SLKTR saves a copy on this computer first.",
-                    "SLKTR guarda antes una copia en este equipo.",
+                    "SLKTR guarda antes una copia en esta computadora.",
                 )),
             )
             .on_press(|state: &mut State| state.resolve_usb_replace_lists(true)),
@@ -395,7 +395,7 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 tr("Replace the copies", "Reemplazar las copias"),
                 Some(tr(
                     "The music on this computer stays as it is.",
-                    "La música de este equipo sigue igual.",
+                    "La música de esta computadora sigue igual.",
                 )),
             )
             .on_press(|state: &mut State| state.resolve_usb_replace_tracks(true)),

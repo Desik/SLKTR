@@ -14,6 +14,7 @@ use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_f
 use rune::{Color, Cursor, El, Live, ScrollSpec, col, el, row};
 use slktr_core::actions::ActionId;
 use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::Locale;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -24,7 +25,7 @@ pub(super) fn splitter(state: &State) -> El {
     queue_drop_target(el())
         .key("queue-splitter")
         .role("separator")
-        .label("Resize queue, double-click to reset")
+        .label(TextKey::UiResizeQueueDoubleClickToReset.text(state.settings.locale))
         .w(6.)
         .h_full()
         .shrink_by(0.)
@@ -105,7 +106,12 @@ fn row_action_button(
 
 /// Inline top-row AutoDJ preload status pill (`NEXT` → `LOADING` → `READY [A/B]`). Full-perimeter
 /// 1 px border and subtle fill; `Loading` pulses via the live opacity binding without a rebuild.
-fn queue_badge_pill(p: &Palette, preload: QueuePreloadBadge, pulse: &Live<f32>) -> El {
+fn queue_badge_pill(
+    locale: Locale,
+    p: &Palette,
+    preload: QueuePreloadBadge,
+    pulse: &Live<f32>,
+) -> El {
     let (spec, pulsing) = match preload {
         QueuePreloadBadge::Next => (
             Badge {
@@ -115,7 +121,7 @@ fn queue_badge_pill(p: &Palette, preload: QueuePreloadBadge, pulse: &Live<f32>) 
                 font: 8.0,
                 weight: 800.0,
                 centered: true,
-                ..Badge::outline("NEXT", p.muted)
+                ..Badge::outline(TextKey::UiNextCaps.text(locale), p.muted)
             },
             false,
         ),
@@ -127,7 +133,7 @@ fn queue_badge_pill(p: &Palette, preload: QueuePreloadBadge, pulse: &Live<f32>) 
                 font: 8.0,
                 weight: 800.0,
                 centered: true,
-                ..Badge::tinted("LOADING", p.amber, 0.16, 1.0)
+                ..Badge::tinted(TextKey::UiLoadingCaps2.text(locale), p.amber, 0.16, 1.0)
             },
             true,
         ),
@@ -139,7 +145,7 @@ fn queue_badge_pill(p: &Palette, preload: QueuePreloadBadge, pulse: &Live<f32>) 
                 font: 8.0,
                 weight: 750.0,
                 centered: true,
-                ..Badge::tinted("READY [A]", p.deck_a, 0.18, 0.75)
+                ..Badge::tinted(TextKey::UiReadyACaps.text(locale), p.deck_a, 0.18, 0.75)
             },
             false,
         ),
@@ -151,7 +157,7 @@ fn queue_badge_pill(p: &Palette, preload: QueuePreloadBadge, pulse: &Live<f32>) 
                 font: 8.0,
                 weight: 750.0,
                 centered: true,
-                ..Badge::tinted("READY [B]", p.deck_b, 0.18, 0.75)
+                ..Badge::tinted(TextKey::UiReadyBCaps.text(locale), p.deck_b, 0.18, 0.75)
             },
             false,
         ),
@@ -267,6 +273,7 @@ fn queue_insert_line(p: &Palette, at_top: bool) -> El {
 /// target and draws the horizontal insertion line at the slot boundary the drop would use.
 #[allow(clippy::too_many_arguments)]
 fn queue_row_slot(
+    locale: Locale,
     single: bool,
     single_target: usize,
     p: &Palette,
@@ -301,7 +308,15 @@ fn queue_row_slot(
                 drop_on_queue(state, payload, queue_insert_index(index, point));
             },
         )
-        .child(queue_row(single, single_target, p, pulse, index, item));
+        .child(queue_row(
+            locale,
+            single,
+            single_target,
+            p,
+            pulse,
+            index,
+            item,
+        ));
     if insert_index == Some(index) {
         slot = slot.child(queue_insert_line(p, true));
     } else if insert_index == Some(count) && index + 1 == count {
@@ -311,6 +326,7 @@ fn queue_row_slot(
 }
 
 fn queue_row(
+    locale: Locale,
     single: bool,
     single_target: usize,
     p: &Palette,
@@ -362,7 +378,7 @@ fn queue_row(
         })
         .child(title);
     if let Some(badge) = item.badge {
-        row = row.child(queue_badge_pill(p, badge, pulse));
+        row = row.child(queue_badge_pill(locale, p, badge, pulse));
     }
     let built = row
         .child(
@@ -376,10 +392,9 @@ fn queue_row(
                 p,
                 format!("queue-row-{index}-load-a"),
                 if single_b { "B" } else { "A" },
-                format!(
-                    "Load {} to Deck {}",
-                    item.title,
-                    if single_b { "B" } else { "A" }
+                TextKey::UiLoadToDeck.with(
+                    locale,
+                    &[&item.title.to_string(), (if single_b { "B" } else { "A" })],
                 ),
                 if single_b { p.deck_b } else { p.deck_a },
                 move |state| {
@@ -393,7 +408,11 @@ fn queue_row(
             )
             .tooltip_with_note(
                 TooltipId::DeckLoadTrack,
-                if single_b { "Deck B" } else { "Deck A" },
+                if single_b {
+                    TextKey::DeckNamedB
+                } else {
+                    TextKey::DeckNamedA
+                },
             ),
         )
         .children((!single).then(|| {
@@ -401,16 +420,16 @@ fn queue_row(
                 p,
                 format!("queue-row-{index}-load-b"),
                 "B",
-                format!("Load {} to Deck B", item.title),
+                TextKey::UiLoadToDeckB2.with(locale, &[&item.title.to_string()]),
                 p.deck_b,
                 move |state| state.queue_load_to_deck(index, 1),
             )
-            .tooltip_with_note(TooltipId::DeckLoadTrack, "Deck B")
+            .tooltip_with_note(TooltipId::DeckLoadTrack, TextKey::DeckNamedB)
         }))
         .child(
             el().key(format!("queue-row-{index}-remove"))
                 .role("button")
-                .label(format!("Remove {} from queue", item.title))
+                .label(TextKey::UiRemoveFromQueue.with(locale, &[&item.title.to_string()]))
                 .tooltip(TooltipId::QueueRemoveItem)
                 .focusable(true)
                 .size(16., 18.)
@@ -533,6 +552,7 @@ pub(crate) fn queue_panel(state: &State) -> El {
                             return el().h(28.);
                         };
                         queue_row_slot(
+                            locale,
                             s.settings.layout == crate::LayoutMode::SingleDeck,
                             single_target,
                             &s.active_palette,
@@ -576,7 +596,9 @@ pub(crate) fn queue_panel(state: &State) -> El {
                 "queue-drop-highlight",
                 p.amber,
                 // A track drag shows its insertion line instead of a caption that would hide it.
-                drop_insert.is_none().then_some("DROP TO QUEUE"),
+                drop_insert
+                    .is_none()
+                    .then_some(TextKey::UiDropToQueueCaps.text(locale)),
             )
         }))
 }

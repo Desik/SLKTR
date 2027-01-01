@@ -285,7 +285,7 @@ pub(crate) struct SettingsState {
     drag_origin: [f32; 2],
     pub(crate) diagnostics_page: DiagnosticsPage,
     /// Result of each deck's last Sticker Lock action.
-    pub(crate) sticker_note: [Option<String>; 2],
+    pub(crate) sticker_note: [Option<slktr_core::i18n::Text>; 2],
     /// Wheel travel still short of a 0.1 dB step on the DVS gain and threshold rows.
     pub(crate) wheel_rest: f32,
     pub(crate) scroll: ScrollBarState,
@@ -404,8 +404,7 @@ impl State {
             self.sync_audio_routing_ui();
             if self.audio_routing_ui.has_unapplied_edits() {
                 self.select_settings_tab(SettingsTab::Audio);
-                self.audio_routing_ui.notice =
-                    Some("Your changes are not applied yet. Press APPLY or REVERT.".to_owned());
+                self.audio_routing_ui.notice = Some(TextKey::UiChangesNotApplied.into());
                 return;
             }
         }

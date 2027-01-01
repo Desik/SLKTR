@@ -1115,7 +1115,7 @@ fn print_tests_and_menu<C: Console>(
         term.line("  none");
     }
     for (index, def) in ready_defs.iter().enumerate() {
-        let title = sanitize_line(def.title);
+        let title = sanitize_line(def.title.en);
         let minutes = if def.minutes == 1 {
             "about 1 minute".to_string()
         } else {
@@ -1141,7 +1141,7 @@ fn print_tests_and_menu<C: Console>(
                 .missing
                 .clone()
                 .unwrap_or_else(|| "not possible now".into());
-            Some((def.title, why))
+            Some((def.title.en, why))
         })
         .collect();
     if !missing.is_empty() {
@@ -2010,7 +2010,7 @@ fn print_summary<C: Console>(
         let Some(def) = catalog::find(id) else {
             continue;
         };
-        let title = sanitize_line(def.title);
+        let title = sanitize_line(def.title.en);
         match newest
             .get(&id.to_ascii_lowercase())
             .map(|result| result.outcome)
@@ -2172,7 +2172,7 @@ fn resolve_selection(
                     .unwrap_or_else(|| "not possible now".into());
                 return Err(SelectError::NotReady(format!(
                     "Not possible now: {} {reason}.",
-                    def.title
+                    def.title.en
                 )));
             }
         }
@@ -2492,7 +2492,7 @@ fn build_list(readiness: Option<&Readiness>, results: &[ResultRecord]) -> ListRe
             };
             ListEntry {
                 id: def.id,
-                title: def.title,
+                title: def.title.en,
                 group: def.group,
                 minutes: def.minutes,
                 last,
@@ -2878,13 +2878,17 @@ mod tests {
 
     #[test]
     fn selection_takes_ids_groups_and_filters_in_catalog_order() {
+        const TEXT: slktr_hwtest::Line = slktr_hwtest::Line {
+            en: "Test",
+            es: "Prueba",
+        };
         fn def(id: &'static str, group: Group, needs: &'static [Need]) -> &'static TestDef {
             Box::leak(Box::new(TestDef {
                 id,
                 group,
                 audience: Audience::Everyone,
-                title: "Test",
-                summary: "",
+                title: TEXT,
+                summary: TEXT,
                 added_in: "0.2.2",
                 minutes: 1,
                 needs,
