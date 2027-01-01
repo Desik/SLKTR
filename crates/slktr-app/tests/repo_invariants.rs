@@ -566,8 +566,8 @@ fn the_screen_code_has_no_text_in_one_language() {
 /// have it.
 #[test]
 fn no_translation_sits_in_the_code() {
-    // Each language names itself, and a preset keeps its name.
-    const NAMES: &[&str] = &["Español", "Sonidero Clásico"];
+    // Each language names itself, and a preset and an effect keep their names.
+    const NAMES: &[&str] = &["Español", "Sonidero Clásico", "Dub Siren"];
 
     let (english, others) = locale_gate::read_all();
     let source: std::collections::HashSet<&str> = english.map().into_values().collect();
