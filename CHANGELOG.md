@@ -6,6 +6,8 @@
 
 - **SLKTR in Spanish.** Every screen, tooltip, message, error and Assisted Test now shows in Spanish when you choose **ES** in **Settings > Appearance**. The language changes at once, without a restart. Equipment labels such as **CUE**, **SYNC** and **ON** / **OFF** stay as they are on real gear.
 - Screen readers also get the names of the controls in Spanish.
+- **Help with the words.** All the text on the screen is now in two plain files, `locales/en.json` and `locales/es.json`. See [Translate SLKTR](docs/translations.md) to correct a word or add a language.
+- If your settings have a language that this version does not know, SLKTR shows English and keeps your other settings.
 
 ### USB drives
 
