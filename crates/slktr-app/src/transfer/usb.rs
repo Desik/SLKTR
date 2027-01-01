@@ -28,12 +28,14 @@ pub(crate) enum ExportTo {
 pub(crate) struct UsbLists {
     pub rekordbox: bool,
     pub serato: bool,
+    pub engine_dj: bool,
 }
 
 impl UsbLists {
     pub const DEFAULT: Self = Self {
         rekordbox: true,
         serato: false,
+        engine_dj: false,
     };
 
     pub fn options(self) -> Vec<UsbList> {
@@ -44,6 +46,9 @@ impl UsbLists {
         if self.serato {
             lists.push(UsbList::Serato);
         }
+        if self.engine_dj {
+            lists.push(UsbList::EngineDj);
+        }
         lists
     }
 
@@ -51,7 +56,7 @@ impl UsbLists {
         match list {
             UsbList::Rekordbox => self.rekordbox,
             UsbList::Serato => self.serato,
-            UsbList::EngineDj => false,
+            UsbList::EngineDj => self.engine_dj,
         }
     }
 
@@ -59,7 +64,7 @@ impl UsbLists {
         match list {
             UsbList::Rekordbox => self.rekordbox = false,
             UsbList::Serato => self.serato = false,
-            UsbList::EngineDj => {}
+            UsbList::EngineDj => self.engine_dj = false,
         }
         self
     }
@@ -148,10 +153,8 @@ pub(crate) struct UsbShown {
 }
 
 impl UsbShown {
-    pub fn serato_blocked(&self) -> bool {
-        self.left_out
-            .iter()
-            .any(|(list, _)| *list == UsbList::Serato)
+    pub fn blocks(&self, list: UsbList) -> bool {
+        self.left_out.iter().any(|(blocked, _)| *blocked == list)
     }
     fn of(plan: &UsbPlan, lists: UsbLists) -> Self {
         let file_of = |place: &str| place.rsplit('/').next().unwrap_or(place).to_owned();
@@ -191,10 +194,15 @@ impl UsbShown {
             rows_missing: Vec::new(),
             lists,
         };
-        if plan.serato_blocked && !shown.serato_blocked() {
+        if plan.serato_blocked && !shown.blocks(UsbList::Serato) {
             shown
                 .left_out
                 .push((UsbList::Serato, LeftOut::OtherLibrary));
+        }
+        if let Some(reason) = plan.engine_blocked
+            && !shown.blocks(UsbList::EngineDj)
+        {
+            shown.left_out.push((UsbList::EngineDj, reason));
         }
         for (list, _) in &shown.left_out {
             shown.lists = shown.lists.without(*list);
@@ -268,7 +276,7 @@ fn path_of(list: UsbList, path: &str) -> bool {
     let path = path.to_ascii_lowercase().replace('\\', "/");
     match list {
         UsbList::Rekordbox => path == "slktr/rekordbox.xml",
-        UsbList::EngineDj => false,
+        UsbList::EngineDj => path == "engine library/database2/m.db",
         UsbList::Serato => path.starts_with("_serato_/subcrates/"),
     }
 }
@@ -1114,12 +1122,11 @@ impl State {
     }
 
     pub(crate) fn toggle_usb_list(&mut self, list: UsbList) {
-        if list == UsbList::Serato
-            && self
-                .transfer
-                .usb
-                .ready()
-                .is_some_and(|r| r.shown.serato_blocked())
+        if self
+            .transfer
+            .usb
+            .ready()
+            .is_some_and(|r| r.shown.blocks(list))
         {
             return;
         }
@@ -1127,7 +1134,7 @@ impl State {
         match list {
             UsbList::Rekordbox => lists.rekordbox ^= true,
             UsbList::Serato => lists.serato ^= true,
-            UsbList::EngineDj => return,
+            UsbList::EngineDj => lists.engine_dj ^= true,
         }
         self.transfer.usb.replace_lists = false;
         self.usb_plan_again();

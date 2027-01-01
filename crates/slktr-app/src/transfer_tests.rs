@@ -489,20 +489,51 @@ fn usb_export_checks_first_copies_then_skips_and_asks_before_replacing_lists() {
     };
     assert_eq!((done.copied, done.unchanged), (0, 1));
 
-    // Even with Serato initially off, a foreign library blocks selection.
+    // A foreign library blocks selection even before its format is requested.
     state.close_editor();
     fs::create_dir(root.join("_Serato_")).unwrap();
+    fs::create_dir(root.join("Engine Library")).unwrap();
     state.open_transfer(Tab::Export);
     until(&mut state, "usb foreign library", unchanged);
-    assert!(state.transfer.usb.ready().unwrap().shown.serato_blocked());
-    state.toggle_usb_list(UsbList::Serato);
-    assert!(!state.transfer.usb.lists.serato);
+    for list in [UsbList::Serato, UsbList::EngineDj] {
+        let shown = &state.transfer.usb.ready().unwrap().shown;
+        assert!(shown.blocks(list));
+        assert!(
+            shown
+                .left_out
+                .contains(&(list, slktr_core::usb_export::LeftOut::OtherLibrary))
+        );
+        state.toggle_usb_list(list);
+        assert!(!state.transfer.usb.lists.has(list));
+    }
     fs::remove_dir(root.join("_Serato_")).unwrap();
+    fs::remove_dir(root.join("Engine Library")).unwrap();
 
     // Serato crates are written only when asked. Then Serato changes one on the drive.
     state.close_editor();
     state.open_transfer(Tab::Export);
     until(&mut state, "usb plan", unchanged);
+    assert!(!state.transfer.usb.lists.engine_dj);
+    assert!(
+        !state
+            .transfer
+            .usb
+            .ready()
+            .unwrap()
+            .shown
+            .blocks(UsbList::EngineDj)
+    );
+    state.toggle_usb_list(UsbList::EngineDj);
+    assert!(state.transfer.usb.lists.engine_dj);
+    until(&mut state, "usb Engine DJ plan", |state| {
+        state
+            .transfer
+            .usb
+            .ready()
+            .is_some_and(|r| r.shown.lists.engine_dj)
+    });
+    assert!(state.transfer.usb.ready().unwrap().shown.lists.rekordbox);
+    state.toggle_usb_list(UsbList::EngineDj);
     state.toggle_usb_list(UsbList::Serato);
     let serato = |state: &State| matches!(state.transfer.usb.ready().map(|ready| &ready.shown), Some(shown) if shown.lists.serato);
     until(&mut state, "usb serato plan", serato);
@@ -674,6 +705,7 @@ fn every_view_draws_in_both_languages() {
         "usb",
         "usb-other",
         "usb-both",
+        "usb-engine",
         "usb-changed",
         "usb-changed-ask",
         "usb-nospace",

@@ -661,10 +661,7 @@ impl State {
         usb.resume = false;
         usb.replace_lists = false;
         usb.replace_tracks = false;
-        usb.lists = UsbLists {
-            rekordbox: true,
-            serato: false,
-        };
+        usb.lists = UsbLists::DEFAULT;
         usb.drives = DriveList::Ready(vec![stick.clone(), backup.clone()]);
         usb.drive = Some(stick.root.clone());
         let mut shown = sample_shown(&stick, usb.lists);
@@ -683,7 +680,10 @@ impl State {
                 usb.drive = Some(club.root.clone());
                 shown = sample_shown(&club, usb.lists);
                 shown.lists.serato = false;
-                shown.left_out = vec![(CoreList::Serato, LeftOut::OtherLibrary)];
+                shown.left_out = vec![
+                    (CoreList::Serato, LeftOut::OtherLibrary),
+                    (CoreList::EngineDj, LeftOut::OtherLibrary),
+                ];
                 shown.has_pioneer = true;
                 shown.new = 640;
                 shown.unchanged = 0;
@@ -708,6 +708,12 @@ impl State {
             }
             "usb-both" => {
                 usb.lists.serato = true;
+                if let UsbPlanState::Ready(r) = &mut usb.plan {
+                    r.shown.lists = usb.lists;
+                }
+            }
+            "usb-engine" => {
+                usb.lists.engine_dj = true;
                 if let UsbPlanState::Ready(r) = &mut usb.plan {
                     r.shown.lists = usb.lists;
                 }

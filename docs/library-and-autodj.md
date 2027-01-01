@@ -143,11 +143,13 @@ The last page shows the result for each file.
 
 1. Open **IMPORT AND EXPORT**, choose **EXPORT**, then **USB DRIVE**. Choose everything or select crates.
 2. Check the drive name and free space. Use **SEARCH AGAIN** if the drive is missing. SLKTR leaves out the system drive. A fixed external disk must be identified as USB.
-3. M3U8 playlists come with the music. Check **REKORDBOX XML**, **SERATO** or both for extra lists. An existing Serato library from another program disables **SERATO**. Rekordbox XML leaves the PIONEER folder alone.
+3. M3U8 playlists come with the music. Choose **REKORDBOX XML**, **SERATO** or **ENGINE DJ** under **Lists for**. Each choice is independent. An existing Serato or Engine DJ library that SLKTR did not create disables that choice. Rekordbox XML leaves the PIONEER folder alone.
 4. Open the counts under **CHECK** to see missing tracks, renamed files and tracks that older players may skip. SLKTR does not convert the music. FAT32 cannot hold a file of 4 GB or more.
 5. Choose **COPY**. **HIDE** leaves the copy running. After **CANCEL** or a disconnection, reconnect the same drive and choose **GO ON**.
 
 SLKTR reads your originals and checks each copy. It skips unchanged tracks and leaves earlier copies on the drive when you drop a crate. Keep changes made by another program unless you want to replace them. Replacing a track loses edits on the drive. SLKTR saves copies of replaced lists on the computer. Wait for **COPY COMPLETE** before ejecting the drive through your operating system.
+
+**Engine DJ is a test. No player has confirmed it yet. Try it before a gig.** The app leaves **ENGINE DJ** unchecked by default.
 
 ## Check your library
 

@@ -12,6 +12,7 @@ pub mod db;
 pub mod drop_files;
 pub mod exchange;
 pub mod health;
+pub mod i18n;
 pub mod importers;
 pub mod library;
 pub mod midi;

@@ -342,9 +342,11 @@ slktr-cli usb export E:/ --crate "Roots" --rekordbox --serato
 slktr-cli usb export E:/ --crate "Roots" --rekordbox --serato --apply
 ```
 
-Without `--crate`, the command selects everything. M3U8 is always included. Use `--replace-lists` or `--replace-tracks` only after reviewing changes on the drive. Replacing tracks loses edits made to those copies. Only the CLI offers `--engine-dj`. It creates an experimental database that no real player has confirmed. Use a spare drive.
+Without `--crate`, the command selects everything. M3U8 is always included. Use `--replace-lists` or `--replace-tracks` only after reviewing changes on the drive. Replacing tracks loses edits made to those copies. Use `--engine-dj` to opt in to experimental Engine DJ export.
 
-The assistant tool `slktr_usb_export` checks first. Its optional `lists` are `rekordbox` and `serato`. Copying needs `apply: true`. Replacing changed lists or tracks needs separate permission through `replace_lists` or `replace_tracks`.
+The assistant tool `slktr_usb_export` checks first. Its optional `lists` are `rekordbox`, `serato` and `engine_dj`. Copying needs `apply: true`. Replacing changed lists or tracks needs separate permission through `replace_lists` or `replace_tracks`.
+
+The CLI and assistant show this warning when you request Engine DJ, including in a dry run. **Engine DJ is a test. No player has confirmed it yet. Try it before a gig.** SLKTR skips Engine DJ if the drive has a library it did not create.
 
 ### Back up, import and export
 

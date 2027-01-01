@@ -7,6 +7,8 @@
 use super::transfer::{self, Session};
 use super::{OpError, OpResult};
 use crate::exchange::{LibraryExchange, export_library};
+use crate::i18n::TextKey;
+use crate::tooltips::Locale;
 use crate::usb_export::{
     Action, FileSystem, LeftOut, Missing, UsbDrive, UsbList, UsbOptions, UsbPlan, UsbProgress,
     UsbReport, UsbStep, UsbStop,
@@ -278,17 +280,21 @@ pub fn export_with(
         )
         .map_err(|stop| OpError::Failed(stop.text()))?;
     let mut report = UsbExportReport::planned(&plan);
-    if !args.apply {
-        return Ok(report);
+    if args.apply {
+        let backups = config.join("backups");
+        let done = engine.run(
+            &plan,
+            &backups,
+            &mut |progress| notes.progress(&progress),
+            cancelled,
+        );
+        report.finish(&done);
     }
-    let backups = config.join("backups");
-    let done = engine.run(
-        &plan,
-        &backups,
-        &mut |progress| notes.progress(&progress),
-        cancelled,
-    );
-    report.finish(&done);
+    if args.lists.contains(&UsbList::EngineDj) {
+        report
+            .warnings
+            .insert(0, TextKey::UsbEngineTrial.text(Locale::En).to_owned());
+    }
     Ok(report)
 }
 

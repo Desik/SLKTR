@@ -179,6 +179,8 @@ pub struct UsbPlan {
     /// The drive has a USB library of Rekordbox. It is not touched.
     pub has_pioneer: bool,
     pub serato_blocked: bool,
+    /// Why Engine DJ is unavailable on this drive, even when it was left unchecked.
+    pub engine_blocked: Option<LeftOut>,
     /// Tracks from earlier exports that are not in this one. They stay.
     pub earlier: usize,
     pub needed: u64,
@@ -367,8 +369,14 @@ pub fn plan_with(
 
     let mut left_out = Vec::new();
     let mut lists = Vec::new();
+    let engine = usable(root, UsbList::EngineDj, &old);
     for &list in &options.lists {
-        match usable(root, list, &old) {
+        let allowed = if list == UsbList::EngineDj {
+            engine
+        } else {
+            usable(root, list, &old)
+        };
+        match allowed {
             Ok(()) => lists.push(list),
             Err(reason) => left_out.push((list, reason)),
         }
@@ -380,6 +388,7 @@ pub fn plan_with(
         changed_lists: Vec::new(),
         left_out,
         serato_blocked: usable(root, UsbList::Serato, &old).is_err(),
+        engine_blocked: engine.err(),
         has_pioneer: root.join("PIONEER").symlink_metadata().is_ok(),
         earlier: 0,
         warnings: Warnings::default(),
@@ -644,7 +653,7 @@ fn usable(root: &Path, list: UsbList, old: &Manifest) -> Result<(), LeftOut> {
         UsbList::Serato if exists("_Serato_") && !old.serato => Err(LeftOut::OtherLibrary),
         UsbList::Serato => Ok(()),
         UsbList::EngineDj => {
-            if !exists("Engine Library") {
+            if plain_missing(root, "Engine Library") {
                 return Ok(());
             }
             match plain_metadata(root, ENGINE) {

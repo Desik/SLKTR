@@ -5,6 +5,7 @@
 ### USB drives
 
 - Copy music and M3U8 playlists to a USB drive. Add Rekordbox XML, Serato crates or both. Check space, changed names and player compatibility before copying. Resume after a stop without copying unchanged tracks again.
+- Try experimental Engine DJ playlists by selecting **ENGINE DJ**. SLKTR skips Engine DJ on drives with a library it did not create.
 
 ### Recording
 

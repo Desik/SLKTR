@@ -106,6 +106,7 @@ pub(super) struct UsbExportArgs {
 pub(super) enum UsbListArg {
     Rekordbox,
     Serato,
+    EngineDj,
 }
 
 impl UsbListArg {
@@ -113,6 +114,7 @@ impl UsbListArg {
         match self {
             Self::Rekordbox => UsbList::Rekordbox,
             Self::Serato => UsbList::Serato,
+            Self::EngineDj => UsbList::EngineDj,
         }
     }
 }
@@ -264,11 +266,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
         |description: &str| json!({"type": "integer", "minimum": 0, "description": description});
     let apply = || flag("Do it. Without this the call only tells what would happen.");
     let formats: Vec<&str> = EXPORT_FORMATS.iter().map(|(name, _)| *name).collect();
-    let list_names: Vec<&str> = USB_LISTS
-        .iter()
-        .filter(|(_, list)| *list != UsbList::EngineDj)
-        .map(|(name, _)| *name)
-        .collect();
+    let list_names: Vec<&str> = USB_LISTS.iter().map(|(name, _)| *name).collect();
     vec![
         tool(
             "slktr_library_health",
@@ -384,7 +382,8 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             Effect::Overwrite,
             false,
             "Copies the library, or some crates, with their music to a USB drive, with M3U8 \
-             playlists and optionally lists for Rekordbox or Serato. Only reads the \
+             playlists and optionally lists for Rekordbox, Serato or Engine DJ. Engine DJ is \
+             experimental. Show the user its warning when they request it. Only reads the \
              library, and SLKTR deletes nothing on the drive. Call it without `apply` first and \
              show the user `counts`, `changed_lists` and `left_out`. `changed_lists` exist with \
              contents SLKTR did not write: they stay as they are unless `replace_lists` is set, \
@@ -400,7 +399,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                     "lists": {
                         "type": "array",
                         "items": {"type": "string", "enum": list_names},
-                        "description": "More lists beside M3U8, which is always written.",
+                        "description": "More lists beside M3U8, which is always written. Choose engine_dj only when the user asks to try experimental Engine DJ export.",
                     },
                     "apply": apply(),
                     "replace_lists": flag("The user agreed to replace the lists in `changed_lists`; copies are saved on the computer first."),

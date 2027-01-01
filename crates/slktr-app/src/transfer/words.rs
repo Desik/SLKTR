@@ -6,6 +6,7 @@ use slktr_core::exchange::{
     Blocked, ExchangeFormat, Field, ImportSummary, KeepReason, TrackAction, TrackChange, Warning,
     WarningKind,
 };
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::Locale;
 
 pub(crate) fn pick<T>(locale: Locale, en: T, es: T) -> T {
@@ -656,13 +657,20 @@ pub(crate) fn list_name(locale: Locale, list: UsbList) -> &'static str {
     match list {
         UsbList::Rekordbox => "Rekordbox XML",
         UsbList::Serato => pick(locale, "Serato crates", "crates de Serato"),
-        UsbList::EngineDj => "",
+        UsbList::EngineDj => "Engine DJ",
     }
 }
 
 /// Why a kind of list stays off the drive.
 pub(crate) fn left_out(locale: Locale, list: UsbList, reason: LeftOut) -> String {
     match (list, reason) {
+        (UsbList::EngineDj, reason) => match reason {
+            LeftOut::OtherLibrary => TextKey::UsbEngineOtherLibrary,
+            LeftOut::InUse => TextKey::UsbEngineInUse,
+            LeftOut::Unreadable => TextKey::UsbEngineUnreadable,
+        }
+        .text(locale)
+        .to_owned(),
         (UsbList::Serato, LeftOut::OtherLibrary) => pick(
             locale,
             "Serato left out: this drive has its own _Serato_ folder.".to_owned(),

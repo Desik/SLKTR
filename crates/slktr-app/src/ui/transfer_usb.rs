@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::transfer::usb::{DriveList, UsbDone, UsbPage, UsbPlanState, UsbShown, UsbStopped};
+use slktr_core::i18n::TextKey;
 use slktr_core::usb_export::{UsbDrive, UsbList as CoreList, UsbStep, UsbStop};
 
 const USB_LINE_H: f32 = 32.0;
@@ -472,11 +473,12 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
 
     // Lists.
     let list_choice = |list: CoreList, caption: &str, key: &str| {
-        let blocked = list == CoreList::Serato && ready.is_some_and(|r| r.shown.serato_blocked());
+        let blocked = ready.is_some_and(|r| r.shown.blocks(list));
         let on = !blocked && usb.lists.has(list);
         let item = row()
             .key(format!("usb-list-{key}"))
             .role("checkbox")
+            .disabled(blocked)
             .label(caption.to_string())
             .checked(on)
             .focusable(!blocked)
@@ -521,6 +523,7 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
         choices([
             list_choice(CoreList::Rekordbox, "REKORDBOX XML", "rekordbox"),
             list_choice(CoreList::Serato, "SERATO", "serato"),
+            list_choice(CoreList::EngineDj, "ENGINE DJ", "engine-dj"),
         ]),
         Some((
             look.t("M3U8 is always included.", "M3U8 se incluye siempre."),
@@ -528,6 +531,15 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
         )),
     ));
     height += 32.0;
+    if usb.lists.engine_dj && !ready.is_some_and(|r| r.shown.blocks(CoreList::EngineDj)) {
+        height += 39.0;
+        page = page.child(amber_box(
+            p,
+            "usb-engine-trial",
+            TextKey::UsbEngineTrial.text(look.locale),
+            None,
+        ));
+    }
 
     // What the drive keeps for itself.
     if let Some(ready) = ready {
@@ -536,7 +548,10 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
             height += 39.0;
             page = page.child(amber_box(
                 p,
-                "usb-left-out",
+                match list {
+                    CoreList::EngineDj => "usb-engine-left-out",
+                    _ => "usb-left-out",
+                },
                 &words::left_out(look.locale, *list, *reason),
                 None,
             ));

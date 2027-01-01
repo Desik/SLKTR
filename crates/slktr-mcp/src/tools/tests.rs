@@ -168,6 +168,23 @@ fn usb_export_is_a_dry_run_by_default_and_applies_only_when_asked() {
     assert_eq!((&told["copied"], &told["lists"]), (&json!(0), &json!(0)));
     assert!(told["changed_lists"].as_array().unwrap().is_empty());
     assert_eq!(told["drive"]["file_system"], "exfat");
+    const ENGINE_WARNING: &str =
+        "Engine DJ is a test. No player has confirmed it yet. Try it before a gig.";
+    assert!(
+        !told["warnings"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(ENGINE_WARNING))
+    );
+    let experimental = call(json!({"crates": ["Set"], "lists": ["engine_dj"]}));
+    assert_eq!(experimental["dry_run"], true);
+    assert!(experimental["left_out"].as_array().unwrap().is_empty());
+    assert!(
+        experimental["warnings"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(ENGINE_WARNING))
+    );
     assert!(std::fs::read_dir(&lab.drive_root).unwrap().next().is_none());
 
     // Apply copies the music and writes the M3U8 playlist.
@@ -404,6 +421,15 @@ fn bad_arguments_and_rules_are_refused_before_anything_happens() {
 }
 
 #[test]
-fn experimental_usb_format_is_cli_only() {
-    assert!(serde_json::from_value::<transfer::UsbListArg>(json!("engine_dj")).is_err());
+fn experimental_usb_format_is_explicitly_listed_in_the_schema() {
+    let tool = definitions()
+        .into_iter()
+        .find(|tool| tool.name == "slktr_usb_export")
+        .unwrap();
+    assert!(
+        tool.input_schema["properties"]["lists"]["items"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("engine_dj"))
+    );
 }
