@@ -241,7 +241,7 @@ pub(crate) fn not_changed(locale: Locale, reason: &str) -> String {
         .rsplit_once("was not changed: ")
         .map_or(reason, |(_, reason)| reason);
     let (en, es) = match reason {
-        "it is on a deck" => ("on a deck", "en un plato"),
+        "it is on a deck" => ("on a deck", "en un deck"),
         "it is read-only or not a file" => ("read-only", "solo lectura"),
         "another program changed the file" => ("another program uses it", "otro programa lo usa"),
         "SLKTR cannot write cues into this kind of file" => ("not supported", "no compatible"),
@@ -311,7 +311,7 @@ fn left_name(locale: Locale, name: &str) -> String {
         return name.to_owned();
     }
     for (en, es) in [
-        (" on a deck", " en un plato"),
+        (" on a deck", " en un deck"),
         (" not found", " sin encontrar"),
     ] {
         if let Some(count) = name.strip_suffix(en) {
@@ -544,7 +544,7 @@ fn sentence(locale: Locale, warning: &Warning, shown: usize) -> String {
             let what = c(("hot cue", "hot cue"), ("hot cues", "hot cues"));
             en_es(
                 format!("{what} {are} kept, but the deck shows four."),
-                format!("{what} en reserva: el plato muestra cuatro."),
+                format!("{what} en reserva: el deck muestra cuatro."),
             )
         }
         RepeatedCueSlot => {

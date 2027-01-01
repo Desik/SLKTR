@@ -19,13 +19,13 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Haz clic en un control iluminado y pulsa la tecla que quieras asignarle.",
         )),
         Id::LayoutSingleDeck => Some(key(
-            "Diseño de un plato",
-            "Muestra un solo plato grande a la vez.",
+            "Diseño de un deck",
+            "Muestra un solo deck grande a la vez.",
             "\\",
         )),
         Id::LayoutDualDeck => Some(key(
-            "Diseño de dos platos",
-            "Muestra el plato A y el plato B uno al lado del otro.",
+            "Diseño de dos decks",
+            "Muestra el deck A y el deck B uno al lado del otro.",
             "\\",
         )),
         Id::ConsoleSelector => Some(tip(
@@ -34,7 +34,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::ConsoleMaster => Some(tip(
             "Consola de DJ",
-            "Muestra los controles del mezclador dispuestos para combinar dos platos.",
+            "Muestra los controles del mezclador dispuestos para combinar dos decks.",
         )),
         Id::ThemeToggle => Some(key(
             "Cambiar tema",
@@ -56,7 +56,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::MixToggle => Some(tip(
             "Mezcla automática",
-            "Activa o desactiva las transiciones automáticas entre los platos.",
+            "Activa o desactiva las transiciones automáticas entre los decks.",
         )),
         Id::MixNow => Some(tip("Mezclar ahora", "Mezcla con la siguiente pista ahora.")),
         Id::MixSettings => Some(tip(
@@ -133,7 +133,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Quita todas las pistas y crates de la biblioteca, pero conserva tus archivos de música.",
         )),
         Id::PresetMenu => Some(key(
-            "Preajustes de sonido",
+            "Presets de sonido",
             "Guarda o recupera un conjunto de ajustes de sonido.",
             "F7",
         )),
@@ -145,7 +145,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         // Decks
         Id::DeckPlay => Some(key(
             "Reproducir o pausar",
-            "Inicia o pausa la pista de este plato.",
+            "Inicia o pausa la pista de este deck.",
             "Space (A), K (B)",
         )),
         Id::DeckCue => Some(key(
@@ -155,7 +155,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckSync => Some(tip(
             "Sincronizar tempo",
-            "Iguala el tempo de este plato al del otro.",
+            "Iguala el tempo de este deck al del otro.",
         )),
         Id::DeckKeyLock => Some(tip(
             "Bloqueo de tonalidad",
@@ -163,11 +163,11 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckPitchFader => Some(tip(
             "Fader de pitch",
-            "Aumenta o reduce la velocidad de este plato.",
+            "Aumenta o reduce la velocidad de este deck.",
         )),
         Id::DeckPitchReset => Some(tip(
             "Restablecer pitch",
-            "Devuelve este plato a su velocidad normal.",
+            "Devuelve este deck a su velocidad normal.",
         )),
         Id::DeckPitchRange => Some(tip(
             "Rango de pitch",
@@ -175,12 +175,12 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckNudgeBack => Some(key(
             "Nudge hacia atrás",
-            "Mantén pulsado para frenar un momento el plato y alinear los beats.",
+            "Mantén pulsado para frenar un momento el deck y alinear los beats.",
             "[ (A), - (B)",
         )),
         Id::DeckNudgeForward => Some(key(
             "Nudge hacia adelante",
-            "Mantén pulsado para acelerar un momento el plato y alinear los beats.",
+            "Mantén pulsado para acelerar un momento el deck y alinear los beats.",
             "] (A), = (B)",
         )),
         Id::DeckBeatJumpBack => Some(key(
@@ -216,24 +216,24 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckInstantDoubles => Some(key(
             "Doble instantáneo",
-            "Copia esta pista y su posición al otro plato.",
+            "Copia esta pista y su posición al otro deck.",
             "Alt+Right (A), Alt+Left (B)",
         )),
         Id::DeckSourceFile => Some(tip(
             "Fuente de archivo",
-            "Reproduce archivos de música de tu biblioteca en este plato.",
+            "Reproduce archivos de música de tu biblioteca en este deck.",
         )),
         Id::DeckSourceLive => Some(tip(
             "Fuente en vivo",
-            "Envía un tocadiscos o reproductor conectado a través de este plato.",
+            "Envía un tocadiscos o reproductor conectado a través de este deck.",
         )),
         Id::DeckDvsMode => Some(tip(
             "Modo DVS",
-            "Muestra el modo actual de este plato. Haz clic para elegir INT, ABS, REL o THRU.",
+            "Muestra el modo actual de este deck. Haz clic para elegir INT, ABS, REL o THRU.",
         )),
         Id::DeckDvsInt => Some(tip(
             "Control interno",
-            "Controla este plato en la app, sin timecode.",
+            "Controla este deck en la app, sin timecode.",
         )),
         Id::DeckDvsAbs => Some(tip(
             "Timecode ABS",
@@ -245,11 +245,11 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckDvsThru => Some(tip(
             "Modo THRU",
-            "Reproduce el vinilo o reproductor conectado a este plato como audio normal.",
+            "Reproduce el vinilo o reproductor conectado a este deck como audio normal.",
         )),
         Id::DeckDvsCalibrate => Some(tip(
             "Calibrar timecode",
-            "Abre el osciloscopio de timecode y su calibración, o pulsa CAL en el aviso de la forma de onda cuando se pierde la señal. También puedes hacer clic en el medidor de señal de la segunda fila del plato.",
+            "Abre el osciloscopio de timecode y su calibración, o pulsa CAL en el aviso de la forma de onda cuando se pierde la señal. También puedes hacer clic en el medidor de señal de la segunda fila del deck.",
         )),
         Id::DeckDvsSignal => Some(tip(
             "Señal de timecode",
@@ -265,12 +265,12 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckHandoff => Some(key(
             "Pasar a la siguiente pista",
-            "Mezcla desde este plato a la siguiente pista ahora mismo.",
+            "Mezcla desde este deck a la siguiente pista ahora mismo.",
             "F3 (A), F4 (B)",
         )),
         Id::DeckLoadTrack => Some(key(
             "Cargar pista",
-            "Coloca la pista seleccionada de la biblioteca en este plato.",
+            "Coloca la pista seleccionada de la biblioteca en este deck.",
             "Enter",
         )),
         Id::DeckQuantize => Some(tip(
@@ -278,7 +278,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Alinea los CUE y los Loops con el beat más cercano.",
         )),
         Id::DeckTrimGain => Some(tip(
-            "Ajuste de nivel del plato",
+            "Ajuste de nivel del deck",
             "Ajusta cuán fuerte suena esta pista antes del aislador y los auriculares.",
         )),
         Id::DeckKnobGain => Some(tip(
@@ -287,11 +287,11 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::DeckKnobVol => Some(tip(
             "La perilla muestra el volumen",
-            "Usa esta perilla como volumen del plato, igual que A VOL o B VOL.",
+            "Usa esta perilla como volumen del deck, igual que A VOL o B VOL.",
         )),
         Id::DeckHiddenFader => Some(tip(
             "Fader de canal oculto y bajado",
-            "El volumen de este plato está bajado y su fader no está en pantalla. En los auriculares lo sigues oyendo a su nivel normal.",
+            "El volumen de este deck está bajado y su fader no está en pantalla. En los auriculares lo sigues oyendo a su nivel normal.",
         )),
         Id::DeckLiveRiaa => Some(tip(
             "Corrección fonográfica",
@@ -338,15 +338,15 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::MixerChannelCue => Some(tip(
             "CUE en auriculares",
-            "Escucha este plato en tus auriculares antes que el público.",
+            "Escucha este deck en tus auriculares antes que el público.",
         )),
         Id::MixerChannelFxPunch => Some(tip(
             "Mantener FX",
-            "Mantén pulsado para invertir un momento los efectos de este plato.",
+            "Mantén pulsado para invertir un momento los efectos de este deck.",
         )),
         Id::MixerChannelFxSend => Some(tip(
             "FX activados o desactivados",
-            "Elige si este plato pasa por los efectos.",
+            "Elige si este deck pasa por los efectos.",
         )),
         Id::MixerMasterGain => Some(tip(
             "Volumen maestro",
@@ -391,7 +391,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::MixerCueMix => Some(tip(
             "Mezcla CUE",
-            "Equilibra el plato en CUE y la mezcla principal en tus auriculares.",
+            "Equilibra el deck en CUE y la mezcla principal en tus auriculares.",
         )),
         Id::MixerSplitCue => Some(tip(
             "CUE dividido",
@@ -399,11 +399,11 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::MixerCrossfader => Some(tip(
             "Crossfader",
-            "Pasa del sonido del plato A al del plato B.",
+            "Pasa del sonido del deck A al del deck B.",
         )),
         Id::MixerCrossfaderCurve => Some(tip(
             "Curva del crossfader",
-            "Elige cuán brusco cambia el crossfader de un plato al otro.",
+            "Elige cuán brusco cambia el crossfader de un deck al otro.",
         )),
         // Library, crates, queue and sampler
         Id::LibrarySearch => Some(key(
@@ -422,12 +422,12 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
         )),
         Id::LibraryEnterTarget => Some(key(
             "Destino de ENTER",
-            "Elige qué plato carga la pista seleccionada al pulsar la tecla de carga. Haz clic para cambiar de plato.",
+            "Elige qué deck carga la pista seleccionada al pulsar la tecla de carga. Haz clic para cambiar de deck.",
             "Enter",
         )),
         Id::LibraryRelink => Some(tip(
             "Buscar los archivos que faltan",
-            "Elige la carpeta donde ahora está tu música. SLKTR busca cada pista faltante por su nombre de archivo.",
+            "Elige la carpeta donde ahora está tu música. SLKTR busca cada pista sin archivo por su nombre de archivo.",
         )),
         Id::LibraryBpmMultiplier => Some(tip(
             "BPM a la mitad o al doble",
@@ -595,8 +595,8 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Elige la forma del sonido de la sirena.",
         )),
         Id::FxPresetStepPill => Some(tip(
-            "Preajuste de efectos",
-            "Haz clic para elegir un preajuste. Usa el clic derecho o la rueda del ratón para cambiar de preajuste; Mayús+clic derecho vuelve al anterior.",
+            "Preset de efectos",
+            "Haz clic para elegir un preset. Usa el clic derecho o la rueda del ratón para cambiar de preset; Mayús+clic derecho vuelve al anterior.",
         )),
 
         // Footer and updates
@@ -817,8 +817,8 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Usa ASIO mediante el backend clásico del SDK de Steinberg. Pruébalo si un controlador no funciona con ASIO.",
         )),
         Id::DvsScopeDeckSelect => Some(tip(
-            "Plato del timecode",
-            "Elige la señal de timecode de qué plato quieres ver.",
+            "Deck del timecode",
+            "Elige la señal de timecode de qué deck quieres ver.",
         )),
         Id::DvsScopeFormatSelect => Some(tip(
             "Tipo de timecode",
@@ -841,7 +841,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Mide la señal de timecode y la configura por ti.",
         )),
         Id::DvsStickerLockSet => Some(tip(
-            "Fijar Sticker Lock",
+            "Marcar Sticker Lock",
             "Usa la posición actual del vinilo como punto cero del timecode ABS.",
         )),
         Id::DvsStickerLockReset => Some(tip(
@@ -854,7 +854,7 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Esc",
         )),
         Id::MidiLearnPresetPicker => Some(tip(
-            "Preajuste del controlador MIDI",
+            "Preset del controlador MIDI",
             "Carga un conjunto de asignaciones MIDI.",
         )),
         Id::MidiLearnPickupToggle => Some(tip(
@@ -902,8 +902,8 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Cierra SLKTR y detiene todo el audio.",
         )),
         Id::PresetReplace => Some(tip(
-            "Reemplazar preajuste de usuario",
-            "Al guardar se reemplaza el preajuste de sonido que guardaste antes. Cancelar lo conserva.",
+            "Reemplazar preset de usuario",
+            "Al guardar se reemplaza el preset de sonido que guardaste antes. Cancelar lo conserva.",
         )),
         Id::LanguageSelector => Some(tip(
             "Idioma de las ayudas emergentes",
@@ -918,12 +918,12 @@ pub(crate) fn es_spec(id: TooltipId) -> Option<TooltipSpec> {
             "Alterna entre silueta continua suave y barras verticales clásicas.",
         )),
         Id::WaveformColorPreset => Some(tip(
-            "Preajuste de color de onda",
+            "Preset de color de onda",
             "Elige la paleta de colores de 3 bandas y stems usada en las ondas de los decks.",
         )),
         Id::IsolatorMode => Some(tip(
             "Modo del aislador",
-            "Elige las bandas de sonido de los dos platos. System tiene cuatro bandas y el mayor realce, Club tiene cuatro bandas y Standard tiene tres bandas y un filtro.",
+            "Elige las bandas de sonido de los dos decks. System tiene cuatro bandas y el mayor realce, Club tiene cuatro bandas y Standard tiene tres bandas y un filtro.",
         )),
         Id::KeyNotation => Some(tip(
             "Notación de tonalidad",

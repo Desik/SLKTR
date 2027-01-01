@@ -287,9 +287,9 @@ fn preview(state: &State, p: &Palette) -> El {
             tr(
                 format!("Preview the {caption} colour"),
                 if index == 0 {
-                    "Ver el color del plato A"
+                    "Ver el color del deck A"
                 } else {
-                    "Ver el color del plato B"
+                    "Ver el color del deck B"
                 },
             ),
             None,
@@ -531,7 +531,7 @@ fn skin_section(state: &State, p: &Palette) -> El {
             .text_tooltip(
                 tr(
                     "Use the next skin file in the Custom card",
-                    "Usar el siguiente archivo de tema en la tarjeta Propio",
+                    "Usar el siguiente archivo de tema en la tarjeta Custom",
                 ),
                 None,
             ),

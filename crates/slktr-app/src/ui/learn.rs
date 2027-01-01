@@ -596,7 +596,7 @@ fn preset_picker(state: &State, p: &Palette) -> El {
             TooltipId::MidiLearnPresetPicker,
             tr(
                 format!("Choose controller mapping. Presets: {names}"),
-                format!("Elige la asignación del controlador. Preajustes: {names}"),
+                format!("Elige la asignación del controlador. Presets: {names}"),
             ),
         )
         .on_press(|state: &mut State| state.toggle_dropdown(crate::DropdownId::MidiPreset))

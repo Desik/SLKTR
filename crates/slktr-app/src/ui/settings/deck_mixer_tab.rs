@@ -785,7 +785,7 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
                 tr("Reset to default", "Restablecer"),
                 Some(tr(
                     "Restore the deck and mixer settings on this tab.",
-                    "Restaura los ajustes de platos y mezclador de esta pestaña.",
+                    "Restaura los ajustes de decks y mezclador de esta pestaña.",
                 )),
             ),
         ),

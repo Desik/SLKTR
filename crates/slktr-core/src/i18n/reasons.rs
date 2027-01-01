@@ -110,8 +110,8 @@ pub const REASONS: &[(&str, &str)] = &[
         "No se pudieron leer algunos archivos de audio.",
     ),
     ("Choose an entry to keep", "Elige qué entrada conservar"),
-    ("Deck A", "Plato A"),
-    ("Deck B", "Plato B"),
+    ("Deck A", "Deck A"),
+    ("Deck B", "Deck B"),
     ("the library", "la biblioteca"),
     ("the queue", "la cola"),
     ("crate '{0}'", "el crate «{0}»"),
@@ -167,7 +167,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "the id {0} is not allowed for a custom skin",
-        "un tema personalizado no puede usar el identificador {0}",
+        "un tema Custom no puede usar el identificador {0}",
     ),
     (
         "another file already uses the id {0}",
@@ -288,7 +288,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "this deck is already loading",
-        "este plato ya está cargando una pista",
+        "este deck ya está cargando una pista",
     ),
     (
         "audio retirement queue full; retry loading",
@@ -296,7 +296,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "No track loaded on source deck",
-        "no hay ninguna pista en el plato de origen",
+        "no hay ninguna pista en el deck de origen",
     ),
     ("Superseded deck load", "otra carga ocupó su lugar"),
     ("load superseded", "otra carga ocupó su lugar"),
@@ -451,7 +451,7 @@ pub const REASONS: &[(&str, &str)] = &[
         "el formato de audio {0} no es compatible",
     ),
     ("Audio engine running", "Motor de audio activo"),
-    ("PHONES OFF / SPLIT", "PHONES desactivado / dividido"),
+    ("PHONES OFF / SPLIT", "PHONES OFF / dividido"),
     ("Audio unavailable: {0}", "El audio no está disponible: {0}"),
     ("Silent output: {0}", "Salida sin sonido: {0}"),
     (
@@ -574,19 +574,19 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "MIDI preset {0} not found",
-        "no se encuentra el preajuste MIDI {0}",
+        "no se encuentra el preset MIDI {0}",
     ),
     (
         "MIDI preset {0} already exists",
-        "ya existe el preajuste MIDI {0}",
+        "ya existe el preset MIDI {0}",
     ),
     (
         "unsupported preset schema version {0}",
-        "SLKTR no admite la versión {0} de este preajuste",
+        "SLKTR no admite la versión {0} de este preset",
     ),
     (
         "invalid preset JSON: {0}",
-        "el archivo del preajuste no es válido: {0}",
+        "el archivo del preset no es válido: {0}",
     ),
     (
         "unsupported settings schema version {0}",
@@ -622,15 +622,15 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "Unknown sample preset",
-        "no se conoce ese preajuste de samples",
+        "no se conoce ese preset de samples",
     ),
     (
         "invalid sample kit JSON in {0}: {1}",
-        "el preajuste de samples {0} no es válido: {1}",
+        "el preset de samples {0} no es válido: {1}",
     ),
     (
         "unsupported sample kit schema version {0}",
-        "SLKTR no admite la versión {0} de este preajuste de samples",
+        "SLKTR no admite la versión {0} de este preset de samples",
     ),
     (
         "smart crate name cannot be empty",
@@ -1150,7 +1150,7 @@ pub const REASONS: &[(&str, &str)] = &[
         "Este SLKTR es demasiado antiguo y no indica {0}.",
     ),
     ("the dropout count", "el número de cortes"),
-    ("the ENTER deck", "el plato de ENTER"),
+    ("the ENTER deck", "el deck de ENTER"),
     ("the audio inputs", "las entradas de audio"),
     ("the mixer values", "los valores del mezclador"),
     ("the AutoDJ state", "el estado de AutoDJ"),
@@ -1161,11 +1161,11 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "Waiting for a deck to play.",
-        "Esperando a que suene un plato.",
+        "Esperando a que suene un deck.",
     ),
     (
         "The deck stopped playing. The time starts again from the start.",
-        "El plato dejó de sonar. El tiempo vuelve a empezar desde cero.",
+        "El deck dejó de sonar. El tiempo vuelve a empezar desde cero.",
     ),
     (
         "Waiting for a dropout while {0} plays. Keep it playing.",
@@ -1207,7 +1207,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "The deck has no input set.",
-        "El plato no tiene ninguna entrada elegida.",
+        "El deck no tiene ninguna entrada elegida.",
     ),
     (
         "No sound band knob is mapped to a controller.",
@@ -1248,11 +1248,11 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "The deck stopped playing, so the time could not be counted.",
-        "El plato dejó de sonar, así que no se pudo contar el tiempo.",
+        "El deck dejó de sonar, así que no se pudo contar el tiempo.",
     ),
     (
         "No deck played during the check.",
-        "Ningún plato sonó durante la comprobación.",
+        "Ningún deck sonó durante la comprobación.",
     ),
     (
         "The dropout count rose by {0}.",
@@ -1264,7 +1264,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "The deck stopped playing, so the check could not finish.",
-        "El plato dejó de sonar, así que no se pudo terminar la comprobación.",
+        "El deck dejó de sonar, así que no se pudo terminar la comprobación.",
     ),
     (
         "{0} is in the headphones after {1} seconds.",
@@ -1542,11 +1542,11 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "A deck started playing after the load.",
-        "Un plato empezó a sonar después de la carga.",
+        "Un deck empezó a sonar después de la carga.",
     ),
     (
         "The deck reported a load error.",
-        "El plato no pudo cargar la pista.",
+        "El deck no pudo cargar la pista.",
     ),
     (
         "The track loaded on {0} and nothing plays after {1} seconds.",
@@ -1558,7 +1558,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "The test tracks show as MISSING after {0} seconds.",
-        "Las pistas de prueba muestran AUSENTE después de {0} segundos.",
+        "Las pistas de prueba muestran SIN ARCHIVO después de {0} segundos.",
     ),
     (
         "The test tracks still show as found after {0} seconds.",
@@ -1679,7 +1679,7 @@ pub const REASONS: &[(&str, &str)] = &[
     ),
     (
         "a turntable connected to a deck input",
-        "un tocadiscos conectado a la entrada de un plato",
+        "un tocadiscos conectado a la entrada de un deck",
     ),
     (
         "a turntable on a line input",
@@ -1703,7 +1703,7 @@ mod tests {
     #[test]
     fn reasons_follow_the_language_and_keep_unknown_detail() {
         let text = reason("Deck A is playing after 2.5 seconds.");
-        assert_eq!(text.es, "Plato A suena después de 2.5 segundos.");
+        assert_eq!(text.es, "Deck A suena después de 2.5 segundos.");
         assert_eq!(text.en(), "Deck A is playing after 2.5 seconds.");
         // A reason inside a reason, and the system's own words after it.
         let text = reason(

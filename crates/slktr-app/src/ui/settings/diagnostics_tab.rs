@@ -1202,7 +1202,7 @@ fn runner(locale: Locale, p: &Palette, view: &View, assisted: &AssistedTestUiSta
             Some(tr(
                 "Close Settings to use the decks. The test keeps running; open Diagnostics to \
                      go on.",
-                "Cierra los ajustes para usar los platos. La prueba sigue; abre Diagnóstico \
+                "Cierra los ajustes para usar los decks. La prueba sigue; abre Diagnóstico \
                      para continuar.",
             )),
         ),

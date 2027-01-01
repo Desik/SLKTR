@@ -635,7 +635,7 @@ fn preset_section(state: &State, p: &Palette) -> El {
                     };
                     button_face(p, "settings-midi-delete", caption, armed)
                         .text_tooltip(
-                            tr("Delete this saved preset", "Borrar este preajuste guardado"),
+                            tr("Delete this saved preset", "Borrar este preset guardado"),
                             None,
                         )
                         .on_press(delete_preset)

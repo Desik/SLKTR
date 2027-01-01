@@ -2096,7 +2096,7 @@ pub(super) fn cues_question(state: &State) -> (String, String, String) {
         alone.push(format!(
             "{} {}",
             number(locale, on_deck),
-            pick(locale, "on a deck", "en un plato")
+            pick(locale, "on a deck", "en un deck")
         ));
     }
     if missing > 0 {

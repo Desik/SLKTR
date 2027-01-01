@@ -46,8 +46,8 @@ fn deck_name(deck: usize) -> &'static str {
 }
 
 /// The Spanish of [`deck_name`], for tooltips.
-fn plato(deck: usize) -> &'static str {
-    if deck == 0 { "plato A" } else { "plato B" }
+fn deck_es(deck: usize) -> &'static str {
+    if deck == 0 { "deck A" } else { "deck B" }
 }
 
 fn deck_accent(p: &Palette, deck: usize) -> Color {
@@ -401,7 +401,7 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
             .text_tooltip(
                 tr(
                     format!("Timecode on {}", deck_name(deck)),
-                    format!("Timecode en el {}", plato(deck)),
+                    format!("Timecode en el {}", deck_es(deck)),
                 ),
                 None,
             ),
@@ -558,7 +558,7 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
             caption,
             tr(
                 format!("{} lead-in {delta:+.1} s", deck_name(deck)),
-                format!("Lead-in del {}: {delta:+.1} s", plato(deck)),
+                format!("Lead-in del {}: {delta:+.1} s", deck_es(deck)),
             ),
             move |next| next.set_lead_in_seconds(next.lead_in_seconds() + delta),
             deck,
@@ -578,7 +578,7 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
                 ),
                 format!(
                     "Espera sin señal del {}: {sign}{HOLD_STEP_MS} ms",
-                    plato(deck)
+                    deck_es(deck)
                 ),
             ),
             move |next| {
@@ -615,7 +615,7 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
             )
             .h(20.0)
             .min_h(20.0)
-            .px(5.0)
+            .px(2.0)
             .tooltip(TooltipId::DvsStickerLockSet),
         )
         .child(
@@ -647,7 +647,7 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
             SignalLossPolicy::Stop,
             "STOP",
             "On signal loss, pause the deck",
-            "Sin señal, pone el plato en pausa",
+            "Sin señal, pone el deck en pausa",
         ),
     ]
     .map(|(policy, face, accessible, spanish)| {
@@ -732,7 +732,7 @@ fn tracking_card(state: &State, p: &Palette, deck: usize) -> El {
             },
         )
         .text_tooltip(
-            tr("Auto re-lock", "Vuelta automática"),
+            tr("Auto re-lock", "Detección automática"),
             Some(tr(
                 "Return to timecode by itself when the signal comes back.",
                 "Vuelve solo al timecode cuando regresa la señal.",

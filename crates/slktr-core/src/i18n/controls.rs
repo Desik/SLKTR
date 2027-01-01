@@ -17,7 +17,7 @@ pub fn control_name(id: ParamId) -> Text {
 
 /// The part that says which deck or pad, in Spanish, and the name after it.
 fn split(name: &str) -> (String, &str) {
-    for (english, spanish) in [("Deck A ", "Plato A: "), ("Deck B ", "Plato B: ")] {
+    for (english, spanish) in [("Deck A ", "Deck A: "), ("Deck B ", "Deck B: ")] {
         if let Some(rest) = name.strip_prefix(english) {
             return (spanish.to_owned(), rest);
         }
@@ -103,9 +103,9 @@ const NAMES: &[(&str, &str)] = &[
     ("Master gain", "Ganancia del Master"),
     ("Limiter ceiling", "Techo del limitador"),
     ("Tempo", "Tempo"),
-    ("Deck gain", "Ganancia del plato"),
-    ("Deck pitch", "Pitch del plato"),
-    ("Deck loop", "Loop del plato"),
+    ("Deck gain", "Ganancia del deck"),
+    ("Deck pitch", "Pitch del deck"),
+    ("Deck loop", "Loop del deck"),
     ("Input gain", "Ganancia de entrada"),
     ("Cue point", "Punto de Cue"),
     ("Loop A", "Loop A"),
@@ -121,7 +121,7 @@ const NAMES: &[(&str, &str)] = &[
     ("Crossfader curve", "Curva del crossfader"),
     ("Cue mix", "Mezcla de Cue"),
     ("Cue split mono", "Cue dividido en mono"),
-    ("Single deck mode", "Modo de un plato"),
+    ("Single deck mode", "Modo de un deck"),
     ("Input routing", "Ruta de la entrada"),
     ("Echo enabled", "Eco activado"),
     ("Reverb enabled", "Reverb activada"),

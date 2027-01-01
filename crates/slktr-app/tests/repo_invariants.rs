@@ -605,7 +605,7 @@ fn the_screen_code_has_no_text_in_one_language() {
                     .any(|pair| pair.iter().all(u8::is_ascii_lowercase));
                 let worded = fixed.contains(char::is_uppercase)
                     || fixed.trim().contains(char::is_whitespace);
-                // A switch says SÍ or NO in Spanish, however its word gets to the screen.
+                // Every switch takes its word from the catalog, however it gets to the screen.
                 let switch = ["ON", "OFF", "On", "Off"].contains(&text.as_str());
                 if switch || (!skipped && small && worded) {
                     faults.push(format!("{}:{line}: {call}({text:?})", path.display()));
@@ -616,6 +616,69 @@ fn the_screen_code_has_no_text_in_one_language() {
     assert!(
         faults.is_empty(),
         "give these a `TextKey`, or their Spanish beside them:\n{}",
+        faults.join("\n")
+    );
+}
+
+/// Desik chose other words for these. "Plato" stays for the part of the turntable that turns, and
+/// the old words still find their Settings page.
+#[test]
+fn dropped_spanish_words_do_not_return() {
+    const ANY_CASE: &[&str] = &[
+        "plato",
+        "platos",
+        "preajuste",
+        "preajustes",
+        "ausente",
+        "ausentes",
+        "valoración",
+        "auditoría",
+    ];
+    // The same words in small letters are normal Spanish.
+    const LABELS: &[&str] = &[
+        "FIJAR",
+        "ALTERNATIVA",
+        "CUMPLIR",
+        "SUPERADA",
+        "Superadas",
+        "FALLIDA",
+        "Fallidas",
+        "DUDOSA",
+        "Dudosas",
+        "Propio",
+        "PROPIO",
+        "Personalizado",
+        "NO EJECUTADA",
+        "UNITARIA",
+        "Vuelta automática",
+    ];
+    const PLATTER: &[&str] = &["Plato del deck", "Plato con timecode"];
+
+    let mut faults = Vec::new();
+    for name in ["slktr-core", "slktr-app", "slktr-hwtest", "slktr-ui"] {
+        visit_rs_files(
+            &app_root().join("crates").join(name).join("src"),
+            &mut |path, source| {
+                let lines: Vec<&str> = source.lines().collect();
+                for Literal { line, text, .. } in string_literals(source) {
+                    let search = lines[line - 1].contains("Search => (");
+                    if search || PLATTER.iter().any(|start| text.starts_with(start)) {
+                        continue;
+                    }
+                    let dropped = text
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|word| ANY_CASE.contains(&word.to_lowercase().as_str()))
+                        || LABELS.iter().any(|label| text.contains(label));
+                    if dropped {
+                        faults.push(format!("{}:{line}: {text:?}", path.display()));
+                    }
+                }
+            },
+        );
+    }
+    assert!(
+        faults.is_empty(),
+        "use the new words:\n{}",
         faults.join("\n")
     );
 }

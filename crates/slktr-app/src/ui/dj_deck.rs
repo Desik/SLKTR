@@ -822,9 +822,9 @@ fn dj_header_controls(state: &State, p: &Palette, deck: usize, accent: Color) ->
     let (double_tooltip, double_spanish) = if !can_double {
         ("Instant Double unavailable", "Instant Double no disponible")
     } else if deck == 0 {
-        ("Instant Double -> Deck B", "Instant Double -> plato B")
+        ("Instant Double -> Deck B", "Instant Double -> deck B")
     } else {
-        ("Instant Double -> Deck A", "Instant Double -> plato A")
+        ("Instant Double -> Deck A", "Instant Double -> deck A")
     };
     let double_colors = deck_button_colors(p, target_accent, double_active, !can_double);
     let mut double_button = slktr_ui::toggle::icon_tile_face(slktr_ui::toggle::IconTileSpec {
@@ -1008,15 +1008,15 @@ fn dvs_pill_help(mode: DvsMode, pill: DvsPill, signal: DvsSignal) -> (&'static s
         (DvsPill::Off | DvsPill::Active, _) => match mode {
             DvsMode::Int => (
                 "INT: SLKTR controls the deck",
-                "INT: SLKTR controla el plato",
+                "INT: SLKTR controla el deck",
             ),
             DvsMode::Abs => (
                 "ABS: the deck follows the needle position",
-                "ABS: el plato sigue la posición de la aguja",
+                "ABS: el deck sigue la posición de la aguja",
             ),
             DvsMode::Rel => (
                 "REL: the deck follows the record speed",
-                "REL: el plato sigue la velocidad del disco",
+                "REL: el deck sigue la velocidad del disco",
             ),
             DvsMode::Thru => (
                 "THRU: pass the record straight to the mixer",
@@ -1531,7 +1531,7 @@ fn dj_row2_toggles(
         tr("Tempo master", "Máster de tempo"),
         Some(tr(
             "Make this deck set the tempo that synced decks follow.",
-            "Este plato marca el tempo que siguen los platos sincronizados.",
+            "Este deck marca el tempo que siguen los decks sincronizados.",
         )),
     );
     sided(
@@ -3140,7 +3140,7 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
     .text_tooltip(
         tr(
             "Keep the current deck source (Esc)",
-            "Conservar la fuente actual del plato (Esc)",
+            "Conservar la fuente actual del deck (Esc)",
         ),
         None,
     )
@@ -3149,7 +3149,7 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
     let confirm = deck_drop_button(p, "source-switch-confirm", confirm_caption, accent, true)
         .label(TextKey::DeckConfirmSwitch.text(locale))
         .text_tooltip(
-            tr("Switch the deck source", "Cambiar la fuente del plato"),
+            tr("Switch the deck source", "Cambiar la fuente del deck"),
             None,
         )
         .on_press(|state: &mut State| state.confirm_pending_source_switch());

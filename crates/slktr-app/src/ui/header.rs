@@ -465,13 +465,13 @@ fn recessed_side_toggle(p: &Palette, state: &State, deck: usize) -> El {
         .key(format!("header-master-deck-{deck}-toggle"))
         .text_tooltip(
             if deck == 0 {
-                tr("Deck A side of Master", "Lado del plato A en el máster")
+                tr("Deck A side of Master", "Lado del deck A en el máster")
             } else {
-                tr("Deck B side of Master", "Lado del plato B en el máster")
+                tr("Deck B side of Master", "Lado del deck B en el máster")
             },
             Some(tr(
                 "Show this deck's effect sends or its isolator.",
-                "Muestra los envíos de efectos de este plato o su aislador.",
+                "Muestra los envíos de efectos de este deck o su aislador.",
             )),
         )
         .h(22.0)
@@ -583,7 +583,10 @@ fn right_group(state: &State, p: &Palette, c: bool) -> El {
                 &icons::LIBRARY,
                 state.library_visible,
                 p.deck_b,
-                72.,
+                match state.settings.locale {
+                    Locale::En => 72.,
+                    Locale::Es => 90.,
+                },
             )
             .keyed_tooltip(
                 ActionId::ToggleLibrary,

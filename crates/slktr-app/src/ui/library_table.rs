@@ -32,7 +32,7 @@ const HEADER_H: f32 = 26.0;
 const TABLE_PX: f32 = 8.0;
 const TABLE_GAP: f32 = 8.0;
 /// Shared column widths. Title and Artist split the remaining width 3:2.
-const STATUS_W: f32 = 68.0;
+const STATUS_W: f32 = 76.0;
 const BPM_W: f32 = 68.0;
 const KEY_W: f32 = 64.0;
 const TIME_W: f32 = 56.0;
@@ -43,6 +43,8 @@ const LOAD_W: f32 = 94.0;
 const COMPACT_TABLE_W: f32 = 700.0;
 const NARROW_TABLE_W: f32 = 600.0;
 const COMPACT_STATUS_W: f32 = 56.0;
+/// Room for SIN ARCHIVO.
+const COMPACT_STATUS_ES_W: f32 = 76.0;
 const COMPACT_BPM_W: f32 = 56.0;
 const COMPACT_KEY_W: f32 = 56.0;
 const COMPACT_LOAD_W: f32 = 80.0;
@@ -111,7 +113,10 @@ impl TableColumns {
         if available < COMPACT_TABLE_W {
             let show_key = available >= NARROW_TABLE_W;
             Self {
-                status_w: COMPACT_STATUS_W,
+                status_w: match state.settings.locale {
+                    Locale::En => COMPACT_STATUS_W,
+                    Locale::Es => COMPACT_STATUS_ES_W,
+                },
                 bpm_w: COMPACT_BPM_W,
                 key_w: show_key.then_some(COMPACT_KEY_W),
                 time_w: None,

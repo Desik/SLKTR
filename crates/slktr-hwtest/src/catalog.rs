@@ -39,14 +39,14 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Play a track on Deck A.",
-                    "Reproduce una pista en el plato A.",
+                    "Reproduce una pista en el deck A.",
                 ),
-                expected: t("Deck A is playing.", "El plato A está sonando."),
+                expected: t("Deck A is playing.", "El deck A está sonando."),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
                     t(
                         "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el plato A y pulsa PLAY.",
+                        "Carga una pista en el deck A y pulsa PLAY.",
                     ),
                     t(
                         "Check that the track is not paused.",
@@ -71,11 +71,11 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Keep Deck A playing the whole time.",
-                        "Mantén el plato A sonando todo el tiempo.",
+                        "Mantén el deck A sonando todo el tiempo.",
                     ),
                     t(
                         "Start this step again if the deck stops.",
-                        "Empieza este paso de nuevo si el plato se para.",
+                        "Empieza este paso de nuevo si el deck se para.",
                     ),
                     t(
                         "Stop waiting if you need to change something.",
@@ -86,18 +86,18 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Pause Deck A. SLKTR cannot change the sound buffer while a deck plays.",
-                    "Pon en pausa el plato A. SLKTR no puede cambiar el búfer de audio mientras suena un plato.",
+                    "Pon en pausa el deck A. SLKTR no puede cambiar el búfer de audio mientras suena un deck.",
                 ),
-                expected: t("Deck A is paused.", "El plato A está en pausa."),
+                expected: t("Deck A is paused.", "El deck A está en pausa."),
                 kind: StepKind::Do,
                 help: &[
                     t(
                         "Click PLAY on Deck A so it stops.",
-                        "Haz clic en PLAY en el plato A para que se pare.",
+                        "Haz clic en PLAY en el deck A para que se pare.",
                     ),
                     t(
                         "Set a LIVE deck to FILE.",
-                        "Pon en FILE el plato que esté en LIVE.",
+                        "Pon en FILE el deck que esté en LIVE.",
                     ),
                 ],
             },
@@ -118,7 +118,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Pause both decks first.",
-                        "Primero pon en pausa los dos platos.",
+                        "Primero pon en pausa los dos decks.",
                     ),
                     t(
                         "Check the sound buffer size in Settings -> Audio Routing.",
@@ -129,7 +129,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Play Deck A again. Then keep the computer busy until you hear a dropout or a gap. For example, start a video export.",
-                    "Reproduce el plato A de nuevo. Luego mantén ocupada la computadora hasta que oigas un corte o un hueco. Por ejemplo, empieza a exportar un vídeo.",
+                    "Reproduce el deck A de nuevo. Luego mantén ocupada la computadora hasta que oigas un corte o un hueco. Por ejemplo, empieza a exportar un vídeo.",
                 ),
                 expected: t(
                     "The dropout count rises when you hear a dropout.",
@@ -137,7 +137,7 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 kind: StepKind::Check(Check::NewDropouts),
                 help: &[
-                    t("Keep Deck A playing.", "Mantén el plato A sonando."),
+                    t("Keep Deck A playing.", "Mantén el deck A sonando."),
                     t(
                         "Start a video export or another heavy program.",
                         "Empieza a exportar un vídeo o abre otro programa pesado.",
@@ -173,18 +173,18 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Pause Deck A again. SLKTR cannot change the sound buffer while a deck plays.",
-                    "Pon en pausa el plato A otra vez. SLKTR no puede cambiar el búfer de audio mientras suena un plato.",
+                    "Pon en pausa el deck A otra vez. SLKTR no puede cambiar el búfer de audio mientras suena un deck.",
                 ),
-                expected: t("Deck A is paused.", "El plato A está en pausa."),
+                expected: t("Deck A is paused.", "El deck A está en pausa."),
                 kind: StepKind::Do,
                 help: &[
                     t(
                         "Click PLAY on Deck A so it stops.",
-                        "Haz clic en PLAY en el plato A para que se pare.",
+                        "Haz clic en PLAY en el deck A para que se pare.",
                     ),
                     t(
                         "Set a LIVE deck to FILE.",
-                        "Pon en FILE el plato que esté en LIVE.",
+                        "Pon en FILE el deck que esté en LIVE.",
                     ),
                 ],
             },
@@ -225,7 +225,7 @@ pub static TESTS: &[TestDef] = &[
         ),
         summary: t(
             "Checks that headphones still play a deck whose volume fader is at the bottom, while the speakers stay silent.",
-            "Comprueba que los auriculares siguen reproduciendo un plato con el fader de volumen abajo del todo, mientras los altavoces están en silencio.",
+            "Comprueba que los auriculares siguen reproduciendo un deck con el fader de volumen abajo del todo, mientras los altavoces están en silencio.",
         ),
         added_in: "0.2.2 Phase 1",
         minutes: 3,
@@ -234,11 +234,11 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Turn on Deck A's headphone button (the two headphone signs beside CUE MIX).",
-                    "Activa el botón de auriculares del plato A (los dos iconos de auriculares junto a CUE MIX).",
+                    "Activa el botón de auriculares del deck A (los dos iconos de auriculares junto a CUE MIX).",
                 ),
                 expected: t(
                     "Deck A is in the headphones.",
-                    "El plato A está en los auriculares.",
+                    "El deck A está en los auriculares.",
                 ),
                 kind: StepKind::Check(Check::HeadphoneCueOn(DeckId::A)),
                 help: &[
@@ -248,7 +248,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Turn CUE MIX to the left to hear more of the deck.",
-                        "Gira CUE MIX a la izquierda para oír más el plato.",
+                        "Gira CUE MIX a la izquierda para oír más el deck.",
                     ),
                     t(
                         "Check that your headphone output is chosen in Settings -> Audio Routing.",
@@ -259,18 +259,18 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Play a track on Deck A.",
-                    "Reproduce una pista en el plato A.",
+                    "Reproduce una pista en el deck A.",
                 ),
-                expected: t("Deck A is playing.", "El plato A está sonando."),
+                expected: t("Deck A is playing.", "El deck A está sonando."),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
                     t(
                         "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el plato A y pulsa PLAY.",
+                        "Carga una pista en el deck A y pulsa PLAY.",
                     ),
                     t(
                         "Check that Deck A is not paused.",
-                        "Comprueba que el plato A no está en pausa.",
+                        "Comprueba que el deck A no está en pausa.",
                     ),
                     t(
                         "Stop waiting if the track does not play.",
@@ -285,7 +285,7 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 expected: t(
                     "A VOL is at the bottom, so Deck A is silent.",
-                    "A VOL está abajo del todo, así que el plato A está en silencio.",
+                    "A VOL está abajo del todo, así que el deck A está en silencio.",
                 ),
                 kind: StepKind::Check(Check::VolumeSilent(DeckId::A)),
                 help: &[
@@ -306,7 +306,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Listen to the speakers while Deck A plays with A VOL at the bottom.",
-                    "Escucha los altavoces mientras suena el plato A con A VOL abajo del todo.",
+                    "Escucha los altavoces mientras suena el deck A con A VOL abajo del todo.",
                 ),
                 expected: t(
                     "The speakers are silent.",
@@ -315,7 +315,7 @@ pub static TESTS: &[TestDef] = &[
                 kind: StepKind::Ask {
                     question: t(
                         "Are the speakers silent, with no new echo or reverb from Deck A?",
-                        "¿Están en silencio los altavoces, sin eco ni reverb nuevos del plato A?",
+                        "¿Están en silencio los altavoces, sin eco ni reverb nuevos del deck A?",
                     ),
                     good: YesNo::Yes,
                 },
@@ -337,16 +337,16 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Listen in the headphones while Deck A plays with A VOL at the bottom.",
-                    "Escucha en los auriculares mientras suena el plato A con A VOL abajo del todo.",
+                    "Escucha en los auriculares mientras suena el deck A con A VOL abajo del todo.",
                 ),
                 expected: t(
                     "Deck A plays in the headphones.",
-                    "El plato A suena en los auriculares.",
+                    "El deck A suena en los auriculares.",
                 ),
                 kind: StepKind::Ask {
                     question: t(
                         "Do the headphones still play Deck A?",
-                        "¿Los auriculares siguen reproduciendo el plato A?",
+                        "¿Los auriculares siguen reproduciendo el deck A?",
                     ),
                     good: YesNo::Yes,
                 },
@@ -355,14 +355,14 @@ pub static TESTS: &[TestDef] = &[
                     t("Turn CUE MIX to the left.", "Gira CUE MIX a la izquierda."),
                     t(
                         "Check that Deck A's headphone button is on.",
-                        "Comprueba que el botón de auriculares del plato A está activado.",
+                        "Comprueba que el botón de auriculares del deck A está activado.",
                     ),
                 ],
             },
             Step {
                 text: t(
                     "Turn the knob at the top right of Deck A. The GAIN | VOL switch under it must be on GAIN.",
-                    "Gira la perilla de arriba a la derecha del plato A. El interruptor GAIN | VOL que está debajo debe estar en GAIN.",
+                    "Gira la perilla de arriba a la derecha del deck A. El interruptor GAIN | VOL que está debajo debe estar en GAIN.",
                 ),
                 expected: t(
                     "GAIN moves by at least 3 dB while A VOL stays at the bottom.",
@@ -412,17 +412,17 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Turn on Deck B's headphone button (the same signs beside CUE MIX) and play a track on Deck B.",
-                    "Activa el botón de auriculares del plato B (los mismos iconos junto a CUE MIX) y reproduce una pista en el plato B.",
+                    "Activa el botón de auriculares del deck B (los mismos iconos junto a CUE MIX) y reproduce una pista en el deck B.",
                 ),
                 expected: t(
                     "Deck B is playing in the headphones.",
-                    "El plato B está sonando en los auriculares.",
+                    "El deck B está sonando en los auriculares.",
                 ),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::B)),
                 help: &[
                     t(
                         "Load a track on Deck B and press PLAY.",
-                        "Carga una pista en el plato B y pulsa PLAY.",
+                        "Carga una pista en el deck B y pulsa PLAY.",
                     ),
                     t(
                         "Click the headphone sign on the right, beside CUE MIX.",
@@ -430,7 +430,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Turn CUE MIX towards the middle to hear both decks.",
-                        "Gira CUE MIX hacia el centro para oír los dos platos.",
+                        "Gira CUE MIX hacia el centro para oír los dos decks.",
                     ),
                 ],
             },
@@ -438,7 +438,7 @@ pub static TESTS: &[TestDef] = &[
                 text: t("Pull B VOL all the way down.", "Baja B VOL del todo."),
                 expected: t(
                     "B VOL is at the bottom, so Deck B is silent.",
-                    "B VOL está abajo del todo, así que el plato B está en silencio.",
+                    "B VOL está abajo del todo, así que el deck B está en silencio.",
                 ),
                 kind: StepKind::Check(Check::VolumeSilent(DeckId::B)),
                 help: &[
@@ -450,7 +450,7 @@ pub static TESTS: &[TestDef] = &[
                         "Pull the B VOL fader to the bottom.",
                         "Baja el fader B VOL hasta abajo del todo.",
                     ),
-                    t("Keep Deck B playing.", "Mantén el plato B sonando."),
+                    t("Keep Deck B playing.", "Mantén el deck B sonando."),
                 ],
             },
             Step {
@@ -460,12 +460,12 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 expected: t(
                     "The speakers are silent and Deck B plays in the headphones.",
-                    "Los altavoces están en silencio y el plato B suena en los auriculares.",
+                    "Los altavoces están en silencio y el deck B suena en los auriculares.",
                 ),
                 kind: StepKind::Ask {
                     question: t(
                         "Are the speakers silent, and do the headphones still play Deck B?",
-                        "¿Están en silencio los altavoces, y los auriculares siguen reproduciendo el plato B?",
+                        "¿Están en silencio los altavoces, y los auriculares siguen reproduciendo el deck B?",
                     ),
                     good: YesNo::Yes,
                 },
@@ -477,7 +477,7 @@ pub static TESTS: &[TestDef] = &[
                     t("Turn PHONES up a little.", "Sube un poco PHONES."),
                     t(
                         "Check that Deck B's headphone button is on.",
-                        "Comprueba que el botón de auriculares del plato B está activado.",
+                        "Comprueba que el botón de auriculares del deck B está activado.",
                     ),
                 ],
             },
@@ -498,7 +498,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "A yellow VOL on a deck means its volume is still down.",
-                        "Un VOL amarillo en un plato indica que su volumen sigue bajado.",
+                        "Un VOL amarillo en un deck indica que su volumen sigue bajado.",
                     ),
                 ],
             },
@@ -520,9 +520,9 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Play a track with steady bass on Deck A. Keep the speakers low.",
-                    "Reproduce en el plato A una pista con un bajo constante. Mantén los altavoces bajos.",
+                    "Reproduce en el deck A una pista con un bajo constante. Mantén los altavoces bajos.",
                 ),
-                expected: t("Deck A is playing.", "El plato A está sonando."),
+                expected: t("Deck A is playing.", "El deck A está sonando."),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
                     t(
@@ -531,7 +531,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Load it on Deck A and press PLAY.",
-                        "Cárgala en el plato A y pulsa PLAY.",
+                        "Cárgala en el deck A y pulsa PLAY.",
                     ),
                     t(
                         "Turn your speakers down before you start.",
@@ -601,7 +601,7 @@ pub static TESTS: &[TestDef] = &[
         title: t("Double-click on VOL", "Doble clic en VOL"),
         summary: t(
             "Checks that a double-click on VOL brings a silent deck back to 0 dB, and asks if the jump is acceptable.",
-            "Comprueba que un doble clic en VOL devuelve a 0 dB un plato en silencio, y pregunta si el salto es aceptable.",
+            "Comprueba que un doble clic en VOL devuelve a 0 dB un deck en silencio, y pregunta si el salto es aceptable.",
         ),
         added_in: "0.2.2 Phase 1",
         minutes: 2,
@@ -610,18 +610,18 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Play a track on Deck A.",
-                    "Reproduce una pista en el plato A.",
+                    "Reproduce una pista en el deck A.",
                 ),
-                expected: t("Deck A is playing.", "El plato A está sonando."),
+                expected: t("Deck A is playing.", "El deck A está sonando."),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
                     t(
                         "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el plato A y pulsa PLAY.",
+                        "Carga una pista en el deck A y pulsa PLAY.",
                     ),
                     t(
                         "Check that Deck A is not paused.",
-                        "Comprueba que el plato A no está en pausa.",
+                        "Comprueba que el deck A no está en pausa.",
                     ),
                     t(
                         "Stop waiting if the track does not play.",
@@ -632,17 +632,17 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Click GAIN | VOL (the switch under the knob at the top right of the deck) so it shows VOL.",
-                    "Haz clic en GAIN | VOL (el interruptor bajo la perilla de arriba a la derecha del plato) para que muestre VOL.",
+                    "Haz clic en GAIN | VOL (el interruptor bajo la perilla de arriba a la derecha del deck) para que muestre VOL.",
                 ),
                 expected: t(
                     "The deck shows VOL, not GAIN.",
-                    "El plato muestra VOL, no GAIN.",
+                    "El deck muestra VOL, no GAIN.",
                 ),
                 kind: StepKind::Do,
                 help: &[
                     t(
                         "Click GAIN | VOL at the top right of Deck A.",
-                        "Haz clic en GAIN | VOL, arriba a la derecha del plato A.",
+                        "Haz clic en GAIN | VOL, arriba a la derecha del deck A.",
                     ),
                     t("Check that it shows VOL.", "Comprueba que muestra VOL."),
                     t(
@@ -654,11 +654,11 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Turn the knob at the top right of the deck all the way left.",
-                    "Gira del todo a la izquierda la perilla de arriba a la derecha del plato.",
+                    "Gira del todo a la izquierda la perilla de arriba a la derecha del deck.",
                 ),
                 expected: t(
                     "The deck volume is at the bottom and silent.",
-                    "El volumen del plato está al mínimo y en silencio.",
+                    "El volumen del deck está al mínimo y en silencio.",
                 ),
                 kind: StepKind::Check(Check::VolumeSilent(DeckId::A)),
                 help: &[
@@ -679,14 +679,14 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Double-click VOL on the deck.",
-                    "Haz doble clic en VOL en el plato.",
+                    "Haz doble clic en VOL en el deck.",
                 ),
                 expected: t("The volume returns to 0 dB.", "El volumen vuelve a 0 dB."),
                 kind: StepKind::Check(Check::VolumeBackToNormal(DeckId::A)),
                 help: &[
                     t(
                         "Double-click the word VOL on the deck.",
-                        "Haz doble clic en la palabra VOL del plato.",
+                        "Haz doble clic en la palabra VOL del deck.",
                     ),
                     t(
                         "Check that GAIN | VOL shows VOL.",
@@ -738,7 +738,7 @@ pub static TESTS: &[TestDef] = &[
         title: t("Splitter cable", "Cable divisor"),
         summary: t(
             "Checks that a stereo splitter cable puts the main mix in one ear and the cued deck in the other.",
-            "Comprueba que un cable divisor estéreo pone la mezcla principal en un oído y el plato en preescucha en el otro.",
+            "Comprueba que un cable divisor estéreo pone la mezcla principal en un oído y el deck en preescucha en el otro.",
         ),
         added_in: "0.2.0",
         minutes: 2,
@@ -787,18 +787,18 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Choose OFF / SPLIT for your headphone outputs in Settings -> Audio Routing.",
-                        "Elige Desactivado / dividido para tus salidas de auriculares en Ajustes -> Ruteo de audio.",
+                        "Elige OFF / dividido para tus salidas de auriculares en Ajustes -> Ruteo de audio.",
                     ),
                 ],
             },
             Step {
                 text: t(
                     "Turn on Deck A's headphone button (the two headphone signs beside CUE MIX).",
-                    "Activa el botón de auriculares del plato A (los dos iconos de auriculares junto a CUE MIX).",
+                    "Activa el botón de auriculares del deck A (los dos iconos de auriculares junto a CUE MIX).",
                 ),
                 expected: t(
                     "Deck A is in the headphones.",
-                    "El plato A está en los auriculares.",
+                    "El deck A está en los auriculares.",
                 ),
                 kind: StepKind::Check(Check::HeadphoneCueOn(DeckId::A)),
                 help: &[
@@ -816,38 +816,38 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Play a track on Deck A.",
-                    "Reproduce una pista en el plato A.",
+                    "Reproduce una pista en el deck A.",
                 ),
-                expected: t("Deck A is playing.", "El plato A está sonando."),
+                expected: t("Deck A is playing.", "El deck A está sonando."),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
                     t(
                         "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el plato A y pulsa PLAY.",
+                        "Carga una pista en el deck A y pulsa PLAY.",
                     ),
-                    t("Turn A VOL up on Deck A.", "Sube A VOL en el plato A."),
+                    t("Turn A VOL up on Deck A.", "Sube A VOL en el deck A."),
                     t(
                         "Check that the crossfader is not fully on Deck B.",
-                        "Comprueba que el crossfader no está del todo en el plato B.",
+                        "Comprueba que el crossfader no está del todo en el deck B.",
                     ),
                 ],
             },
             Step {
                 text: t(
                     "Play a track on Deck B.",
-                    "Reproduce una pista en el plato B.",
+                    "Reproduce una pista en el deck B.",
                 ),
-                expected: t("Deck B is playing.", "El plato B está sonando."),
+                expected: t("Deck B is playing.", "El deck B está sonando."),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::B)),
                 help: &[
                     t(
                         "Load a track on Deck B and press PLAY.",
-                        "Carga una pista en el plato B y pulsa PLAY.",
+                        "Carga una pista en el deck B y pulsa PLAY.",
                     ),
-                    t("Turn B VOL up on Deck B.", "Sube B VOL en el plato B."),
+                    t("Turn B VOL up on Deck B.", "Sube B VOL en el deck B."),
                     t(
                         "Check that the crossfader is not fully on Deck A.",
-                        "Comprueba que el crossfader no está del todo en el plato A.",
+                        "Comprueba que el crossfader no está del todo en el deck A.",
                     ),
                 ],
             },
@@ -863,7 +863,7 @@ pub static TESTS: &[TestDef] = &[
                 kind: StepKind::Ask {
                     question: t(
                         "Is the main mix in the left ear and the cued deck in the right ear?",
-                        "¿Suena la mezcla principal en el oído izquierdo y el plato en preescucha en el derecho?",
+                        "¿Suena la mezcla principal en el oído izquierdo y el deck en preescucha en el derecho?",
                     ),
                     good: YesNo::Yes,
                 },
@@ -874,7 +874,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Check that only Deck A's headphone button is on.",
-                        "Comprueba que solo el botón de auriculares del plato A está activado.",
+                        "Comprueba que solo el botón de auriculares del deck A está activado.",
                     ),
                     t(
                         "Try the plugs the other way round if the sides are swapped.",
@@ -940,17 +940,17 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Play a track on Deck A.",
-                    "Reproduce una pista en el plato A.",
+                    "Reproduce una pista en el deck A.",
                 ),
                 expected: t(
                     "Deck A is playing through the chosen output.",
-                    "El plato A está sonando por la salida elegida.",
+                    "El deck A está sonando por la salida elegida.",
                 ),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
                     t(
                         "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el plato A y pulsa PLAY.",
+                        "Carga una pista en el deck A y pulsa PLAY.",
                     ),
                     t(
                         "Check that the chosen output is in use.",
@@ -975,11 +975,11 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Keep Deck A playing the whole time.",
-                        "Mantén el plato A sonando todo el tiempo.",
+                        "Mantén el deck A sonando todo el tiempo.",
                     ),
                     t(
                         "Start this step again if the deck stops.",
-                        "Empieza este paso de nuevo si el plato se para.",
+                        "Empieza este paso de nuevo si el deck se para.",
                     ),
                     t(
                         "Stop waiting if you need to change something.",
@@ -998,7 +998,7 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 kind: StepKind::Check(Check::NewDropouts),
                 help: &[
-                    t("Keep Deck A playing.", "Mantén el plato A sonando."),
+                    t("Keep Deck A playing.", "Mantén el deck A sonando."),
                     t(
                         "Start a video export or another heavy program.",
                         "Empieza a exportar un vídeo o abre otro programa pesado.",
@@ -1099,17 +1099,17 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Play a track on Deck A.",
-                    "Reproduce una pista en el plato A.",
+                    "Reproduce una pista en el deck A.",
                 ),
                 expected: t(
                     "Deck A is playing through System Default.",
-                    "El plato A está sonando por la salida predeterminada del sistema.",
+                    "El deck A está sonando por la salida predeterminada del sistema.",
                 ),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
                     t(
                         "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el plato A y pulsa PLAY.",
+                        "Carga una pista en el deck A y pulsa PLAY.",
                     ),
                     t(
                         "Check that System Default is the sound output.",
@@ -1138,7 +1138,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Keep Deck A playing the whole time.",
-                        "Mantén el plato A sonando todo el tiempo.",
+                        "Mantén el deck A sonando todo el tiempo.",
                     ),
                 ],
             },
@@ -1191,7 +1191,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Choose GAIN on both decks. The GAIN | VOL switch is under the knob at the top right of each deck.",
-                    "Elige GAIN en ambos platos. El interruptor GAIN | VOL está debajo de la perilla, arriba a la derecha de cada plato.",
+                    "Elige GAIN en ambos decks. El interruptor GAIN | VOL está debajo de la perilla, arriba a la derecha de cada deck.",
                 ),
                 expected: t(
                     "GAIN is selected, not VOL.",
@@ -1201,7 +1201,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Click GAIN | VOL on Deck A and on Deck B.",
-                        "Haz clic en GAIN | VOL en el plato A y en el plato B.",
+                        "Haz clic en GAIN | VOL en el deck A y en el deck B.",
                     ),
                     t(
                         "Check that both show GAIN.",
@@ -1216,7 +1216,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "On your controller, move the volume fader of Deck A from the bottom to the top. A VOL on screen must follow it. Press Tab to close the library if you do not see A VOL.",
-                    "En tu controlador, mueve el fader de volumen del plato A de abajo arriba. A VOL en pantalla debe seguirlo. Pulsa Tab para cerrar la biblioteca si no ves A VOL.",
+                    "En tu controlador, mueve el fader de volumen del deck A de abajo arriba. A VOL en pantalla debe seguirlo. Pulsa Tab para cerrar la biblioteca si no ves A VOL.",
                 ),
                 expected: t(
                     "A VOL moves from silent to 0 dB and GAIN does not move.",
@@ -1241,7 +1241,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "On your controller, move the volume fader of Deck B from the bottom to the top.",
-                    "En tu controlador, mueve el fader de volumen del plato B de abajo arriba.",
+                    "En tu controlador, mueve el fader de volumen del deck B de abajo arriba.",
                 ),
                 expected: t(
                     "B VOL moves from silent to 0 dB and GAIN does not move.",
@@ -1596,7 +1596,7 @@ pub static TESTS: &[TestDef] = &[
         title: t("Older mapping", "Asignación antigua"),
         summary: t(
             "Loads a mapping saved in 0.2.1 or earlier and checks that a control that set the deck level now moves A VOL.",
-            "Carga una asignación guardada en 0.2.1 o anterior y comprueba que un control que fijaba el nivel del plato ahora mueve A VOL.",
+            "Carga una asignación guardada en 0.2.1 o anterior y comprueba que un control que fijaba el nivel del deck ahora mueve A VOL.",
         ),
         added_in: "0.2.2 Phase 1",
         minutes: 5,
@@ -1630,7 +1630,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "On your controller, move the control that used to set the level of Deck A, from the bottom to the top. A VOL on screen must follow it. Press Tab to close the library if you do not see A VOL.",
-                    "En tu controlador, mueve de abajo arriba el control que antes fijaba el nivel del plato A. A VOL en pantalla debe seguirlo. Pulsa Tab para cerrar la biblioteca si no ves A VOL.",
+                    "En tu controlador, mueve de abajo arriba el control que antes fijaba el nivel del deck A. A VOL en pantalla debe seguirlo. Pulsa Tab para cerrar la biblioteca si no ves A VOL.",
                 ),
                 expected: t(
                     "A VOL moves from silent to 0 dB and GAIN does not move.",
@@ -1671,7 +1671,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Check a few buttons and knobs on each deck.",
-                        "Comprueba algunos botones y perillas de cada plato.",
+                        "Comprueba algunos botones y perillas de cada deck.",
                     ),
                     t(
                         "Turn an endless encoder and watch GAIN.",
@@ -1707,7 +1707,7 @@ pub static TESTS: &[TestDef] = &[
                     t("Open SLKTR again.", "Vuelve a abrir SLKTR."),
                     t(
                         "Wait until the decks appear.",
-                        "Espera hasta que aparezcan los platos.",
+                        "Espera hasta que aparezcan los decks.",
                     ),
                     t(
                         "Keep the old mapping loaded.",
@@ -1734,7 +1734,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Move the control that used to set the deck level.",
-                        "Mueve el control que antes fijaba el nivel del plato.",
+                        "Mueve el control que antes fijaba el nivel del deck.",
                     ),
                     t(
                         "Try an endless encoder and watch GAIN.",
@@ -1776,7 +1776,7 @@ pub static TESTS: &[TestDef] = &[
         title: t("Load button", "Botón de carga"),
         summary: t(
             "Checks that the controller's load button puts a track on the deck shown in the ENTER heading and does not start it.",
-            "Comprueba que el botón de carga del controlador pone una pista en el plato que indica el encabezado ENTER y no la inicia.",
+            "Comprueba que el botón de carga del controlador pone una pista en el deck que indica el encabezado ENTER y no la inicia.",
         ),
         added_in: "0.2.2 Phase 2",
         minutes: 3,
@@ -1785,14 +1785,14 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Open the library with both decks on screen.",
-                    "Abre la biblioteca con ambos platos en pantalla.",
+                    "Abre la biblioteca con ambos decks en pantalla.",
                 ),
                 expected: t("The library is open.", "La biblioteca está abierta."),
                 kind: StepKind::Do,
                 help: &[
                     t(
                         "Show the library and two decks.",
-                        "Muestra la biblioteca y dos platos.",
+                        "Muestra la biblioteca y dos decks.",
                     ),
                     t(
                         "Press Tab if the library is hidden.",
@@ -1800,16 +1800,16 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Choose the two-deck layout if you see one deck.",
-                        "Elige la distribución de dos platos si ves uno solo.",
+                        "Elige la distribución de dos decks si ves uno solo.",
                     ),
                 ],
             },
             Step {
                 text: t(
                     "Click ENTER (the heading above the load buttons in the library; click it to change the deck) until it shows Deck B.",
-                    "Haz clic en ENTER (el encabezado sobre los botones de carga de la biblioteca; haz clic en él para cambiar de plato) hasta que muestre el plato B.",
+                    "Haz clic en ENTER (el encabezado sobre los botones de carga de la biblioteca; haz clic en él para cambiar de deck) hasta que muestre el deck B.",
                 ),
-                expected: t("ENTER shows Deck B.", "ENTER muestra el plato B."),
+                expected: t("ENTER shows Deck B.", "ENTER muestra el deck B."),
                 kind: StepKind::Do,
                 help: &[
                     t(
@@ -1852,7 +1852,7 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 expected: t(
                     "The track loads on Deck B and does not start.",
-                    "La pista se carga en el plato B y no se inicia.",
+                    "La pista se carga en el deck B y no se inicia.",
                 ),
                 kind: StepKind::Check(Check::LoadButtonWaits),
                 help: &[
@@ -1862,11 +1862,11 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Check that ENTER still shows Deck B.",
-                        "Comprueba que ENTER sigue mostrando el plato B.",
+                        "Comprueba que ENTER sigue mostrando el deck B.",
                     ),
                     t(
                         "Check that both decks are paused.",
-                        "Comprueba que ambos platos están en pausa.",
+                        "Comprueba que ambos decks están en pausa.",
                     ),
                 ],
             },
@@ -1913,7 +1913,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "On your controller, put the volume fader of Deck B in the middle. Then, with the mouse, set B VOL on screen to 0 dB, all the way up. Press Tab to close the library if you do not see B VOL.",
-                    "En tu controlador, pon el fader de volumen del plato B en el centro. Luego, con el ratón, pon B VOL en pantalla a 0 dB, arriba del todo. Pulsa Tab para cerrar la biblioteca si no ves B VOL.",
+                    "En tu controlador, pon el fader de volumen del deck B en el centro. Luego, con el ratón, pon B VOL en pantalla a 0 dB, arriba del todo. Pulsa Tab para cerrar la biblioteca si no ves B VOL.",
                 ),
                 expected: t(
                     "The fader is in the middle on the controller and B VOL is 0 dB on screen.",
@@ -1953,14 +1953,14 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Wait until a deck starts playing.",
-                        "Espera hasta que un plato empiece a sonar.",
+                        "Espera hasta que un deck empiece a sonar.",
                     ),
                 ],
             },
             Step {
                 text: t(
                     "On your controller, move the volume fader of Deck B a little, without reaching the top.",
-                    "En tu controlador, mueve un poco el fader de volumen del plato B, sin llegar arriba del todo.",
+                    "En tu controlador, mueve un poco el fader de volumen del deck B, sin llegar arriba del todo.",
                 ),
                 expected: t(
                     "AutoDJ stays on and B VOL does not move.",
@@ -1982,7 +1982,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "On your controller, move the volume fader of Deck B all the way to the top.",
-                    "En tu controlador, mueve el fader de volumen del plato B hasta arriba del todo.",
+                    "En tu controlador, mueve el fader de volumen del deck B hasta arriba del todo.",
                 ),
                 expected: t(
                     "AutoDJ stops and B VOL follows the fader.",
@@ -2037,7 +2037,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Wait until a deck starts playing.",
-                        "Espera hasta que un plato empiece a sonar.",
+                        "Espera hasta que un deck empiece a sonar.",
                     ),
                     t(
                         "Check that your library has more tracks.",
@@ -2139,7 +2139,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "The 8-Fader Console preset moves MASTER from three controls.",
-                        "El preajuste 8-Fader Console mueve MASTER desde tres controles.",
+                        "El preset 8-Fader Console mueve MASTER desde tres controles.",
                     ),
                     t(
                         "Open the MIDI row at the bottom of the window.",
@@ -2247,7 +2247,7 @@ pub static TESTS: &[TestDef] = &[
         ),
         summary: t(
             "Plays a normal record on a LIVE deck with RIAA on and off, and asks about the tone, clicks and level.",
-            "Reproduce un vinilo normal en un plato LIVE con y sin RIAA, y pregunta por el tono, los chasquidos y el nivel.",
+            "Reproduce un vinilo normal en un deck LIVE con y sin RIAA, y pregunta por el tono, los chasquidos y el nivel.",
         ),
         added_in: "0.2.2 Phase 3",
         minutes: 5,
@@ -2256,11 +2256,11 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Set Deck A to LIVE (the FILE / LIVE button at the top of the deck) with your turntable input, with Enable DVS off.",
-                    "Pon el plato A en LIVE (botón FILE / LIVE en la parte superior del plato) con la entrada de tu tocadiscos y Activar DVS desactivado.",
+                    "Pon el deck A en LIVE (botón FILE / LIVE en la parte superior del deck) con la entrada de tu tocadiscos y Activar DVS desactivado.",
                 ),
                 expected: t(
                     "Deck A is on LIVE with your turntable input.",
-                    "El plato A está en LIVE con la entrada de tu tocadiscos.",
+                    "El deck A está en LIVE con la entrada de tu tocadiscos.",
                 ),
                 kind: StepKind::Do,
                 help: &[
@@ -2274,7 +2274,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Choose the input for Deck A in Settings -> Audio Routing.",
-                        "Elige la entrada del plato A en Ajustes -> Ruteo de audio.",
+                        "Elige la entrada del deck A en Ajustes -> Ruteo de audio.",
                     ),
                 ],
             },
@@ -2282,29 +2282,29 @@ pub static TESTS: &[TestDef] = &[
                 text: t("Play the record.", "Reproduce el vinilo."),
                 expected: t(
                     "Deck A is playing on LIVE.",
-                    "El plato A está reproduciendo en LIVE.",
+                    "El deck A está reproduciendo en LIVE.",
                 ),
                 kind: StepKind::Check(Check::LiveRunning(DeckId::A)),
                 help: &[
                     t("Start the turntable.", "Pon en marcha el tocadiscos."),
                     t(
                         "Check that Deck A shows LIVE.",
-                        "Comprueba que el plato A muestra LIVE.",
+                        "Comprueba que el deck A muestra LIVE.",
                     ),
                     t(
                         "Check the input for Deck A in Settings -> Audio Routing.",
-                        "Comprueba la entrada del plato A en Ajustes -> Ruteo de audio.",
+                        "Comprueba la entrada del deck A en Ajustes -> Ruteo de audio.",
                     ),
                 ],
             },
             Step {
                 text: t(
                     "Turn on RIAA (on a LIVE deck, between HPF and WIDTH).",
-                    "Activa RIAA (en un plato LIVE, entre HPF y WIDTH).",
+                    "Activa RIAA (en un deck LIVE, entre HPF y WIDTH).",
                 ),
                 expected: t(
                     "Deck A is on LIVE with RIAA on.",
-                    "El plato A está en LIVE con RIAA activado.",
+                    "El deck A está en LIVE con RIAA activado.",
                 ),
                 kind: StepKind::Check(Check::LiveWithRiaa {
                     deck: DeckId::A,
@@ -2317,7 +2317,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Check that Deck A shows LIVE.",
-                        "Comprueba que el plato A muestra LIVE.",
+                        "Comprueba que el deck A muestra LIVE.",
                     ),
                     t("Keep the record playing.", "Deja el vinilo sonando."),
                 ],
@@ -2354,7 +2354,7 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 expected: t(
                     "Deck A is on LIVE with RIAA off.",
-                    "El plato A está en LIVE con RIAA desactivado.",
+                    "El deck A está en LIVE con RIAA desactivado.",
                 ),
                 kind: StepKind::Check(Check::LiveWithRiaa {
                     deck: DeckId::A,
@@ -2368,7 +2368,7 @@ pub static TESTS: &[TestDef] = &[
                     t("Keep the record playing.", "Deja el vinilo sonando."),
                     t(
                         "Check that Deck A still shows LIVE.",
-                        "Comprueba que el plato A sigue mostrando LIVE.",
+                        "Comprueba que el deck A sigue mostrando LIVE.",
                     ),
                 ],
             },
@@ -2379,7 +2379,7 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 expected: t(
                     "Deck A is on LIVE with RIAA on.",
-                    "El plato A está en LIVE con RIAA activado.",
+                    "El deck A está en LIVE con RIAA activado.",
                 ),
                 kind: StepKind::Check(Check::LiveWithRiaa {
                     deck: DeckId::A,
@@ -2393,7 +2393,7 @@ pub static TESTS: &[TestDef] = &[
                     t("Keep the record playing.", "Deja el vinilo sonando."),
                     t(
                         "Check that Deck A still shows LIVE.",
-                        "Comprueba que el plato A sigue mostrando LIVE.",
+                        "Comprueba que el deck A sigue mostrando LIVE.",
                     ),
                 ],
             },
@@ -2471,7 +2471,7 @@ pub static TESTS: &[TestDef] = &[
         ),
         summary: t(
             "Unplugs the timecode interface in ABS and in REL, plugs it back into the same port, and checks that the deck follows the record again.",
-            "Desconecta la interfaz de timecode en ABS y en REL, la vuelve a conectar al mismo puerto y comprueba que el plato sigue de nuevo al vinilo.",
+            "Desconecta la interfaz de timecode en ABS y en REL, la vuelve a conectar al mismo puerto y comprueba que el deck sigue de nuevo al vinilo.",
         ),
         added_in: "0.2.2 Phase 3",
         minutes: 8,
@@ -2480,9 +2480,9 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Load a track on Deck A. Set Deck A to ABS (in the mode list at the top of the deck; first turn on Enable DVS in Settings -> DVS) and play the control record.",
-                    "Carga una pista en el plato A. Pon el plato A en ABS (lista de modos en la parte superior del plato; antes activa Activar DVS en Ajustes -> DVS) y reproduce el vinilo de control.",
+                    "Carga una pista en el deck A. Pon el deck A en ABS (lista de modos en la parte superior del deck; antes activa Activar DVS en Ajustes -> DVS) y reproduce el vinilo de control.",
                 ),
-                expected: t("Deck A follows the record.", "El plato A sigue al vinilo."),
+                expected: t("Deck A follows the record.", "El deck A sigue al vinilo."),
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
                     mode: DvsMode::Abs,
@@ -2494,7 +2494,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Choose ABS in the mode list on Deck A.",
-                        "Elige ABS en la lista de modos del plato A.",
+                        "Elige ABS en la lista de modos del deck A.",
                     ),
                     t(
                         "Start the control record and check the needle.",
@@ -2553,7 +2553,7 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 expected: t(
                     "Deck A follows the record again within 45 seconds.",
-                    "El plato A vuelve a seguir al vinilo en menos de 45 segundos.",
+                    "El deck A vuelve a seguir al vinilo en menos de 45 segundos.",
                 ),
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
@@ -2566,7 +2566,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Check that Deck A is still on ABS.",
-                        "Comprueba que el plato A siga en ABS.",
+                        "Comprueba que el deck A siga en ABS.",
                     ),
                     t("Try the step again.", "Repite el paso."),
                 ],
@@ -2574,11 +2574,11 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Switch Deck A to REL and keep the record turning.",
-                    "Cambia el plato A a REL y deja el vinilo girando.",
+                    "Cambia el deck A a REL y deja el vinilo girando.",
                 ),
                 expected: t(
                     "Deck A follows the record in REL.",
-                    "El plato A sigue al vinilo en REL.",
+                    "El deck A sigue al vinilo en REL.",
                 ),
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
@@ -2587,7 +2587,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Choose REL in the mode list on Deck A.",
-                        "Elige REL en la lista de modos del plato A.",
+                        "Elige REL en la lista de modos del deck A.",
                     ),
                     t(
                         "Keep the control record turning.",
@@ -2650,7 +2650,7 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 expected: t(
                     "Deck A follows the record again within 45 seconds.",
-                    "El plato A vuelve a seguir al vinilo en menos de 45 segundos.",
+                    "El deck A vuelve a seguir al vinilo en menos de 45 segundos.",
                 ),
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
@@ -2663,7 +2663,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Check that Deck A is still on REL.",
-                        "Comprueba que el plato A siga en REL.",
+                        "Comprueba que el deck A siga en REL.",
                     ),
                     t("Try the step again.", "Repite el paso."),
                 ],
@@ -2677,7 +2677,7 @@ pub static TESTS: &[TestDef] = &[
         title: t("LIVE unplugged", "LIVE desconectado"),
         summary: t(
             "Unplugs the interface of a LIVE deck and checks that it stays on LIVE, silent, and plays again by itself after you plug it in.",
-            "Desconecta la interfaz de un plato LIVE y comprueba que sigue en LIVE, en silencio, y que vuelve a sonar solo cuando la conectas.",
+            "Desconecta la interfaz de un deck LIVE y comprueba que sigue en LIVE, en silencio, y que vuelve a sonar solo cuando la conectas.",
         ),
         added_in: "0.2.2 Phase 3",
         minutes: 4,
@@ -2686,17 +2686,17 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Set Deck A to LIVE (the FILE / LIVE button at the top of the deck) and play a record.",
-                    "Pon el plato A en LIVE (botón FILE / LIVE en la parte superior del plato) y reproduce un vinilo.",
+                    "Pon el deck A en LIVE (botón FILE / LIVE en la parte superior del deck) y reproduce un vinilo.",
                 ),
                 expected: t(
                     "Deck A is playing on LIVE.",
-                    "El plato A está reproduciendo en LIVE.",
+                    "El deck A está reproduciendo en LIVE.",
                 ),
                 kind: StepKind::Check(Check::LiveRunning(DeckId::A)),
                 help: &[
                     t(
                         "Click LIVE at the top of Deck A.",
-                        "Haz clic en LIVE, arriba en el plato A.",
+                        "Haz clic en LIVE, arriba en el deck A.",
                     ),
                     t(
                         "Choose the turntable input in Settings -> Audio Routing.",
@@ -2708,11 +2708,11 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Unplug the interface. Leave the record playing and Deck A alone.",
-                    "Desconecta la interfaz. Deja el vinilo sonando y no toques el plato A.",
+                    "Desconecta la interfaz. Deja el vinilo sonando y no toques el deck A.",
                 ),
                 expected: t(
                     "The input of Deck A stops.",
-                    "La entrada del plato A se detiene.",
+                    "La entrada del deck A se detiene.",
                 ),
                 kind: StepKind::Check(Check::InterfaceGone(DeckId::A)),
                 help: &[
@@ -2730,27 +2730,27 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Look at Deck A while the interface is unplugged.",
-                    "Mira el plato A mientras la interfaz está desconectada.",
+                    "Mira el deck A mientras la interfaz está desconectada.",
                 ),
                 expected: t(
                     "Deck A stays on LIVE, silent, and waits for the interface.",
-                    "El plato A sigue en LIVE, en silencio, y espera a la interfaz.",
+                    "El deck A sigue en LIVE, en silencio, y espera a la interfaz.",
                 ),
                 kind: StepKind::Ask {
                     question: t(
                         "Did Deck A stay on LIVE and stay silent, without going to FILE?",
-                        "¿El plato A siguió en LIVE y en silencio, sin pasar a FILE?",
+                        "¿El deck A siguió en LIVE y en silencio, sin pasar a FILE?",
                     ),
                     good: YesNo::Yes,
                 },
                 help: &[
                     t(
                         "Check that Deck A still shows LIVE.",
-                        "Comprueba que el plato A sigue mostrando LIVE.",
+                        "Comprueba que el deck A sigue mostrando LIVE.",
                     ),
                     t(
                         "Check that no track started on Deck A.",
-                        "Comprueba que no arrancó ninguna pista en el plato A.",
+                        "Comprueba que no arrancó ninguna pista en el deck A.",
                     ),
                 ],
             },
@@ -2772,24 +2772,24 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Do not click anything on Deck A.",
-                        "No hagas clic en nada del plato A.",
+                        "No hagas clic en nada del deck A.",
                     ),
                 ],
             },
             Step {
                 text: t(
                     "Wait for Deck A to resume by itself.",
-                    "Espera a que el plato A se reanude solo.",
+                    "Espera a que el deck A se reanude solo.",
                 ),
                 expected: t(
                     "Deck A is running on LIVE again.",
-                    "El plato A vuelve a funcionar en LIVE.",
+                    "El deck A vuelve a funcionar en LIVE.",
                 ),
                 kind: StepKind::Check(Check::LiveRunning(DeckId::A)),
                 help: &[
                     t(
                         "Check that Deck A still shows LIVE.",
-                        "Comprueba que el plato A sigue mostrando LIVE.",
+                        "Comprueba que el deck A sigue mostrando LIVE.",
                     ),
                     t(
                         "Check the input in Settings -> Audio Routing.",
@@ -2802,7 +2802,7 @@ pub static TESTS: &[TestDef] = &[
                 ],
             },
             Step {
-                text: t("Listen to Deck A.", "Escucha el plato A."),
+                text: t("Listen to Deck A.", "Escucha el deck A."),
                 expected: t(
                     "The record sounds again, and you did not click anything.",
                     "El vinilo vuelve a sonar y no has hecho clic en nada.",
@@ -2810,7 +2810,7 @@ pub static TESTS: &[TestDef] = &[
                 kind: StepKind::Ask {
                     question: t(
                         "Did the record on Deck A come back by itself?",
-                        "¿El vinilo del plato A volvió a sonar solo?",
+                        "¿El vinilo del deck A volvió a sonar solo?",
                     ),
                     good: YesNo::Yes,
                 },
@@ -2821,7 +2821,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Check the volume fader and GAIN of Deck A.",
-                        "Comprueba el fader de volumen y GAIN del plato A.",
+                        "Comprueba el fader de volumen y GAIN del deck A.",
                     ),
                 ],
             },
@@ -2843,9 +2843,9 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Set Deck A to ABS (in the mode list at the top of the deck; first turn on Enable DVS in Settings -> DVS) and play the control record.",
-                    "Pon el plato A en ABS (lista de modos en la parte superior del plato; antes activa Activar DVS en Ajustes -> DVS) y reproduce el vinilo de control.",
+                    "Pon el deck A en ABS (lista de modos en la parte superior del deck; antes activa Activar DVS en Ajustes -> DVS) y reproduce el vinilo de control.",
                 ),
-                expected: t("Deck A follows the record.", "El plato A sigue al vinilo."),
+                expected: t("Deck A follows the record.", "El deck A sigue al vinilo."),
                 kind: StepKind::Check(Check::FollowsRecord {
                     deck: DeckId::A,
                     mode: DvsMode::Abs,
@@ -2857,7 +2857,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Choose ABS in the mode list on Deck A.",
-                        "Elige ABS en la lista de modos del plato A.",
+                        "Elige ABS en la lista de modos del deck A.",
                     ),
                     t(
                         "Start the control record and check the needle.",
@@ -2868,7 +2868,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Put the needle at your sticker and press MARK beside Sticker Lock. The button is in the deck's timecode window.",
-                    "Pon la aguja en tu adhesivo y pulsa FIJAR junto a Sticker Lock. El botón está en la ventana de timecode del plato.",
+                    "Pon la aguja en tu adhesivo y pulsa MARCAR junto a Sticker Lock. El botón está en la ventana de timecode del deck.",
                 ),
                 expected: t(
                     "STICKER LOCK is set at your sticker.",
@@ -2878,7 +2878,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Wait until the ring on the deck is solid.",
-                        "Espera hasta que el anillo del plato quede fijo.",
+                        "Espera hasta que el anillo del deck quede fijo.",
                     ),
                     t(
                         "Put the needle at the place you want.",
@@ -2886,7 +2886,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Press MARK beside Sticker Lock in the timecode window.",
-                        "Pulsa FIJAR junto a Sticker Lock en la ventana de timecode.",
+                        "Pulsa MARCAR junto a Sticker Lock en la ventana de timecode.",
                     ),
                 ],
             },
@@ -2987,7 +2987,7 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 expected: t(
                     "The command ends with all four files found and passed.",
-                    "El comando termina con los cuatro archivos encontrados y superados.",
+                    "El comando termina con los cuatro archivos encontrados y correctos.",
                 ),
                 kind: StepKind::Do,
                 help: &[
@@ -3045,7 +3045,7 @@ pub static TESTS: &[TestDef] = &[
         ),
         summary: t(
             "Loads a track with each method and checks that the deck loads it without starting, and that a playing deck asks first.",
-            "Carga una pista con cada método y comprueba que el plato la carga sin arrancar, y que un plato que está sonando pregunta primero.",
+            "Carga una pista con cada método y comprueba que el deck la carga sin arrancar, y que un deck que está sonando pregunta primero.",
         ),
         added_in: "0.2.2 Phase 2",
         minutes: 6,
@@ -3054,7 +3054,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "With both decks paused, load a different track with a double-click in the library.",
-                    "Con los dos platos en pausa, carga otra pista con doble clic en la biblioteca.",
+                    "Con los dos decks en pausa, carga otra pista con doble clic en la biblioteca.",
                 ),
                 expected: t(
                     "The track loads and does not play.",
@@ -3064,7 +3064,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Pause both decks first.",
-                        "Primero pon en pausa los dos platos.",
+                        "Primero pon en pausa los dos decks.",
                     ),
                     t(
                         "Double-click a track in the library.",
@@ -3072,14 +3072,14 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Choose a different track from the one on the deck.",
-                        "Elige una pista distinta de la que está en el plato.",
+                        "Elige una pista distinta de la que está en el deck.",
                     ),
                 ],
             },
             Step {
                 text: t(
                     "Load a different track by dragging it to a deck.",
-                    "Carga otra pista arrastrándola a un plato.",
+                    "Carga otra pista arrastrándola a un deck.",
                 ),
                 expected: t(
                     "The track loads and does not play.",
@@ -3089,12 +3089,12 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Drag a track from the library to a deck.",
-                        "Arrastra una pista de la biblioteca a un plato.",
+                        "Arrastra una pista de la biblioteca a un deck.",
                     ),
                     t("Choose a different track.", "Elige otra pista."),
                     t(
                         "Check that the deck does not start.",
-                        "Comprueba que el plato no arranca.",
+                        "Comprueba que el deck no arranca.",
                     ),
                 ],
             },
@@ -3116,7 +3116,7 @@ pub static TESTS: &[TestDef] = &[
                     t("Choose a different track.", "Elige otra pista."),
                     t(
                         "Check that Deck A does not start.",
-                        "Comprueba que el plato A no arranca.",
+                        "Comprueba que el deck A no arranca.",
                     ),
                 ],
             },
@@ -3138,7 +3138,7 @@ pub static TESTS: &[TestDef] = &[
                     t("Choose a different track.", "Elige otra pista."),
                     t(
                         "Check that Deck B does not start.",
-                        "Comprueba que el plato B no arranca.",
+                        "Comprueba que el deck B no arranca.",
                     ),
                 ],
             },
@@ -3159,7 +3159,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Check which deck the ENTER heading shows.",
-                        "Comprueba qué plato muestra el encabezado ENTER.",
+                        "Comprueba qué deck muestra el encabezado ENTER.",
                     ),
                     t("Choose a different track.", "Elige otra pista."),
                 ],
@@ -3181,7 +3181,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Choose load on Deck A or Deck B.",
-                        "Elige cargar en el plato A o en el plato B.",
+                        "Elige cargar en el deck A o en el deck B.",
                     ),
                     t("Choose a different track.", "Elige otra pista."),
                 ],
@@ -3199,33 +3199,33 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Drag a music file from the desktop to a deck.",
-                        "Arrastra un archivo de música desde el escritorio a un plato.",
+                        "Arrastra un archivo de música desde el escritorio a un deck.",
                     ),
                     t(
                         "Choose a file that is not already on the deck.",
-                        "Elige un archivo que no esté ya en el plato.",
+                        "Elige un archivo que no esté ya en el deck.",
                     ),
                     t(
                         "Check that the deck does not start.",
-                        "Comprueba que el plato no arranca.",
+                        "Comprueba que el deck no arranca.",
                     ),
                 ],
             },
             Step {
                 text: t(
                     "Play a track on Deck A.",
-                    "Reproduce una pista en el plato A.",
+                    "Reproduce una pista en el deck A.",
                 ),
-                expected: t("Deck A is playing.", "El plato A está sonando."),
+                expected: t("Deck A is playing.", "El deck A está sonando."),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
                     t(
                         "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el plato A y pulsa PLAY.",
+                        "Carga una pista en el deck A y pulsa PLAY.",
                     ),
                     t(
                         "Check that Deck A is not paused.",
-                        "Comprueba que el plato A no está en pausa.",
+                        "Comprueba que el deck A no está en pausa.",
                     ),
                     t(
                         "Stop waiting if the track does not play.",
@@ -3236,17 +3236,17 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Load a different track on Deck A and confirm LOAD when SLKTR asks.",
-                    "Carga otra pista en el plato A y confirma CARGAR cuando SLKTR pregunte.",
+                    "Carga otra pista en el deck A y confirma CARGAR cuando SLKTR pregunte.",
                 ),
                 expected: t(
                     "Deck A stops and the new track waits.",
-                    "El plato A se detiene y la pista nueva espera.",
+                    "El deck A se detiene y la pista nueva espera.",
                 ),
                 kind: StepKind::Check(Check::LoadedAndWaiting),
                 help: &[
                     t(
                         "Use any load method while Deck A plays.",
-                        "Usa cualquier método mientras suena el plato A.",
+                        "Usa cualquier método mientras suena el deck A.",
                     ),
                     t(
                         "Click LOAD in the question from SLKTR.",
@@ -3270,7 +3270,7 @@ pub static TESTS: &[TestDef] = &[
         ),
         summary: t(
             "Adds a small test folder, saves a hot cue on a test track, moves the folder, checks that its tracks show MISSING, and checks that RELINK brings them back with the hot cue.",
-            "Añade una carpeta pequeña de prueba, guarda un Hot Cue en una pista de prueba, mueve la carpeta, comprueba que sus pistas muestran AUSENTE y comprueba que BUSCAR ARCHIVOS las recupera con el Hot Cue.",
+            "Añade una carpeta pequeña de prueba, guarda un Hot Cue en una pista de prueba, mueve la carpeta, comprueba que sus pistas muestran SIN ARCHIVO y comprueba que BUSCAR ARCHIVOS las recupera con el Hot Cue.",
         ),
         added_in: "0.2.2 Phase 2",
         minutes: 6,
@@ -3304,11 +3304,11 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Load a test track on Deck A.",
-                    "Carga una pista de prueba en el plato A.",
+                    "Carga una pista de prueba en el deck A.",
                 ),
                 expected: t(
                     "The test track is on Deck A.",
-                    "La pista de prueba está en el plato A.",
+                    "La pista de prueba está en el deck A.",
                 ),
                 kind: StepKind::Do,
                 help: &[
@@ -3316,14 +3316,14 @@ pub static TESTS: &[TestDef] = &[
                         "Find the test tracks in the library.",
                         "Busca las pistas de prueba en la biblioteca.",
                     ),
-                    t("Load one on Deck A.", "Carga una en el plato A."),
+                    t("Load one on Deck A.", "Carga una en el deck A."),
                     t("Do not start it.", "No la arranques."),
                 ],
             },
             Step {
                 text: t(
                     "Click an empty hot cue on Deck A to save hot cue 1.",
-                    "Haz clic en un Hot Cue vacío del plato A para guardar el Hot Cue 1.",
+                    "Haz clic en un Hot Cue vacío del deck A para guardar el Hot Cue 1.",
                 ),
                 expected: t(
                     "Hot cue 1 is saved with the test track.",
@@ -3337,7 +3337,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Click an empty hot cue on Deck A.",
-                        "Haz clic en un Hot Cue vacío del plato A.",
+                        "Haz clic en un Hot Cue vacío del deck A.",
                     ),
                     t(
                         "Hot cue 1 is one of the four numbered boxes.",
@@ -3377,13 +3377,13 @@ pub static TESTS: &[TestDef] = &[
                 ),
                 expected: t(
                     "The test tracks show MISSING.",
-                    "Las pistas de prueba muestran AUSENTE.",
+                    "Las pistas de prueba muestran SIN ARCHIVO.",
                 ),
                 kind: StepKind::Check(Check::TestTracksMissing),
                 help: &[
                     t(
                         "Look for MISSING beside the test tracks.",
-                        "Busca AUSENTE junto a las pistas de prueba.",
+                        "Busca SIN ARCHIVO junto a las pistas de prueba.",
                     ),
                     t(
                         "Wait for the library to finish loading.",
@@ -3398,7 +3398,7 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Click RELINK beside a test track that shows MISSING, and choose the moved test folder.",
-                    "Haz clic en BUSCAR ARCHIVOS junto a una pista de prueba que muestre AUSENTE y elige la carpeta de prueba que se movió.",
+                    "Haz clic en BUSCAR ARCHIVOS junto a una pista de prueba que muestre SIN ARCHIVO y elige la carpeta de prueba que se movió.",
                 ),
                 expected: t(
                     "The test tracks are found again.",
@@ -3433,7 +3433,7 @@ pub static TESTS: &[TestDef] = &[
                 help: &[
                     t(
                         "Check that the test tracks are no longer MISSING.",
-                        "Comprueba que las pistas de prueba ya no muestran AUSENTE.",
+                        "Comprueba que las pistas de prueba ya no muestran SIN ARCHIVO.",
                     ),
                     t(
                         "Check that hot cue 1 is still saved.",
@@ -3544,14 +3544,14 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Set a deck to LIVE (the FILE / LIVE button at the top of the deck) or turn on MIC.",
-                    "Pon un plato en LIVE (el botón FILE / LIVE en la parte superior del plato) o activa MIC.",
+                    "Pon un deck en LIVE (el botón FILE / LIVE en la parte superior del deck) o activa MIC.",
                 ),
                 expected: t("macOS asks for the microphone.", "macOS pide el micrófono."),
                 kind: StepKind::Do,
                 help: &[
                     t(
                         "Click LIVE at the top of a deck and choose an input.",
-                        "Haz clic en LIVE en la parte superior de un plato y elige una entrada.",
+                        "Haz clic en LIVE en la parte superior de un deck y elige una entrada.",
                     ),
                     t(
                         "Or turn on MIC in the top bar.",
@@ -3665,14 +3665,14 @@ pub static TESTS: &[TestDef] = &[
             Step {
                 text: t(
                     "Play a track on Deck A.",
-                    "Reproduce una pista en el plato A.",
+                    "Reproduce una pista en el deck A.",
                 ),
-                expected: t("Deck A plays sound.", "El plato A reproduce sonido."),
+                expected: t("Deck A plays sound.", "El deck A reproduce sonido."),
                 kind: StepKind::Check(Check::DeckPlaying(DeckId::A)),
                 help: &[
                     t(
                         "Load a track on Deck A and press PLAY.",
-                        "Carga una pista en el plato A y pulsa PLAY.",
+                        "Carga una pista en el deck A y pulsa PLAY.",
                     ),
                     t(
                         "Choose an output in Settings -> Audio Routing.",
@@ -3680,7 +3680,7 @@ pub static TESTS: &[TestDef] = &[
                     ),
                     t(
                         "Check that Deck A is not paused.",
-                        "Comprueba que el plato A no está en pausa.",
+                        "Comprueba que el deck A no está en pausa.",
                     ),
                 ],
             },
