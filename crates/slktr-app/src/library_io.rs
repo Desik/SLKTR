@@ -125,6 +125,21 @@ pub(crate) fn check_files(paths: Vec<PathBuf>) -> std::io::Result<Receiver<Vec<P
     Ok(receiver)
 }
 
+/// Finds the newest backups on a thread of its own. A network folder that does not answer can take
+/// a long time, and a save must not wait for it.
+pub(crate) fn list_backups(
+    config: PathBuf,
+    folders: Vec<PathBuf>,
+) -> std::io::Result<Receiver<Vec<BackupFile>>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("slktr-backup-list".into())
+        .spawn(move || {
+            let _ = sender.send(recent(&config, &folders, 5));
+        })?;
+    Ok(receiver)
+}
+
 /// The `path_cache_key` of a track that was heard, and when in Unix seconds.
 pub(crate) type Play = (String, i64);
 
@@ -144,8 +159,6 @@ pub(crate) enum LibraryJob {
     },
     /// The UI applied that candidate.
     AdoptReload(u64),
-    /// Find the newest backups of this config folder, also in these folders.
-    ListBackups(PathBuf, Vec<PathBuf>),
     MaintenanceReady,
     Maintenance(MaintenanceJob),
     Barrier,
@@ -163,7 +176,6 @@ pub(crate) enum LibraryResult {
         token: u64,
         result: Result<Box<LibrarySnapshot>, String>,
     },
-    Backups(Vec<BackupFile>),
     MaintenanceReady,
     Maintenance(MaintenanceResult),
     Barrier,
@@ -275,9 +287,6 @@ impl LibraryWorker {
                                 lock(store).baseline = loaded;
                             }
                             continue;
-                        }
-                        LibraryJob::ListBackups(config, folders) => {
-                            LibraryResult::Backups(recent(&config, &folders, 5))
                         }
                         LibraryJob::MaintenanceReady => LibraryResult::MaintenanceReady,
                         LibraryJob::Maintenance(job) => {

@@ -291,6 +291,9 @@ impl State {
     }
 
     pub(crate) fn import_portable_settings(&mut self, tx: &mut Tx) {
+        if self.settings_import_must_wait() {
+            return;
+        }
         let options = FileDialogOptions {
             title: TextKey::DialogImportSettings
                 .text(self.settings.locale)
@@ -360,7 +363,19 @@ impl State {
         }
     }
 
-    fn read_portable_settings(&mut self, path: &Path) {
+    /// A restore can replace the settings too. The file dialog may have been open when it started.
+    fn settings_import_must_wait(&mut self) -> bool {
+        let wait = self.library_writes_paused();
+        if wait {
+            self.status = TextKey::MessageWaitForTheCurrentLibraryJob.into();
+        }
+        wait
+    }
+
+    pub(crate) fn read_portable_settings(&mut self, path: &Path) {
+        if self.settings_import_must_wait() {
+            return;
+        }
         let imported = read_portable_file(path)
             .and_then(|bundle| import_into_config_dir(&config_dir(), &bundle));
         match imported {

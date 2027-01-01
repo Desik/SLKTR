@@ -303,3 +303,34 @@ fn a_play_count_goes_out_and_never_comes_back() {
         }
     }
 }
+
+/// SLKTR makes no such cue, but a library can hold one. It must not stop the export.
+#[test]
+fn a_cue_before_the_start_moves_to_the_start() {
+    let mut lab = Lab::new();
+    lab.merge(&lab.songs("a.xml", &["one.mp3"]));
+    let path = lab.song("one.mp3");
+    let mut cache = lab.db.load().unwrap().analysis;
+    let mut analysis = cache.get(&path).unwrap().clone();
+    analysis.hot_cues[0].position_seconds = -0.25;
+    cache.insert_analysis(path, analysis);
+    let mut next = lab.db.load().unwrap();
+    let before = next.clone();
+    next.analysis = cache;
+    lab.db.sync(&before, &next).unwrap();
+    lab.run(
+        "UPDATE tracks SET saved_loops_json =
+         replace(saved_loops_json, '\"start\":', '\"start\":-')",
+    );
+    for (format, file) in [
+        (ExchangeFormat::Rekordbox, "out.xml"),
+        (ExchangeFormat::Traktor, "out.nml"),
+    ] {
+        let everything = ExportSelection::Everything;
+        let exchange = export_library(&lab.db, "SLKTR", &everything, &|| false).unwrap();
+        assert_eq!(exchange.tracks[0].cues[0].position, 0.0);
+        assert_eq!(exchange.tracks[0].loops[0].start, 0.0);
+        let target = target(format, lab.dir.0.join(file));
+        run_export(&exchange, &target, &[], &lab.dir.0.join("backups")).unwrap();
+    }
+}

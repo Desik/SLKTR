@@ -69,6 +69,7 @@ pub use model::{
     LibraryExchange, PlayHistory, SavedLoop, SavedLoops, SourceInfo, TempoMarker,
     grid_from_markers, markers_from_grid,
 };
+pub(crate) use plan::collect_keys;
 pub use plan::{
     ImportMode, ImportOptions, ImportPreview, ImportSummary, KeepReason, RemovalBlock, TrackAction,
     TrackChange, library_hosts, preview_import,

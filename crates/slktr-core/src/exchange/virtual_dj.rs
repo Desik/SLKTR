@@ -106,6 +106,7 @@ struct ListNode {
     children: Vec<ListNode>,
 }
 
+#[derive(Debug, PartialEq)]
 enum Problem {
     /// None of the folders that VirtualDJ keeps its lists in.
     NoFolder,
@@ -716,4 +717,33 @@ fn tempo(attributes: &Attributes, warnings: &mut Warnings) -> Option<f64> {
         warnings.add(WarningKind::InvalidBpm, text);
     }
     bpm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// The folders appear only when the check asks about them, so a look before it finds nothing.
+    #[test]
+    fn a_list_folder_is_checked_before_it_is_opened() {
+        let home = std::env::temp_dir().join(format!("slktr-vdj-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let asked = RefCell::new(0);
+        let (lists, problems) = list_tree(&home.join("database.xml"), &|folder| {
+            *asked.borrow_mut() += 1;
+            fs::create_dir_all(folder).unwrap();
+            false
+        });
+        assert!(lists.is_empty());
+        assert_eq!(asked.into_inner(), LIST_FOLDERS.len());
+        assert!(
+            problems
+                .iter()
+                .all(|problem| *problem == Problem::Elsewhere)
+        );
+        assert_eq!(problems.len(), LIST_FOLDERS.len());
+        fs::remove_dir_all(&home).unwrap();
+    }
 }

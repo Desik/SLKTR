@@ -20,6 +20,7 @@ use slktr_ui::scrollbar::ScrollBarState;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 #[derive(Default)]
 pub(crate) struct Care {
@@ -28,6 +29,8 @@ pub(crate) struct Care {
     pub backups: Option<Vec<BackupFile>>,
     /// Look the backups up again when the Backup page shows.
     pub backups_stale: bool,
+    /// The search that runs now. Only one runs at a time, because a drive may never answer.
+    backup_search: Option<Receiver<Vec<BackupFile>>>,
     backup_page_open: bool,
     pub last_scan: String,
     scan: Option<list::ScanResults>,

@@ -302,3 +302,11 @@ fn a_cancelled_read_ends() {
     let error = apple_music::read(&path, &|| true).unwrap_err();
     assert!(error.contains("cancelled"));
 }
+
+#[test]
+fn a_library_over_the_track_limit_is_refused() {
+    let tracks = |count: u32| -> String { (1..=count).map(|id| file(id, "x")).collect() };
+    assert!(read(library(&tracks(1_000), "")).is_ok());
+    let error = read(library(&tracks(1_001), "")).unwrap_err();
+    assert_eq!(error, "The Apple Music library has too many tracks.");
+}

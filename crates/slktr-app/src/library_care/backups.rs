@@ -1,6 +1,6 @@
 //! Making, listing and restoring backups.
 use super::*;
-use crate::library_io::LibraryJob;
+use crate::library_io::list_backups;
 use slktr_core::backup::{self, BackupPreview};
 use slktr_core::i18n::{TextKey, say};
 use slktr_core::track_meta::path_cache_key;
@@ -15,25 +15,35 @@ pub(crate) fn add_backup_folder(folders: &mut Vec<PathBuf>, folder: PathBuf) {
 }
 
 impl State {
-    /// Asks the worker for the newest backups when the Backup page opens, and again after a job.
-    /// Its answer comes back through the poll loop.
+    /// Looks for the newest backups when the Backup page opens, and again after a job.
     pub(crate) fn refresh_recent_backups(&mut self) {
+        if let Some(search) = &self.care.backup_search {
+            let found = search.try_recv();
+            if found != Err(TryRecvError::Empty) {
+                self.care.backups = Some(found.unwrap_or_default());
+                self.care.backup_search = None;
+                self.view_dirty = true;
+            }
+        }
         let showing = self.settings_showing(SettingsTab::Backup);
         let opened = showing && !self.care.backup_page_open;
         self.care.backup_page_open = showing;
-        if !showing || !(opened || self.care.backups_stale) {
+        self.care.backups_stale |= opened;
+        if !showing || !self.care.backups_stale || self.care.backup_search.is_some() {
             return;
         }
         self.care.backups_stale = false;
         let folders = self.settings.backup_folders.clone();
-        let sent = self.library_file().and_then(|file| {
+        let search = self.library_file().and_then(|file| {
             let config = file.parent().unwrap_or(Path::new("")).to_owned();
-            self.persistence
-                .send(LibraryJob::ListBackups(config, folders))
+            list_backups(config, folders).map_err(|error| error.to_string())
         });
-        if sent.is_err() {
-            self.care.backups = Some(Vec::new());
-            self.view_dirty = true;
+        match search {
+            Ok(search) => self.care.backup_search = Some(search),
+            Err(_) => {
+                self.care.backups = Some(Vec::new());
+                self.view_dirty = true;
+            }
         }
     }
 

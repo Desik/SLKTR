@@ -14,6 +14,8 @@ mod audio;
 mod autodj;
 mod config_io;
 #[cfg(test)]
+mod cross_feature_tests;
+#[cfg(test)]
 mod deck_load_tests;
 mod deck_source;
 #[cfg(test)]
@@ -8046,10 +8048,6 @@ impl State {
                 self.library_save_finished(version, saved) | self.ipc_reload_finished(token, result)
             }
             LibraryResult::Barrier => false,
-            LibraryResult::Backups(found) => {
-                self.care.backups = Some(found);
-                true
-            }
             LibraryResult::MaintenanceReady => {
                 self.dispatch_library_maintenance();
                 true
@@ -9200,7 +9198,11 @@ impl State {
                 match landed {
                     Some(landed) => {
                         let request = landed.load.request;
-                        self.deck_names[deck] = landed.summary.name;
+                        // An imported track can have a title that its file does not have.
+                        let path = &landed.load.path;
+                        let title = self.library.title_for_path(path);
+                        let known = path.file_stem().is_some_and(|stem| *stem != *title);
+                        self.deck_names[deck] = if known { title } else { landed.summary.name };
                         self.deck_durations[deck] = landed.summary.duration;
                         self.adopt_identity(deck, landed.load);
                         self.ipc_deck_load_landed(deck, request);

@@ -6,8 +6,8 @@
 
 use crate::importers::{MovePlan, TrackMove};
 use crate::track_meta::{
-    AnalysisSource, FileFingerprint, ImportSource, ImportedCrate, ImportedPlaylist, ImportedTrack,
-    MusicalKey, TrackAnalysis, TrackAnalysisCache, bpm_matches_window, path_cache_key,
+    ImportSource, ImportedCrate, ImportedPlaylist, ImportedTrack, MusicalKey, TrackAnalysis,
+    TrackAnalysisCache, bpm_matches_window, path_cache_key,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -311,17 +311,6 @@ pub enum CrateActivation {
         title: String,
         missing: bool,
     },
-}
-
-/// The result of one import, ready for the status line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CrateImportSummary {
-    pub name: String,
-    pub tracks: usize,
-    pub missing: usize,
-    pub playlists: usize,
-    pub skipped: usize,
-    pub replaced: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1839,83 +1828,6 @@ impl CrateList {
             .map(|track| &mut track.analysis)
     }
 
-    // ── Imported crates ───────────────────────────────────────────────────────────────────
-
-    /// Stable crate identity. Origins are normalised with [`path_cache_key`] so re-importing
-    /// the same file/folder replaces its crate rather than appending a duplicate. Pure string
-    /// work; no disk access.
-    pub fn add_imported_crate(&mut self, imported: ImportedCrate) -> CrateImportSummary {
-        let id = virtual_crate_id(imported.source, imported.origin.as_deref(), &imported.name);
-        let name = imported.name;
-        let mut skipped = 0;
-        let mut playlists = Vec::with_capacity(imported.playlists.len());
-        for playlist in imported.playlists {
-            playlists.push(sanitize_imported_playlist(playlist, &mut skipped));
-        }
-        let tracks = playlists
-            .iter()
-            .map(ImportedPlaylist::track_count)
-            .sum::<usize>();
-        let missing = count_missing_tracks(&playlists);
-        let playlist_count = count_playlists(&playlists);
-        let virtual_crate = VirtualCrate {
-            id: id.clone(),
-            name: name.clone(),
-            source: imported.source,
-            origin: imported.origin,
-            playlists,
-        };
-        // Direct children, so an import lands with its first level open.
-        let direct_children = virtual_crate.playlists.len();
-        let replaced = if let Some(existing) = self
-            .virtual_crates
-            .iter_mut()
-            .find(|existing| existing.id == id)
-        {
-            *existing = virtual_crate;
-            true
-        } else {
-            self.virtual_crates.push(virtual_crate);
-            false
-        };
-        if replaced {
-            self.forget_virtual_crate_state(&id);
-        }
-        self.expanded_virtual.insert((id.clone(), Vec::new()));
-        for index in 0..direct_children {
-            self.expanded_virtual.insert((id.clone(), vec![index]));
-        }
-        self.sync_selection();
-        CrateImportSummary {
-            name,
-            tracks,
-            missing,
-            playlists: playlist_count,
-            skipped,
-            replaced,
-        }
-    }
-
-    /// Drops runtime references into one crate while leaving every other crate untouched.
-    fn forget_virtual_crate_state(&mut self, crate_id: &str) {
-        self.expanded_virtual
-            .retain(|(expanded_id, _)| expanded_id != crate_id);
-        if self
-            .selected_virtual
-            .as_ref()
-            .is_some_and(|id| id.crate_id == crate_id)
-        {
-            self.selected_virtual = None;
-        }
-        if self
-            .loaded_virtual
-            .as_ref()
-            .is_some_and(|id| id.crate_id == crate_id)
-        {
-            self.loaded_virtual = None;
-        }
-    }
-
     fn folder_roots(&self) -> Vec<PathBuf> {
         let mut roots = self.folders.clone();
         // A malformed persisted crate could contain an empty path. `Path::starts_with("")`
@@ -2256,38 +2168,6 @@ fn imported_track_label(track: &ImportedTrack) -> String {
     )
 }
 
-/// Drops unsupported paths, refreshes presence and fingerprints, and tags the analysis as
-/// imported. This is the import boundary, so filesystem calls are allowed here.
-fn sanitize_imported_playlist(playlist: ImportedPlaylist, skipped: &mut usize) -> ImportedPlaylist {
-    let mut tracks = Vec::with_capacity(playlist.tracks.len());
-    for mut track in playlist.tracks {
-        if !is_supported_audio(&track.path) {
-            *skipped += 1;
-            continue;
-        }
-        let exists = track.path.is_file();
-        track.missing = track.missing || !exists;
-        if exists {
-            track.analysis.fingerprint =
-                FileFingerprint::from_path(&track.path).unwrap_or_default();
-        }
-        if track.analysis.source == AnalysisSource::Unknown {
-            track.analysis.source = AnalysisSource::Import;
-        }
-        tracks.push(track);
-    }
-    let children = playlist
-        .children
-        .into_iter()
-        .map(|child| sanitize_imported_playlist(child, skipped))
-        .collect();
-    ImportedPlaylist {
-        name: playlist.name,
-        tracks,
-        children,
-    }
-}
-
 fn count_missing_tracks(playlists: &[ImportedPlaylist]) -> usize {
     playlists
         .iter()
@@ -2337,13 +2217,6 @@ fn apply_relink_playlists(
     }
 }
 
-fn count_playlists(playlists: &[ImportedPlaylist]) -> usize {
-    playlists
-        .iter()
-        .map(|playlist| 1 + count_playlists(&playlist.children))
-        .sum()
-}
-
 /// otherwise source plus the lowercased display name. Pure string work, no disk access.
 pub fn virtual_crate_id(source: ImportSource, origin: Option<&Path>, name: &str) -> String {
     let source = source.label().to_ascii_lowercase();
@@ -2356,6 +2229,138 @@ pub fn virtual_crate_id(source: ImportSource, origin: Option<&Path>, name: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::track_meta::{AnalysisSource, FileFingerprint};
+
+    /// What [`CrateList::add_imported_crate`] did.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CrateImportSummary {
+        name: String,
+        tracks: usize,
+        missing: usize,
+        playlists: usize,
+        skipped: usize,
+        replaced: bool,
+    }
+
+    /// Playlist trees of older imports are still in libraries. Only tests build new ones.
+    impl CrateList {
+        /// Stable crate identity. Origins are normalised with [`path_cache_key`] so re-importing
+        /// the same file/folder replaces its crate rather than appending a duplicate. Pure string
+        /// work; no disk access.
+        fn add_imported_crate(&mut self, imported: ImportedCrate) -> CrateImportSummary {
+            let id = virtual_crate_id(imported.source, imported.origin.as_deref(), &imported.name);
+            let name = imported.name;
+            let mut skipped = 0;
+            let mut playlists = Vec::with_capacity(imported.playlists.len());
+            for playlist in imported.playlists {
+                playlists.push(sanitize_imported_playlist(playlist, &mut skipped));
+            }
+            let tracks = playlists
+                .iter()
+                .map(ImportedPlaylist::track_count)
+                .sum::<usize>();
+            let missing = count_missing_tracks(&playlists);
+            let playlist_count = count_playlists(&playlists);
+            let virtual_crate = VirtualCrate {
+                id: id.clone(),
+                name: name.clone(),
+                source: imported.source,
+                origin: imported.origin,
+                playlists,
+            };
+            // Direct children, so an import lands with its first level open.
+            let direct_children = virtual_crate.playlists.len();
+            let replaced = if let Some(existing) = self
+                .virtual_crates
+                .iter_mut()
+                .find(|existing| existing.id == id)
+            {
+                *existing = virtual_crate;
+                true
+            } else {
+                self.virtual_crates.push(virtual_crate);
+                false
+            };
+            if replaced {
+                self.forget_virtual_crate_state(&id);
+            }
+            self.expanded_virtual.insert((id.clone(), Vec::new()));
+            for index in 0..direct_children {
+                self.expanded_virtual.insert((id.clone(), vec![index]));
+            }
+            self.sync_selection();
+            CrateImportSummary {
+                name,
+                tracks,
+                missing,
+                playlists: playlist_count,
+                skipped,
+                replaced,
+            }
+        }
+
+        /// Drops runtime references into one crate while leaving every other crate untouched.
+        fn forget_virtual_crate_state(&mut self, crate_id: &str) {
+            self.expanded_virtual
+                .retain(|(expanded_id, _)| expanded_id != crate_id);
+            if self
+                .selected_virtual
+                .as_ref()
+                .is_some_and(|id| id.crate_id == crate_id)
+            {
+                self.selected_virtual = None;
+            }
+            if self
+                .loaded_virtual
+                .as_ref()
+                .is_some_and(|id| id.crate_id == crate_id)
+            {
+                self.loaded_virtual = None;
+            }
+        }
+    }
+
+    /// Drops unsupported paths, refreshes presence and fingerprints, and tags the analysis as
+    /// imported. This is the import boundary, so filesystem calls are allowed here.
+    fn sanitize_imported_playlist(
+        playlist: ImportedPlaylist,
+        skipped: &mut usize,
+    ) -> ImportedPlaylist {
+        let mut tracks = Vec::with_capacity(playlist.tracks.len());
+        for mut track in playlist.tracks {
+            if !is_supported_audio(&track.path) {
+                *skipped += 1;
+                continue;
+            }
+            let exists = track.path.is_file();
+            track.missing = track.missing || !exists;
+            if exists {
+                track.analysis.fingerprint =
+                    FileFingerprint::from_path(&track.path).unwrap_or_default();
+            }
+            if track.analysis.source == AnalysisSource::Unknown {
+                track.analysis.source = AnalysisSource::Import;
+            }
+            tracks.push(track);
+        }
+        let children = playlist
+            .children
+            .into_iter()
+            .map(|child| sanitize_imported_playlist(child, skipped))
+            .collect();
+        ImportedPlaylist {
+            name: playlist.name,
+            tracks,
+            children,
+        }
+    }
+
+    fn count_playlists(playlists: &[ImportedPlaylist]) -> usize {
+        playlists
+            .iter()
+            .map(|playlist| 1 + count_playlists(&playlist.children))
+            .sum()
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

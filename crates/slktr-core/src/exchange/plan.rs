@@ -943,7 +943,7 @@ fn child_key(parent: &str, name: &str, counts: &mut HashMap<String, usize>) -> S
     format!("{parent}{level}")
 }
 
-fn collect_keys(playlists: &[ImportedPlaylist], keys: &mut HashSet<String>) {
+pub(crate) fn collect_keys(playlists: &[ImportedPlaylist], keys: &mut HashSet<String>) {
     for playlist in playlists {
         keys.extend(
             playlist

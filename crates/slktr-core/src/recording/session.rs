@@ -93,6 +93,19 @@ pub struct StoredTake {
 
 pub(super) fn io_message(error: &io::Error) -> String {
     use io::ErrorKind as Kind;
+    // The drive went away under an open file. Windows: device not ready, device is gone, file no
+    // longer valid, device not connected, device removed. Others: ENXIO and ENODEV.
+    let removed: &[i32] = if cfg!(windows) {
+        &[21, 55, 433, 1006, 1167, 1617]
+    } else {
+        &[6, 19]
+    };
+    if error
+        .raw_os_error()
+        .is_some_and(|code| removed.contains(&code))
+    {
+        return "The drive was removed.".into();
+    }
     match error.kind() {
         Kind::StorageFull | Kind::QuotaExceeded => "The drive is full.".into(),
         Kind::FileTooLarge => {
@@ -563,6 +576,17 @@ mod tests {
 
     fn files(folder: &Folder) -> usize {
         fs::read_dir(&folder.0).unwrap().count()
+    }
+
+    #[test]
+    fn a_drive_that_goes_away_has_a_plain_message() {
+        let codes = if cfg!(windows) { [21, 1167] } else { [6, 19] };
+        for code in codes {
+            let error = io::Error::from_raw_os_error(code);
+            assert_eq!(io_message(&error), "The drive was removed.", "{code}");
+        }
+        let full = io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        assert_eq!(io_message(&full), "The drive is full.");
     }
 
     #[test]

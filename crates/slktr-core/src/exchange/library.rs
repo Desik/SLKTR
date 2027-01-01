@@ -285,6 +285,16 @@ fn exchange_track(
             };
         }
     }
+    // No format has a time before the start of the file. Readers refuse it, and so does the check
+    // of the finished export.
+    for cue in &mut cues {
+        cue.position = cue.position.max(0.0);
+    }
+    let mut loops = details.loops;
+    loops.retain(|stored| stored.end > 0.0);
+    for stored in &mut loops {
+        stored.start = stored.start.max(0.0);
+    }
     ExchangeTrack {
         external_id: None,
         path: stored.path,
@@ -300,7 +310,7 @@ fn exchange_track(
         rating: details.rating,
         color: details.color,
         cues,
-        loops: details.loops,
+        loops,
         marks_unread: false,
         grid_unread: false,
         details_unread: false,

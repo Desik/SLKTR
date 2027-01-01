@@ -84,6 +84,12 @@ fn reset_requires_a_snapshot_and_restore_never_resaves_the_old_library() {
     state
         .start_library_restore(snapshot, |_, result| result.unwrap())
         .unwrap();
+    // A file dialog that was open before the restore must not change the settings now.
+    state.read_portable_settings(&dir.0.join("settings.json"));
+    assert_eq!(
+        state.status.en(),
+        "Wait for the current library job to finish."
+    );
     poll_until(&mut state, |state| !state.library_job_busy());
     assert_eq!(
         state

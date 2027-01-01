@@ -1,6 +1,7 @@
 use super::*;
 use crate::art_cache::ArtCache;
 use crate::crate_list::CrateEntry;
+use crate::track_meta::path_cache_key;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct TestDir(PathBuf);
@@ -113,6 +114,58 @@ fn fast_scan_reports_file_reference_and_art_issues_in_stable_order() {
             .modified()
             .unwrap(),
         before
+    );
+}
+
+#[test]
+fn a_record_that_nothing_shows_is_not_counted() {
+    let directory = TestDir::new();
+    let mut db = LibraryDb::open_in_memory().unwrap();
+    let names = ["library", "queue", "deck", "tree", "hidden"];
+    for name in names {
+        add_track(&mut db, &directory.0.join(format!("{name}.wav")));
+    }
+    let key = |name: &str| path_cache_key(&directory.0.join(format!("{name}.wav")));
+    db.conn
+        .execute(
+            "UPDATE tracks SET in_library = path_key = ?1",
+            [key("library")],
+        )
+        .unwrap();
+    db.conn
+        .execute("INSERT INTO prepare_tracks VALUES (?1, 0)", [key("queue")])
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO deck_tracks (deck, path_key) VALUES (0, ?1)",
+            [key("deck")],
+        )
+        .unwrap();
+    let mut playlist = ImportedPlaylist::new("Old import");
+    playlist.tracks.push(crate::track_meta::ImportedTrack {
+        path: directory.0.join("tree.wav"),
+        ..Default::default()
+    });
+    let json = |text: &str| {
+        db.conn
+            .execute(
+                "INSERT OR REPLACE INTO imported_crates
+                    (scope, id, name, source, origin, playlists_json, sort_order)
+                 VALUES ('library', 'm3u:x', 'x', 'm3u', NULL, ?1, 0)",
+                [text],
+            )
+            .unwrap();
+        scan_library(&db, &directory.0.join("art"), &|| false).unwrap()
+    };
+    let report = json(&serde_json::to_string(&[playlist]).unwrap());
+    assert_eq!(report.tracks_checked, 4);
+    assert_eq!(report.issues.len(), 4);
+    let hidden = HealthIssue::MissingFile(directory.0.join("hidden.wav"));
+    assert!(!report.issues.contains(&hidden));
+    assert_eq!(
+        json("damaged").tracks_checked,
+        5,
+        "nothing is left out by mistake"
     );
 }
 

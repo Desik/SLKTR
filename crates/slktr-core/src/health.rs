@@ -6,6 +6,9 @@ pub use audit::{DeepAuditOutcome, DeepAuditResult, audit_track};
 
 use crate::art_cache::{ArtFormat, MAX_ART_BYTES};
 use crate::db::LibraryDb;
+use crate::exchange::collect_keys;
+use crate::track_meta::ImportedPlaylist;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -73,13 +76,39 @@ type TrackPaths = Vec<(PathBuf, String)>;
 
 fn read_library(db: &LibraryDb) -> rusqlite::Result<(TrackPaths, Vec<HealthIssue>)> {
     let tx = db.conn.unchecked_transaction()?;
+    // Tracks of older imports are in a playlist tree only. A damaged tree could name any track.
+    let mut listed = Some(HashSet::new());
+    for json in tx
+        .prepare("SELECT playlists_json FROM imported_crates")?
+        .query_map([], |row| row.get::<_, String>(0))?
+    {
+        match (
+            serde_json::from_str::<Vec<ImportedPlaylist>>(&json?),
+            &mut listed,
+        ) {
+            (Ok(playlists), Some(keys)) => collect_keys(&playlists, keys),
+            _ => listed = None,
+        }
+    }
     let tracks = {
-        let mut query = tx.prepare("SELECT path, media_kind FROM tracks ORDER BY path_key")?;
-        query
-            .query_map([], |row| {
-                Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
+        // A row that nothing shows only keeps the analysis of a track that left the library.
+        let mut query = tx.prepare(
+            "SELECT path, media_kind, path_key,
+                in_library = 1
+                OR EXISTS (SELECT 1 FROM crate_tracks c WHERE c.path_key = t.path_key)
+                OR EXISTS (SELECT 1 FROM prepare_tracks p WHERE p.path_key = t.path_key)
+                OR EXISTS (SELECT 1 FROM deck_tracks d WHERE d.path_key = t.path_key)
+             FROM tracks t ORDER BY path_key",
+        )?;
+        let mut rows = query.query([])?;
+        let mut tracks = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(2)?;
+            if row.get(3)? || listed.as_ref().is_none_or(|keys| keys.contains(&key)) {
+                tracks.push((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?));
+            }
+        }
+        tracks
     };
     let orphans = {
         let mut query = tx.prepare(

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const MAX_FILE: u64 = 1_000_000_000;
-const MAX_TRACKS: usize = 1_000_000;
+const MAX_TRACKS: usize = if cfg!(test) { 1_000 } else { 1_000_000 };
 const MAX_PLAYLISTS: usize = 200_000;
 const MAX_ENTRIES: usize = 10_000_000;
 const MAX_DEPTH: usize = 64;
