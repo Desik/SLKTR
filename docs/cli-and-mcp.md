@@ -37,7 +37,7 @@ There are 16 top-level commands:
 | --- | --- | --- |
 | `ping` | Yes | Check that SLKTR is running and show its version and process ID. |
 | `status` | Yes | Show the app, both decks, Mic, FX, audio, tooltip settings and cached update summaries. |
-| `settings` | Yes | Read or change tooltip detail, tooltip language (`en` or `es`) and isolator mode. |
+| `settings` | Yes | Read or change tooltip detail, the language of the app (`en` or `es`) and isolator mode. |
 | `update` | Yes | Show the cached update result, or use `--check` for a fresh check. |
 | `reload` | Yes | Make SLKTR re-read `library.db`. |
 | `deck` | Yes | Show, load, play, pause, cue, beat jump or Instant Double a deck. |
@@ -95,7 +95,7 @@ slktr-cli settings set --isolator-mode club
 | `--locale <LANG>` | `en` (English) or `es` (Spanish) |
 | `--isolator-mode <MODE>` | `sound_system`, `club` or `standard`. It changes the sound of both decks at once |
 
-`settings set` needs at least one flag. It updates the running app at once, saves the choice to `settings.json`, and prints the resulting `tooltip_mode`, `locale` and `isolator_mode`. Only tooltip text changes language; the rest of the interface and hardware faceplate labels stay in English, and shortcuts stay the same.
+`settings set` needs at least one flag. It updates the running app at once, saves the choice to `settings.json`, and prints the resulting `tooltip_mode`, `locale` and `isolator_mode`. `--locale` changes the language of the whole app. Equipment labels such as CUE and SYNC stay the same, and so do shortcuts. The command line, the MCP tools and the logs always use English.
 
 #### Updates
 
@@ -438,7 +438,7 @@ By default, SLKTR uses a local per-user pipe/socket with no open network port. T
 
 | URI | Contents |
 | --- | --- |
-| `slktr://status` | `{"running": true, ...}` with both decks, mixer, tooltip mode and language, Mic, FX, audio and cached update summaries—or cleanly `{"running": false}` when SLKTR is closed or shutting down. |
+| `slktr://status` | `{"running": true, ...}` with both decks, mixer, tooltip mode, app language, Mic, FX, audio and cached update summaries—or cleanly `{"running": false}` when SLKTR is closed or shutting down. |
 | `slktr://crates` | Static crates and their track counts. |
 | `slktr://smart-crates` | Smart Crates, their rules, and live matching track counts. |
 

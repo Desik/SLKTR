@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Language
+
+- **SLKTR in Spanish.** Every screen, tooltip, message, error and Assisted Test now shows in Spanish when you choose **ES** in **Settings > Appearance**. The language changes at once, without a restart. Equipment labels such as **CUE**, **SYNC** and **ON** / **OFF** stay as they are on real gear.
+- Screen readers also get the names of the controls in Spanish.
+
 ### USB drives
 
 - Copy music and M3U8 playlists to a USB drive. Add Rekordbox XML, Serato crates or both. Check space, changed names and player compatibility before copying. Resume after a stop without copying unchanged tracks again.
