@@ -212,9 +212,19 @@ fn deck_of(id: ActionId) -> Option<u8> {
     }
 }
 
+fn dvs_mode_name(mode: slktr_core::audio::dvs::DvsMode) -> &'static str {
+    use slktr_core::audio::dvs::DvsMode;
+    match mode {
+        DvsMode::Int => "INT",
+        DvsMode::Abs => "ABS",
+        DvsMode::Rel => "REL",
+        DvsMode::Thru => "THRU",
+    }
+}
+
+/// The name of an action without its deck. The badge of the row already says which deck it is.
 fn translated_action(id: ActionId, locale: Locale) -> String {
     use ActionId as Id;
-    use slktr_core::audio::dvs::DvsMode;
     let key = match id {
         Id::PlayPause | Id::DeckPlayPause(_) => TextKey::ShortcutActionPlayPause,
         Id::DeckCueJump(_) => TextKey::ShortcutActionCueJump,
@@ -299,13 +309,10 @@ fn translated_action(id: ActionId, locale: Locale) -> String {
             .with(locale);
         }
         Id::DeckDvsMode { mode, .. } => {
-            let name = match mode {
-                DvsMode::Int => "INT",
-                DvsMode::Abs => "ABS",
-                DvsMode::Rel => "REL",
-                DvsMode::Thru => "THRU",
-            };
-            return say::ShortcutActionDvs { mode: name }.with(locale);
+            return say::ShortcutActionDvs {
+                mode: dvs_mode_name(mode),
+            }
+            .with(locale);
         }
         Id::BandKillToggle { band, .. } | Id::BandKillHold { band, .. } => {
             let band = match band {
@@ -325,42 +332,36 @@ fn translated_action(id: ActionId, locale: Locale) -> String {
 }
 
 pub(crate) fn action_name(id: ActionId, locale: Locale) -> String {
-    if locale == Locale::En {
-        return id.meta().label.to_owned();
-    }
-    let short = translated_action(id, locale);
-    if let Some(deck) = deck_of(id) {
-        say::ShortcutActionDeck {
-            deck: if deck == 0 { "A" } else { "B" },
-            action: &short,
+    let Some(deck) = deck_of(id) else {
+        return translated_action(id, locale);
+    };
+    let action = if let ActionId::DeckDvsMode { mode, .. } = id {
+        say::ShortcutActionDvsOnDeck {
+            mode: dvs_mode_name(mode),
         }
         .with(locale)
     } else {
-        short
+        after_deck(translated_action(id, locale), locale)
+    };
+    say::ShortcutActionDeck {
+        deck: if deck == 0 { "A" } else { "B" },
+        action,
     }
+    .with(locale)
 }
 
-/// The row's name. The deck badge already says which deck it is.
-fn row_name(id: ActionId, locale: Locale) -> String {
-    if locale == Locale::Es {
-        return translated_action(id, locale);
+/// The name of an action behind "Deck A". English goes on with a small letter, but not in `A/B`
+/// and `FX`.
+fn after_deck(name: String, locale: Locale) -> String {
+    let small = match locale {
+        Locale::En => name.chars().nth(1).is_some_and(char::is_lowercase),
+        Locale::Es => false,
+    };
+    let mut letters = name.chars();
+    match letters.next() {
+        Some(first) if small => first.to_lowercase().chain(letters).collect(),
+        _ => name,
     }
-    let full = id.meta().label;
-    if deck_of(id).is_none() {
-        return full.to_owned();
-    }
-    let rest = full
-        .strip_prefix("Deck A ")
-        .or_else(|| full.strip_prefix("Deck B "))
-        .unwrap_or(full);
-    if matches!(id, ActionId::DeckDvsMode { .. }) {
-        return format!("DVS {rest}");
-    }
-    let mut characters = rest.chars();
-    characters
-        .next()
-        .map(|first| first.to_uppercase().chain(characters).collect())
-        .unwrap_or_default()
 }
 
 fn badge(p: &Palette, id: ActionId) -> El {
@@ -552,11 +553,15 @@ fn action_row(state: &State, p: &Palette, id: ActionId) -> El {
     let locale = state.settings.locale;
     let spec = row_spec(state, id);
     let conflict = spec.conflict_action.is_some();
-    let mut name = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(1.0)
-        .child(label(&row_name(id, locale), TYPE_BUTTON_SMALL, 500.0, p.muted).truncate());
+    let mut name = col().grow(1.0).min_w(0.0).gap(1.0).child(
+        label(
+            &translated_action(id, locale),
+            TYPE_BUTTON_SMALL,
+            500.0,
+            p.muted,
+        )
+        .truncate(),
+    );
     if let Some(other) = &spec.conflict_action {
         name = name.child(
             label(
@@ -829,4 +834,18 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
         .child(show_pills(state, p))
         .child(action_list(state, p))
         .child(footer(state, p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The command line, logs and saved shortcuts have their English names in `actions.rs`. Change
+    /// both, or drop a name from this check.
+    #[test]
+    fn shortcut_names_are_the_same_on_screen_and_in_the_command_line() {
+        for id in slktr_core::actions::all_actions() {
+            assert_eq!(action_name(id, Locale::En), id.meta().label);
+        }
+    }
 }

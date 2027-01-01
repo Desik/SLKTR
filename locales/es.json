@@ -3084,6 +3084,7 @@
   "shortcut.action.dub_filter": "Activar o desactivar Dub Filter",
   "shortcut.action.dub_siren": "Activar o desactivar Dub Siren",
   "shortcut.action.dvs": "DVS {mode}",
+  "shortcut.action.dvs_on_deck": "DVS {mode}",
   "shortcut.action.echo": "Activar o desactivar Tape Echo",
   "shortcut.action.echo_ping_pong": "Eco ping-pong",
   "shortcut.action.echo_punch": "Echo Punch",
