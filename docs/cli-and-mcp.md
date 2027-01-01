@@ -31,7 +31,7 @@ All `slktr-cli` commands accept these global options:
 
 ## `slktr-cli` command overview
 
-There are 16 top-level commands:
+There are 17 top-level commands:
 
 | Command | Needs SLKTR open? | What it does |
 | --- | --- | --- |
@@ -49,6 +49,7 @@ There are 16 top-level commands:
 | `record` | Yes | Start, stop, mark and check a recording. |
 | `test` | Guided tests: yes. List and report: no. | Check SLKTR with your own equipment, one step at a time. See [Test Your Equipment](equipment-tests.md). |
 | `library` | Either way | Scan, analyze, search and tag the library. Check it, back it up, and import from or export to other DJ programs. |
+| `usb` | Without the app | Copy crates and their music to a USB drive. |
 | `crates` | Without the app | List static crates and their tracks. |
 | `smart-crates` | Without the app | List Smart Crates and the tracks they match. |
 
@@ -470,8 +471,11 @@ Every tool validates arguments strictly (unknown keys are refused) and declares 
 - `slktr_audio_devices` returns the cached device list and starts a background scan when `refresh` is true; call it again to see the finished list. `slktr_audio_status` reports `device_generation` so callers can tell when the list changed.
 - `slktr_deck_load` waits for decode completion and returns decode failures directly (`isError: true`) without replacing the active track, and exposes `load_error` in `slktr_deck_status`.
 - `slktr_library_analyze` never redoes the whole library at once; it only re-analyzes named tracks when `redo: true` is explicitly passed.
+- `slktr_library_health` changes nothing. It returns the counts and the first 50 paths of each result.
+- `slktr_library_backups` lists the newest 20 backups beside the library and in the folders it is given.
 - `slktr_library_backup`, `slktr_library_restore`, `slktr_library_import` and `slktr_library_export` change nothing without `apply: true`. The first call shows what would happen, so the assistant can ask you. Restoring, removing, replacing and changing music files each need their own confirmation. Restore, `mirror` and `write_cues` also need SLKTR to be closed.
-- `slktr_library_import` with `mirror` keeps tracks that you edited or played, or that are in a crate, on a deck or in a library folder.
+- `slktr_library_import` with `mirror` keeps tracks that you edited or played, or that are in a crate, on a deck or in a library folder. It needs `accept_removals` equal to `removals` of the call without `apply`. If `large_removal` is true, it also needs `accept_large_removal` after a second question.
+- `slktr_library_export` with `write_cues` needs `accept_file_changes` equal to `cues.files` of the call without `apply`.
 - `slktr_mic_set` and `slktr_fx_set` validate all ranges atomically before applying changes and return the updated status.
 - `slktr_mic_set` takes `pitch_st` and `voice_filter`, and `slktr_fx_set` takes `echo_time_mode` (`tape` or `clean`). The status tools report them.
 - `slktr_audio_set` refuses routing changes that would interrupt a playing deck, including a deck on **LIVE**, in `THRU` or moved by timecode. `force: true` applies the change anyway, so use it only when the user agrees. A change to the booth gain alone always applies. Applying a change fades active outputs over 8 ms to prevent clicks. `sample_rate` accepts `44100` or `48000`; a rate change is refused while a recording is running. If the device does not support the chosen rate, SLKTR runs at the other rate and keeps the choice.

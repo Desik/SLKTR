@@ -45,20 +45,43 @@ See [Use an ASIO driver](audio-setup.md#use-an-asio-driver-windows).
 
 ## The window looks different after the update
 
+After the 0.2.5 update:
+
+- **IMPORT** now opens **IMPORT AND EXPORT**. Choose a library, click **REVIEW**, then choose **MERGE** or **MIRROR**. Nothing changes before you click **IMPORT**. See [Bring your crates from another app](library-and-autodj.md#bring-your-crates-from-another-app).
+- **Recordings have no time limit.** **SAVE** opens an export window. You can export WAV, FLAC or MP3, trim silence, set the highest level and save a tracklist. Turn on **Quick Save** in Settings > **Recording** to export at once with your last choices. See [Record your mix](mic-effects-and-sampler.md#record-your-mix).
+- **Settings** has a new **Backup** page and a new **Library health** section on **Library**. See [Back up your settings and library](settings-and-files.md#back-up-your-settings-and-library) and [Check your library](library-and-autodj.md#check-your-library).
+- **Spanish.** Choose **ES** in Settings > **Appearance** to use Spanish on every screen. The language changes at once. See [Change how it looks](settings-and-files.md#change-how-it-looks).
+
+After the 0.2.4 update:
+
+- **Limiter.** A **LIM** / **GR** bar beside **MASTER** shows limiting. The limiter ceiling is `-1.0 dBFS`.
+- **Echo and microphone.** The echo panel has a **TAPE** / **CLEAN** switch in its right column. The microphone panel is wider, with **PITCH** and **VOICE**. The full sound presets and microphone presets have new names. See [Effects, Microphone and Sampler](mic-effects-and-sampler.md).
+
 After the 0.2.3 update, `≡` at the top left opens [Settings](settings-and-files.md#open-settings) instead of the old menu. The menu's choices are there.
-
-After the 0.2.1 update, some effects and colors look different:
-
-- **Effect panels.** Tape Echo now has a block of four buttons for **SYNC**, the beat, **TAP** and **PP**, with **CLK** in its header. Dub Siren has **FIRE** with **LATCH** below it, and its wave buttons are labeled **OSC** and **LFO**. Each effect now has one preset button in place of the arrows. An effect that is off is dimmed.
-- **DUB FILTER** now starts on, but it is neutral: **CUT** is at `20 kHz`, so it does not change the sound until you turn **CUT**.
-- **Colors.** Every knob shows its level with a colored ring, and waveforms look smoother. To change the waveforms, see [Change the waveform view](decks-and-mixing.md#change-the-waveform-view).
-- **Skin name.** The **RASTA** skin is now called **REGGAE**. SLKTR keeps the skin you chose.
-- **Names.** **PREPARE** is now **QUEUE**, and **STOP ALL** is now **STOP PADS**.
 
 After the 0.2.2 update:
 
 - **Mixer.** **GAIN** is now the trim, from -12 to +12 dB. **A VOL** and **B VOL** are the deck volumes, from silent to 0 dB. Choose **Sound System**, **Club** or **Standard** in [Decks & Mixer](decks-and-mixing.md#set-how-the-decks-and-mixer-feel). See [Choose the isolator mode](decks-and-mixing.md#choose-the-isolator-mode).
 - **Tracks wait for PLAY.** Only **PREV**, **NEXT** and AutoDJ start the next track.
+
+After the 0.2.1 update, some effects and colors look different:
+
+- **Effect panels and presets.** Each effect has one preset button in place of the arrows. An effect that is off is dimmed. The panels have changed since 0.2.1; see [The Screen](the-screen.md#effects).
+- **DUB FILTER** starts on, but it is neutral: **CUT** is at `20 kHz`, so it does not change the sound until you turn **CUT**.
+- **Colors.** Every knob shows its level with a colored ring, and waveforms look smoother. To change the waveforms, see [Change the waveform view](decks-and-mixing.md#change-the-waveform-view).
+- **Skin name.** The **RASTA** skin is now called **REGGAE**. SLKTR keeps the skin you chose.
+- **Names.** **PREPARE** is now **QUEUE**, and **STOP ALL** is now **STOP PADS**.
+
+## Go back to version 0.2.4
+
+Version 0.2.5 changes your library to a new format. Version 0.2.4 cannot open it, and does not change it. Before the change, SLKTR saved your old library in a folder named `library.db.pre-v2`, in [the settings folder](settings-and-files.md#where-slktr-keeps-its-files).
+
+1. Close SLKTR.
+2. Move `library.db`, and `library.db-wal` and `library.db-shm` if you see them, to another folder. Keep them.
+3. Copy `library.db` from `library.db.pre-v2` to the settings folder.
+4. Open version 0.2.4.
+
+Changes that you made in 0.2.5 are not in the old library.
 
 ## Settings does not close
 
@@ -84,11 +107,52 @@ To check for dropouts on Windows, run `slktr-cli audio status`. It counts them f
 
 If the sound is harsh and **CLIP** lights up, it is too loud. Turn down **GAIN**, **A VOL**, **B VOL** or **MASTER**.
 
+## A recording stops by itself
+
+The bottom line says why. Click **SAVE** to keep what SLKTR recorded, or **×** and **DELETE** to remove it.
+
+- **The drive is almost full:** free some space on the drive or choose another **Save folder** in Settings > **Recording**. SLKTR stops with less than 100 MB free.
+- **The drive is too slow:** the missing sound becomes silence, so the recording stays in time. SLKTR shows how much is missing. It stops if 30 seconds are missing in all, or after 20 gaps.
+- **The drive was removed:** connect it again and click **SAVE**. Do not unplug a drive while SLKTR is writing to it.
+- **The sample rate changed:** SLKTR stops the recording and keeps what it recorded. Change the sample rate only when you are not recording.
+
+See [How long you can record](mic-effects-and-sampler.md#how-long-you-can-record).
+
+## A recording waits after a crash
+
+If SLKTR closes while recording, or the power goes off, SLKTR offers the audio that it saved the next time you start. The last seconds can be missing, and more if the drive was slow.
+
+Click **SAVE** to export it, or **×** and **DELETE** to remove it. If several recordings wait, SLKTR offers the oldest first. You cannot start a new recording until every waiting recording is deleted, or exported with **Quick Save**. See [If you did not export](mic-effects-and-sampler.md#if-you-did-not-export).
+
+## The MP3 encoder is not used
+
+Open Settings > **Recording** and look beside **MP3 encoder**. It shows why SLKTR cannot use the program you chose.
+
+- **Not found:** click **CHOOSE FILE** and choose LAME or FFmpeg yourself. SLKTR does not include or download these programs.
+- **It is not the program, or cannot make MP3:** choose another file. An FFmpeg without an MP3 encoder does not work.
+- **The program stops during an export:** SLKTR makes all MP3 files of that export with the built-in encoder. The export window says so before the export when it knows, and again at the end.
+
+After you choose a file, SLKTR keeps using it until you choose another one. There is no button to go back to the automatic search. See [Use your own MP3 encoder](mic-effects-and-sampler.md#use-your-own-mp3-encoder).
+
+## An import or export is not available
+
+- **SLKTR cannot read this version:** the source comes from a newer program than this SLKTR knows. Click **CHOOSE FILE...** or **CHOOSE FOLDER...** to try another source.
+- **MIRROR is not available:** SLKTR could not read the whole source, the source is empty, or it is **NOT FOUND** or **NOT CHECKED**. Choose **MERGE**, or connect the drive or check the source again.
+- **The numbers changed:** click **REVIEW** again. The library changed after the first review, so SLKTR needs a new preview before it writes anything.
+- **A damaged backup cannot be restored:** choose another backup. Your current library stays as it is.
+- **Engine DJ is left out on a USB drive:** the drive has an Engine Library that SLKTR did not create, or SLKTR could not verify it. SLKTR leaves the existing library alone.
+
+## A USB copy stops
+
+Read the bottom line. If the drive was removed or the copy was cancelled, connect the same drive and click **GO ON**. If the drive is full, free some space and click **GO ON**. SLKTR keeps what it already copied.
+
+If another program changed a list or a copy on the drive, SLKTR keeps it unless you choose **REPLACE**. Copies of replaced lists are saved on your computer first. See [Copy crates to a USB drive](library-and-autodj.md#copy-crates-to-a-usb-drive).
+
 ## A track does not load
 
 | What you see | What to do |
 | --- | --- |
-| **MISSING** | The file has moved. Click **RELINK** and choose the folder where your music is now. It looks for all missing tracks, from your folders and imported crates. |
+| **MISSING** | The file has moved. Click **RELINK** and choose the folder where your music is now. It looks for all missing tracks, from your folders and imported crates. To review the matches first, open Settings > **Library** and click **SMART RELINK**. |
 | SLKTR asks before loading | The deck is playing, or a **LIVE** deck is on. Confirm, or choose the other deck. |
 | The track is too long | A track can be about 46 minutes. Split it into parts. |
 | The file does not appear in the library | Check the type: WAV, MP3, FLAC, M4A, AAC, Ogg, Opus or AIFF. Protected files from streaming services do not work. |
@@ -125,13 +189,15 @@ If the music gets quieter by itself, **TALK** is on and the microphone hears it.
 
 ## An effect keeps ringing
 
-Press **FX KILL**, or turn down **FB** in **TAPE ECHO**. **STOP AUDIO** clears every effect at once.
+Press **FX KILL**, turn down **FB** in **TAPE ECHO**, or turn **TAPE ECHO** off to drain the loop. **STOP AUDIO** clears every effect at once.
 
 ## The keyboard does nothing
 
 - You may be typing in a box. Press `Esc`.
+- Settings or a menu may be open. Press `Esc`.
 - Another window may be in front. Click SLKTR.
 - `5` to `8` work only with two decks on screen.
+- A key may have been changed or removed. Check **Keybinds** in Settings.
 
 ## SLKTR does not open
 
@@ -143,7 +209,7 @@ Press **FX KILL**, or turn down **FB** in **TAPE ECHO**. **STOP AUDIO** clears e
 
 ## Still not working
 
-Open Settings and choose **Diagnostics**. It shows the device, delay, dropouts, MIDI and a log of recent problems. See [Check for problems](settings-and-files.md#check-for-problems).
+Open Settings and choose **Diagnostics**. It shows the device, delay, dropouts, MIDI and a log of recent problems. **Copy Diagnostic Details** or **Export Log File** saves the values and the recent log for a bug report. See [Check for problems](settings-and-files.md#check-for-problems).
 
 ## A LIVE deck is silent
 

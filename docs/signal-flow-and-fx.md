@@ -158,8 +158,20 @@ Decks A and B, Aux Punch (bandpass-filtered), Sampler pads, Dub Siren, and the M
 - **DC blocker:** a `10 Hz` high-pass filter removes any constant offset before the limiter.
 - **Limiter:** always on, with a ceiling of `-1.0 dBFS`. It adds no delay. It catches a peak at once and lets go over about 150 ms. Above about `-2.4 dBFS` it also rounds the peaks softly. Quieter sound passes unchanged.
 
+## Recording
+
+The recorder taps the master after the limiter. A normal stereo take is the same limited **Master** signal as the main output.
+
+With **Multitrack** on, a take holds three stereo pairs:
+
+- **Master:** the same full mix, after the limiter.
+- **Music Only:** decks, live inputs, sampler and siren with their effects and punch, without the microphone and without talkover ducking. It ends before Bus Glue, master volume, the DC blocker and the limiter. Its effect memories start empty, so echo and reverb tails from before the take are not in it.
+- **Mic:** the voice after gain, HPF, EQ, **PITCH**, **VOICE** and **MUTE** / **PTT**, without the echo and reverb sends and without talkover.
+
+Music Only and Mic do not pass through Bus Glue, master volume, the DC blocker or the limiter. When export lowers them to prevent clipping, it lowers both by the same amount.
+
 ## Outputs after the limiter
 
-The main output, the master meters, the WAV recorder and the master side of the headphone mix all take the same limited signal.
+The main output, the master meters, the Master recording and the master side of the headphone mix all take the same limited signal.
 
 **Booth** has its own volume, up to `+6 dB`. Because a boost there comes after the limiter, the booth output has a soft ceiling: sound below `-0.45 dBFS` passes unchanged, and louder peaks are rounded off below `-0.1 dBFS`.

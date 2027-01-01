@@ -25,14 +25,14 @@ If **Audio Routing** has changes that you have not applied, Settings does not cl
 | Section | What it holds |
 | --- | --- |
 | **Audio Routing** | Speakers, headphones, booth and inputs. See [Audio Setup](audio-setup.md). |
-| **Recording** | Multitrack, Quick Save, the save folder, the MP3 encoder and the tracklist. See [Record your mix](mic-effects-and-sampler.md#record-your-mix). |
+| **Recording** | Status, Multitrack, Add to tracklist after, Quick Save, the save folder, the MP3 encoder and the tracklist. See [Record your mix](mic-effects-and-sampler.md#record-your-mix). |
 | **Decks & Mixer** | Isolators, pitch range, crossfader and vinyl ramps. See [Set how the decks and mixer feel](decks-and-mixing.md#set-how-the-decks-and-mixer-feel). |
 | **DVS** | Timecode vinyl. See [Timecode Vinyl](timecode-vinyl.md). |
 | **MIDI** | Controllers. See [MIDI Controllers](midi-controllers.md). |
 | **Keybinds** | Your own keyboard shortcuts. See [Change a shortcut](keyboard-and-mouse.md#change-a-shortcut). |
 | **Appearance** | Skin, waveforms, tooltips, language and key names. |
 | **Layout** | Which panels show, and in what order. |
-| **Library** | Music folders, analysis, library health and cleanup. |
+| **Library** | Music folders, analysis, library health, import and export, and cleanup. |
 | **Backup** | Save, find and restore copies of your library and settings, and choose how many automatic ones to keep. |
 | **Performance** | How often the screen redraws. See [Set how often the screen redraws](#set-how-often-the-screen-redraws). |
 | **Diagnostics** | Live status, log, equipment tests and your settings file. |
@@ -55,7 +55,7 @@ Open Settings and choose **Appearance**.
 Under **INTERFACE**:
 
 - **TOOLTIPS:** **DETAILED** shows the name, an explanation and the shortcut. **SIMPLE** leaves out the explanation. **OFF** shows nothing.
-- **EN** or **ES:** English or Spanish. The whole app changes at once, also its messages, errors and Assisted Tests. Common booth labels such as Cue, Loop, BPM and Sync keep their usual names. Logs, the diagnostic report and the command line stay in English.
+- **EN** or **ES:** English or Spanish. The whole app changes at once, also its messages, errors and Assisted Tests. Screen readers also read the controls in Spanish. Common booth labels such as Cue, Loop, BPM and Sync keep their usual names. Logs, the diagnostic report, the command line and the AI assistant tools stay in English. If your settings file names a language that this version does not know, SLKTR shows English and keeps your other settings.
 - **Key notation:** how the library and decks show musical keys. **Standard** shows names such as Am, **Camelot** shows numbers such as 8A, and **Open Key** shows numbers such as 1m.
 
 **Reset appearance** puts back the normal skin, waveforms, tooltips, language and key names.
@@ -228,11 +228,12 @@ On Windows, paste the folder name into the address bar of File Explorer.
 
 | File | What it holds |
 | --- | --- |
-| `library.db` | Your crates, tags, cues, beat grids and analysis |
+| `library.db` | Your crates, tags, cues, beat grids, play history and analysis |
 | `settings.json` | Your settings, sound devices, skin, layout, keyboard shortcuts, waveform choices and favorite effect presets |
 | `preset.json` | Your saved sound preset |
 | `mapping.json` and `midi` | Your controller setups |
 | `skins` | Your own skins |
+| `recordings` | The records of waiting recordings, and unsaved recordings when you did not choose a Save folder |
 | `backups` | Safety copies, including [automatic library backups](#back-up-your-settings-and-library) and those made before a settings import, and [copies of replaced Serato crates](library-and-autodj.md#bring-back-a-replaced-serato-crate) |
 | `update_check.json` | The result of the last update check |
 | `equipment-tests` | Test results, an unfinished test, settings to put back, and the last five safety copies |
@@ -249,7 +250,7 @@ On Windows, you may also see the two ASIO lock files. If SLKTR closes while a sa
 
 The backup contains your library, including crates, cues and analysis. It also includes your saved app settings and custom keybinds when available. Back up your music and recordings separately.
 
-SLKTR also makes a backup by itself before it changes many tracks at once, such as when you add a folder, import crates, merge duplicates or reset the library. These are folders named `SLKTR-auto-backup-<date and time>` inside `backups` in [the settings folder](#where-slktr-keeps-its-files).
+SLKTR also makes a backup by itself before it changes many tracks at once, such as when you add a folder, import crates, merge duplicates, relink tracks or reset the library. These are folders named `SLKTR-auto-backup-<date and time>` inside `backups` in [the settings folder](#where-slktr-keeps-its-files).
 
 SLKTR keeps the newest 10. To change this, click **2**, **5**, **10**, **25** or **ALL** beside **Number to keep** on the same page. A lower number takes effect after the next automatic backup. SLKTR never deletes backups you made yourself, or copies of Serato crates.
 

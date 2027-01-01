@@ -49,6 +49,8 @@ You need a 64-bit system such as Ubuntu 22.04 or later.
 
 Keep the `Library` folder beside `slktr`.
 
+On all three systems, SLKTR starts in English. To use Spanish, open **SETTINGS** (`≡`), choose **Appearance** and click **ES**. The whole app changes at once.
+
 ## Check your sound
 
 1. Turn your speakers down.
@@ -64,7 +66,7 @@ No sound? See [Troubleshooting](troubleshooting.md#no-sound).
 2. Click **+ FOLDER** and choose a folder with music. You can also drop the folder on the library.
 3. Click **ANALYZE**. SLKTR finds the tempo and key of each track. You can carry on while it works.
 
-SLKTR does not move or change your files. If you use Rekordbox, Serato or playlists, you can [bring your crates](library-and-autodj.md#bring-your-crates-from-another-app).
+SLKTR does not move or change your files. If you use Rekordbox, Serato, Traktor, Engine DJ, VirtualDJ, Mixxx, Apple Music or playlists, you can [bring your crates](library-and-autodj.md#bring-your-crates-from-another-app). SLKTR shows what will change first.
 
 ## Play your first mix
 
@@ -90,7 +92,7 @@ Play one tune and work the controls:
 2. **Catch a snare.** Tap `B` in time with the tune and turn on **SYNC** in **TAPE ECHO**. Then hold `D` just for the snare.
 3. **Answer the echo.** Choose the **REGGAE** kit in the sample player and press `R` for a melodica.
 4. **Sound the siren.** Hold `S`.
-5. **Keep it.** Press `M` to start recording, and `M` again to stop. Then click **SAVE** and **EXPORT**.
+5. **Keep it.** Press `M` to start recording, and `M` again to stop. Then click **SAVE** and **EXPORT**. A recording has no time limit; it runs until you stop it or the drive is almost full.
 
 If the echo gets out of hand, press **FX KILL**.
 

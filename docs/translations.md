@@ -15,7 +15,7 @@ All the text on the screen is in the `locales` folder of the source code:
 | `locales/en.json` | English. It decides which texts exist. |
 | `locales/es.json` | Spanish. |
 
-The files become part of the program when it is built. SLKTR does not read them while it runs.
+The files become part of the program when it is built. SLKTR does not read them while it runs. If your settings file names a language that this version does not know, SLKTR shows English and keeps your other settings.
 
 ## Change a text
 

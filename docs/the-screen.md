@@ -147,7 +147,7 @@ Press `Tab` again to bring the library back.
 ![The library buttons and the queue with eight numbered controls](images/screen-queue.webp)
 
 1. **+ FOLDER.** Add a folder of music.
-2. **IMPORT.** Bring in crates and playlists from other DJ apps, or export yours to them.
+2. **IMPORT.** Opens **IMPORT AND EXPORT** to bring in crates and playlists from other DJ apps, export yours to them, or copy them to a USB drive.
 3. **ANALYZE.** Finds the speed, key and loudness of your tracks.
 4. **QUEUE.** Shows or hides the queue.
 5. **ENTER A / ENTER B.** The deck that `Enter` loads. Click it to change the deck. With one deck on screen, it says **LOAD**.
@@ -213,8 +213,10 @@ At the top right, **ROUTE** switches between **DIRECT** (the pads go straight to
 
 The bottom line shows messages on the left, your MIDI and audio status, and the recording and stop buttons on the right.
 
-- **REC.** Records your mix. Press `M` to start or stop. See [Record your mix](mic-effects-and-sampler.md#record-your-mix).
-- **MARK.** Shows while you record. Adds a marker to the tracklist.
-- **STOP AUDIO.** Stops every sound at once. SLKTR asks you to confirm.
+- **REC.** Records your mix. Press `M` to start. While you record, the button says **END**, and the time, level meter and **MARK** appear beside it. Press `M` or **END** to stop. See [Record your mix](mic-effects-and-sampler.md#record-your-mix).
+- **MARK.** Shows while you record. Adds a marker to the tracklist. Press `Shift` + `M`.
+- **SAVE** and **×.** Show when a recording waits to be exported or deleted. **SAVE** opens the export window, or exports at once when **Quick Save** is on. **×** asks before it deletes the recording.
+- **EXPORTING**, then **EXPORTED**. When an export runs hidden, the bottom line shows **EXPORTING** with a percentage. Click it to open the window. When it finishes, a green **EXPORTED** button opens the result.
+- **STOP AUDIO.** Stops every sound at once. SLKTR asks you to confirm. It does not stop a recording.
 
 When you turn on **MIDI** in the top bar, or press `F6`, the MIDI Learn row appears in this bottom line, left of **REC**. The panels above stay where they are. The row has a controller preset list, **PICKUP**, **LED**, **CLEAR**, the buttons **Default**, **Save**, **Load**, **Export** and **Import**, and **EXIT**. See [MIDI Controllers](midi-controllers.md).

@@ -6,7 +6,7 @@ order: 10
 
 # Keyboard and Mouse
 
-Shortcuts do not work while you type in a box, while Settings is open, or while a list or small settings panel (**AUTO**, **MIX**) is open. Press `Esc` first. On a Mac, use `Cmd` instead of `Ctrl`.
+Shortcuts do not work while you type in a box, while Settings is open, or while a list or small settings panel (**AUTO**, **MIX**) is open. Press `Esc` first. `Ctrl` + `,` also closes Settings. On a Mac, use `Cmd` instead of `Ctrl`.
 
 These are the normal keys. You can [change them](#change-a-shortcut). Tooltips show the keys you chose.
 
@@ -60,7 +60,7 @@ With one deck on screen, `Space`, `N`, `1` to `4`, `Z` `X` `C` `V` and `F3` cont
 | Move through the tracks | `↑` / `↓` |
 | Load the selected track on the deck in the **ENTER** heading | `Enter` |
 | Add a folder | `F8` |
-| Import from another app | `F9` |
+| Open **IMPORT AND EXPORT** | `F9` |
 | Analyze, or cancel | `F10` |
 | Open or close the queue | `F12` |
 | Mix to the next track now | `F5` |
