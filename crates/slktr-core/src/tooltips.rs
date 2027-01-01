@@ -1,6 +1,6 @@
 //! Tooltip text for every interactive control, with an English fallback for other locales.
 //!
-//! Faceplate labels stay in universal English. Only the tooltip text is localized.
+//! Universal booth labels stay the same in both languages.
 
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +29,7 @@ impl TooltipMode {
     }
 }
 
-/// Language of the tooltip text.
+/// Language used by the application.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Locale {

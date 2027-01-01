@@ -905,7 +905,7 @@ pub struct AppSettings {
     /// Tooltip detail level. Older settings without this field load as Detailed.
     #[serde(default)]
     pub tooltip_mode: TooltipMode,
-    /// Tooltip language. Older settings without this field load as English.
+    /// Interface and tooltip language. Older settings without this field load as English.
     #[serde(default)]
     pub locale: Locale,
     /// Starred FX preset names per module (`module.key()` -> ordered list of preset names).
