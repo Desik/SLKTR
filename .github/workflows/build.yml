@@ -30,6 +30,10 @@ jobs:
       - name: Formatting
         run: cargo fmt --all -- --check
 
+      # Only slktr-core, so a wrong translation shows in a minute or two and not after Clippy.
+      - name: Check translations (locales/*.json)
+        run: cargo test -p slktr-core --test locale_gate --locked
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -113,6 +117,10 @@ jobs:
       - name: Formatting
         run: cargo fmt --all -- --check
 
+      # Only slktr-core, so a wrong translation shows in a minute or two and not after Clippy.
+      - name: Check translations (locales/*.json)
+        run: cargo test -p slktr-core --test locale_gate --locked
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -193,6 +201,10 @@ jobs:
 
       - name: Formatting
         run: cargo fmt --all -- --check
+
+      # Only slktr-core, so a wrong translation shows in a minute or two and not after Clippy.
+      - name: Check translations (locales/*.json)
+        run: cargo test -p slktr-core --test locale_gate --locked
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
