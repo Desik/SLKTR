@@ -5,6 +5,8 @@ use super::theme::{HARDWARE_RADIUS, Palette, label};
 use crate::State;
 use crate::library_care::{Kind, ListKind, Review, ReviewRow};
 use rune::{Anim, Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, icon, row};
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::Locale;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use slktr_ui::scrollbar::with_scroll_bar_keyed;
 use std::borrow::Cow;
@@ -49,10 +51,10 @@ fn button(
     .focus_border(p.focus_ring)
 }
 
-fn close_button(p: &Palette) -> El {
+fn close_button(locale: Locale, p: &Palette) -> El {
     el().key("care-review-close")
         .role("button")
-        .label("Close review")
+        .label(TextKey::CareCloseReview.text(locale))
         .focusable(true)
         .press_on_return()
         .size(24.0, 24.0)
@@ -105,13 +107,13 @@ fn file_lines(name: &str, detail: &str, ink: Color, secondary: Color) -> El {
         )
 }
 
-fn relink_body(p: &Palette, review: &Review, busy: bool, current_width: f32) -> El {
+fn relink_body(locale: Locale, p: &Palette, review: &Review, busy: bool, current_width: f32) -> El {
     let folder = row()
         .w_full()
         .h(24.0)
         .items_center()
         .gap(8.0)
-        .child(heading(p, "SEARCH FOLDER").w(112.0))
+        .child(heading(p, TextKey::CareSearchFolder.text(locale)).w(112.0))
         .child(
             label(&review.path, COPY, 500.0, p.ink)
                 .grow(1.0)
@@ -122,7 +124,7 @@ fn relink_body(p: &Palette, review: &Review, busy: bool, current_width: f32) -> 
             button(
                 p,
                 "care-review-change-folder",
-                "CHANGE FOLDER...",
+                TextKey::CareChangeFolder.text(locale),
                 20.0,
                 None,
                 busy,
@@ -135,8 +137,8 @@ fn relink_body(p: &Palette, review: &Review, busy: bool, current_width: f32) -> 
         .items_center()
         .gap(8.0)
         .pl(22.0)
-        .child(heading(p, "CURRENT FILE").w(current_width))
-        .child(heading(p, "PROPOSED FILE"));
+        .child(heading(p, TextKey::CareCurrentFile.text(locale)).w(current_width))
+        .child(heading(p, TextKey::CareProposedFile.text(locale)));
     let mut body = col().w_full().child(folder).child(columns).child(rule(p));
 
     for (index, item) in review.rows.iter().enumerate() {
@@ -182,7 +184,7 @@ fn relink_body(p: &Palette, review: &Review, busy: bool, current_width: f32) -> 
     body.child(review_notes(p, review))
 }
 
-fn merge_body(p: &Palette, review: &Review, busy: bool) -> El {
+fn merge_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El {
     let group = row()
         .w_full()
         .h(32.0)
@@ -210,7 +212,7 @@ fn merge_body(p: &Palette, review: &Review, busy: bool) -> El {
         .w_full()
         .gap(3.0)
         .role("radiogroup")
-        .label("Library entry to keep");
+        .label(TextKey::CareKeepEntry.text(locale));
     for (index, item) in review.rows.iter().enumerate() {
         let outline = if item.selected {
             p.green
@@ -230,7 +232,7 @@ fn merge_body(p: &Palette, review: &Review, busy: bool) -> El {
         let (status, color) = if item.selected {
             ("KEEP", p.green)
         } else {
-            ("MERGE INTO KEPT ENTRY", p.muted)
+            (TextKey::CareMergeIntoEntry.text(locale), p.muted)
         };
         let face = row()
             .w_full()
@@ -266,12 +268,12 @@ fn merge_body(p: &Palette, review: &Review, busy: bool) -> El {
         .child(review_notes(p, review))
 }
 
-fn restore_body(p: &Palette, review: &Review, busy: bool) -> El {
+fn restore_body(locale: Locale, p: &Palette, review: &Review, busy: bool) -> El {
     let (directory, file) = review
         .path
         .rsplit_once(['/', '\\'])
         .unwrap_or(("", &review.path));
-    let saved = crate::library_care::day_and_time(&review.detail);
+    let saved = crate::library_care::day_and_time(locale, &review.detail);
     let place = [directory, &saved]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -280,9 +282,9 @@ fn restore_body(p: &Palette, review: &Review, busy: bool) -> El {
     let zipped = file.to_ascii_lowercase().ends_with(".zip");
     let format = if review.summary.is_empty() {
         if zipped {
-            "ZIP ARCHIVE".to_owned()
+            TextKey::BackupZip.text(locale).to_owned()
         } else {
-            "BACKUP FOLDER".to_owned()
+            TextKey::CareBackupFolder.text(locale).to_owned()
         }
     } else {
         review.summary.to_ascii_uppercase()
@@ -320,12 +322,12 @@ fn restore_body(p: &Palette, review: &Review, busy: bool) -> El {
                 .h(29.0)
                 .items_center()
                 .justify_between()
-                .child(heading(p, "SELECTED BACKUP"))
+                .child(heading(p, TextKey::CareSelectedBackup.text(locale)))
                 .child(
                     button(
                         p,
                         "care-review-choose-backup",
-                        "CHOOSE BACKUP...",
+                        TextKey::CareChooseBackup.text(locale),
                         20.0,
                         None,
                         busy,
@@ -336,7 +338,11 @@ fn restore_body(p: &Palette, review: &Review, busy: bool) -> El {
                 ),
         )
         .child(backup)
-        .child(heading(p, "IN THIS BACKUP").pt(12.0).pb(4.0));
+        .child(
+            heading(p, TextKey::CareInBackup.text(locale))
+                .pt(12.0)
+                .pb(4.0),
+        );
 
     for (index, item) in review.rows.iter().enumerate() {
         if index > 0 {
@@ -362,14 +368,16 @@ const LIST_ROW_H: f32 = 37.0;
 
 /// Tracks behind a result. A lost drive can list thousands, so only visible rows are built.
 fn list_body(state: &State, p: &Palette, review: &Review, reason_x: f32) -> El {
+    let locale = state.settings.locale;
     if review.rows.is_empty() {
         let (title, detail) = match review.kind {
-            Kind::List(ListKind::Missing) => {
-                ("No missing files", "Every track in the library was found.")
-            }
+            Kind::List(ListKind::Missing) => (
+                TextKey::CareNoMissing.text(locale),
+                TextKey::CareAllFound.text(locale),
+            ),
             _ => (
-                "Nothing to show",
-                "These tracks are no longer in the library.",
+                TextKey::CareEmpty.text(locale),
+                TextKey::CareTracksRemoved.text(locale),
             ),
         };
         return col()
@@ -383,7 +391,7 @@ fn list_body(state: &State, p: &Palette, review: &Review, reason_x: f32) -> El {
     }
     let rows = col()
         .key("care-review-list")
-        .label("Tracks")
+        .label(TextKey::TransferTracksAccessible.text(locale))
         .focusable(true)
         .focus_border(p.focus_ring)
         .w_full()
@@ -414,8 +422,8 @@ fn list_body(state: &State, p: &Palette, review: &Review, reason_x: f32) -> El {
                 .h(27.0)
                 .shrink_by(0.0)
                 .items_center()
-                .child(heading(p, "TRACK").w(reason_x))
-                .child(heading(p, "REASON")),
+                .child(heading(p, TextKey::CareTrackHeading.text(locale)).w(reason_x))
+                .child(heading(p, TextKey::CareReasonHeading.text(locale))),
         )
         .child(rule(p))
         .child(
@@ -428,7 +436,7 @@ fn list_body(state: &State, p: &Palette, review: &Review, reason_x: f32) -> El {
                     p,
                     &state.care.list_scroll,
                     "care-review-list",
-                    "Track list scroll bar",
+                    TextKey::CareTrackScrollbar.text(locale),
                     rows,
                 )),
         )
@@ -504,6 +512,7 @@ fn review_notes(p: &Palette, review: &Review) -> El {
 }
 
 pub(crate) fn overlay(state: &State) -> Option<El> {
+    let locale = state.settings.locale;
     let review = state.care_review()?;
     let p = &state.active_palette;
     let busy = state.library_job_busy();
@@ -517,11 +526,15 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
             (
                 "relink",
                 p.green,
-                relink_body(p, review, busy, current_width.max(0.0)),
+                relink_body(locale, p, review, busy, current_width.max(0.0)),
             )
         }
-        Kind::Merge => ("merge", p.amber, merge_body(p, review, busy)),
-        Kind::Restore => ("restore", p.red, restore_body(p, review, busy)),
+        Kind::Merge => ("merge", p.amber, merge_body(locale, p, review, busy)),
+        Kind::Restore => (
+            "restore",
+            p.red,
+            restore_body(state.settings.locale, p, review, busy),
+        ),
         Kind::List(kind) => {
             let reason_x = ((width - 2.0 * CARD_PADDING) * 0.535).max(0.0);
             let accent = if kind == ListKind::Duplicates {
@@ -550,7 +563,7 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
                         .min_w(0.0)
                         .truncate(),
                 )
-                .child(close_button(p)),
+                .child(close_button(locale, p)),
         )
         .child(
             label(&review.subtitle, COPY, 500.0, p.muted)
@@ -574,9 +587,9 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
                 p,
                 "care-review-cancel",
                 if review.apply.is_empty() {
-                    "CLOSE"
+                    TextKey::ExportCloseButton.text(locale)
                 } else {
-                    "CANCEL"
+                    TextKey::CancelButton.text(locale)
                 },
                 24.0,
                 None,
@@ -606,7 +619,7 @@ pub(crate) fn overlay(state: &State) -> Option<El> {
     } else {
         col()
             .key(format!("care-review-scroll-{kind_key}"))
-            .label("Review details")
+            .label(TextKey::CareReviewDetails.text(locale))
             .focusable(true)
             .focus_border(p.focus_ring)
             .w_full()

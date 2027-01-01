@@ -17,6 +17,7 @@ use crate::autodj::{
 use crate::overlays::Popover;
 use crate::{PendingModal, State};
 use rune::{Color, Cursor, El, col, el, row};
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::TooltipId;
 
 /// Popover card width; right-aligned to the trigger and clamped inside the window. Wide enough
@@ -100,32 +101,33 @@ fn type_row(
 
 /// AUTO popover: automation rules and silence trimming only.
 fn auto_card(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let automix = state.autodj.config.automix_type;
     let type_list = col()
         .w_full()
         .gap(TYPE_ROW_GAP)
-        .child(popover_section_header(p, "TYPE"))
+        .child(popover_section_header(p, TextKey::AutoType.text(locale)))
         .children(
             [
                 (
                     AutomixType::Smart,
                     "autodj-type-smart",
-                    "Uses selected MIX style when BPMs match; clean blend otherwise.",
+                    TextKey::AutoSmartHelp.text(locale),
                 ),
                 (
                     AutomixType::TrimIntroOutro,
                     "autodj-type-trim",
-                    "Skips quiet intros/outros or jumps between outer hot cues.",
+                    TextKey::AutoTrimIntroOutroHelp.text(locale),
                 ),
                 (
                     AutomixType::FadeOutCutIn,
                     "autodj-type-fade-cut",
-                    "Fades outgoing deck out while dropping next track at full volume.",
+                    TextKey::AutoFadeCutHelp.text(locale),
                 ),
                 (
                     AutomixType::BackToBack,
                     "autodj-type-b2b",
-                    "Zero-overlap immediate cut at track end.",
+                    TextKey::AutoBackToBackHelp.text(locale),
                 ),
             ]
             .map(|(option, key, description)| {
@@ -134,7 +136,8 @@ fn auto_card(state: &State, p: &Palette) -> El {
         );
 
     let trim_silence = state.autodj.config.trim_silence;
-    let trim_caption = format!("TRIM SILENCE ({TRIM_SILENCE_THRESHOLD_DB:.0} dB)");
+    let trim_caption =
+        TextKey::AutoTrimLevel.with(locale, &[&format!("{TRIM_SILENCE_THRESHOLD_DB:.0}")]);
     let trim_row = row()
         .w_full()
         .items_center()
@@ -144,34 +147,39 @@ fn auto_card(state: &State, p: &Palette) -> El {
             popover_segmented_button(
                 p,
                 "autodj-trim-silence",
-                if trim_silence { "ON" } else { "OFF" },
+                if trim_silence {
+                    TextKey::SwitchOn
+                } else {
+                    TextKey::SwitchOff
+                }
+                .text(locale),
                 trim_silence,
                 p.green,
                 |state: &mut State| state.set_trim_silence(!state.autodj.config.trim_silence),
             )
             .min_w(44.0)
             .dynamic_tooltip(
-                "Trim silence",
-                Some("Skip the silence at the start and end of tracks.".to_owned()),
+                TextKey::ExportTrimSilence.text(locale),
+                Some(TextKey::AutoTrimSilenceHelp.text(locale).to_owned()),
             ),
         );
 
     let played = state.played_count();
-    let played_caption = format!("PLAYED ({played})");
+    let played_caption = TextKey::AutoPlayedCount.with(locale, &[&played.to_string()]);
     let clear_played = popover_segmented_button(
         p,
         "autodj-clear-played",
-        "CLEAR",
+        TextKey::ConfirmClear.text(locale),
         false,
         p.amber,
         |state: &mut State| state.ask(PendingModal::ClearPlayed),
     )
     .min_w(44.0);
     let clear_played = if played == 0 {
-        clear_played
-            .disabled(true)
-            .opacity(0.42)
-            .tooltip_with_note(TooltipId::QueueClearPlayed, "No played tracks yet.")
+        clear_played.disabled(true).opacity(0.42).tooltip_with_note(
+            TooltipId::QueueClearPlayed,
+            TextKey::AutoNoPlayed.text(locale),
+        )
     } else {
         clear_played.tooltip(TooltipId::QueueClearPlayed)
     };
@@ -202,6 +210,7 @@ fn auto_card(state: &State, p: &Palette) -> El {
 
 /// MIX popover: transition execution settings only.
 fn mix_card(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let style = state.autodj.config.style;
     let style_row = row().w_full().items_center().gap(4.0).children(
         [
@@ -287,9 +296,9 @@ fn mix_card(state: &State, p: &Palette) -> El {
     );
 
     popover_shell("mix-popover", p, POPOVER_W)
-        .child(section(p, "STYLE", style_row))
-        .child(section(p, "LENGTH", length_row))
-        .child(section(p, "BPM MATCH", bpm_row))
+        .child(section(p, TextKey::AutoMixStyle.text(locale), style_row))
+        .child(section(p, TextKey::AutoLength.text(locale), length_row))
+        .child(section(p, TextKey::AutoBpmMatch.text(locale), bpm_row))
 }
 
 pub(crate) fn overlay(state: &State) -> Option<El> {

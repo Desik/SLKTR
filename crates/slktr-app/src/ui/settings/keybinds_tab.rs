@@ -10,6 +10,8 @@ use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, l
 use crate::{KeybindShow, State, preset};
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text_input};
 use slktr_core::actions::{ActionCategory, ActionId, KeyChord, all_actions};
+use slktr_core::i18n::{Text, TextKey};
+use slktr_core::tooltips::Locale;
 use slktr_ui::settings::KeybindCaptureSpec;
 
 /// Pane header and bottom padding of the popup, around this tab.
@@ -18,31 +20,66 @@ const CHIP_W: f32 = 92.0;
 const RESET_W: f32 = 52.0;
 const CHIP_H: f32 = 22.0;
 
-const CATEGORY_PILLS: [(&str, Option<ActionCategory>); 7] = [
-    ("All", None),
-    ("Transport", Some(ActionCategory::Transport)),
-    ("Cues", Some(ActionCategory::CuesAndLoops)),
-    ("FX", Some(ActionCategory::FxAndSampler)),
-    ("Mixer", Some(ActionCategory::MixerAndEq)),
-    ("Library", Some(ActionCategory::LibraryAndNav)),
-    ("View", Some(ActionCategory::ViewAndSettings)),
+const CATEGORY_PILLS: [(&str, TextKey, Option<ActionCategory>); 7] = [
+    ("All", TextKey::KeybindGroupAll, None),
+    (
+        "Transport",
+        TextKey::KeybindGroupTransport,
+        Some(ActionCategory::Transport),
+    ),
+    (
+        "Cues",
+        TextKey::KeybindGroupCues,
+        Some(ActionCategory::CuesAndLoops),
+    ),
+    (
+        "FX",
+        TextKey::KeybindGroupFx,
+        Some(ActionCategory::FxAndSampler),
+    ),
+    (
+        "Mixer",
+        TextKey::KeybindGroupMixer,
+        Some(ActionCategory::MixerAndEq),
+    ),
+    (
+        "Library",
+        TextKey::KeybindGroupLibrary,
+        Some(ActionCategory::LibraryAndNav),
+    ),
+    (
+        "View",
+        TextKey::KeybindGroupView,
+        Some(ActionCategory::ViewAndSettings),
+    ),
 ];
 
-const SHOW_PILLS: [(&str, KeybindShow); 4] = [
-    ("All keys", KeybindShow::All),
-    ("Assigned", KeybindShow::Assigned),
-    ("Unassigned", KeybindShow::Unassigned),
-    ("Changed", KeybindShow::Changed),
+const SHOW_PILLS: [(&str, TextKey, KeybindShow); 4] = [
+    ("All keys", TextKey::KeybindShowAll, KeybindShow::All),
+    (
+        "Assigned",
+        TextKey::KeybindShowAssigned,
+        KeybindShow::Assigned,
+    ),
+    (
+        "Unassigned",
+        TextKey::KeybindShowUnassigned,
+        KeybindShow::Unassigned,
+    ),
+    ("Changed", TextKey::KeybindShowChanged, KeybindShow::Changed),
 ];
 
-const CATEGORIES: [(ActionCategory, &str); 7] = [
-    (ActionCategory::Transport, "TRANSPORT"),
-    (ActionCategory::CuesAndLoops, "CUES & LOOPS"),
-    (ActionCategory::MixerAndEq, "MIXER & EQ"),
-    (ActionCategory::FxAndSampler, "FX & SAMPLER"),
-    (ActionCategory::LibraryAndNav, "LIBRARY & NAVIGATION"),
-    (ActionCategory::ViewAndSettings, "VIEW & SETTINGS"),
-    (ActionCategory::System, "SYSTEM"),
+const CATEGORIES: [(ActionCategory, TextKey); 7] = [
+    (ActionCategory::Transport, TextKey::KeybindHeadingTransport),
+    (ActionCategory::CuesAndLoops, TextKey::KeybindHeadingCues),
+    (ActionCategory::MixerAndEq, TextKey::KeybindHeadingMixer),
+    (ActionCategory::FxAndSampler, TextKey::KeybindHeadingFx),
+    (
+        ActionCategory::LibraryAndNav,
+        TextKey::KeybindHeadingLibrary,
+    ),
+    (ActionCategory::ViewAndSettings, TextKey::KeybindHeadingView),
+    (ActionCategory::System, TextKey::SettingsSystem),
 ];
 
 impl State {
@@ -97,8 +134,10 @@ impl State {
     }
 
     fn save_keybinds(&mut self) {
-        if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = format!("Could not save shortcuts: {error}");
+        let saved = preset::save_settings(&self.settings);
+        self.keybinds_unsaved = saved.is_err();
+        if let Err(error) = saved {
+            self.status = Text::from(format!("Could not save shortcuts: {error}"));
         }
     }
 
@@ -146,8 +185,130 @@ fn deck_of(id: ActionId) -> Option<u8> {
     }
 }
 
+fn translated_action(id: ActionId, locale: Locale) -> String {
+    use ActionId as Id;
+    use slktr_core::audio::dvs::DvsMode;
+    let key = match id {
+        Id::PlayPause | Id::DeckPlayPause(_) => TextKey::KeyActionPlayPause,
+        Id::DeckCueJump(_) => TextKey::KeyActionCueJump,
+        Id::DeckCueSet(_) => TextKey::KeyActionCueSet,
+        Id::DeckBackspin(_) => TextKey::KeyActionBackspin,
+        Id::DeckNudgeBack(_) => TextKey::KeyActionNudgeBack,
+        Id::DeckNudgeForward(_) => TextKey::KeyActionNudgeForward,
+        Id::DeckSeekBack(_) => TextKey::KeyActionSeekBack,
+        Id::DeckSeekForward(_) => TextKey::KeyActionSeekForward,
+        Id::DeckBeatJumpBack(_) => TextKey::KeyActionBeatBack,
+        Id::DeckBeatJumpForward(_) => TextKey::KeyActionBeatForward,
+        Id::DeckInstantDouble(_) => TextKey::KeyActionInstantDouble,
+        Id::DeckHandoff(_) => TextKey::KeyActionHandoff,
+        Id::DeckSync(_) => TextKey::KeyActionSync,
+        Id::DeckKeyLock(_) => TextKey::KeyActionKeyLock,
+        Id::ToggleAutoDj => TextKey::KeyActionAutoDj,
+        Id::TriggerMix => TextKey::KeyActionMix,
+        Id::DeckLoopToggle(_) => TextKey::KeyActionLoop,
+        Id::DeckLoopAb(_) => TextKey::KeyActionLoopAb,
+        Id::DeckAutoLoop(_) => TextKey::KeyActionLoopAuto,
+        Id::CycleFilterMode => TextKey::KeyActionFilterMode,
+        Id::MicPtt => TextKey::KeyActionMicPtt,
+        Id::DeckCueMonitor(_) => TextKey::KeyActionHeadphoneCue,
+        Id::ToggleSplitCue => TextKey::KeyActionSplitCue,
+        Id::DeckFxHold(_) => TextKey::KeyActionDeckFx,
+        Id::SirenHold => TextKey::KeyActionSirenHold,
+        Id::EchoPunchHold => TextKey::KeyActionEchoPunch,
+        Id::ReverbPunchHold => TextKey::KeyActionReverbPunch,
+        Id::TapTempo => TextKey::KeyActionTempoTap,
+        Id::SamplerStopPads => TextKey::KeyActionStopPads,
+        Id::ToggleEcho => TextKey::KeyActionEcho,
+        Id::ToggleReverb => TextKey::KeyActionReverb,
+        Id::ToggleDubFilter => TextKey::KeyActionDubFilter,
+        Id::ToggleAuxPunch => TextKey::KeyActionAuxPunch,
+        Id::ToggleDubSiren => TextKey::KeyActionDubSiren,
+        Id::ToggleMic => TextKey::KeyActionMic,
+        Id::FxReturnKill => TextKey::KeyActionFxKill,
+        Id::SirenLatch => TextKey::KeyActionSirenLatch,
+        Id::MicMute => TextKey::KeyActionMicMute,
+        Id::MicTalkover => TextKey::KeyActionMicTalkover,
+        Id::EchoSync => TextKey::KeyActionEchoSync,
+        Id::EchoPingPong => TextKey::KeyActionEchoPingPong,
+        Id::EchoTimeMode => TextKey::KeyActionEchoTime,
+        Id::CycleReverbType => TextKey::KeyActionReverbType,
+        Id::FilterRouting => TextKey::KeyActionFilterRouting,
+        Id::FilterLfoSync => TextKey::KeyActionFilterLfoSync,
+        Id::CycleFilterLfoWave => TextKey::KeyActionFilterWave,
+        Id::CycleSirenOscWave => TextKey::KeyActionSirenWave,
+        Id::CycleSirenLfoWave => TextKey::KeyActionSirenLfo,
+        Id::LibrarySearchFocus => TextKey::KeyActionSearch,
+        Id::LibraryPrev => TextKey::KeyActionPrevTrack,
+        Id::LibraryNext => TextKey::KeyActionNextTrack,
+        Id::LibraryLoadSelected => TextKey::KeyActionLoadTrack,
+        Id::LibraryAddFolder => TextKey::KeyActionAddFolder,
+        Id::LibraryImportCrate => TextKey::KeyActionImport,
+        Id::LibraryToggleAnalysis => TextKey::KeyActionAnalyze,
+        Id::LibraryToggleQueue => TextKey::KeyActionQueue,
+        Id::AutoDjNext => TextKey::KeyActionAutoNext,
+        Id::ToggleSettings => TextKey::KeyActionSettings,
+        Id::ToggleLibrary => TextKey::KeyActionLibrary,
+        Id::ToggleFxConsole => TextKey::KeyActionFxConsole,
+        Id::ToggleSampler => TextKey::KeyActionSampler,
+        Id::ToggleMicPanel => TextKey::KeyActionMicPanel,
+        Id::ToggleLayoutMode => TextKey::KeyActionLayout,
+        Id::CycleSkin => TextKey::KeyActionSkin,
+        Id::ToggleMidiLearn => TextKey::KeyActionMidiLearn,
+        Id::TogglePresetMenu => TextKey::KeyActionPresetMenu,
+        Id::ToggleFullscreen => TextKey::KeyActionFullscreen,
+        Id::ToggleRecord => TextKey::KeyActionRecord,
+        Id::AddMarker => TextKey::KeyActionMarker,
+        Id::GlobalStop => TextKey::KeyActionStop,
+        Id::SamplerPad(pad) => {
+            return TextKey::KeyActionPad.with(locale, &[&(u16::from(pad) + 1).to_string()]);
+        }
+        Id::DeckHotCue { slot, .. } => {
+            return TextKey::KeyActionHotCue.with(locale, &[&(u16::from(slot) + 1).to_string()]);
+        }
+        Id::DeckDvsMode { mode, .. } => {
+            let name = match mode {
+                DvsMode::Int => "INT",
+                DvsMode::Abs => "ABS",
+                DvsMode::Rel => "REL",
+                DvsMode::Thru => "THRU",
+            };
+            return TextKey::KeyActionDvs.with(locale, &[name]);
+        }
+        Id::BandKillToggle { band, .. } | Id::BandKillHold { band, .. } => {
+            let band = match band {
+                0 => TextKey::KeyActionSubBand,
+                1 => TextKey::KeyActionBassBand,
+                2 => TextKey::KeyActionMidBand,
+                _ => TextKey::KeyActionHighBand,
+            };
+            let key = if matches!(id, Id::BandKillHold { .. }) {
+                TextKey::KeyActionBandHold
+            } else {
+                TextKey::KeyActionBandKill
+            };
+            return key.with(locale, &[band.text(locale)]);
+        }
+    };
+    key.text(locale).to_owned()
+}
+
+pub(crate) fn action_name(id: ActionId, locale: Locale) -> String {
+    if locale == Locale::En {
+        return id.meta().label.to_owned();
+    }
+    let short = translated_action(id, locale);
+    if let Some(deck) = deck_of(id) {
+        TextKey::KeyActionDeck.with(locale, &[if deck == 0 { "A" } else { "B" }, &short])
+    } else {
+        short
+    }
+}
+
 /// The row's name. The deck badge already says which deck it is.
-fn row_name(id: ActionId) -> String {
+fn row_name(id: ActionId, locale: Locale) -> String {
+    if locale == Locale::Es {
+        return translated_action(id, locale);
+    }
     let full = id.meta().label;
     if deck_of(id).is_none() {
         return full.to_owned();
@@ -219,6 +380,7 @@ fn button(p: &Palette, key: String, caption: &str, accessible: &str, active: boo
 }
 
 fn search_box(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let style = TextStyle::new(TYPE_BUTTON_SMALL, 500.0);
     row()
         .w_full()
@@ -233,9 +395,9 @@ fn search_box(state: &State, p: &Palette) -> El {
         .child(
             text_input(&state.keybind_search, style)
                 .key("keybind-search-input")
-                .label("Search actions or keys")
+                .label(TextKey::KeybindSearch.text(locale))
                 .single_line()
-                .placeholder("Search actions or keys", p.dim)
+                .placeholder(TextKey::KeybindSearch.text(locale), p.dim)
                 .color(p.ink)
                 .caret_color(p.deck_a)
                 .selection_color(p.deck_a.alpha(0.30))
@@ -250,13 +412,14 @@ fn search_box(state: &State, p: &Palette) -> El {
 }
 
 fn category_pills(state: &State, p: &Palette) -> El {
-    let pills = CATEGORY_PILLS.map(|(caption, category)| {
+    let locale = state.settings.locale;
+    let pills = CATEGORY_PILLS.map(|(id, caption, category)| {
         let active = state.keybind_category == category;
         button(
             p,
-            format!("keybind-category-{caption}"),
-            caption,
-            caption,
+            format!("keybind-category-{id}"),
+            caption.text(locale),
+            caption.text(locale),
             active,
         )
         .checked(active)
@@ -271,13 +434,14 @@ fn category_pills(state: &State, p: &Palette) -> El {
 }
 
 fn show_pills(state: &State, p: &Palette) -> El {
-    let pills = SHOW_PILLS.map(|(caption, show)| {
+    let locale = state.settings.locale;
+    let pills = SHOW_PILLS.map(|(id, caption, show)| {
         let active = state.keybind_show == show;
         button(
             p,
-            format!("keybind-show-{caption}"),
-            caption,
-            caption,
+            format!("keybind-show-{id}"),
+            caption.text(locale),
+            caption.text(locale),
             active,
         )
         .checked(active)
@@ -288,7 +452,7 @@ fn show_pills(state: &State, p: &Palette) -> El {
         .shrink_by(0.0)
         .gap(4.0)
         .items_center()
-        .child(label("Show", TYPE_META, 500.0, p.muted).grow(1.0))
+        .child(label(TextKey::KeybindShow.text(locale), TYPE_META, 500.0, p.muted).grow(1.0))
         .children(pills)
 }
 
@@ -318,6 +482,7 @@ fn listed(state: &State, id: ActionId, query: &str) -> bool {
         && shown
         && (query.is_empty()
             || meta.label.to_lowercase().contains(query)
+            || super::search_contains(&action_name(id, state.settings.locale), query)
             || chord.is_some_and(|chord| chord.to_lowercase().contains(query)))
 }
 
@@ -327,7 +492,7 @@ fn row_spec(state: &State, id: ActionId) -> KeybindCaptureSpec {
     let conflict = state.keybind_conflict.filter(|(target, ..)| *target == id);
     KeybindCaptureSpec {
         key: format!("keybind-{}", meta.stable_id),
-        action_label: meta.label.to_owned(),
+        action_label: action_name(id, state.settings.locale),
         description: None,
         chord: conflict.map_or_else(
             || map.format_label(id).unwrap_or_else(|| "–".to_owned()),
@@ -335,22 +500,23 @@ fn row_spec(state: &State, id: ActionId) -> KeybindCaptureSpec {
         ),
         armed: state.keybind_capture == Some(id),
         modified: map.overrides.contains_key(meta.stable_id),
-        conflict_action: conflict.map(|(.., other)| other.meta().label.to_owned()),
+        conflict_action: conflict.map(|(.., other)| action_name(other, state.settings.locale)),
     }
 }
 
 fn action_row(state: &State, p: &Palette, id: ActionId) -> El {
+    let locale = state.settings.locale;
     let spec = row_spec(state, id);
     let conflict = spec.conflict_action.is_some();
     let mut name = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(1.0)
-        .child(label(&row_name(id), TYPE_BUTTON_SMALL, 500.0, p.muted).truncate());
+        .child(label(&row_name(id, locale), TYPE_BUTTON_SMALL, 500.0, p.muted).truncate());
     if let Some(other) = &spec.conflict_action {
         name = name.child(
             label(
-                &format!("Already used by {other}"),
+                &TextKey::KeybindConflict.with(locale, &[other]),
                 TYPE_META,
                 500.0,
                 p.amber,
@@ -360,7 +526,7 @@ fn action_row(state: &State, p: &Palette, id: ActionId) -> El {
         );
     } else if spec.armed {
         name = name.child(label(
-            "Esc cancels. Backspace removes the key.",
+            TextKey::KeybindArmedHelp.text(locale),
             TYPE_META,
             500.0,
             p.muted,
@@ -368,7 +534,7 @@ fn action_row(state: &State, p: &Palette, id: ActionId) -> El {
     }
 
     let caption = if spec.armed {
-        "Press key…"
+        TextKey::KeybindPressKey.text(locale)
     } else {
         spec.chord.as_str()
     };
@@ -471,6 +637,7 @@ fn action_row(state: &State, p: &Palette, id: ActionId) -> El {
 }
 
 fn action_list(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let query = state.keybind_search.text.trim().to_lowercase();
     let mut list = col()
         .key("keybind-list")
@@ -498,7 +665,7 @@ fn action_list(state: &State, p: &Palette) -> El {
                 .px(6.0)
                 .items_center()
                 .fill(p.panel)
-                .child(label(heading, TYPE_META, 700.0, p.muted)),
+                .child(label(heading.text(locale), TYPE_META, 700.0, p.muted)),
         );
         for id in actions {
             list = list.child(action_row(state, p, id)).child(hairline(p));
@@ -516,6 +683,7 @@ fn action_list(state: &State, p: &Palette) -> El {
 }
 
 fn footer(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let footer = row()
         .w_full()
         .h(CHIP_H)
@@ -528,8 +696,8 @@ fn footer(state: &State, p: &Palette) -> El {
             button(
                 p,
                 "keybind-reset-all".to_owned(),
-                "Reset All",
-                "Reset all shortcuts",
+                TextKey::KeybindResetAll.text(locale),
+                TextKey::KeybindResetAllHint.text(locale),
                 false,
             )
             .on_press(|state: &mut State| {
@@ -540,7 +708,7 @@ fn footer(state: &State, p: &Palette) -> El {
     }
     footer
         .child(label(
-            "Restore all default shortcuts?",
+            TextKey::KeybindResetQuestion.text(locale),
             TYPE_META,
             700.0,
             p.ink,
@@ -550,7 +718,7 @@ fn footer(state: &State, p: &Palette) -> El {
                 p,
                 "keybind-reset-confirm".to_owned(),
                 "Reset",
-                "Restore all default shortcuts",
+                TextKey::KeybindRestoreAction.text(locale),
                 true,
             )
             .on_press(State::reset_all_keybinds),
@@ -560,7 +728,7 @@ fn footer(state: &State, p: &Palette) -> El {
                 p,
                 "keybind-reset-cancel".to_owned(),
                 "Cancel",
-                "Keep the shortcuts",
+                TextKey::KeybindKeepAction.text(locale),
                 false,
             )
             .on_press(State::cancel_keybind_capture),
@@ -568,6 +736,7 @@ fn footer(state: &State, p: &Palette) -> El {
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     // The list scrolls on its own, so the filters and Reset All stay in view.
     let height = (state.settings_rect()[3] - SHELL_CHROME_H).max(240.0);
     col()
@@ -584,13 +753,21 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
                 .shrink_by(0.0)
                 .gap(6.0)
                 .items_center()
-                .child(label("Select a key to rebind it.", TYPE_META, 500.0, p.muted).grow(1.0))
+                .child(
+                    label(
+                        TextKey::KeybindRebindHint.text(locale),
+                        TYPE_META,
+                        500.0,
+                        p.muted,
+                    )
+                    .grow(1.0),
+                )
                 .child(
                     button(
                         p,
                         "keybind-live-key-mode".to_owned(),
-                        "LIVE KEY MODE",
-                        "Close Settings and set keys on the console",
+                        TextKey::KeybindLiveMode.text(locale),
+                        TextKey::KeybindLiveModeHint.text(locale),
                         true,
                     )
                     .on_press(State::enter_key_mode),

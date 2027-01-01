@@ -112,7 +112,11 @@ fn load_races_keep_the_newest_pick() {
         state.load_track(0, long.clone());
         // A remote load never takes the place of the DJ's pick.
         state.load_track_remote(0, short.clone());
-        assert!(state.status.contains("already loading"), "{}", state.status);
+        assert!(
+            state.status.en().contains("already loading"),
+            "{}",
+            state.status.en()
+        );
         settle(&mut state);
         assert_eq!(state.deck_track_paths[0].as_ref(), Some(&long));
         assert_eq!(state.deck_names[0], "long");
@@ -156,7 +160,11 @@ fn load_races_keep_the_newest_pick() {
         state.load_track(0, bad);
         assert_eq!(state.deck_track_paths[0].as_ref(), Some(&good));
         settle(&mut state);
-        assert!(state.status.contains("Could not load"), "{}", state.status);
+        assert!(
+            state.status.en().contains("Could not load"),
+            "{}",
+            state.status.en()
+        );
         assert_eq!(state.deck_names[0], "good");
         assert!(state.deck_track_paths[0].is_some());
         assert_eq!(state.deck_track_paths[0], Some(good));
@@ -176,7 +184,11 @@ fn load_races_keep_the_newest_pick() {
         state.library.prepare = vec![queued];
         state.load_track(1, users.clone());
         state.trigger_autodj_next();
-        assert!(state.status.contains("already loading"), "{}", state.status);
+        assert!(
+            state.status.en().contains("already loading"),
+            "{}",
+            state.status.en()
+        );
         settle(&mut state);
         assert!(state.deck_track_paths[1].is_some());
         assert_eq!(state.deck_track_paths[1], Some(users));

@@ -15,6 +15,7 @@ use crate::ui::theme::{
 };
 use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Cursor, Drag, El, Phase, Shape, Tx, WheelEvent, canvas_with, col, el, row};
+use slktr_core::i18n::{Text, TextKey};
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::knob::{KnobArc, KnobSpec, knob_dial};
 use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
@@ -41,7 +42,7 @@ const SCALE_H: f32 = 12.0;
 
 fn persist(state: &mut State) {
     if let Err(error) = state.save_mixer_choice() {
-        state.status = format!("Could not save settings: {error}");
+        state.status = Text::from(format!("Could not save settings: {error}"));
     }
 }
 
@@ -119,6 +120,7 @@ fn segment(
 }
 
 fn isolator_row(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let pills = [
         (IsolatorMode::SoundSystem, "settings-isolator-system"),
         (IsolatorMode::Club, "settings-isolator-club"),
@@ -134,7 +136,11 @@ fn isolator_row(state: &State, p: &Palette) -> El {
         )
         .tooltip(TooltipId::IsolatorMode)
     });
-    setting_line(p, "Isolator Mode", row().gap(2.0).children(pills))
+    setting_line(
+        p,
+        TextKey::MixerIsolatorMode.text(locale),
+        row().gap(2.0).children(pills),
+    )
 }
 
 fn crossovers(state: &State) -> [f32; 3] {
@@ -203,6 +209,7 @@ fn band_bar(p: &Palette, splits: [f32; 3], sub_unused: bool) -> El {
 }
 
 fn crossover_row(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let splits = crossovers(state);
     let mode = state.settings.isolator_mode;
     let defaults = mode.crossovers_hz();
@@ -257,7 +264,7 @@ fn crossover_row(state: &State, p: &Palette) -> El {
             )),
         ),
     );
-    setting_line(p, "Crossovers · Hz", fields)
+    setting_line(p, TextKey::MixerCrossovers.text(locale), fields)
 }
 
 fn hz_text(hz: f32) -> String {
@@ -424,6 +431,7 @@ fn isolator_preview(state: &State, p: &Palette) -> El {
 
 /// Mode, splits and the preview of what they give, as one card.
 fn isolator_card(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let mode = state.settings.isolator_mode;
     col()
         .w_full()
@@ -447,7 +455,7 @@ fn isolator_card(state: &State, p: &Palette) -> El {
                 .items_center()
                 .justify_between()
                 .pt(3.0)
-                .child(section_title(p, "ISOLATOR PREVIEW"))
+                .child(section_title(p, TextKey::MixerIsolatorPreview.text(locale)))
                 .child(mono(
                     format!("UNITY 0 DB / MAX +{:.0} DB", mode.cap_db()),
                     TYPE_VALUE,
@@ -465,6 +473,7 @@ fn set_pitch_range(state: &mut State, range: DefaultPitchRange) {
 }
 
 fn pitch_row(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let pills = [
         (DefaultPitchRange::Pct8, "±8%", "settings-pitch-8"),
         (DefaultPitchRange::Pct12, "±12%", "settings-pitch-12"),
@@ -479,7 +488,11 @@ fn pitch_row(state: &State, p: &Palette) -> El {
         )
         .min_w(46.0)
     });
-    setting_line(p, "Default Pitch Range", row().gap(2.0).children(pills))
+    setting_line(
+        p,
+        TextKey::MixerDefaultPitch.text(locale),
+        row().gap(2.0).children(pills),
+    )
 }
 
 impl State {
@@ -528,6 +541,7 @@ fn set_cut_in(state: &mut State, percent: f32, save: bool) {
 
 /// The gain of both decks across the crossfader's travel, from the mixer's own formula.
 fn curve_graph(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let curve = CrossfaderCurve::from_choice(state.params.get_choice(ParamId::CROSSFADER_CURVE));
     let cut_in = state.params.get(ParamId::CROSSFADER_CUT_IN_PCT);
     let (deck_a, deck_b, grid) = (p.deck_a, p.deck_b, p.line);
@@ -559,7 +573,7 @@ fn curve_graph(state: &State, p: &Palette) -> El {
     let side = |name: &str, color| label(name, TYPE_META, 800.0, color).shrink_by(0.0);
     row()
         .key("settings-curve-graph")
-        .label("Crossfader curve graph")
+        .label(TextKey::MixerCurveChart.text(locale))
         .grow(1.0)
         .min_w(0.0)
         .h(CURVE_H)
@@ -575,6 +589,7 @@ fn curve_graph(state: &State, p: &Palette) -> El {
 }
 
 fn curve_section(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let selected = state.params.get_choice(ParamId::CROSSFADER_CURVE);
     let pills = [
         ("Blend", "settings-curve-blend"),
@@ -599,7 +614,7 @@ fn curve_section(state: &State, p: &Palette) -> El {
     let percent = state.params.get(ParamId::CROSSFADER_CUT_IN_PCT);
     let cut_in = setting_line(
         p,
-        "Cut-in Lag",
+        TextKey::MixerCutInLag.text(locale),
         row()
             .items_center()
             .gap(4.0)
@@ -620,7 +635,12 @@ fn curve_section(state: &State, p: &Palette) -> El {
         .w_full()
         .shrink_by(0.0)
         .gap(6.0)
-        .child(label("Crossfader Curve", TYPE_BUTTON_SMALL, 500.0, p.muted))
+        .child(label(
+            TextKey::MixerCrossfaderCurve.text(locale),
+            TYPE_BUTTON_SMALL,
+            500.0,
+            p.muted,
+        ))
         .child(
             row()
                 .w_full()
@@ -658,6 +678,7 @@ fn set_vinyl_brake(state: &mut State, ms: f32, save: bool) {
 }
 
 fn vinyl_row(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let defaults = DeckMixerSettings::default();
     let start = state.params.get(ParamId::VINYL_START_MS);
     let brake = state.params.get(ParamId::VINYL_BRAKE_MS);
@@ -688,7 +709,7 @@ fn vinyl_row(state: &State, p: &Palette) -> El {
             set_vinyl_brake,
         ))
         .child(unit(p, "ms"));
-    setting_line(p, "Vinyl Start / Brake Ramp", fields)
+    setting_line(p, TextKey::MixerVinylRamp.text(locale), fields)
 }
 
 /// Restores everything on this tab. Split-mono cueing belongs to the audio tab, so it stays.
@@ -719,6 +740,7 @@ fn reset_tab(state: &mut State) {
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let shows = |words| state.settings_shows(SettingsTab::Mixer, words);
     let mut sections = Vec::new();
     if shows(ISOLATOR_WORDS) {
@@ -745,7 +767,7 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
             segment(
                 p,
                 "settings-mixer-reset",
-                "Reset to Default",
+                TextKey::LayoutReset.text(locale),
                 false,
                 reset_tab,
             )

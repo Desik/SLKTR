@@ -13,6 +13,7 @@ use crate::autodj::QueuePreloadBadge;
 use crate::drop_files::{DropTarget, TrackDragPayload, TrackDropTarget, accepts_folder_or_audio};
 use rune::{Color, Cursor, El, Live, ScrollSpec, col, el, row};
 use slktr_core::actions::ActionId;
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -440,6 +441,7 @@ fn queue_row(
 }
 
 pub(crate) fn queue_panel(state: &State) -> El {
+    let locale = state.settings.locale;
     let p = &state.active_palette;
     let count = state.library_prepare_count();
     let drop_insert = state.queue_drop_insert_index();
@@ -451,17 +453,22 @@ pub(crate) fn queue_panel(state: &State) -> El {
         .items_center()
         .gap(4.0)
         .child(
-            mono(format!("QUEUE ({count})"), TYPE_META, 800.0, p.ink)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
+            mono(
+                TextKey::QueueCount.with(locale, &[&count.to_string()]),
+                TYPE_META,
+                800.0,
+                p.ink,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
         )
         .child(
             header_button(
                 p,
                 "queue-next",
-                "NEXT",
-                "Transition to the next track",
+                TextKey::QueueNext.text(locale),
+                TextKey::QueueNextTrack.text(locale),
                 p.deck_a,
                 true,
                 State::trigger_autodj_next,
@@ -473,8 +480,8 @@ pub(crate) fn queue_panel(state: &State) -> El {
             header_button(
                 p,
                 "queue-clear",
-                "CLEAR",
-                "Clear all tracks from queue",
+                TextKey::ConfirmClear.text(locale),
+                TextKey::QueueClear.text(locale),
                 p.muted,
                 false,
                 State::queue_clear,
@@ -497,9 +504,14 @@ pub(crate) fn queue_panel(state: &State) -> El {
                 .py(12.0)
                 .px(6.0)
                 .gap(4.0)
-                .child(label("QUEUE EMPTY", TYPE_META, 750.0, p.muted))
+                .child(label(
+                    TextKey::QueueEmpty.text(locale),
+                    TYPE_META,
+                    750.0,
+                    p.muted,
+                ))
                 .child(super::theme::reading_label(
-                    "Click + on tracks to add to QUEUE.",
+                    TextKey::QueueEmptyHint.text(locale),
                     TYPE_META,
                     500.0,
                     p.dim,

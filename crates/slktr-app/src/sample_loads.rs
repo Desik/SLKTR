@@ -6,6 +6,7 @@
 use super::*;
 use crate::audio::track::{PlaybackDecodeGuard, Track};
 use crate::sample_kit::{LoadedKit, PendingKit};
+use slktr_core::i18n::Text;
 use std::thread::JoinHandle;
 
 pub(crate) struct PadLoad {
@@ -92,7 +93,7 @@ impl State {
     pub(crate) fn start_kit_load(
         &mut self,
         load: impl FnOnce() -> Result<PendingKit, String>,
-        status: String,
+        status: Text,
     ) {
         if self.refuse_while_sampler_loads() {
             return;
@@ -102,7 +103,7 @@ impl State {
                 self.sample_loads = SampleLoads::Kit(kit);
                 status
             }
-            Err(error) => format!("Could not load sample preset: {error}"),
+            Err(error) => format!("Could not load sample preset: {error}").into(),
         };
     }
 
@@ -122,13 +123,13 @@ impl State {
                 let _decode_guard = PlaybackDecodeGuard::enter();
                 Track::decode_file_at(file, engine_rate, || false).map(|decoded| decoded.track)
             });
-        self.status = match worker {
+        self.status = Text::from(match worker {
             Ok(worker) => {
                 pads.push(PadLoad { slot, path, worker });
                 format!("Loading sample {:02}…", slot + 1)
             }
             Err(error) => format!("Could not load sample: {error}"),
-        };
+        });
     }
 
     pub fn clear_sample(&mut self, slot: usize) {
@@ -136,10 +137,10 @@ impl State {
         if self.refuse_while_pad_loads(slot) {
             return;
         }
-        self.status = match self.put_sample(slot, None) {
+        self.status = Text::from(match self.put_sample(slot, None) {
             Ok(()) => format!("Sample {:02} cleared.", slot + 1),
             Err(error) => format!("Could not clear sample: {error}"),
-        };
+        });
     }
 
     /// Changes one pad's sound, name and path together, or nothing on error.
@@ -177,10 +178,10 @@ impl State {
     pub(crate) fn poll_sample_loads(&mut self) -> bool {
         let mut changed = false;
         if let Some(loaded) = self.sample_loads.take_finished_kit() {
-            self.status = match loaded.and_then(|kit| self.land_kit(kit)) {
+            self.status = Text::from(match loaded.and_then(|kit| self.land_kit(kit)) {
                 Ok(name) => format!("Loaded {name} · {PAD_COUNT} pads"),
                 Err(error) => format!("Could not load sample preset: {error}"),
-            };
+            });
             changed = true;
         }
         let mut messages = Vec::new();
@@ -192,7 +193,7 @@ impl State {
             });
         }
         if !messages.is_empty() {
-            self.status = messages.join("; ");
+            self.status = Text::from(messages.join("; "));
             changed = true;
         }
         changed
@@ -247,7 +248,11 @@ mod tests {
 
             state.load_sample_async(0, bad);
             settle(&mut state);
-            assert!(state.status.contains("Could not load"), "{}", state.status);
+            assert!(
+                state.status.en().contains("Could not load"),
+                "{}",
+                state.status.en()
+            );
             assert_eq!(state.sample_names[0], "good");
             assert_eq!(state.sample_paths[0].as_ref(), Some(&good));
             assert!((state.sample_duration(0) - 1.0).abs() < 0.01);
@@ -273,7 +278,7 @@ mod tests {
             for change in changes {
                 state.status.clear();
                 change(&mut state);
-                assert_eq!(state.status, "Wait for sample loading to finish.");
+                assert_eq!(state.status.en(), "Wait for sample loading to finish.");
                 assert!(state.sample_loads.pad_is_loading(3));
             }
             assert!(!blank.exists());

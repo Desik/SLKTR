@@ -8,6 +8,8 @@ use crate::preset::{FullRowId, LayoutConfig, LayoutMode, UnitSlotId};
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_META, label};
 use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cursor, El, Icon, col, el, icon, row};
+use slktr_core::i18n::{Text, TextKey};
+use slktr_core::tooltips::Locale;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use slktr_ui::icons::{MENU_DOWN, MENU_UP};
 use slktr_ui::settings::{
@@ -30,7 +32,7 @@ fn persist(state: &mut State) {
     layout.show_mic = state.mic_visible;
     layout.show_sampler = !state.settings.sampler_hidden;
     if let Err(error) = crate::preset::save_settings(&state.settings) {
-        state.status = format!("Could not save settings: {error}");
+        state.status = Text::from(format!("Could not save settings: {error}"));
     }
 }
 
@@ -122,15 +124,16 @@ fn section(p: &Palette, title: &str) -> El {
 }
 
 fn decks(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let on = state.settings.layout_config.mirrored_decks;
     let switch = toggle_switch(
         p,
         ToggleSwitchSpec {
             key: "settings-layout-mirrored".to_owned(),
-            label: "Mirrored Decks".to_owned(),
+            label: TextKey::LayoutMirrored.text(locale).to_owned(),
             on,
-            on_label: "ON".to_owned(),
-            off_label: "OFF".to_owned(),
+            on_label: TextKey::SwitchOn.text(locale).to_owned(),
+            off_label: TextKey::SwitchOff.text(locale).to_owned(),
             disabled: false,
             accent: None,
         },
@@ -140,20 +143,30 @@ fn decks(state: &State, p: &Palette) -> El {
             persist(state);
         },
     );
-    section(p, "DECKS")
-        .child(setting_line(p, "Mirrored Decks", switch))
-        .child(note(
+    section(p, TextKey::LayoutDecks.text(locale))
+        .child(setting_line(
             p,
-            "Mirror Deck B controls symmetrically; waveforms still scroll left to right.",
+            TextKey::LayoutMirrored.text(locale),
+            switch,
         ))
+        .child(note(p, TextKey::LayoutMirroredHint.text(locale)))
 }
 
 fn full_rows(state: &State, p: &Palette, order: &[FullRowId]) -> El {
-    let mut list = section(p, "FULL-WIDTH ROWS");
+    let locale = state.settings.locale;
+    let mut list = section(p, TextKey::LayoutFullWidth.text(locale));
     for (index, &id) in order.iter().enumerate() {
         let (key, title, accent) = match id {
-            FullRowId::Library => ("settings-layout-row-library", "Library", p.blue),
-            FullRowId::FxRack => ("settings-layout-row-fx-rack", "FX Rack", p.green),
+            FullRowId::Library => (
+                "settings-layout-row-library",
+                TextKey::SettingsLibraryNav.text(locale),
+                p.blue,
+            ),
+            FullRowId::FxRack => (
+                "settings-layout-row-fx-rack",
+                TextKey::LayoutFxRack.text(locale),
+                p.green,
+            ),
             FullRowId::Sampler => ("settings-layout-row-sampler", "Sampler", p.amber),
         };
         let visible = row_visible(state, id);
@@ -164,9 +177,9 @@ fn full_rows(state: &State, p: &Palette, order: &[FullRowId]) -> El {
                 title: title.to_owned(),
                 subtitle: (id == FullRowId::Library && !visible).then(|| {
                     if state.settings.layout == LayoutMode::DualDeck {
-                        "Hidden: the isolators sit under the decks.".to_owned()
+                        TextKey::LayoutIsolatorHiddenDual.text(locale).to_owned()
                     } else {
-                        "Hidden: the isolators take this row.".to_owned()
+                        TextKey::LayoutIsolatorHiddenSingle.text(locale).to_owned()
                     }
                 }),
                 kind: SlotKind::FullRow,
@@ -234,10 +247,9 @@ fn unit_info(p: &Palette, id: UnitSlotId) -> (&'static str, &'static str, Color)
 }
 
 fn unit_slots(state: &State, p: &Palette, order: &[UnitSlotId]) -> El {
-    let mut list = section(p, "UNIT SLOTS (FX RACK & MIC)").child(note(
-        p,
-        "Mic takes a rack slot on wide windows. On narrower ones it sits above the FX rack.",
-    ));
+    let locale = state.settings.locale;
+    let mut list = section(p, TextKey::LayoutRackSlots.text(locale))
+        .child(note(p, TextKey::LayoutMicRackHint.text(locale)));
     for (index, &id) in order.iter().enumerate() {
         let (slug, title, accent) = unit_info(p, id);
         let key = format!("settings-layout-unit-{slug}");
@@ -284,7 +296,7 @@ fn unit_slots(state: &State, p: &Palette, order: &[UnitSlotId]) -> El {
                 .child(move_button(
                     p,
                     format!("{key}-up"),
-                    format!("Move {title} up"),
+                    TextKey::LayoutMoveUp.with(locale, &[title]),
                     &MENU_UP,
                     can_move_up,
                     up,
@@ -292,7 +304,7 @@ fn unit_slots(state: &State, p: &Palette, order: &[UnitSlotId]) -> El {
                 .child(move_button(
                     p,
                     format!("{key}-down"),
-                    format!("Move {title} down"),
+                    TextKey::LayoutMoveDown.with(locale, &[title]),
                     &MENU_DOWN,
                     can_move_down,
                     down,
@@ -302,15 +314,18 @@ fn unit_slots(state: &State, p: &Palette, order: &[UnitSlotId]) -> El {
     list
 }
 
-fn reset_row(p: &Palette) -> El {
+fn reset_row(locale: Locale, p: &Palette) -> El {
     let button = text_button(
         TextButton {
-            label: "Reset layout to default".to_owned(),
+            label: TextKey::LayoutResetAction.text(locale).to_owned(),
             height: Some(24.0),
             pad_x: 9.0,
             font: 10.0,
             press_on_return: true,
-            ..TextButton::new("settings-layout-reset".to_owned(), "Reset to Default")
+            ..TextButton::new(
+                "settings-layout-reset".to_owned(),
+                TextKey::LayoutReset.text(locale),
+            )
         },
         TextButtonColors::solid(p, false, p.ink),
     )
@@ -326,6 +341,7 @@ fn reset_row(p: &Palette) -> El {
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let shows = |words| state.settings_shows(SettingsTab::Layout, words);
     let layout = state.settings.layout_config.sanitized();
     let mut sections = Vec::new();
@@ -339,11 +355,11 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
         sections.push(unit_slots(state, p, &layout.unit_slots));
     }
     if sections.is_empty() && !shows(RESET_WORDS) {
-        return pane().child(placeholder(p, "No setting matches your search."));
+        return pane().child(placeholder(p, TextKey::SettingsNoResults.text(locale)));
     }
     let mut body = pane();
     for section in sections {
         body = body.child(section).child(hairline(p));
     }
-    body.child(reset_row(p))
+    body.child(reset_row(locale, p))
 }

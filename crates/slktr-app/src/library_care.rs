@@ -11,6 +11,7 @@ pub(crate) use backups::add_backup_folder;
 pub(crate) use list::ListKind;
 use plain::plain_reason;
 pub(crate) use plain::{day_and_time, file_size};
+use slktr_core::i18n::Text;
 
 use crate::ui::settings::SettingsTab;
 use crate::{State, overlays::Editor};
@@ -32,7 +33,7 @@ pub(crate) struct Care {
     scan: Option<list::ScanResults>,
     audit: Option<list::AuditResults>,
     pub list_scroll: ScrollBarState,
-    pub status: String,
+    pub status: Text,
     /// The status reports a failure.
     pub failed: bool,
     /// An audio audit is working through the library.
@@ -133,7 +134,7 @@ impl State {
         format!("{failure}. {}", plain_reason(&error))
     }
 
-    fn care_status(&mut self, message: impl Into<String>) {
+    fn care_status(&mut self, message: impl Into<Text>) {
         self.care.failed = false;
         self.care.status = message.into();
         self.status.clone_from(&self.care.status);

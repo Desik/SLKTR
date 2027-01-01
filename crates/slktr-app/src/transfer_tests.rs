@@ -76,7 +76,7 @@ fn until(state: &mut State, what: &str, done: impl Fn(&State) -> bool) {
             started.elapsed() < Duration::from_secs(20),
             "{what}: {:?} {}",
             state.transfer.view,
-            state.status
+            state.status.en()
         );
         state.poll_library_io();
         state.poll_transfer();
@@ -154,11 +154,11 @@ fn a_library_is_found_reviewed_merged_and_mirrored() {
     state.close_editor();
     assert!(state.transfer.running() && state.library_job_busy());
     state.reset_library();
-    assert!(state.status.contains("Wait"), "{}", state.status);
+    assert!(state.status.en().contains("Wait"), "{}", state.status.en());
     let backup = state.start_library_backup(dir.0.join("copy"), false, |_, _| {});
     assert!(backup.is_err());
     until(&mut state, "review", ready);
-    assert_eq!(state.status, "The import is ready to review.");
+    assert_eq!(state.status.en(), "The import is ready to review.");
     state.open_transfer(Tab::Export);
     assert!(matches!(state.transfer.view, View::Review), "shows the run");
     let summary = &review(&state).summary;

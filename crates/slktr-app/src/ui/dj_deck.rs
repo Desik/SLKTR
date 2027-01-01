@@ -26,6 +26,7 @@ use rune::{
 };
 use slktr_core::actions::ActionId;
 use slktr_core::audio::dvs::DvsMode;
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_core::waveform::{WaveformCache, WaveformPeakCol};
 use slktr_ui::waveform::{
@@ -2956,6 +2957,7 @@ fn deck_drop_button(
 /// Confirmation dialog when a dragged track is dropped onto a deck that is currently playing.
 /// Styled like the shared Stop/Exit modal: dimmed backdrop, centered flat hardware card.
 pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
+    let locale = state.settings.locale;
     let pending = state.pending_deck_drop()?;
     let p = &state.active_palette;
     let deck = pending.deck.min(1);
@@ -2963,19 +2965,13 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
     let accent = deck::deck_accent(p, deck);
     let (title, question) = if pending.was_live {
         (
-            "SWITCH TO FILE & LOAD?",
-            format!(
-                "Deck {deck_letter} currently has a LIVE input active. Switch to FILE and load '{}'?",
-                pending.title
-            ),
+            TextKey::DeckSwitchFileLoad.text(locale),
+            TextKey::DeckLiveLoadQuestion.with(locale, &[deck_letter, &pending.title]),
         )
     } else {
         (
-            "LOAD ON PLAYING DECK?",
-            format!(
-                "Deck {deck_letter} is currently playing. Load '{}' anyway?",
-                pending.title
-            ),
+            TextKey::DeckReplaceDuringPlay.text(locale),
+            TextKey::DeckLoadPlayingQuestion.with(locale, &[deck_letter, &pending.title]),
         )
     };
 
@@ -2997,24 +2993,36 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
             .w_full(),
     );
 
-    let cancel = deck_drop_button(p, "deck-drop-cancel", "CANCEL", accent, false)
-        .label("Cancel loading track (Esc)")
-        .text_tooltip(
-            tr(
-                "Keep the current track (Esc)",
-                "Conservar la pista actual (Esc)",
-            ),
-            None,
-        )
-        .autofocus()
-        .on_press(|state: &mut State| state.cancel_pending_deck_drop());
-    let load = deck_drop_button(p, "deck-drop-confirm", "LOAD", accent, true)
-        .label("Load track")
-        .text_tooltip(
-            tr("Replace the playing track", "Sustituir la pista que suena"),
-            None,
-        )
-        .on_press(|state: &mut State| state.confirm_pending_deck_drop());
+    let cancel = deck_drop_button(
+        p,
+        "deck-drop-cancel",
+        TextKey::CancelButton.text(locale),
+        accent,
+        false,
+    )
+    .label(TextKey::DeckCancelReplacing.text(locale))
+    .text_tooltip(
+        tr(
+            "Keep the current track (Esc)",
+            "Conservar la pista actual (Esc)",
+        ),
+        None,
+    )
+    .autofocus()
+    .on_press(|state: &mut State| state.cancel_pending_deck_drop());
+    let load = deck_drop_button(
+        p,
+        "deck-drop-confirm",
+        TextKey::LibraryColumnLoad.text(locale),
+        accent,
+        true,
+    )
+    .label(TextKey::DeckLoadTrack.text(locale))
+    .text_tooltip(
+        tr("Replace the playing track", "Sustituir la pista que suena"),
+        None,
+    )
+    .on_press(|state: &mut State| state.confirm_pending_deck_drop());
     let actions = row()
         .w_full()
         .items_center()
@@ -3059,6 +3067,7 @@ pub(crate) fn pending_deck_drop_modal(state: &State) -> Option<El> {
 
 /// Confirmation dialog when switching a playing FILE deck to LIVE, or an active LIVE deck to FILE.
 pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
+    let locale = state.settings.locale;
     let pending = state.pending_source_switch()?;
     let p = &state.active_palette;
     let deck = pending.deck.min(1);
@@ -3066,15 +3075,15 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
     let accent = deck::deck_accent(p, deck);
     let (title, question, confirm_caption) = if pending.target_live {
         (
-            "SWITCH TO LIVE?",
-            format!("Deck {deck_letter} is currently playing. Switch to LIVE input anyway?"),
-            "SWITCH",
+            TextKey::DeckSwitchLive.text(locale),
+            TextKey::DeckSwitchLiveQuestion.with(locale, &[deck_letter]),
+            TextKey::DeckSwitchAction.text(locale),
         )
     } else {
         (
-            "SWITCH TO FILE?",
-            format!("Deck {deck_letter} currently has a LIVE input active. Switch to FILE anyway?"),
-            "SWITCH",
+            TextKey::DeckSwitchFile.text(locale),
+            TextKey::DeckSwitchFileQuestion.with(locale, &[deck_letter]),
+            TextKey::DeckSwitchAction.text(locale),
         )
     };
 
@@ -3096,19 +3105,25 @@ pub(crate) fn pending_source_switch_modal(state: &State) -> Option<El> {
             .w_full(),
     );
 
-    let cancel = deck_drop_button(p, "source-switch-cancel", "CANCEL", accent, false)
-        .label("Cancel source switch (Esc)")
-        .text_tooltip(
-            tr(
-                "Keep the current deck source (Esc)",
-                "Conservar la fuente actual del plato (Esc)",
-            ),
-            None,
-        )
-        .autofocus()
-        .on_press(|state: &mut State| state.cancel_pending_source_switch());
+    let cancel = deck_drop_button(
+        p,
+        "source-switch-cancel",
+        TextKey::CancelButton.text(locale),
+        accent,
+        false,
+    )
+    .label(TextKey::DeckCancelSwitch.text(locale))
+    .text_tooltip(
+        tr(
+            "Keep the current deck source (Esc)",
+            "Conservar la fuente actual del plato (Esc)",
+        ),
+        None,
+    )
+    .autofocus()
+    .on_press(|state: &mut State| state.cancel_pending_source_switch());
     let confirm = deck_drop_button(p, "source-switch-confirm", confirm_caption, accent, true)
-        .label("Confirm source switch")
+        .label(TextKey::DeckConfirmSwitch.text(locale))
         .text_tooltip(
             tr("Switch the deck source", "Cambiar la fuente del plato"),
             None,

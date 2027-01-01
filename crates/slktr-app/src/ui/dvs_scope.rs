@@ -12,6 +12,7 @@ use rune::{Color, Cursor, Drag, El, Phase, Shape, Tx, WheelEvent, canvas_with, c
 use slktr_core::audio::dvs::{
     DvsCalibrationState, DvsDeckSettings, DvsMode, DvsTelemetrySnapshot, LockState, TimecodeId,
 };
+use slktr_core::i18n::Text;
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::{DeckId, DvsCalibrateAction};
 
@@ -169,7 +170,7 @@ pub(super) fn set_sticker_lock(state: &mut State, deck: usize) {
         None => "No locked absolute timecode position to capture.".to_owned(),
     };
     state.settings_ui.sticker_note[deck.min(1)] = Some(note.clone());
-    state.status = format!("{} DVS: {note}", crate::deck_label(deck));
+    state.status = Text::from(format!("{} DVS: {note}", crate::deck_label(deck)));
 }
 
 /// Clears the Sticker Lock offset so timecode zero returns to the record start.
@@ -179,7 +180,7 @@ pub(super) fn reset_sticker_lock(state: &mut State, deck: usize) {
     state.apply_dvs_settings(deck, next);
     let note = "Sticker Lock reset to 0.00 s.".to_owned();
     state.settings_ui.sticker_note[deck.min(1)] = Some(note.clone());
-    state.status = format!("{} DVS: {note}", crate::deck_label(deck));
+    state.status = Text::from(format!("{} DVS: {note}", crate::deck_label(deck)));
 }
 
 // ── Building blocks ──────────────────────────────────────────────────────────────────────────

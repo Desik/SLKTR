@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use slktr_core::i18n::Text;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -200,7 +201,7 @@ impl MidiPortState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DiagnosticSummary {
     pub(crate) app_version: String,
-    pub(crate) engine_state: &'static str,
+    pub(crate) engine_state: AudioEngineState,
     pub(crate) backend: &'static str,
     pub(crate) output_device: Option<String>,
     pub(crate) output_note: String,
@@ -273,11 +274,7 @@ pub(crate) fn collect_summary(state: &State) -> DiagnosticSummary {
         .map_or(AudioBackend::Wasapi, AudioBackend::from_device_id);
     DiagnosticSummary {
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
-        engine_state: match state.audio_engine_state() {
-            AudioEngineState::Running => "Running",
-            AudioEngineState::Stalled => "Stalled",
-            AudioEngineState::Stopped => "Stopped",
-        },
+        engine_state: state.audio_engine_state(),
         backend: backend.caption(),
         output_device: active.main.map(|device| device.name),
         output_note: state.engine.output_status(),
@@ -371,7 +368,7 @@ fn report_text(
     let mut lines = vec![
         format!("SLKTR {} diagnostics", summary.app_version),
         String::new(),
-        format!("Audio engine: {}", summary.engine_state),
+        format!("Audio engine: {:?}", summary.engine_state),
         format!("Audio backend: {}", summary.backend),
         format!(
             "Output device: {}",
@@ -537,10 +534,11 @@ impl State {
         tx.copy_then(text, |state: &mut State, result, _| match result {
             Ok(()) => state.status = "Diagnostic details copied.".into(),
             Err(error) => {
-                state.status = format!("Could not copy the diagnostic details: {error}");
+                state.status =
+                    Text::from(format!("Could not copy the diagnostic details: {error}"));
                 state
                     .diagnostics_log
-                    .warn(LogCategory::Engine, state.status.clone());
+                    .warn(LogCategory::Engine, state.status.en());
             }
         });
     }
@@ -561,14 +559,14 @@ impl State {
                         .info(LogCategory::Config, "Diagnostic log exported.");
                 }
                 Err(error) => {
-                    state.status = format!("Could not export the log: {error}");
+                    state.status = Text::from(format!("Could not export the log: {error}"));
                     state
                         .diagnostics_log
-                        .error(LogCategory::Config, state.status.clone());
+                        .error(LogCategory::Config, state.status.en());
                 }
             },
             Ok(None) => state.status = "Log export cancelled.".into(),
-            Err(error) => state.status = format!("Log export error: {error}"),
+            Err(error) => state.status = Text::from(format!("Log export error: {error}")),
         });
     }
 
@@ -584,7 +582,7 @@ impl State {
         let opened = std::fs::create_dir_all(&dir)
             .and_then(|()| Command::new(program).arg(&dir).spawn().map(drop));
         if let Err(error) = opened {
-            self.status = format!("Could not open the reports folder: {error}");
+            self.status = Text::from(format!("Could not open the reports folder: {error}"));
         }
     }
 }

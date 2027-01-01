@@ -1,4 +1,6 @@
 //! Dates and failure reasons as a person would say them.
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::Locale;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
@@ -10,7 +12,7 @@ thread_local! {
 }
 
 /// Shortens a local `2026-12-31 14:32` to `today, 14:32` on that day.
-pub(crate) fn day_and_time(saved: &str) -> String {
+pub(crate) fn day_and_time(locale: Locale, saved: &str) -> String {
     TODAY.with_borrow_mut(|today| {
         if today
             .as_ref()
@@ -19,7 +21,7 @@ pub(crate) fn day_and_time(saved: &str) -> String {
             *today = slktr_core::backup::local_now()
                 .and_then(|now| Some((Instant::now(), now.split_once(' ')?.0.to_owned())));
         }
-        relative_to(saved, today.as_ref().map_or("", |(_, date)| date))
+        relative_to(locale, saved, today.as_ref().map_or("", |(_, date)| date))
     })
 }
 
@@ -35,9 +37,11 @@ pub(crate) fn file_size(bytes: u64) -> String {
     }
 }
 
-fn relative_to(saved: &str, today: &str) -> String {
+fn relative_to(locale: Locale, saved: &str, today: &str) -> String {
     match saved.split_once(' ') {
-        Some((date, time)) if date == today => format!("today, {time}"),
+        Some((date, time)) if date == today => {
+            format!("{}, {time}", TextKey::TimeToday.text(locale))
+        }
         _ => saved.to_owned(),
     }
 }
@@ -111,16 +115,19 @@ mod tests {
     #[test]
     fn dates_and_failures_read_plainly() {
         assert_eq!(
-            relative_to("2026-12-31 14:32", "2026-12-31"),
+            relative_to(Locale::En, "2026-12-31 14:32", "2026-12-31"),
             "today, 14:32"
         );
         assert_eq!(
-            relative_to("2026-12-30 23:59", "2026-12-31"),
+            relative_to(Locale::En, "2026-12-30 23:59", "2026-12-31"),
             "2026-12-30 23:59"
         );
-        assert_eq!(relative_to("", ""), "");
+        assert_eq!(relative_to(Locale::En, "", ""), "");
         let now = slktr_core::backup::local_now().unwrap();
-        assert_eq!(day_and_time(&now), format!("today, {}", &now[11..]));
+        assert_eq!(
+            day_and_time(Locale::En, &now),
+            format!("today, {}", &now[11..])
+        );
 
         #[cfg(windows)]
         assert_eq!(

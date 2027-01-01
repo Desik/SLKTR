@@ -15,9 +15,11 @@ use super::tooltip::{TooltipExt, tr};
 use crate::State;
 use crate::preset::LayoutMode;
 use crate::transfer::Tab;
+use crate::transfer::words::number;
 use rune::{Color, Cursor, El, el, row, text_input};
 use slktr_core::actions::ActionId;
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 
 /// Fixed strip height, matching the toolbar slot beneath the Deck A / Master / Deck B row.
@@ -25,24 +27,21 @@ pub(super) const TOOLBAR_H: f32 = 44.0;
 /// Horizontal gap between the three toolbar panels.
 const PANEL_GAP: f32 = 6.0;
 
-fn thousands(value: usize) -> String {
-    let digits = value.to_string();
-    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            formatted.push(',');
-        }
-        formatted.push(digit);
-    }
-    formatted
-}
-
-fn track_count_text(matched: usize, total: usize) -> String {
-    let unit = if total == 1 { "TRACK" } else { "TRACKS" };
-    if matched == total {
-        format!("{} {unit}", thousands(total))
+fn track_count_text(locale: Locale, matched: usize, total: usize) -> String {
+    let unit = if total == 1 {
+        TextKey::LibraryTrackCountOne
     } else {
-        format!("{} / {} {unit}", thousands(matched), thousands(total))
+        TextKey::LibraryTrackCountMany
+    }
+    .text(locale);
+    if matched == total {
+        format!("{} {unit}", number(locale, total))
+    } else {
+        format!(
+            "{} / {} {unit}",
+            number(locale, matched),
+            number(locale, total)
+        )
     }
 }
 
@@ -75,10 +74,10 @@ where
     .on_press(move |state: &mut State| on_press(state))
 }
 
-fn search_clear_button(p: &Palette) -> El {
+fn search_clear_button(locale: Locale, p: &Palette) -> El {
     el().key("library-search-clear")
         .role("button")
-        .label("Clear library search")
+        .label(TextKey::LibraryClearSearch.text(locale))
         .tooltip(TooltipId::LibrarySearchClear)
         .focusable(true)
         .size(18.0, 18.0)
@@ -94,6 +93,7 @@ fn search_clear_button(p: &Palette) -> El {
 }
 
 fn search_well(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let has_text = !state.library_search_text().is_empty();
     let input_style = super::theme::reading_style(TYPE_BUTTON_SMALL, 600.0);
     let mut well = row()
@@ -111,7 +111,7 @@ fn search_well(state: &State, p: &Palette) -> El {
         .child(
             text_input(&state.library_search_edit, input_style)
                 .key("library-search-input")
-                .label("Search library by track, artist or crate")
+                .label(TextKey::LibrarySearchHint.text(locale))
                 .single_line()
                 .placeholder(
                     match state
@@ -119,8 +119,8 @@ fn search_well(state: &State, p: &Palette) -> El {
                         .keybinds
                         .format_label(ActionId::LibrarySearchFocus)
                     {
-                        Some(key) => format!("SEARCH TRACKS, ARTIST, CRATE... ({key})"),
-                        None => "SEARCH TRACKS, ARTIST, CRATE...".to_owned(),
+                        Some(key) => format!("{} ({key})", TextKey::LibrarySearch.text(locale)),
+                        None => TextKey::LibrarySearch.text(locale).to_owned(),
                     },
                     p.dim,
                 )
@@ -138,15 +138,16 @@ fn search_well(state: &State, p: &Palette) -> El {
                 .tooltip(TooltipId::LibrarySearch),
         );
     if has_text {
-        well = well.child(search_clear_button(p));
+        well = well.child(search_clear_button(locale, p));
     }
     well.key_mode_press(state, ActionId::LibrarySearchFocus)
 }
 
 fn left_panel(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let key_caption = match state.library_reference_key_label() {
-        Some(key) => format!("KEY MATCH ({key})"),
-        None => "KEY MATCH".to_owned(),
+        Some(key) => format!("{} ({key})", TextKey::LibraryKeyMatch.text(locale)),
+        None => TextKey::LibraryKeyMatch.text(locale).to_owned(),
     };
     let bpm_caption = match state.library_reference_bpm_label() {
         Some(bpm) => format!("±6% BPM ({bpm})"),
@@ -207,11 +208,17 @@ fn center_crossfader_panel(state: &State, p: &Palette) -> El {
 }
 
 fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
+    let locale = state.settings.locale;
     let (matched, total) = state.library_counts();
-    let count = mono(track_count_text(matched, total), TYPE_META, 700.0, p.muted)
-        .key("library-track-count")
-        .shrink_by(0.0);
-    let c = state.compact();
+    let count = mono(
+        track_count_text(locale, matched, total),
+        TYPE_META,
+        700.0,
+        p.muted,
+    )
+    .key("library-track-count")
+    .shrink_by(0.0);
+    let c = state.compact() || locale == Locale::Es && state.window_size()[0] < 1_500.0;
     let action = |id, name, glyph, w| {
         super::header::keycap(
             p,
@@ -232,7 +239,7 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
     let mut queue = row()
         .key("library-queue-toggle")
         .role("button")
-        .label("QUEUE")
+        .label(TextKey::LibraryQueue.text(locale))
         .checked(queue_open)
         .focusable(true)
         // Always wide enough for the icon, `QUEUE` caption and count badge together, at every
@@ -270,7 +277,12 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
             if queue_lit { p.deck_a } else { p.muted },
         ));
     queue = queue
-        .child(label("QUEUE", 10.0, 750.0, queue_ink))
+        .child(label(
+            TextKey::LibraryQueue.text(locale),
+            10.0,
+            750.0,
+            queue_ink,
+        ))
         .child(badge)
         .key_mode_press(state, ActionId::LibraryToggleQueue);
     let active = state.analysis_progress().active;
@@ -283,37 +295,46 @@ fn right_panel(state: &State, p: &Palette, align_under_master: bool) -> El {
         .child(
             action(
                 "library-add-folder",
-                "+ FOLDER",
+                TextKey::LibraryFolderShortcut.text(locale),
                 &super::icons::FOLDER_PLUS,
-                62.,
+                if locale == Locale::Es { 75. } else { 62. },
             )
             .tooltip(TooltipId::LibraryAddFolder)
             .on_press(|_: &mut State, tx: &mut rune::Tx| choose_crate_folder(tx))
             .key_mode_press(state, ActionId::LibraryAddFolder),
         )
         .child(
-            action("library-import", "IMPORT", &super::icons::IMPORT, 54.)
-                .keyed_tooltip(
-                    ActionId::LibraryImportCrate,
-                    tr("Import and export", "Importar y exportar"),
-                    tr(
-                        "Bring in or hand over a library of another DJ program.",
-                        "Trae o entrega una biblioteca de otro programa de DJ.",
-                    ),
-                )
-                .on_press(|state: &mut State| state.open_transfer(Tab::Import))
-                .key_mode_press(state, ActionId::LibraryImportCrate),
+            action(
+                "library-import",
+                TextKey::LibraryImport.text(locale),
+                &super::icons::IMPORT,
+                if locale == Locale::Es { 71. } else { 54. },
+            )
+            .keyed_tooltip(
+                ActionId::LibraryImportCrate,
+                tr("Import and export", "Importar y exportar"),
+                tr(
+                    "Bring in or hand over a library of another DJ program.",
+                    "Trae o entrega una biblioteca de otro programa de DJ.",
+                ),
+            )
+            .on_press(|state: &mut State| state.open_transfer(Tab::Import))
+            .key_mode_press(state, ActionId::LibraryImportCrate),
         )
         .child(
             action(
                 "library-analyze",
-                if active { "CANCEL" } else { "ANALYZE" },
+                if active {
+                    TextKey::CancelButton.text(locale)
+                } else {
+                    TextKey::LibraryAnalyze.text(locale)
+                },
                 if active {
                     &super::icons::STOP
                 } else {
                     &super::icons::ANALYZE
                 },
-                60.,
+                if locale == Locale::Es { 77. } else { 60. },
             )
             .tooltip_with_note(
                 TooltipId::LibraryAnalyze,

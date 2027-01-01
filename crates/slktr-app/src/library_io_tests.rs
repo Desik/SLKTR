@@ -27,7 +27,7 @@ fn poll_until(state: &mut State, done: impl Fn(&State) -> bool) {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "{}",
-            state.status
+            state.status.en()
         );
         state.poll_library_io();
         std::thread::sleep(Duration::from_millis(1));
@@ -47,9 +47,9 @@ fn reset_requires_a_snapshot_and_restore_never_resaves_the_old_library() {
     state.reset_library();
     poll_until(&mut state, |state| !state.library_job_busy());
     assert!(
-        state.status.starts_with("Library reset failed."),
+        state.status.en().starts_with("Library reset failed."),
         "{}",
-        state.status
+        state.status.en()
     );
     assert_eq!(saved_crates(&file), ["Before reset"]);
     assert_eq!(state.library.custom_crates[0].name, "Before reset");
@@ -59,7 +59,7 @@ fn reset_requires_a_snapshot_and_restore_never_resaves_the_old_library() {
     add_crate(&mut state, "Still dirty");
     state.reset_library();
     poll_until(&mut state, |state| !state.library_job_busy());
-    assert_eq!(state.status, "Library reset.");
+    assert_eq!(state.status.en(), "Library reset.");
     assert!(state.library.custom_crates.is_empty());
     assert!(saved_crates(&file).is_empty());
     let snapshot = std::fs::read_dir(&backups)
@@ -109,14 +109,14 @@ fn audit_and_merge_run_as_library_jobs_and_closing_stops_an_audit() {
     let mut state = State::with_library(Some(dir.0.join("library.db")));
     state.handle_file_drop(DropTarget::LibraryTable, &tracks);
     poll_until(&mut state, |state| !state.library_job_busy());
-    assert_eq!(state.library.entries.len(), 2, "{}", state.status);
+    assert_eq!(state.library.entries.len(), 2, "{}", state.status.en());
 
     state.care_audit();
     poll_until(&mut state, |state| !state.care.auditing);
     assert!(
-        state.care.status.contains("complete. Checked 2 of 2"),
+        state.care.status.en().contains("complete. Checked 2 of 2"),
         "{}",
-        state.care.status
+        state.care.status.en()
     );
 
     // Each result opens the tracks behind it.
@@ -153,14 +153,14 @@ fn audit_and_merge_run_as_library_jobs_and_closing_stops_an_audit() {
     assert!(
         state.care_review().is_some_and(|review| review.enabled),
         "{}",
-        state.care.status
+        state.care.status.en()
     );
     state.care_select(1);
     poll_until(&mut state, |state| !state.library_job_busy());
     assert!(state.care_review().unwrap().rows[1].selected);
     state.care_apply();
     poll_until(&mut state, |state| !state.library_job_busy());
-    assert_eq!(state.library.entries.len(), 1, "{}", state.care.status);
+    assert_eq!(state.library.entries.len(), 1, "{}", state.care.status.en());
     assert_eq!(state.library.entries[0].path, tracks[1]);
     assert!(tracks.iter().all(|path| path.is_file()));
 
@@ -168,9 +168,9 @@ fn audit_and_merge_run_as_library_jobs_and_closing_stops_an_audit() {
     state.finish_library_save();
     assert!(!state.care.auditing);
     assert!(
-        state.care.status.contains("stopped"),
+        state.care.status.en().contains("stopped"),
         "{}",
-        state.care.status
+        state.care.status.en()
     );
 }
 
@@ -231,9 +231,9 @@ fn bulk_drop_does_not_apply_when_the_pre_import_flush_fails() {
     state.handle_file_drop(DropTarget::LibraryTable, &tracks);
     poll_until(&mut state, |state| !state.library_job_busy());
     assert!(
-        state.status.starts_with("Track import cancelled:"),
+        state.status.en().starts_with("Track import cancelled:"),
         "{}",
-        state.status
+        state.status.en()
     );
     assert!(state.library.entries.is_empty());
     assert!(state.persistence.save.is_unsaved());
@@ -319,9 +319,10 @@ fn library_saves_survive_crashes_and_shutdown() {
             assert!(
                 state
                     .status
+                    .en()
                     .contains("worker stopped (simulated crash). Trying again"),
                 "{}",
-                state.status
+                state.status.en()
             );
             let SaveState::Dirty { due } = state.persistence.save else {
                 panic!("the edit is unsaved: {:?}", state.persistence.save);
@@ -338,7 +339,7 @@ fn library_saves_survive_crashes_and_shutdown() {
         poll_until(&mut state, |state| {
             state.persistence.save == SaveState::Clean
         });
-        assert_eq!(state.status, "Library saved.");
+        assert_eq!(state.status.en(), "Library saved.");
         assert_eq!(saved_crates(&file), ["Dubplates", "Remote"]);
     }
 
@@ -362,10 +363,17 @@ fn library_saves_survive_crashes_and_shutdown() {
         add_crate(&mut state, "Lost");
         drop(state);
         let state = State::with_library(Some(file.clone()));
-        assert!(state.status.contains("were not saved"), "{}", state.status);
+        assert!(
+            state.status.en().contains("were not saved"),
+            "{}",
+            state.status.en()
+        );
         drop(state);
         let state = State::with_library(Some(file));
-        assert!(!state.status.contains("were not saved"), "reported once");
+        assert!(
+            !state.status.en().contains("were not saved"),
+            "reported once"
+        );
     }
 
     // Closing library queue flushes latest version.

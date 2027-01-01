@@ -10,6 +10,7 @@ use crate::State;
 use slktr_core::asio_detect::AudioBackend;
 use slktr_core::audio::routing::{AudioRoutingConfig, ChannelPair, DeviceRef, OutputAssignment};
 use slktr_core::audio::track::{ENGINE_RATE, ENGINE_RATES};
+use slktr_core::i18n::Text;
 use slktr_ipc::protocol::{
     AudioDevice, AudioDevicesParams, AudioDevicesResult, AudioSetParams, AudioStatusResult,
     HotplugState,
@@ -1006,7 +1007,7 @@ impl State {
             Ok(status) => {
                 self.close_dropdown();
                 self.reload_audio_routing_ui();
-                self.status = status;
+                self.status = Text::from(status);
             }
             Err(error) => {
                 self.diagnostics_log.error(

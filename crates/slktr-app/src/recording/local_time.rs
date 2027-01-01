@@ -1,6 +1,8 @@
 //! The user's clock time. Rust's standard library only knows UTC, so the system says how far off
 //! the local time is.
 
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::Locale;
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -118,16 +120,16 @@ pub(crate) fn stamp(unix: u64) -> Option<String> {
 }
 
 /// `today, 22:10`
-pub(crate) fn spoken(unix: u64) -> Option<String> {
+pub(crate) fn spoken(locale: Locale, unix: u64) -> Option<String> {
     let (days, minutes) = local(unix)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs());
     let today = local(now).map(|(days, _)| days);
     let day = if today == Some(days) {
-        "today".to_owned()
+        TextKey::TimeToday.text(locale).to_owned()
     } else if today == Some(days + 1) {
-        "yesterday".to_owned()
+        TextKey::TimeYesterday.text(locale).to_owned()
     } else {
         let (year, month, day) = date(days);
         format!("{year}-{month:02}-{day:02}")

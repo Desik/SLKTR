@@ -20,6 +20,8 @@ mod midi_tab;
 mod performance_tab;
 mod recording_tab;
 
+pub(super) use keybinds_tab::action_name as localized_action_name;
+
 use super::controls::dropdown_menu;
 use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label};
 use super::tooltip::TooltipExt;
@@ -28,12 +30,13 @@ use rune::{
     Anim, Color, Cursor, Cx, Drag, El, Icon, Phase, ScrollSpec, TextEdit, TextStyle, col, el, icon,
     row, text_input,
 };
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::scrollbar::{ScrollBarState, with_scroll_bar_keyed};
 
 /// Width and height of the popup. A shorter window shrinks the height.
 const SIZE: f32 = 600.0;
-const SIDEBAR_W: f32 = 148.0;
+const SIDEBAR_W: f32 = 160.0;
 /// Space kept between the popup and the window edge when the window is too short.
 const MARGIN: f32 = 6.0;
 
@@ -107,13 +110,16 @@ pub(crate) enum SettingsTab {
 }
 
 /// The sidebar's groups, in order.
-const GROUPS: [(&str, &[SettingsTab]); 4] = {
+const GROUPS: [(TextKey, &[SettingsTab]); 4] = {
     use SettingsTab::*;
     [
-        ("ENGINE", &[Audio, Recording, Mixer, Dvs]),
-        ("CONTROL", &[Midi, Keybinds]),
-        ("WORKSPACE", &[Appearance, Layout, Library, Backup]),
-        ("SYSTEM", &[Performance, Diagnostics, About]),
+        (TextKey::SettingsEngine, &[Audio, Recording, Mixer, Dvs]),
+        (TextKey::SettingsControl, &[Midi, Keybinds]),
+        (
+            TextKey::SettingsWorkspace,
+            &[Appearance, Layout, Library, Backup],
+        ),
+        (TextKey::SettingsSystem, &[Performance, Diagnostics, About]),
     ]
 };
 
@@ -145,40 +151,61 @@ impl SettingsTab {
             .find(|tab| tab.slug().eq_ignore_ascii_case(slug.trim()))
     }
 
-    const fn nav(self) -> &'static str {
+    const fn nav(self, locale: Locale) -> &'static str {
         match self {
-            Self::Audio => "Audio Routing",
-            Self::Recording => "Recording",
-            Self::Mixer => "Decks & Mixer",
-            Self::Dvs => "DVS",
-            Self::Midi => "MIDI",
-            Self::Keybinds => "Keybinds",
-            Self::Appearance => "Appearance",
-            Self::Layout => "Layout",
-            Self::Library => "Library",
-            Self::Backup => "Backup",
-            Self::Performance => "Performance",
-            Self::Diagnostics => "Diagnostics",
-            Self::About => "About",
+            Self::Audio => TextKey::SettingsAudioNav,
+            Self::Recording => TextKey::SettingsRecordingNav,
+            Self::Mixer => TextKey::SettingsMixerNav,
+            Self::Dvs => TextKey::SettingsDvsNav,
+            Self::Midi => TextKey::SettingsMidiNav,
+            Self::Keybinds => TextKey::SettingsKeybindsNav,
+            Self::Appearance => TextKey::SettingsAppearanceNav,
+            Self::Layout => TextKey::SettingsLayoutNav,
+            Self::Library => TextKey::SettingsLibraryNav,
+            Self::Backup => TextKey::SettingsBackupNav,
+            Self::Performance => TextKey::SettingsPerformanceNav,
+            Self::Diagnostics => TextKey::SettingsDiagnosticsNav,
+            Self::About => TextKey::SettingsAboutNav,
         }
+        .text(locale)
     }
 
-    const fn title(self) -> &'static str {
+    const fn title(self, locale: Locale) -> &'static str {
         match self {
-            Self::Audio => "AUDIO ROUTING",
-            Self::Recording => "RECORDING",
-            Self::Mixer => "DECKS & MIXER",
-            Self::Dvs => "DVS TIMECODE",
-            Self::Midi => "MIDI",
-            Self::Keybinds => "KEYBINDS",
-            Self::Appearance => "APPEARANCE",
-            Self::Layout => "LAYOUT",
-            Self::Library => "LIBRARY & ANALYSIS",
-            Self::Backup => "BACKUP",
-            Self::Performance => "PERFORMANCE",
-            Self::Diagnostics => "DIAGNOSTICS",
-            Self::About => "ABOUT",
+            Self::Audio => TextKey::SettingsAudioTitle,
+            Self::Recording => TextKey::SettingsRecordingTitle,
+            Self::Mixer => TextKey::SettingsMixerTitle,
+            Self::Dvs => TextKey::SettingsDvsTitle,
+            Self::Midi => TextKey::SettingsMidiTitle,
+            Self::Keybinds => TextKey::SettingsKeybindsTitle,
+            Self::Appearance => TextKey::SettingsAppearanceTitle,
+            Self::Layout => TextKey::SettingsLayoutTitle,
+            Self::Library => TextKey::SettingsLibraryTitle,
+            Self::Backup => TextKey::SettingsBackupTitle,
+            Self::Performance => TextKey::SettingsPerformanceTitle,
+            Self::Diagnostics => TextKey::SettingsDiagnosticsTitle,
+            Self::About => TextKey::SettingsAboutTitle,
         }
+        .text(locale)
+    }
+
+    const fn search_terms(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Audio => TextKey::SettingsAudioSearch,
+            Self::Recording => TextKey::SettingsRecordingSearch,
+            Self::Mixer => TextKey::SettingsMixerSearch,
+            Self::Dvs => TextKey::SettingsDvsSearch,
+            Self::Midi => TextKey::SettingsMidiSearch,
+            Self::Keybinds => TextKey::SettingsKeybindsSearch,
+            Self::Appearance => TextKey::SettingsAppearanceSearch,
+            Self::Layout => TextKey::SettingsLayoutSearch,
+            Self::Library => TextKey::SettingsLibrarySearch,
+            Self::Backup => TextKey::SettingsBackupSearch,
+            Self::Performance => TextKey::SettingsPerformanceSearch,
+            Self::Diagnostics => TextKey::SettingsDiagnosticsSearch,
+            Self::About => TextKey::SettingsAboutSearch,
+        }
+        .text(locale)
     }
 
     const fn glyph(self) -> &'static Icon {
@@ -281,22 +308,42 @@ impl SettingsState {
     }
 }
 
-fn matches_tab(tab: SettingsTab, query: &str) -> bool {
+fn search_contains(text: &str, query: &str) -> bool {
+    fn fold(text: &str) -> String {
+        text.to_lowercase()
+            .chars()
+            .map(|c| match c {
+                'á' => 'a',
+                'é' => 'e',
+                'ñ' => 'n',
+                'í' => 'i',
+                'ó' => 'o',
+                'ú' | 'ü' => 'u',
+                _ => c,
+            })
+            .collect()
+    }
+    fold(text).contains(&fold(query))
+}
+
+fn matches_tab(tab: SettingsTab, query: &str, locale: Locale) -> bool {
     query.is_empty()
-        || tab.nav().to_lowercase().contains(query)
+        || search_contains(tab.nav(locale), query)
+        || search_contains(tab.title(locale), query)
+        || search_contains(tab.search_terms(locale), query)
         || tab.keywords().iter().any(|words| words.contains(query))
 }
 
 /// The tab on screen: the chosen one, or the first match while the search hides it.
-fn visible_tab(ui: &SettingsState) -> Option<SettingsTab> {
+fn visible_tab(ui: &SettingsState, locale: Locale) -> Option<SettingsTab> {
     let query = ui.query();
-    if matches_tab(ui.tab, &query) {
+    if matches_tab(ui.tab, &query, locale) {
         return Some(ui.tab);
     }
     GROUPS
         .iter()
         .flat_map(|(_, tabs)| tabs.iter().copied())
-        .find(|tab| matches_tab(*tab, &query))
+        .find(|tab| matches_tab(*tab, &query, locale))
 }
 
 impl State {
@@ -306,14 +353,19 @@ impl State {
 
     /// Whether the open popup is showing `tab`.
     pub(crate) fn settings_showing(&self, tab: SettingsTab) -> bool {
-        self.settings_ui.open && visible_tab(&self.settings_ui) == Some(tab)
+        self.settings_ui.open && visible_tab(&self.settings_ui, self.settings.locale) == Some(tab)
     }
 
     /// Whether the search box leaves a control with these lower-case words in view. A query that
     /// names the whole tab keeps all its controls.
     fn settings_shows(&self, tab: SettingsTab, words: &str) -> bool {
         let query = self.settings_ui.query();
-        query.is_empty() || tab.nav().to_lowercase().contains(&query) || words.contains(&query)
+        let locale = self.settings.locale;
+        query.is_empty()
+            || search_contains(tab.nav(locale), &query)
+            || search_contains(tab.title(locale), &query)
+            || words.contains(&query)
+            || (locale == Locale::Es && search_contains(tab.search_terms(locale), &query))
     }
 
     /// Opens the popup on `tab`, or switches to it.
@@ -336,7 +388,7 @@ impl State {
         self.close_dropdown();
         self.settings_ui.leave_tab();
         self.settings_ui.tab = tab;
-        if !matches_tab(tab, &self.settings_ui.query()) {
+        if !matches_tab(tab, &self.settings_ui.query(), self.settings.locale) {
             self.settings_ui.search = TextEdit::default();
         }
         if tab == SettingsTab::Audio && self.asio_probe().is_none() && !self.asio_probing() {
@@ -459,6 +511,7 @@ fn drag_handle(element: El) -> El {
 }
 
 fn search_box(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let style = TextStyle::new(TYPE_BUTTON_SMALL, 500.0);
     row()
         .w_full()
@@ -473,9 +526,9 @@ fn search_box(state: &State, p: &Palette) -> El {
         .child(
             text_input(&state.settings_ui.search, style)
                 .key("settings-search-input")
-                .label("Find a setting")
+                .label(TextKey::SettingsFind.text(locale))
                 .single_line()
-                .placeholder("Find a setting", p.dim)
+                .placeholder(TextKey::SettingsFind.text(locale), p.dim)
                 .color(p.ink)
                 .caret_color(p.deck_a)
                 .selection_color(p.deck_a.alpha(0.30))
@@ -492,11 +545,11 @@ fn search_box(state: &State, p: &Palette) -> El {
         )
 }
 
-fn sidebar_item(p: &Palette, tab: SettingsTab, active: bool) -> El {
+fn sidebar_item(p: &Palette, tab: SettingsTab, active: bool, locale: Locale) -> El {
     let button = row()
         .key(format!("settings-tab-{}", tab.slug()))
         .role("tab")
-        .label(tab.nav())
+        .label(tab.nav(locale))
         .checked(active)
         .focusable(true)
         .press_on_return()
@@ -527,7 +580,7 @@ fn sidebar_item(p: &Palette, tab: SettingsTab, active: bool) -> El {
         )
         .child(
             label(
-                tab.nav(),
+                tab.nav(locale),
                 12.0,
                 if active { 700.0 } else { 500.0 },
                 if active { p.ink } else { p.muted },
@@ -543,6 +596,7 @@ fn sidebar_item(p: &Palette, tab: SettingsTab, active: bool) -> El {
 }
 
 fn sidebar(state: &State, p: &Palette, shown: Option<SettingsTab>) -> El {
+    let locale = state.settings.locale;
     let query = state.settings_ui.query();
     let brand = drag_handle(
         row()
@@ -554,7 +608,12 @@ fn sidebar(state: &State, p: &Palette, shown: Option<SettingsTab>) -> El {
             .items_center()
             .gap(7.0)
             .child(icon(&MARK, 18.0))
-            .child(label("SETTINGS", 13.0, 900.0, p.ink)),
+            .child(label(
+                TextKey::SettingsTitle.text(locale),
+                13.0,
+                900.0,
+                p.ink,
+            )),
     );
     let mut list = col()
         .key("settings-sidebar-list")
@@ -567,20 +626,20 @@ fn sidebar(state: &State, p: &Palette, shown: Option<SettingsTab>) -> El {
         let tabs: Vec<_> = tabs
             .iter()
             .copied()
-            .filter(|tab| matches_tab(*tab, &query))
+            .filter(|tab| matches_tab(*tab, &query, locale))
             .collect();
         if tabs.is_empty() {
             continue;
         }
         list = list.child(
-            label(group, 10.0, 800.0, p.dim)
+            label(group.text(locale), 10.0, 800.0, p.dim)
                 .px(6.0)
                 .pt(7.0)
                 .pb(2.0)
                 .shrink_by(0.0),
         );
         for tab in tabs {
-            list = list.child(sidebar_item(p, tab, shown == Some(tab)));
+            list = list.child(sidebar_item(p, tab, shown == Some(tab), locale));
         }
     }
     col()
@@ -598,10 +657,10 @@ fn sidebar(state: &State, p: &Palette, shown: Option<SettingsTab>) -> El {
         .child(list)
 }
 
-fn close_button(p: &Palette) -> El {
+fn close_button(p: &Palette, locale: Locale) -> El {
     el().key("settings-close-btn")
         .role("button")
-        .label("Close settings")
+        .label(TextKey::SettingsClose.text(locale))
         .focusable(true)
         // Otherwise the search field takes the keyboard, and the first Escape only leaves it.
         .autofocus()
@@ -640,7 +699,11 @@ fn pane_body(state: &State, p: &Palette, tab: SettingsTab) -> El {
 }
 
 fn content(state: &State, p: &Palette, shown: Option<SettingsTab>) -> El {
-    let title = shown.map_or("NO MATCH", SettingsTab::title);
+    let locale = state.settings.locale;
+    let title = shown.map_or_else(
+        || TextKey::SettingsNoMatch.text(locale),
+        |tab| tab.title(locale),
+    );
     let header = drag_handle(
         row()
             .key("settings-pane-header")
@@ -663,7 +726,7 @@ fn content(state: &State, p: &Palette, shown: Option<SettingsTab>) -> El {
                     .filter(|tab| *tab == SettingsTab::Midi)
                     .and_then(|_| midi_tab::header_action(state, p)),
             )
-            .child(close_button(p)),
+            .child(close_button(p, locale)),
     );
     let slug = shown.map_or("none", SettingsTab::slug);
     let scroll_key = format!("settings-pane-body-{slug}");
@@ -678,7 +741,7 @@ fn content(state: &State, p: &Palette, shown: Option<SettingsTab>) -> El {
         .scroll(ScrollSpec::default())
         .child(match shown {
             Some(tab) => pane_body(state, p, tab),
-            None => placeholder(p, "No setting matches your search."),
+            None => placeholder(p, TextKey::SettingsNoResults.text(locale)),
         });
     col()
         .key("settings-content")
@@ -692,7 +755,7 @@ fn content(state: &State, p: &Palette, shown: Option<SettingsTab>) -> El {
             p,
             &state.settings_ui.scroll,
             scroll_key,
-            "Settings scroll bar",
+            TextKey::SettingsScrollbar.text(locale),
             body,
         ))
 }
@@ -730,7 +793,7 @@ pub(super) fn settings_overlay(state: &State, cx: &Cx<State>, window_controls: E
     }
     performance_tab::record_ui_frame();
     let p = &state.active_palette;
-    let shown = visible_tab(&state.settings_ui);
+    let shown = visible_tab(&state.settings_ui, state.settings.locale);
     let [x, y, width, height] = state.settings_rect();
     let popup = row()
         .key("settings-popup")
@@ -749,7 +812,7 @@ pub(super) fn settings_overlay(state: &State, cx: &Cx<State>, window_controls: E
     let mut overlay = el()
         .key("settings-overlay")
         .role("dialog")
-        .label("SLKTR settings")
+        .label(TextKey::SettingsAccessibleTitle.text(state.settings.locale))
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .w_full()
         .h_full()

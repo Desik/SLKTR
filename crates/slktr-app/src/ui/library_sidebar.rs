@@ -15,6 +15,7 @@ use crate::track_meta::{LibrarySidebarItem, LibrarySidebarSelection};
 use crate::{LibraryMenu, State};
 use rune::{Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, Tx, col, el, icon, row, text_input};
 use slktr_core::actions::ActionId;
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::TooltipId;
 
 /// Shared focus target for the inline new-crate / rename-crate text field.
@@ -276,6 +277,7 @@ fn tree_row(
 /// Inline crate name editor shared by "+ CRATE" creation and context-menu rename. Main owns
 /// Enter/Esc (commit/cancel) while this field only binds the text model and focus key.
 fn crate_edit_row(state: &State, p: &Palette, renaming: bool, row_h: f32) -> El {
+    let locale = state.settings.locale;
     let style = super::theme::reading_style(TYPE_BUTTON_SMALL, 600.0);
     let edit_h = row_h.min(24.0);
     let input = text_input(&state.library_new_crate_edit, style)
@@ -287,7 +289,7 @@ fn crate_edit_row(state: &State, p: &Palette, renaming: bool, row_h: f32) -> El 
         })
         .single_line()
         .select_all_on_focus(true)
-        .placeholder("Crate name...", p.dim)
+        .placeholder(TextKey::LibraryCrateName.text(locale), p.dim)
         .color(p.ink)
         .caret_color(p.deck_a)
         .selection_color(p.deck_a.alpha(0.30))
@@ -317,6 +319,7 @@ fn crate_edit_row(state: &State, p: &Palette, renaming: bool, row_h: f32) -> El 
 }
 
 fn collection_section(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let row_h = sidebar_row_h(state);
     col()
         .w_full()
@@ -325,7 +328,7 @@ fn collection_section(state: &State, p: &Palette) -> El {
             state,
             p,
             LibrarySidebarSelection::AllTracks,
-            "ALL TRACKS",
+            TextKey::LibraryAllTracks.text(locale),
             state.library_all_tracks_count(),
             None,
             row_h,
@@ -335,7 +338,7 @@ fn collection_section(state: &State, p: &Palette) -> El {
                 state,
                 p,
                 LibrarySidebarSelection::Prepare,
-                "QUEUE",
+                TextKey::LibraryQueue.text(locale),
                 state.library_prepare_count(),
                 None,
                 row_h,
@@ -419,6 +422,7 @@ fn crate_drop_row(
 }
 
 fn crates_section(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let crates = state.library_custom_crates();
     let creating = state.library_creating_crate;
     let renaming = state.library_renaming.as_deref();
@@ -426,14 +430,14 @@ fn crates_section(state: &State, p: &Palette) -> El {
     let mut section = col()
         .w_full()
         .gap(SIDEBAR_ROW_GAP)
-        .child(section_header(p, "CRATES"));
+        .child(section_header(p, TextKey::LibraryCratesLabel.text(locale)));
     if creating && renaming.is_none() {
         section = section.child(crate_edit_row(state, p, false, row_h));
     }
     let mut renamed_inline = false;
     if crates.is_empty() {
         if !creating {
-            section = section.child(empty_hint(p, "No crates yet"));
+            section = section.child(empty_hint(p, TextKey::LibraryCratesEmpty.text(locale)));
         }
     } else {
         // Each row carries the gap below it, so the list itself has none.
@@ -462,6 +466,7 @@ fn crates_section(state: &State, p: &Palette) -> El {
 }
 
 fn smart_crates_section(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let tight = sidebar_tight(state);
     let row_h = sidebar_row_h(state);
     let mut section = col().w_full().gap(2.0).child(
@@ -470,12 +475,16 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
             .w_full()
             .items_center()
             .gap(4.0)
-            .child(section_header(p, "SMART CRATES").grow(1.0).min_w(0.0))
+            .child(
+                section_header(p, TextKey::LibrarySmartCrates.text(locale))
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
             .child(header_icon_button(
                 p,
                 "library-sidebar-new-smart-crate",
                 &PLUS,
-                "Create new Smart Crate",
+                TextKey::LibraryCreateSmartCrate.text(locale),
                 TooltipId::LibraryNewSmartCrate,
                 tight,
                 |state, tx| {
@@ -485,7 +494,7 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
             )),
     );
     if state.library.smart_crates.is_empty() {
-        section = section.child(empty_hint(p, "No Smart Crates yet"));
+        section = section.child(empty_hint(p, TextKey::LibrarySmartCratesEmpty.text(locale)));
     } else {
         for smart_crate in &state.library.smart_crates {
             let selection = LibrarySidebarSelection::SmartCrate(smart_crate.id.clone());
@@ -533,11 +542,15 @@ fn smart_crates_section(state: &State, p: &Palette) -> El {
 }
 
 fn imported_section(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let items = state.library_imported_items();
     let row_h = sidebar_row_h(state);
-    let mut section = col().w_full().gap(2.0).child(section_header(p, "IMPORTED"));
+    let mut section = col()
+        .w_full()
+        .gap(2.0)
+        .child(section_header(p, TextKey::LibraryImported.text(locale)));
     if items.is_empty() {
-        section = section.child(empty_hint(p, "No imported trees"));
+        section = section.child(empty_hint(p, TextKey::LibraryImportedEmpty.text(locale)));
     } else {
         section = section.children(
             items
@@ -549,11 +562,15 @@ fn imported_section(state: &State, p: &Palette) -> El {
 }
 
 fn folders_section(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let items = state.library_folder_items();
     let row_h = sidebar_row_h(state);
-    let mut section = col().w_full().gap(2.0).child(section_header(p, "FOLDERS"));
+    let mut section = col()
+        .w_full()
+        .gap(2.0)
+        .child(section_header(p, TextKey::LibraryFolderList.text(locale)));
     if items.is_empty() {
-        section = section.child(empty_hint(p, "Drop folder or + FOLDER"));
+        section = section.child(empty_hint(p, TextKey::LibraryDropFolders.text(locale)));
     } else {
         section = section.children(
             items
@@ -636,10 +653,17 @@ pub(crate) fn library_sidebar(state: &State) -> El {
         .items_center()
         .gap(if tight { 3.0 } else { 4.0 })
         .child(
-            mono("COLLECTIONS".to_owned(), TYPE_META, 800.0, p.ink)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
+            mono(
+                TextKey::LibraryCollections
+                    .text(state.settings.locale)
+                    .to_owned(),
+                TYPE_META,
+                800.0,
+                p.ink,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
         )
         .child(header_icon_button(
             p,
@@ -700,11 +724,12 @@ pub(crate) fn library_sidebar(state: &State) -> El {
 }
 
 pub(crate) fn sidebar_splitter(state: &State) -> El {
+    let locale = state.settings.locale;
     let p = &state.active_palette;
     library_drop_target(el())
         .key("library-sidebar-splitter")
         .role("separator")
-        .label("Resize library sidebar, double-click to reset")
+        .label(TextKey::LibraryResizeSidebar.text(locale))
         .w(6.0)
         .min_w(6.0)
         .shrink_by(0.0)

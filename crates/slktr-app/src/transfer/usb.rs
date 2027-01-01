@@ -7,6 +7,7 @@
 use super::{Setup, View};
 use crate::{PendingModal, State};
 use slktr_core::exchange::{LibraryExchange, Warnings, export_library};
+use slktr_core::i18n::Text;
 use slktr_core::usb_export::{
     self, Action, LeftOut, Missing, PlayerNote, RenameReason, UsbDrive, UsbList, UsbOptions,
     UsbPlan, UsbProgress, UsbReport, UsbStop, UsbTrack,
@@ -1084,7 +1085,7 @@ impl State {
             return;
         };
         if let Err(error) = crate::recording::export::show_folder(&copies) {
-            self.status = format!("Could not open the folder: {error}");
+            self.status = Text::from(format!("Could not open the folder: {error}"));
         }
     }
 
@@ -1166,7 +1167,7 @@ impl State {
             done.drive.root.clone()
         };
         if let Err(error) = crate::recording::export::show_folder(&folder) {
-            self.status = format!("Could not open the folder: {error}");
+            self.status = Text::from(format!("Could not open the folder: {error}"));
         }
     }
 }

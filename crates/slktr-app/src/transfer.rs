@@ -20,6 +20,8 @@ use slktr_core::exchange::{
     apply_import, export_library, library_hosts, plan_export, plan_marks, preview_import,
     read_for_import, recognize, recorded_sources, run_export, source_key, write_file_marks,
 };
+use slktr_core::i18n::Text;
+use slktr_core::i18n::tr;
 use slktr_ui::scrollbar::ScrollBarState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -958,7 +960,7 @@ impl State {
     /// The bottom line says it, because nobody looks at the window.
     fn tell_when_hidden(&mut self, en: &'static str, es: &'static str) {
         if !self.transfer_open() {
-            self.status = words::pick(self.settings.locale, en, es).into();
+            self.status = tr(en, es);
         }
     }
 }
@@ -1692,7 +1694,7 @@ impl State {
             _ => done.folder().to_owned(),
         };
         if let Err(error) = recording::export::show_folder(&folder) {
-            self.status = format!("Could not open the folder: {error}");
+            self.status = Text::from(format!("Could not open the folder: {error}"));
         }
     }
 }

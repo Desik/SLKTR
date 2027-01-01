@@ -23,6 +23,7 @@ use slktr_core::exchange::{
     ExchangeFormat, ExportTarget, ImportMode, MarkOutcome, MarkResult, RemovalBlock, SourceStatus,
     TrackAction, Warnings,
 };
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -235,7 +236,7 @@ fn source_row(look: Look, name: &str, detail: &str, end: impl IntoIterator<Item 
 
 fn review_button(look: Look, key: String, format: ExchangeFormat, path: &Path, tone: Tone) -> El {
     let path = path.to_owned();
-    small_button(look.p, key, look.t("REVIEW", "REVISAR"), tone)
+    small_button(look.p, key, TextKey::TransferReview.text(look.locale), tone)
         .label(format!(
             "Review {} {}",
             program(look.locale, format),
@@ -248,10 +249,10 @@ fn review_button(look: Look, key: String, format: ExchangeFormat, path: &Path, t
 fn status_badge(look: Look, status: SourceStatus) -> El {
     let p = look.p;
     let (caption, color) = match status {
-        SourceStatus::Updated => (look.t("SOURCE UPDATED", "FUENTE ACTUALIZADA"), p.green),
-        SourceStatus::Unchanged => (look.t("NO CHANGES", "SIN CAMBIOS"), p.muted),
-        SourceStatus::NotFound => (look.t("NOT FOUND", "NO ENCONTRADA"), p.amber),
-        SourceStatus::NotChecked => (look.t("NOT CHECKED", "SIN COMPROBAR"), p.muted),
+        SourceStatus::Updated => (TextKey::TransferSourceUpdated.text(look.locale), p.green),
+        SourceStatus::Unchanged => (TextKey::TransferNoChanges.text(look.locale), p.muted),
+        SourceStatus::NotFound => (TextKey::TransferNotFound.text(look.locale), p.amber),
+        SourceStatus::NotChecked => (TextKey::TransferNotChecked.text(look.locale), p.muted),
     };
     badge(
         p,
@@ -273,13 +274,13 @@ fn import_page(state: &State, look: Look) -> El {
     let before = &transfer.sources;
     if !before.is_empty() {
         let checked = if transfer.searching {
-            look.t("checking…", "comprobando…")
+            TextKey::TransferChecking.text(look.locale)
         } else {
-            look.t("checked just now", "comprobado ahora")
+            TextKey::TransferCheckedJustNow.text(look.locale)
         };
         page = page.child(heading(
             p,
-            look.t("IMPORTED BEFORE", "IMPORTADO ANTES"),
+            TextKey::TransferImportedBefore.text(look.locale),
             Some(label(checked, TYPE_META, 500.0, p.muted)),
         ));
         height += 28.0 + SOURCE_H * before.len() as f32;
@@ -288,7 +289,10 @@ fn import_page(state: &State, look: Look) -> El {
         let status = source.status;
         let mut detail = source.path.display().to_string();
         if let Some(day) = day(source.imported) {
-            detail.push_str(&format!(" · {} {day}", look.t("imported", "importado")));
+            detail.push_str(&format!(
+                " · {} {day}",
+                TextKey::TransferImported.text(look.locale)
+            ));
         }
         let (format, path) = (source.format, source.path.clone());
         let updated = status == Some(SourceStatus::Updated);
@@ -310,7 +314,7 @@ fn import_page(state: &State, look: Look) -> El {
                 small_button(
                     p,
                     format!("transfer-reimport-{index}"),
-                    look.t("RE-IMPORT", "REIMPORTAR"),
+                    TextKey::TransferReImport.text(look.locale),
                     Tone::Primary,
                 )
                 .tooltip(TooltipId::TransferReimport)
@@ -324,7 +328,7 @@ fn import_page(state: &State, look: Look) -> El {
     let again = small_button(
         p,
         "transfer-search".into(),
-        look.t("SEARCH AGAIN", "BUSCAR DE NUEVO"),
+        TextKey::TransferSearchAgain.text(look.locale),
         Tone::Plain,
     )
     .tooltip(TooltipId::TransferSearch);
@@ -335,7 +339,7 @@ fn import_page(state: &State, look: Look) -> El {
     };
     page = page.child(heading(
         p,
-        look.t("FOUND ON THIS COMPUTER", "ENCONTRADO EN ESTE EQUIPO"),
+        TextKey::TransferFoundOnThisComputer.text(look.locale),
         Some(again),
     ));
     let found = transfer.new_libraries();
@@ -343,7 +347,10 @@ fn import_page(state: &State, look: Look) -> El {
     for (index, library) in found.iter().enumerate() {
         let mut detail = library.path.display().to_string();
         if let Some(day) = day(library.modified_unix_ms) {
-            detail.push_str(&format!(" · {} {day}", look.t("changed", "modificado")));
+            detail.push_str(&format!(
+                " · {} {day}",
+                TextKey::TransferChanged.text(look.locale)
+            ));
         }
         let end = match library.blocked {
             Some(reason) => label(
@@ -371,14 +378,11 @@ fn import_page(state: &State, look: Look) -> El {
     if found.is_empty() {
         height += 90.0;
         let (title, detail) = if transfer.searching || transfer.detection.is_none() {
-            (look.t("Searching…", "Buscando…"), "")
+            (TextKey::TransferSearching.text(look.locale), "")
         } else {
             (
-                look.t("No other libraries found", "No hay otras bibliotecas"),
-                look.t(
-                    "Choose the file or folder of your DJ program.",
-                    "Elige el archivo o la carpeta de tu programa de DJ.",
-                ),
+                TextKey::TransferNoOtherLibrariesFound.text(look.locale),
+                TextKey::TransferChooseTheFileOrFolderOfYour.text(look.locale),
             )
         };
         page = page.child(
@@ -409,11 +413,9 @@ fn import_page(state: &State, look: Look) -> El {
         }
         if detection.drives_unknown {
             notes.push(
-                look.t(
-                    "SLKTR could not see which drives there are.",
-                    "SLKTR no pudo ver qué unidades hay.",
-                )
-                .into(),
+                TextKey::TransferSlktrCouldNotSeeWhichDrivesThere
+                    .text(look.locale)
+                    .into(),
             );
         }
     }
@@ -434,7 +436,7 @@ fn close_button(look: Look) -> El {
     button(
         look.p,
         "transfer-close",
-        look.t("CLOSE", "CERRAR"),
+        TextKey::TransferClose.text(look.locale),
         Tone::Plain,
     )
     .tooltip(TooltipId::TransferClose)
@@ -445,14 +447,14 @@ fn import_page_footer(look: Look) -> El {
     let p = look.p;
     bar()
         .child(footer_note(
-            look.t("Another place:", "Otro lugar:"),
+            TextKey::TransferAnotherPlace.text(look.locale),
             p.muted,
         ))
         .child(
             button(
                 p,
                 "transfer-file",
-                look.t("CHOOSE FILE...", "ELEGIR ARCHIVO..."),
+                TextKey::TransferChooseFile.text(look.locale),
                 Tone::Plain,
             )
             .tooltip(TooltipId::TransferFile)
@@ -462,7 +464,7 @@ fn import_page_footer(look: Look) -> El {
             button(
                 p,
                 "transfer-folder",
-                look.t("CHOOSE FOLDER...", "ELEGIR CARPETA..."),
+                TextKey::TransferChooseFolder.text(look.locale),
                 Tone::Plain,
             )
             .tooltip(TooltipId::TransferFolder)
@@ -521,12 +523,17 @@ fn removal_box(look: Look, review: &Review, name: &str) -> El {
             .child(label(&of, TYPE_META, 500.0, p.muted))
     };
     let of = |all: usize, en: &str, es: &str| {
-        format!("{} {} {}", look.t("of", "de"), look.n(all), look.t(en, es))
+        format!(
+            "{} {} {}",
+            TextKey::TransferOf.text(look.locale),
+            look.n(all),
+            look.t(en, es)
+        )
     };
     let see = small_button(
         p,
         "transfer-list-Gone".into(),
-        look.t("SEE TRACKS", "VER PISTAS"),
+        TextKey::TransferSeeTracks.text(look.locale),
         Tone::Plain,
     )
     .on_press(|state: &mut State| state.show_import_tracks(ListKind::Gone));
@@ -547,7 +554,7 @@ fn removal_box(look: Look, review: &Review, name: &str) -> El {
                 .items_center()
                 .justify_between()
                 .child(label(
-                    look.t("REMOVES FROM SLKTR", "SE QUITARÁ DE SLKTR"),
+                    TextKey::TransferRemovesFromSlktr.text(look.locale),
                     TYPE_BUTTON_SMALL,
                     750.0,
                     p.red,
@@ -571,7 +578,7 @@ fn removal_box(look: Look, review: &Review, name: &str) -> El {
                 ))
                 .child(big(
                     summary.playlists_removed,
-                    look.t("playlists", "listas").into(),
+                    TextKey::TransferPlaylists.text(look.locale).into(),
                 )),
         )
         .child(look.text(
@@ -594,7 +601,7 @@ fn notes(look: Look, warnings: &Warnings) -> Option<El> {
     let mut list = col()
         .w_full()
         .shrink_by(0.0)
-        .child(heading(p, look.t("NOTES", "NOTAS"), None).mb(5.0));
+        .child(heading(p, TextKey::TransferNotes.text(look.locale), None).mb(5.0));
     // A link to a single note would take the same line.
     let shown = if all.len() == NOTES_SHOWN + 1 {
         all.len()
@@ -652,7 +659,7 @@ fn review_page(state: &State, look: Look, import: &Import, review: &Review) -> E
             p,
             format!("transfer-{mode:?}"),
             caption,
-            look.t("Mode", "Modo"),
+            TextKey::TransferMode.text(look.locale),
             import.mode == mode,
             disabled,
         )
@@ -674,16 +681,14 @@ fn review_page(state: &State, look: Look, import: &Import, review: &Review) -> E
             format!("También quita lo que ya no está en {name}."),
         )
     } else {
-        look.t(
-            "Adds and updates. Removes nothing.",
-            "Añade y actualiza. No quita nada.",
-        )
-        .into()
+        TextKey::TransferAddsAndUpdatesRemovesNothing
+            .text(look.locale)
+            .into()
     };
     let mut height = 290.0;
     let mut page = col().w_full().shrink_by(0.0).pt(4.0).child(line(
         p,
-        look.t("Mode", "Modo"),
+        TextKey::TransferMode.text(look.locale),
         choices([
             mode("MERGE", ImportMode::Merge),
             mode("MIRROR", ImportMode::Mirror),
@@ -696,7 +701,7 @@ fn review_page(state: &State, look: Look, import: &Import, review: &Review) -> E
                 p,
                 format!("transfer-network-{open}"),
                 caption,
-                look.t("Network", "Red"),
+                TextKey::TransferNetwork.text(look.locale),
                 import.open_network == open,
                 false,
             )
@@ -723,21 +728,15 @@ fn review_page(state: &State, look: Look, import: &Import, review: &Review) -> E
             "transfer-network",
             &text,
             Some(choices([
-                answer(look.t("LEAVE OUT", "OMITIR"), false),
-                answer(look.t("OPEN THEM", "ABRIR"), true),
+                answer(TextKey::TransferLeaveOut.text(look.locale), false),
+                answer(TextKey::TransferOpenThem.text(look.locale), true),
             ])),
         ));
     }
     let problem = if !review.complete {
-        Some(look.t(
-            "Part of this library could not be read. Mirror is not available.",
-            "No se pudo leer una parte. Mirror no está disponible.",
-        ))
+        Some(TextKey::TransferPartOfThisLibraryCouldNotBe.text(look.locale))
     } else if review.block == Some(RemovalBlock::EmptySource) {
-        Some(look.t(
-            "The source is empty now. Mirror is not available.",
-            "La fuente está vacía ahora. Mirror no está disponible.",
-        ))
+        Some(TextKey::TransferTheSourceIsEmptyNowMirrorIs.text(look.locale))
     } else {
         None
     };
@@ -752,25 +751,25 @@ fn review_page(state: &State, look: Look, import: &Import, review: &Review) -> E
     let more = [
         (
             summary.duplicates,
-            look.t("duplicates", "duplicadas"),
+            TextKey::TransferDuplicates.text(look.locale),
             p.muted,
             ListKind::Duplicates,
         ),
         (
             summary.missing,
-            look.t("missing files", "sin archivo"),
+            TextKey::TransferMissingFiles.text(look.locale),
             p.amber,
             ListKind::Missing,
         ),
         (
             summary.unsupported,
-            look.t("not supported", "no compatibles"),
+            TextKey::TransferNotSupported.text(look.locale),
             p.amber,
             ListKind::Unsupported,
         ),
         (
             summary.kept_details,
-            look.t("keep your own edits", "conservan tus cambios"),
+            TextKey::TransferKeepYourOwnEdits.text(look.locale),
             p.muted,
             ListKind::OwnEdits,
         ),
@@ -779,40 +778,44 @@ fn review_page(state: &State, look: Look, import: &Import, review: &Review) -> E
     let mut tracks = vec![
         list(
             summary.added,
-            look.t("new", "nuevas"),
+            TextKey::TransferNew.text(look.locale),
             p.green,
             ListKind::New,
         ),
         list(
             summary.updated,
-            look.t("updated", "actualizadas"),
+            TextKey::TransferUpdated.text(look.locale),
             p.green,
             ListKind::Updated,
         ),
         list(
             summary.unchanged,
-            look.t("unchanged", "sin cambios"),
+            TextKey::TransferUnchanged.text(look.locale),
             p.muted,
             ListKind::Unchanged,
         ),
     ];
     tracks.extend(more.map(|(count, name, color, kind)| list(count, name, color, kind)));
     page = page
-        .child(heading(p, look.t("TRACKS", "PISTAS"), None))
+        .child(heading(p, TextKey::TransferTracks.text(look.locale), None))
         .child(figures(tracks))
-        .child(heading(p, look.t("PLAYLISTS", "LISTAS"), None))
+        .child(heading(
+            p,
+            TextKey::TransferPlaylists2.text(look.locale),
+            None,
+        ))
         .child(figures(vec![
             figure(
                 look,
                 summary.playlists_added,
-                look.t("new", "nuevas"),
+                TextKey::TransferNew.text(look.locale),
                 p.green,
                 None,
             ),
             figure(
                 look,
                 summary.playlists_changed,
-                look.t("updated", "actualizadas"),
+                TextKey::TransferUpdated.text(look.locale),
                 p.green,
                 None,
             ),
@@ -837,11 +840,11 @@ fn review_footer(look: Look, import: &Import, review: &Review) -> El {
         button(
             p,
             "transfer-import",
-            look.t("IMPORT", "IMPORTAR"),
+            TextKey::TransferImport.text(look.locale),
             Tone::Primary,
         )
     } else {
-        let start = look.t("IMPORT AND REMOVE", "IMPORTAR Y QUITAR");
+        let start = TextKey::TransferImportAndRemove.text(look.locale);
         let caption = if review.large {
             format!("{start}...")
         } else if summary.removed > 0 {
@@ -863,12 +866,9 @@ fn review_footer(look: Look, import: &Import, review: &Review) -> El {
         go.on_press(State::confirm_import)
     };
     let note = if import.checking {
-        look.t("Checking…", "Comprobando…")
+        TextKey::TransferChecking2.text(look.locale)
     } else {
-        look.t(
-            "SLKTR saves a backup first.",
-            "SLKTR guarda antes una copia.",
-        )
+        TextKey::TransferSlktrSavesABackupFirst.text(look.locale)
     };
     bar()
         .child(footer_note(note, p.muted))
@@ -880,7 +880,7 @@ fn cancel_button(look: Look) -> El {
     button(
         look.p,
         "transfer-cancel",
-        look.t("CANCEL", "CANCELAR"),
+        TextKey::TransferCancel.text(look.locale),
         Tone::Plain,
     )
     .tooltip(TooltipId::TransferCancel)
@@ -890,7 +890,7 @@ fn back_button(look: Look) -> El {
     button(
         look.p,
         "transfer-back",
-        look.t("BACK", "VOLVER"),
+        TextKey::TransferBack.text(look.locale),
         Tone::Primary,
     )
     .autofocus()
@@ -905,7 +905,7 @@ fn track_list(state: &State, look: Look, list: &Listing) -> El {
     let height = (list.rows.len() as f32).min(TRACKS_SHOWN) * TRACK_H;
     let rows = col()
         .key("transfer-tracks")
-        .label("Tracks")
+        .label(TextKey::TransferTracksAccessible.text(look.locale))
         .focusable(true)
         .focus_border(p.focus_ring)
         .w_full()
@@ -935,13 +935,18 @@ fn track_list(state: &State, look: Look, list: &Listing) -> El {
                 .h(27.0)
                 .items_center()
                 .child(
-                    label(look.t("TRACK", "PISTA"), TYPE_META, 750.0, p.muted)
-                        .grow(1.0)
-                        .min_w(0.0),
+                    label(
+                        TextKey::TransferTrack.text(look.locale),
+                        TYPE_META,
+                        750.0,
+                        p.muted,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
                 )
                 .child(
                     label(
-                        look.t("WHAT HAPPENS", "QUÉ PASA"),
+                        TextKey::TransferWhatHappens.text(look.locale),
                         TYPE_META,
                         750.0,
                         p.muted,
@@ -1057,7 +1062,7 @@ fn running_page(look: Look, transfer: &Transfer) -> El {
     let of = format!(
         "{} {} {}",
         look.n(shown.done),
-        look.t("of", "de"),
+        TextKey::TransferOf.text(look.locale),
         look.n(shown.total)
     );
     let mut page = col().w_full().shrink_by(0.0).pt(3.0);
@@ -1065,9 +1070,9 @@ fn running_page(look: Look, transfer: &Transfer) -> El {
         page = page.child(step(
             look,
             step_at(shown.step, 0),
-            look.t("Write the lists", "Escribir las listas"),
+            TextKey::TransferWriteTheLists.text(look.locale),
             if shown.step > 0 {
-                look.t("Checked", "Comprobado")
+                TextKey::TransferChecked.text(look.locale)
             } else {
                 ""
             },
@@ -1076,26 +1081,20 @@ fn running_page(look: Look, transfer: &Transfer) -> El {
             page = page.child(step(
                 look,
                 step_at(shown.step, 1),
-                look.t(
-                    "Write cues into music files",
-                    "Escribir cues en los archivos",
-                ),
+                TextKey::TransferWriteCuesIntoMusicFiles.text(look.locale),
                 if shown.step == 1 { &of } else { "" },
             ));
             page = page.child(step(look, Step::Waiting, &shown.name, ""));
         }
         (
-            look.t("Exporting", "Exportando"),
-            look.t(
-                "If you cancel, finished files keep their new cues.",
-                "Si cancelas, los archivos terminados conservan sus cues.",
-            ),
+            TextKey::TransferExporting.text(look.locale),
+            TextKey::TransferIfYouCancelFinishedFilesKeepTheir.text(look.locale),
         )
     } else {
         page = page.child(step(
             look,
             step_at(shown.step, 0),
-            look.t("Read the library", "Leer la biblioteca"),
+            TextKey::TransferReadTheLibrary.text(look.locale),
             "",
         ));
         let in_files = transfer
@@ -1105,22 +1104,19 @@ fn running_page(look: Look, transfer: &Transfer) -> El {
             page = page.child(step(
                 look,
                 step_at(shown.step, 1),
-                look.t("Read cues in music files", "Leer cues de los archivos"),
+                TextKey::TransferReadCuesInMusicFiles.text(look.locale),
                 if shown.step == 1 { &of } else { "" },
             ));
         }
         page = page.child(step(
             look,
             step_at(shown.step, 2),
-            look.t("Compare with SLKTR", "Comparar con SLKTR"),
+            TextKey::TransferCompareWithSlktr.text(look.locale),
             "",
         ));
         (
-            look.t("Reading", "Leyendo"),
-            look.t(
-                "Nothing changes before you press IMPORT.",
-                "Nada cambia antes de pulsar IMPORTAR.",
-            ),
+            TextKey::TransferReading.text(look.locale),
+            TextKey::TransferNothingChangesBeforeYouPressImport.text(look.locale),
         )
     };
     if let Some(percent) = transfer.percent() {
@@ -1154,12 +1150,9 @@ fn running_footer(look: Look, transfer: &Transfer) -> El {
     let p = look.p;
     let stopping = transfer.cancelling();
     let note = if stopping {
-        look.t("Finishing this file…", "Terminando este archivo…")
+        TextKey::TransferFinishingThisFile.text(look.locale)
     } else {
-        look.t(
-            "HIDE lets you keep mixing.",
-            "OCULTAR te deja seguir mezclando.",
-        )
+        TextKey::TransferHideLetsYouKeepMixing.text(look.locale)
     };
     let cancel = cancel_button(look);
     let cancel = if stopping {
@@ -1177,7 +1170,7 @@ fn hide_button(look: Look) -> El {
     button(
         look.p,
         "transfer-hide",
-        look.t("HIDE", "OCULTAR"),
+        TextKey::TransferHide.text(look.locale),
         Tone::Primary,
     )
     .autofocus()
@@ -1210,18 +1203,12 @@ fn importing_page(look: Look, transfer: &Transfer) -> El {
         .child(step(
             look,
             Step::Now,
-            look.t(
-                "Back up SLKTR and write the changes",
-                "Guardar una copia y escribir los cambios",
-            ),
+            TextKey::TransferBackUpSlktrAndWriteTheChanges.text(look.locale),
             &changes,
         ))
         .child(
             look.text(
-                look.t(
-                    "The music keeps playing. The library waits a moment.",
-                    "La música sigue sonando. La biblioteca espera un momento.",
-                ),
+                TextKey::TransferTheMusicKeepsPlayingTheLibraryWaits.text(look.locale),
                 look.p.muted,
             )
             .pt(11.0),
@@ -1234,7 +1221,7 @@ fn done_button(look: Look) -> El {
     button(
         look.p,
         "transfer-done",
-        look.t("DONE", "LISTO"),
+        TextKey::TransferDone.text(look.locale),
         Tone::Primary,
     )
     .autofocus()
@@ -1249,20 +1236,20 @@ fn imported_page(look: Look, done: &Imported) -> El {
         let mut text = format!(
             "{} {}, {} {}",
             look.n(new),
-            look.t("new", "nuevas"),
+            TextKey::TransferNew.text(look.locale),
             look.n(updated),
-            look.t("updated", "actualizadas")
+            TextKey::TransferUpdated.text(look.locale)
         );
         if removed > 0 {
-            let gone = look.t("removed", "quitadas");
+            let gone = TextKey::TransferRemoved.text(look.locale);
             text.push_str(&format!(", {} {gone}", look.n(removed)));
         }
         text
     };
-    let saved = day_and_time(&done.saved);
+    let saved = day_and_time(look.locale, &done.saved);
     let saved = match saved.strip_prefix("today, ") {
-        Some(time) => format!("{}, {time}", look.t("Today", "Hoy")),
-        None if saved.is_empty() => look.t("Saved", "Guardada").into(),
+        Some(time) => format!("{}, {time}", TextKey::TransferToday.text(look.locale)),
+        None if saved.is_empty() => TextKey::TransferSaved.text(look.locale).into(),
         None => saved,
     };
     let mut page = col()
@@ -1272,13 +1259,13 @@ fn imported_page(look: Look, done: &Imported) -> El {
         .child(step(
             look,
             Step::Done,
-            look.t("Tracks", "Pistas"),
+            TextKey::TransferTracks2.text(look.locale),
             &pair(summary.added, summary.updated, summary.removed),
         ))
         .child(step(
             look,
             Step::Done,
-            look.t("Playlists", "Listas"),
+            TextKey::TransferPlaylists3.text(look.locale),
             &pair(
                 summary.playlists_added,
                 summary.playlists_changed,
@@ -1288,13 +1275,13 @@ fn imported_page(look: Look, done: &Imported) -> El {
         .child(step(
             look,
             Step::Done,
-            look.t("Backup", "Copia de seguridad"),
+            TextKey::TransferBackup.text(look.locale),
             &saved,
         ));
     if summary.missing > 0 {
         page = page.child(file_row(
             p,
-            look.t("Missing files", "Archivos que faltan"),
+            TextKey::TransferMissingFiles2.text(look.locale),
             "!",
             p.amber,
             true,
@@ -1315,7 +1302,7 @@ fn imported_footer(look: Look, done: &Imported) -> El {
         button(
             p,
             "transfer-relink",
-            look.t("FIND MISSING FILES", "BUSCAR ARCHIVOS"),
+            TextKey::TransferFindMissingFiles.text(look.locale),
             Tone::Plain,
         )
         .tooltip(TooltipId::CareRelink)
@@ -1330,7 +1317,7 @@ fn imported_footer(look: Look, done: &Imported) -> El {
             button(
                 p,
                 "transfer-backups",
-                look.t("OPEN BACKUPS", "VER COPIAS"),
+                TextKey::TransferOpenBackups.text(look.locale),
                 Tone::Plain,
             )
             .text_tooltip(
@@ -1350,17 +1337,10 @@ fn imported_footer(look: Look, done: &Imported) -> El {
 fn failed_page(look: Look, failure: &Failure) -> El {
     let p = look.p;
     let headline = match failure.tab {
-        Tab::Import => look.t("Nothing was imported.", "No se importó nada."),
-        Tab::Export => look.t("The export stopped.", "La exportación se detuvo."),
+        Tab::Import => TextKey::TransferNothingWasImported.text(look.locale),
+        Tab::Export => TextKey::TransferTheExportStopped.text(look.locale),
     };
-    // The core's reasons start small and can end without a full stop.
-    let mut letters = failure.reason.trim_end_matches('.').chars();
-    let first: String = letters
-        .next()
-        .into_iter()
-        .flat_map(char::to_uppercase)
-        .collect();
-    let reason = format!("{first}{}.", letters.as_str());
+    let reason = words::failure(look.locale, &failure.reason);
     let safe = failure.tab == Tab::Import && !failure.reason.contains("Restart SLKTR");
     col()
         .w_full()
@@ -1371,10 +1351,7 @@ fn failed_page(look: Look, failure: &Failure) -> El {
         .child(look.text(&reason, p.ink))
         .children(safe.then(|| {
             look.text(
-                look.t(
-                    "Your SLKTR library did not change.",
-                    "Tu biblioteca de SLKTR no cambió.",
-                ),
+                TextKey::TransferYourSlktrLibraryDidNotChange.text(look.locale),
                 p.muted,
             )
         }))
@@ -1385,7 +1362,7 @@ fn failed_footer(look: Look) -> El {
         button(
             look.p,
             "transfer-retry",
-            look.t("TRY AGAIN", "REINTENTAR"),
+            TextKey::TransferTryAgain.text(look.locale),
             Tone::Primary,
         )
         .autofocus()
@@ -1409,17 +1386,20 @@ fn left_alone(look: Look, cues: &CueCounts) -> Vec<ResultLine> {
         .unsupported
         .iter()
         .map(|(kind, count)| {
-            let not = look.t("is not supported", "no es compatible");
+            let not = TextKey::TransferIsNotSupported.text(look.locale);
             line(*count, format!("{kind} {not}"))
         })
         .collect();
     if cues.on_deck > 0 {
-        lines.push(line(cues.on_deck, look.t("on a deck", "en un deck").into()));
+        lines.push(line(
+            cues.on_deck,
+            TextKey::TransferOnADeck.text(look.locale).into(),
+        ));
     }
     if cues.missing > 0 {
         lines.push(line(
             cues.missing,
-            look.t("not found", "sin encontrar").into(),
+            TextKey::TransferNotFound2.text(look.locale).into(),
         ));
     }
     lines
@@ -1428,9 +1408,9 @@ fn left_alone(look: Look, cues: &CueCounts) -> Vec<ResultLine> {
 fn file_result(look: Look, outcome: &MarkOutcome) -> ResultLine {
     let p = look.p;
     let (text, color) = match &outcome.result {
-        MarkResult::Written { .. } => (look.t("Written", "Escrito").into(), p.green),
+        MarkResult::Written { .. } => (TextKey::TransferWritten.text(look.locale).into(), p.green),
         MarkResult::UpToDate => (
-            look.t("Already up to date", "Ya estaba al día").into(),
+            TextKey::TransferAlreadyUpToDate.text(look.locale).into(),
             p.muted,
         ),
         MarkResult::NotChanged(reason) => (words::not_changed(look.locale, reason), p.amber),
@@ -1455,7 +1435,7 @@ fn exported_page(state: &State, look: Look, done: &Exported) -> El {
         look,
         Step::Done,
         &what,
-        look.t("Written and checked", "Escrito y comprobado"),
+        TextKey::TransferWrittenAndChecked.text(look.locale),
     ));
     if report.copies.is_some() {
         page = page.child(
@@ -1463,10 +1443,7 @@ fn exported_page(state: &State, look: Look, done: &Exported) -> El {
                 link(
                     p,
                     "transfer-copies".into(),
-                    look.t(
-                        "Copies of the replaced crates",
-                        "Copias de los crates reemplazados",
-                    ),
+                    TextKey::TransferCopiesOfTheReplacedCrates.text(look.locale),
                     p.muted,
                     "Open the folder with the copies of the replaced crates".into(),
                 )
@@ -1495,17 +1472,14 @@ fn exported_page(state: &State, look: Look, done: &Exported) -> El {
     );
     page = page.child(heading(
         p,
-        look.t("CUES IN MUSIC FILES", "CUES EN LOS ARCHIVOS"),
+        TextKey::TransferCuesInMusicFiles.text(look.locale),
         Some(label(&total, TYPE_META, 500.0, p.muted)),
     ));
     if done.stopped {
         page = page.child(amber_box(
             p,
             "transfer-stopped",
-            look.t(
-                "You stopped it. The other files are as they were.",
-                "Lo detuviste. Los demás archivos siguen igual.",
-            ),
+            TextKey::TransferYouStoppedItTheOtherFilesAre.text(look.locale),
             None,
         ));
     }
@@ -1516,7 +1490,7 @@ fn exported_page(state: &State, look: Look, done: &Exported) -> El {
     }
     let list = col()
         .key("transfer-results")
-        .label("Music files")
+        .label(TextKey::TransferMusicFilesAccessible.text(look.locale))
         .focusable(true)
         .focus_border(p.focus_ring)
         .w_full()
@@ -1614,7 +1588,7 @@ fn crate_list(state: &State, look: Look, setup: &Setup) -> El {
     let rows: Vec<_> = own.chain(imported).collect();
     if rows.is_empty() {
         return row().w_full().pl(NAME_W).pb(6.0).child(label(
-            look.t("There are no crates yet.", "Todavía no hay crates."),
+            TextKey::TransferThereAreNoCratesYet.text(look.locale),
             TYPE_META,
             500.0,
             p.muted,
@@ -1703,7 +1677,7 @@ fn export_to_line(state: &State, look: Look) -> El {
             p,
             format!("transfer-to-{key}"),
             caption,
-            look.t("Export to", "Exportar a"),
+            TextKey::TransferExportTo.text(look.locale),
             to == value,
             false,
         )
@@ -1711,10 +1685,18 @@ fn export_to_line(state: &State, look: Look) -> El {
     };
     line(
         p,
-        look.t("Export to", "Exportar a"),
+        TextKey::TransferExportTo.text(look.locale),
         choices([
-            option(look.t("COMPUTER", "EQUIPO"), ExportTo::Computer, "computer"),
-            option(look.t("USB DRIVE", "UNIDAD USB"), ExportTo::Usb, "usb"),
+            option(
+                TextKey::TransferComputer.text(look.locale),
+                ExportTo::Computer,
+                "computer",
+            ),
+            option(
+                TextKey::TransferUsbDrive.text(look.locale),
+                ExportTo::Usb,
+                "usb",
+            ),
         ]),
         None,
     )
@@ -1730,7 +1712,7 @@ fn export_page(state: &State, look: Look) -> El {
             p,
             format!("transfer-everything-{everything}"),
             caption,
-            look.t("What to export", "Qué exportar"),
+            TextKey::TransferWhatToExport.text(look.locale),
             setup.everything == everything,
             false,
         )
@@ -1768,10 +1750,10 @@ fn export_page(state: &State, look: Look) -> El {
         .child(export_to_line(state, look))
         .child(line(
             p,
-            look.t("What to export", "Qué exportar"),
+            TextKey::TransferWhatToExport.text(look.locale),
             choices([
-                what(look.t("EVERYTHING", "TODO"), true),
-                what(look.t("CHOOSE CRATES", "ELEGIR CRATES"), false),
+                what(TextKey::TransferEverything.text(look.locale), true),
+                what(TextKey::TransferChooseCrates.text(look.locale), false),
             ])
             .tooltip(TooltipId::TransferWhat),
             Some((&amount, p.muted)),
@@ -1783,7 +1765,7 @@ fn export_page(state: &State, look: Look) -> El {
     let formats = ["REKORDBOX XML", "SERATO", "TRAKTOR NML", "M3U8"];
     page = page.child(line(
         p,
-        look.t("Format", "Formato"),
+        TextKey::TransferFormat.text(look.locale),
         choices(
             ExportTarget::FORMATS
                 .into_iter()
@@ -1793,7 +1775,7 @@ fn export_page(state: &State, look: Look) -> El {
                         p,
                         format!("transfer-format-{}", format.id()),
                         caption,
-                        look.t("Format", "Formato"),
+                        TextKey::TransferFormat.text(look.locale),
                         setup.format == format,
                         false,
                     )
@@ -1815,7 +1797,7 @@ fn export_page(state: &State, look: Look) -> El {
                 p,
                 format!("transfer-relative-{relative}"),
                 caption,
-                look.t("Paths", "Rutas"),
+                TextKey::TransferPaths.text(look.locale),
                 setup.relative == relative,
                 false,
             )
@@ -1825,17 +1807,14 @@ fn export_page(state: &State, look: Look) -> El {
         };
         page = page.child(line(
             p,
-            look.t("Paths", "Rutas"),
+            TextKey::TransferPaths.text(look.locale),
             choices([
-                paths(look.t("FULL", "COMPLETAS"), false),
-                paths(look.t("RELATIVE", "RELATIVAS"), true),
+                paths(TextKey::TransferFull.text(look.locale), false),
+                paths(TextKey::TransferRelative.text(look.locale), true),
             ])
             .tooltip(TooltipId::TransferPaths),
             Some((
-                look.t(
-                    "Relative: for moving music and lists together",
-                    "Relativas: para mover música y listas juntas",
-                ),
+                TextKey::TransferRelativeForMovingMusicAndListsTogether.text(look.locale),
                 p.muted,
             )),
         ));
@@ -1845,15 +1824,12 @@ fn export_page(state: &State, look: Look) -> El {
         page = page.child(cues_line(look, setup)).child(amber_box(
             p,
             "transfer-close-serato",
-            look.t(
-                "Close Serato first, or it can undo the export.",
-                "Cierra Serato antes, o puede deshacer la exportación.",
-            ),
+            TextKey::TransferCloseSeratoFirstOrItCanUndo.text(look.locale),
             None,
         ));
     }
     if let Some(planned) = planned.filter(|planned| !planned.report.warnings.is_empty()) {
-        page = page.child(heading(p, look.t("LEFT OUT", "NO SE INCLUYE"), None).mb(5.0));
+        page = page.child(heading(p, TextKey::TransferLeftOut.text(look.locale), None).mb(5.0));
         for warning in planned.report.warnings.iter() {
             height += NOTE_H;
             let text = words::warning(look.locale, warning);
@@ -1878,9 +1854,9 @@ fn export_page(state: &State, look: Look) -> El {
 fn place_line(look: Look, setup: &Setup) -> El {
     let p = look.p;
     let name = if setup.format.export_extension().is_some() {
-        look.t("File", "Archivo")
+        TextKey::TransferFile.text(look.locale)
     } else {
-        look.t("Folder", "Carpeta")
+        TextKey::TransferFolder.text(look.locale)
     };
     let path = setup
         .path()
@@ -1915,7 +1891,7 @@ fn place_line(look: Look, setup: &Setup) -> El {
                 button(
                     p,
                     "transfer-place",
-                    look.t("CHANGE...", "CAMBIAR..."),
+                    TextKey::TransferChange.text(look.locale),
                     Tone::Plain,
                 )
                 .h(24.0)
@@ -1933,7 +1909,7 @@ fn cues_line(look: Look, setup: &Setup) -> El {
             p,
             format!("transfer-cues-{on}"),
             caption,
-            look.t("Cues in music files", "Cues en los archivos"),
+            TextKey::TransferCuesInMusicFiles2.text(look.locale),
             setup.cues == on,
             false,
         )
@@ -1945,16 +1921,16 @@ fn cues_line(look: Look, setup: &Setup) -> El {
         .map(|cues| {
             format!(
                 "{} {}",
-                look.t("Changes", "Cambia"),
+                TextKey::TransferChanges.text(look.locale),
                 words::music_files(look.locale, cues.files)
             )
         });
     line(
         p,
-        look.t("Cues in music files", "Cues en los archivos"),
+        TextKey::TransferCuesInMusicFiles2.text(look.locale),
         choices([
-            answer(look.t("OFF", "NO"), false),
-            answer(look.t("ON", "SÍ"), true),
+            answer(TextKey::TransferOff.text(look.locale), false),
+            answer(TextKey::TransferOn.text(look.locale), true),
         ])
         .tooltip(TooltipId::TransferCues),
         files.as_deref().map(|text| (text, p.muted)),
@@ -1968,10 +1944,10 @@ fn export_footer(look: Look, setup: &Setup) -> El {
     let (note, color) = if let Some(notice) = &setup.notice {
         (words::notice(look.locale, notice), p.amber)
     } else if setup.path().is_none() {
-        let text = look.t("Choose where to save it.", "Elige dónde guardarlo.");
+        let text = TextKey::TransferChooseWhereToSaveIt.text(look.locale);
         (text.into(), p.amber)
     } else if setup.nothing_chosen() {
-        let text = look.t("Choose at least one crate.", "Elige al menos un crate.");
+        let text = TextKey::TransferChooseAtLeastOneCrate.text(look.locale);
         (text.into(), p.amber)
     } else if let Plan::Failed(error) = &setup.plan {
         (error.clone(), p.amber)
@@ -1992,7 +1968,7 @@ fn export_footer(look: Look, setup: &Setup) -> El {
         );
         (text, p.amber)
     } else if setup.planned().is_none() {
-        (look.t("Checking…", "Comprobando…").into(), p.muted)
+        (TextKey::TransferChecking2.text(look.locale).into(), p.muted)
     } else {
         (String::new(), p.muted)
     };
@@ -2000,12 +1976,12 @@ fn export_footer(look: Look, setup: &Setup) -> El {
         button(
             p,
             "transfer-export",
-            look.t("EXPORT", "EXPORTAR"),
+            TextKey::TransferExport.text(look.locale),
             Tone::Primary,
         )
     } else {
         let what = replaced_name(look, setup, many).to_uppercase();
-        let caption = format!("{} {what}", look.t("REPLACE", "REEMPLAZAR"));
+        let caption = format!("{} {what}", TextKey::TransferReplace.text(look.locale));
         button(p, "transfer-export", &caption, Tone::Warning)
     }
     .tooltip(TooltipId::TransferExport);
@@ -2217,20 +2193,20 @@ pub(super) fn footer_chip(state: &State) -> Option<El> {
     };
     let p = look.p;
     let (text, color) = match &transfer.view {
-        View::Reading => (look.t("READING", "LEYENDO"), p.green),
-        View::Importing => (look.t("IMPORTING", "IMPORTANDO"), p.green),
-        View::Exporting => (look.t("EXPORTING", "EXPORTANDO"), p.green),
+        View::Reading => (TextKey::TransferReading2.text(look.locale), p.green),
+        View::Importing => (TextKey::TransferImporting.text(look.locale), p.green),
+        View::Exporting => (TextKey::TransferExporting2.text(look.locale), p.green),
         View::Failed(failure) if failure.tab == Tab::Export => {
-            (look.t("EXPORT STOPPED", "EXPORTACIÓN DETENIDA"), p.amber)
+            (TextKey::TransferExportStopped.text(look.locale), p.amber)
         }
-        View::Failed(_) => (look.t("IMPORT STOPPED", "IMPORTACIÓN DETENIDA"), p.amber),
-        View::Imported(_) => (look.t("IMPORT DONE", "IMPORTACIÓN LISTA"), p.green),
-        View::Exported(_) => (look.t("EXPORT DONE", "EXPORTACIÓN LISTA"), p.green),
-        View::UsbCopying => (look.t("COPYING", "COPIANDO"), p.green),
-        View::UsbDone(_) => (look.t("COPY COMPLETE", "COPIA COMPLETA"), p.green),
-        View::UsbStopped(_) => (look.t("COPY STOPPED", "COPIA DETENIDA"), p.amber),
-        View::UsbList(_) => (look.t("USB EXPORT", "EXPORTAR A USB"), p.amber),
-        _ => (look.t("REVIEW IMPORT", "REVISAR IMPORTACIÓN"), p.amber),
+        View::Failed(_) => (TextKey::TransferImportStopped.text(look.locale), p.amber),
+        View::Imported(_) => (TextKey::TransferImportDone.text(look.locale), p.green),
+        View::Exported(_) => (TextKey::TransferExportDone.text(look.locale), p.green),
+        View::UsbCopying => (TextKey::TransferCopying.text(look.locale), p.green),
+        View::UsbDone(_) => (TextKey::TransferCopyComplete.text(look.locale), p.green),
+        View::UsbStopped(_) => (TextKey::TransferCopyStopped.text(look.locale), p.amber),
+        View::UsbList(_) => (TextKey::TransferUsbExport.text(look.locale), p.amber),
+        _ => (TextKey::TransferReviewImport.text(look.locale), p.amber),
     };
     let percent = if matches!(transfer.view, View::UsbCopying) {
         let progress = &transfer.usb.progress;
@@ -2287,8 +2263,14 @@ fn tab_button(look: Look, transfer: &Transfer, tab: Tab) -> El {
     let p = look.p;
     let on = transfer.tab == tab;
     let (key, caption) = match tab {
-        Tab::Import => ("transfer-tab-import", look.t("IMPORT", "IMPORTAR")),
-        Tab::Export => ("transfer-tab-export", look.t("EXPORT", "EXPORTAR")),
+        Tab::Import => (
+            "transfer-tab-import",
+            TextKey::TransferImport.text(look.locale),
+        ),
+        Tab::Export => (
+            "transfer-tab-export",
+            TextKey::TransferExport.text(look.locale),
+        ),
     };
     el().key(key)
         .role("tab")
@@ -2330,7 +2312,10 @@ fn about(look: Look, source: &Source, changed: bool) -> String {
     );
     let stamp = source.modified.and_then(|at| local_time::stamp(at / 1000));
     if let Some(stamp) = stamp.filter(|_| changed) {
-        text.push_str(&format!(" · {} {stamp}", look.t("changed", "modificado")));
+        text.push_str(&format!(
+            " · {} {stamp}",
+            TextKey::TransferChanged.text(look.locale)
+        ));
     }
     text
 }
@@ -2367,7 +2352,7 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
         View::Page => {
             let to_usb = transfer.tab == Tab::Export && transfer.export.to == ExportTo::Usb;
             (
-                look.t("IMPORT AND EXPORT", "IMPORTAR Y EXPORTAR").into(),
+                TextKey::TransferImportAndExport.text(look.locale).into(),
                 String::new(),
                 match transfer.tab {
                     Tab::Import => import_page(state, look),
@@ -2382,14 +2367,14 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
             )
         }
         View::Reading => (
-            look.t("READING", "LEYENDO").into(),
+            TextKey::TransferReading2.text(look.locale).into(),
             source(false),
             running_page(look, transfer),
             running_footer(look, transfer),
         ),
         View::Review => review.map_or_else(empty, |(import, review)| {
             (
-                look.t("REVIEW IMPORT", "REVISAR IMPORTACIÓN").into(),
+                TextKey::TransferReviewImport.text(look.locale).into(),
                 source(true),
                 review_page(state, look, import, review),
                 review_footer(look, import, review),
@@ -2400,10 +2385,7 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
                 .source()
                 .map_or(ExchangeFormat::M3u8, |source| source.format);
             let note = if list.kind == ListKind::Gone {
-                look.t(
-                    "Your music files stay on your disk.",
-                    "Tus archivos de música se quedan en el disco.",
-                )
+                TextKey::TransferYourMusicFilesStayOnYourDisk.text(look.locale)
             } else {
                 ""
             };
@@ -2418,32 +2400,32 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
         }),
         View::Notes => review.map_or_else(empty, |(_, review)| {
             (
-                look.t("NOTES", "NOTAS").into(),
+                TextKey::TransferNotes.text(look.locale).into(),
                 source(false),
                 notes_page(look, &review.warnings),
                 bar().child(spacer()).child(back_button(look)),
             )
         }),
         View::Importing => (
-            look.t("IMPORTING", "IMPORTANDO").into(),
+            TextKey::TransferImporting.text(look.locale).into(),
             source(false),
             importing_page(look, transfer),
             bar().child(spacer()).child(hide_button(look)),
         ),
         View::Imported(done) => (
-            look.t("IMPORT COMPLETE", "IMPORTACIÓN COMPLETA").into(),
+            TextKey::TransferImportComplete.text(look.locale).into(),
             format!("{} · {:?}", source(false), done.mode),
             imported_page(look, done),
             imported_footer(look, done),
         ),
         View::Exporting => (
-            look.t("EXPORTING", "EXPORTANDO").into(),
+            TextKey::TransferExporting2.text(look.locale).into(),
             export(),
             running_page(look, transfer),
             running_footer(look, transfer),
         ),
         View::Exported(done) => (
-            look.t("EXPORT COMPLETE", "EXPORTACIÓN COMPLETA").into(),
+            TextKey::TransferExportComplete.text(look.locale).into(),
             export(),
             exported_page(state, look, done),
             bar()
@@ -2451,7 +2433,7 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
                     button(
                         p,
                         "transfer-open-folder",
-                        look.t("OPEN FOLDER", "ABRIR CARPETA"),
+                        TextKey::TransferOpenFolder.text(look.locale),
                         Tone::Plain,
                     )
                     .on_press(|state: &mut State| state.open_transfer_folder(false)),
@@ -2478,7 +2460,10 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
                     usb_ui::copying_title(look, &ready.shown.drive),
                     usb_ui::copying_about(look, &ready.shown),
                 ),
-                None => (look.t("COPYING", "COPIANDO").to_owned(), String::new()),
+                None => (
+                    TextKey::TransferCopying.text(look.locale).to_owned(),
+                    String::new(),
+                ),
             };
             (
                 title,
@@ -2501,8 +2486,8 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
         ),
         View::Failed(failure) => (
             match failure.tab {
-                Tab::Import => look.t("IMPORT STOPPED", "IMPORTACIÓN DETENIDA"),
-                Tab::Export => look.t("EXPORT STOPPED", "EXPORTACIÓN DETENIDA"),
+                Tab::Import => TextKey::TransferImportStopped.text(look.locale),
+                Tab::Export => TextKey::TransferExportStopped.text(look.locale),
             }
             .into(),
             match failure.tab {
@@ -2516,7 +2501,7 @@ pub(crate) fn transfer_modal(state: &State, window_controls: El) -> Option<El> {
     let close = el()
         .key("transfer-x")
         .role("button")
-        .label("Close the import and export window")
+        .label(TextKey::TransferCloseAccessible.text(state.settings.locale))
         .focusable(true)
         .press_on_return()
         .size(24.0, 24.0)

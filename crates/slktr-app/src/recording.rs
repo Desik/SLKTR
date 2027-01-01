@@ -7,7 +7,10 @@ use crate::audio::engine::{
     RecorderEvent, RecordingOptions, RecordingProgress, StopReason, StoppedTake, minutes_left,
 };
 use crate::{PendingModal, RecordingUi, State};
+use slktr_core::i18n::{Text, TextKey, tr};
 use slktr_core::recording::tracklist::TrackName;
+use slktr_core::say;
+use slktr_core::tooltips::Locale;
 use std::time::{Duration, Instant};
 
 /// Warn when this many minutes of space are left, once each.
@@ -64,17 +67,15 @@ pub(crate) fn file_size(bytes: u64) -> String {
     }
 }
 
-fn plural(count: u64, unit: &str) -> String {
-    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
-}
-
 /// Recording time in words, for "about 3 hours".
-pub(crate) fn rough_time(minutes: u64) -> String {
-    if minutes < 120 {
-        plural(minutes, "minute")
+pub(crate) fn rough_time(locale: Locale, minutes: u64) -> String {
+    let (count, singular, plural) = if minutes < 120 {
+        (minutes, TextKey::RecordMinute, TextKey::RecordMinutes)
     } else {
-        plural(minutes / 60, "hour")
-    }
+        (minutes / 60, TextKey::RecordHour, TextKey::RecordHours)
+    };
+    let key = if count == 1 { singular } else { plural };
+    key.with(locale, &[&count.to_string()])
 }
 
 /// The warning that `minutes` calls for.
@@ -88,77 +89,77 @@ pub(crate) fn space_is_low(minutes: u64) -> bool {
 }
 
 /// "Space left" on the Recording page, and whether it is low.
-pub(crate) fn space_left(free_bytes: u64, bytes_per_second: u64) -> (String, bool) {
+pub(crate) fn space_left(locale: Locale, free_bytes: u64, bytes_per_second: u64) -> (String, bool) {
     let minutes = minutes_left(free_bytes, bytes_per_second).unwrap_or(0);
     let time = if minutes == 0 {
-        "less than a minute".to_owned()
+        TextKey::RecordUnderMinute.text(locale).to_owned()
     } else {
-        format!("about {}", rough_time(minutes))
+        let key = match minutes {
+            1 => TextKey::RecordAboutOne,
+            2..=119 => TextKey::RecordAboutMinutes,
+            _ => TextKey::RecordAboutTime,
+        };
+        key.with(locale, &[&rough_time(locale, minutes)])
     };
     let text = format!("{}, {time}", file_size(free_bytes));
     (text, space_is_low(minutes))
 }
 
-pub(crate) fn space_message(minutes: u64) -> String {
+pub(crate) fn space_message(minutes: u64) -> Text {
     if minutes == 0 {
-        "The drive is almost full. The recording will stop in less than a minute.".into()
+        TextKey::RecordDriveFullSoon.into()
     } else {
-        format!(
-            "The drive is almost full. It has room for about {} of recording.",
-            rough_time(minutes)
+        say!(
+            TextKey::RecordDriveLow,
+            tr(
+                rough_time(Locale::En, minutes),
+                rough_time(Locale::Es, minutes)
+            )
         )
     }
 }
 
-pub(crate) fn stop_message(stopped: &StoppedTake) -> String {
+pub(crate) fn stop_message(stopped: &StoppedTake) -> Text {
     let length = clock(stopped.seconds as usize);
     let cause = match (&stopped.error, stopped.reason) {
-        (Some(error), StopReason::User) => format!("{} ", sentence(error)),
-        (Some(error), _) => format!("The recording stopped. {} ", sentence(error)),
-        (None, StopReason::RateChanged) => {
-            "The recording stopped because the sample rate changed. ".into()
-        }
-        (None, StopReason::TooSlow) => {
-            "The recording stopped because the drive is too slow. ".into()
-        }
-        (None, StopReason::DiskFull) => {
-            "The recording stopped because the drive is almost full. ".into()
-        }
-        (None, _) => String::new(),
+        (Some(error), StopReason::User) => sentence(error).into(),
+        (Some(error), _) => say!(TextKey::RecordStoppedBecause, sentence(error)),
+        (None, StopReason::RateChanged) => TextKey::RecordRateChanged.into(),
+        (None, StopReason::TooSlow) => TextKey::RecordDriveSlow.into(),
+        (None, StopReason::DiskFull) => TextKey::RecordDriveFull.into(),
+        (None, _) => Text::default(),
     };
     if stopped.id.is_none() {
         return if cause.is_empty() {
-            "Recording stopped: no audio was captured.".into()
+            TextKey::RecordStoppedEmpty.into()
         } else {
-            format!("{cause}No audio was captured.")
+            say!(TextKey::RecordNothingCaptured, cause)
         };
     }
-    let lost = if stopped.lost_seconds > 0.0 {
-        format!(
-            " {:.1} s are missing and left silent.",
-            stopped.lost_seconds.max(0.1)
-        )
+    let mut message = if cause.is_empty() {
+        say!(TextKey::RecordStoppedTime, length)
     } else {
-        String::new()
+        say!(TextKey::RecordKeptTime, cause, length)
     };
-    let kept = if cause.is_empty() {
-        format!("Recording stopped ({length}).")
-    } else {
-        format!("{cause}SLKTR kept {length}.")
-    };
-    format!("{kept}{lost} SAVE it, or × to delete it.")
+    if stopped.lost_seconds > 0.0 {
+        message.push(say!(
+            TextKey::RecordGap,
+            format!("{:.1}", stopped.lost_seconds.max(0.1))
+        ));
+    }
+    message.push(" ");
+    message.push(TextKey::RecordSaveOrDelete);
+    message
 }
 
 /// Offers a take from an earlier run. `more` takes follow it.
-pub(crate) fn waiting_message(seconds: f64, more: usize) -> String {
-    let more = match more {
-        0 => String::new(),
-        more => format!(" {more} more after this one."),
+pub(crate) fn waiting_message(seconds: f64, more: usize) -> Text {
+    let more = if more == 0 {
+        Text::default()
+    } else {
+        say!(TextKey::RecordMoreWaiting, more.to_string())
     };
-    format!(
-        "An unsaved recording ({}) is waiting. SAVE it, or × to delete it.{more}",
-        clock(seconds as usize)
-    )
+    say!(TextKey::RecordWaiting, clock(seconds as usize), more)
 }
 
 /// Starts with a capital and ends with a full stop.
@@ -175,7 +176,7 @@ impl State {
         match self.recording {
             RecordingUi::Idle => {
                 if let Err(error) = self.record_start() {
-                    self.status = format!("Could not start recording: {error}");
+                    self.status = say!(TextKey::RecordStartError, &error);
                 }
             }
             RecordingUi::Capturing(_) => {
@@ -185,9 +186,7 @@ impl State {
             RecordingUi::Pending(id) => self.save_take(id),
             // A key or a controller must not put a window over a running mix.
             RecordingUi::Exporting(_) => {
-                self.status = "SLKTR is still exporting the last recording. You can record again \
-                    when that is finished."
-                    .into();
+                self.status = TextKey::RecordBusyExporting.into();
             }
             RecordingUi::Finishing => {}
         }
@@ -220,7 +219,7 @@ impl State {
         self.recording_view = RecordingView::default();
         self.name_recorded_decks();
         self.recording = RecordingUi::Capturing(0);
-        self.status = "Recording the master bus to WAV…".into();
+        self.status = TextKey::RecordStarted.into();
         Ok(())
     }
 
@@ -239,14 +238,18 @@ impl State {
             .engine
             .mark_recording(title)
             .map_err(|error| sentence(&error))?;
-        self.status = format!("Marker {number} at {}.", clock(seconds as usize));
+        self.status = say!(
+            TextKey::RecordMarkerStatus,
+            &number.to_string(),
+            &clock(seconds as usize)
+        );
         Ok((u32::try_from(number).unwrap_or(u32::MAX), seconds))
     }
 
     /// The marker button and key.
     pub(crate) fn add_recording_marker(&mut self) {
         if let Err(error) = self.record_marker(String::new()) {
-            self.status = error;
+            self.status = Text::from(error);
         }
     }
 
@@ -319,7 +322,7 @@ impl State {
                 self.ask(PendingModal::DiscardRecording(id));
             }
             RecordingUi::Exporting(_) => {
-                self.status = "Cancel the export before you delete the recording.".into();
+                self.status = TextKey::RecordCancelExportFirst.into();
             }
             _ => {}
         }
@@ -334,7 +337,7 @@ impl State {
             match self.engine.discard_recording(id) {
                 Ok(()) => {
                     self.forget_take();
-                    self.status = "Recording deleted.".into();
+                    self.status = TextKey::RecordDeleted.into();
                 }
                 Err(error) => self.discard_failed(&error),
             }
@@ -389,13 +392,14 @@ impl State {
             local_time::refresh();
             self.show_waiting(take.id, take.seconds, take.bytes);
             // Keeps "Original recording deleted." or "Recording deleted." in view when the next take follows it.
-            let before = if self.recovered_offered {
-                format!("{} ", self.status)
-            } else {
-                String::new()
-            };
+            let mut message = Text::default();
+            if self.recovered_offered {
+                message.push(&self.status);
+                message.push(" ");
+            }
             self.recovered_offered = true;
-            self.status = format!("{before}{}", waiting_message(take.seconds, take.waiting));
+            message.push(waiting_message(take.seconds, take.waiting));
+            self.status = message;
             changed = true;
         }
         changed
@@ -411,9 +415,7 @@ impl State {
                 self.status = stop_message(&stopped);
             }
             RecorderEvent::DriveNotAnswering => {
-                self.status = "The drive does not answer. SLKTR keeps trying to finish the \
-                    recording. Do not unplug the drive."
-                    .into();
+                self.status = TextKey::RecordDriveUnresponsive.into();
             }
             RecorderEvent::Exported(result) => self.export_finished(result),
         }
@@ -425,17 +427,15 @@ impl State {
         let progress = &view.progress;
         if progress.gaps > view.reported_gaps {
             view.reported_gaps = progress.gaps;
-            self.status = format!(
-                "The drive is too slow for the recording. {:.1} s are missing so far.",
-                progress.lost_seconds.max(0.1)
+            self.status = say!(
+                TextKey::RecordGapWarning,
+                &format!("{:.1}", progress.lost_seconds.max(0.1))
             );
             return true;
         }
         if progress.own_folder && !view.reported_own_folder {
             view.reported_own_folder = true;
-            self.status = "Your recording folder does not work, so SLKTR records to its own \
-                folder. You can still export to any folder."
-                .into();
+            self.status = TextKey::RecordFallbackFolder.into();
             return true;
         }
         if let Some(minutes) = progress.minutes_left()
@@ -492,7 +492,7 @@ mod tests {
             error: error.map(str::to_owned),
         };
         let user = stop_message(&stopped(Some(1), StopReason::User, None, 0.0));
-        assert!(user.starts_with("Recording stopped (1:02:05)."));
+        assert!(user.en().starts_with("Recording stopped (1:02:05)."));
         for (reason, word) in [
             (StopReason::RateChanged, "sample rate"),
             (StopReason::TooSlow, "too slow"),
@@ -500,8 +500,8 @@ mod tests {
         ] {
             let text = stop_message(&stopped(Some(1), reason, None, 0.0));
             assert!(
-                text.contains(word) && text.contains("kept 1:02:05"),
-                "{text}"
+                text.en().contains(word) && text.en().contains("kept 1:02:05"),
+                "{text:?}"
             );
         }
         let failed = stopped(
@@ -511,9 +511,11 @@ mod tests {
             2.0,
         );
         let text = stop_message(&failed);
-        assert!(text.contains("The drive is full.") && text.contains("2.0 s are missing"));
+        assert!(
+            text.en().contains("The drive is full.") && text.en().contains("2.0 s are missing")
+        );
         let nothing = stop_message(&stopped(None, StopReason::User, None, 0.0));
-        assert!(nothing.contains("no audio"));
+        assert!(nothing.en().contains("no audio"));
     }
 
     #[test]
@@ -534,11 +536,11 @@ mod tests {
                     ..Default::default()
                 };
                 let bar = progress.minutes_left().unwrap();
-                let (page, low) = space_left(free_bytes, bytes_per_second);
+                let (page, low) = space_left(Locale::En, free_bytes, bytes_per_second);
                 let time = if bar == 0 {
                     "less than a minute".to_owned()
                 } else {
-                    format!("about {}", rough_time(bar))
+                    format!("about {}", rough_time(Locale::En, bar))
                 };
                 assert!(page.ends_with(&time), "{page}: the bar says {bar}");
                 assert_eq!(low, bar <= 10);
@@ -548,8 +550,20 @@ mod tests {
             }
         }
         assert_eq!(
-            space_left(208_000_000, stereo),
+            space_left(Locale::En, 208_000_000, stereo),
             ("208 MB, about 4 minutes".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn spanish_recording_status_uses_the_current_duration_and_space() {
+        assert_eq!(
+            space_left(Locale::Es, 208_000_000, 384_000),
+            ("208 MB, unos 4 minutos".to_owned(), true)
+        );
+        assert_eq!(
+            waiting_message(3_725.0, 2).get(Locale::Es),
+            "Hay una grabación sin guardar (1:02:05). Pulsa GUARDAR o × para borrar. Quedan 2 después de esta."
         );
     }
 

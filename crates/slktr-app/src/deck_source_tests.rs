@@ -65,7 +65,7 @@ fn source_and_dvs_modes_open_inputs_without_starting_playback() {
                 } else {
                     state.set_deck_source(0, live);
                 }
-                assert_eq!(state.deck_source_live(0), live, "{}", state.status);
+                assert_eq!(state.deck_source_live(0), live, "{}", state.status.en());
                 assert_eq!(state.deck_input_status[0].device().is_some(), live);
                 if live {
                     // The play key must not start the hidden file either.
@@ -367,7 +367,7 @@ fn reconnected_devices_return_and_relock_only_as_allowed() {
             assert!(started.elapsed() < Duration::from_secs(10), "never tried");
         }
         assert!(state.output_status.contains("SLKTR test interface"));
-        assert!(state.status.contains("SLKTR test interface"));
+        assert!(state.status.en().contains("SLKTR test interface"));
     }
 
     // Unplugging and replugging the turntable left an ABS deck in fallback forever.
@@ -390,9 +390,9 @@ fn reconnected_devices_return_and_relock_only_as_allowed() {
         wait_for_reconnect(&mut state, &host, 44_100);
         assert_eq!(host.opens(), 2, "the returned interface opened once");
         assert!(
-            state.status.contains("is back: Turntable"),
+            state.status.en().contains("is back: Turntable"),
             "{}",
-            state.status
+            state.status.en()
         );
         turntable.rate = 44_100;
         turntable.capture_frames = 0.0;

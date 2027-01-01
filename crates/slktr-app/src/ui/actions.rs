@@ -2,6 +2,7 @@
 
 use crate::State;
 use rune::{FileDialogOptions, Tx};
+use slktr_core::i18n::Text;
 
 fn json_options(title: &str, file_name: &str) -> FileDialogOptions {
     FileDialogOptions {
@@ -17,7 +18,7 @@ pub(crate) fn new_preset(tx: &mut Tx) {
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.create_new_preset_at(&path),
         Ok(None) => state.status = "New preset cancelled.".into(),
-        Err(error) => state.status = format!("New preset error: {error}"),
+        Err(error) => state.status = Text::from(format!("New preset error: {error}")),
     });
 }
 
@@ -27,7 +28,7 @@ pub(crate) fn save_preset_as(state: &State, tx: &mut Tx) {
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.export_preset_to(&path),
         Ok(None) => state.status = "Preset save cancelled.".into(),
-        Err(error) => state.status = format!("Preset save error: {error}"),
+        Err(error) => state.status = Text::from(format!("Preset save error: {error}")),
     });
 }
 
@@ -36,7 +37,7 @@ pub(crate) fn import_preset(tx: &mut Tx) {
     tx.open_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.import_preset_from(&path),
         Ok(None) => state.status = "Preset load cancelled.".into(),
-        Err(error) => state.status = format!("Preset load error: {error}"),
+        Err(error) => state.status = Text::from(format!("Preset load error: {error}")),
     });
 }
 
@@ -45,7 +46,7 @@ pub(crate) fn export_mapping(tx: &mut Tx) {
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.export_mapping_to(&path),
         Ok(None) => state.status = "Mapping export cancelled.".into(),
-        Err(error) => state.status = format!("Mapping export error: {error}"),
+        Err(error) => state.status = Text::from(format!("Mapping export error: {error}")),
     });
 }
 
@@ -54,7 +55,7 @@ pub(crate) fn import_mapping(tx: &mut Tx) {
     tx.open_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.import_mapping_from(&path),
         Ok(None) => state.status = "Mapping import cancelled.".into(),
-        Err(error) => state.status = format!("Mapping import error: {error}"),
+        Err(error) => state.status = Text::from(format!("Mapping import error: {error}")),
     });
 }
 
@@ -66,7 +67,7 @@ pub(crate) fn choose_crate_folder(tx: &mut Tx) {
     tx.open_folder(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.add_crate_folder(path),
         Ok(None) => state.status = "Folder selection cancelled.".into(),
-        Err(error) => state.status = format!("Folder dialog error: {error}"),
+        Err(error) => state.status = Text::from(format!("Folder dialog error: {error}")),
     });
 }
 
@@ -80,7 +81,7 @@ pub(crate) fn relink_crate(tx: &mut Tx) {
     tx.open_folder(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.relink_missing(path),
         Ok(None) => state.status = "Relink folder selection cancelled.".into(),
-        Err(error) => state.status = format!("Relink folder dialog error: {error}"),
+        Err(error) => state.status = Text::from(format!("Relink folder dialog error: {error}")),
     });
 }
 
@@ -89,7 +90,7 @@ pub(crate) fn new_sample_kit(tx: &mut Tx) {
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.create_new_sample_kit_at(&path),
         Ok(None) => state.status = "New sample preset cancelled.".into(),
-        Err(error) => state.status = format!("New sample preset error: {error}"),
+        Err(error) => state.status = Text::from(format!("New sample preset error: {error}")),
     });
 }
 
@@ -98,7 +99,7 @@ pub(crate) fn load_sample_kit(tx: &mut Tx) {
     tx.open_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.load_sample_kit_from(path),
         Ok(None) => state.status = "Sample preset load cancelled.".into(),
-        Err(error) => state.status = format!("Sample preset load error: {error}"),
+        Err(error) => state.status = Text::from(format!("Sample preset load error: {error}")),
     });
 }
 
@@ -108,7 +109,7 @@ pub(crate) fn save_sample_kit_as(state: &State, tx: &mut Tx) {
     tx.save_file(options, |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.save_sample_kit_to(&path),
         Ok(None) => state.status = "Sample preset save cancelled.".into(),
-        Err(error) => state.status = format!("Sample preset save error: {error}"),
+        Err(error) => state.status = Text::from(format!("Sample preset save error: {error}")),
     });
 }
 
@@ -123,7 +124,7 @@ pub(crate) fn choose_sample(tx: &mut Tx, slot: usize) {
         .filter_label("Audio");
     tx.open_file(options, move |state: &mut State, result, _| match result {
         Ok(Some(path)) => state.load_sample_async(slot, path),
-        Ok(None) => state.status = format!("Sample {:02} load cancelled.", slot + 1),
-        Err(error) => state.status = format!("File dialog error: {error}"),
+        Ok(None) => state.status = Text::from(format!("Sample {:02} load cancelled.", slot + 1)),
+        Err(error) => state.status = Text::from(format!("File dialog error: {error}")),
     });
 }

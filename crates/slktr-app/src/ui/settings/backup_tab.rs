@@ -14,7 +14,8 @@ use crate::ui::theme::{Palette, TYPE_BUTTON_SMALL, TYPE_META, label};
 use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{El, Tx, col, row};
 use slktr_core::backup::BackupFile;
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::popover::settings_segmented_button;
 
 const CREATE_WORDS: &str =
@@ -24,9 +25,18 @@ const RECENT_WORDS: &str = "recent backups restore another backup zip folder mad
 pub(super) const KEYWORDS: &[&str] = &[CREATE_WORDS, AUTOMATIC_WORDS, RECENT_WORDS];
 
 fn create_section(state: &State, p: &Palette, busy: bool) -> El {
+    let locale = state.settings.locale;
     let formats = [
-        (true, "ZIP ARCHIVE", "Backup format: ZIP archive"),
-        (false, "FOLDER", "Backup format: Folder"),
+        (
+            true,
+            TextKey::BackupZip.text(locale),
+            TextKey::BackupZipType.text(locale),
+        ),
+        (
+            false,
+            TextKey::BackupFolder.text(locale),
+            TextKey::BackupFolderType.text(locale),
+        ),
     ]
     .map(|(zipped, caption, name)| {
         disabled_during_job(
@@ -43,28 +53,34 @@ fn create_section(state: &State, p: &Palette, busy: bool) -> El {
             busy,
         )
     });
-    let create = tinted_button(p, "settings-care-backup", "CREATE BACKUP...", p.green)
-        .h(24.0)
-        .on_press(State::care_backup)
-        .tooltip(TooltipId::CareBackup);
+    let create = tinted_button(
+        p,
+        "settings-care-backup",
+        TextKey::BackupCreateButton.text(locale),
+        p.green,
+    )
+    .h(24.0)
+    .on_press(State::care_backup)
+    .tooltip(TooltipId::CareBackup);
     col()
         .key("settings-backup")
         .w_full()
         .shrink_by(0.0)
-        .child(heading(p, "CREATE A BACKUP"))
-        .child(setting_line(p, "Format", row().gap(2.0).children(formats)).mt(5.0))
+        .child(heading(p, TextKey::BackupCreateHeading.text(locale)))
+        .child(
+            setting_line(
+                p,
+                TextKey::BackupFormat.text(locale),
+                row().gap(2.0).children(formats),
+            )
+            .mt(5.0),
+        )
         .child(setting_line(
             p,
-            "Save a copy now",
+            TextKey::BackupSaveCopy.text(locale),
             disabled_during_job(create, busy),
         ))
-        .child(
-            note(
-                p,
-                "Includes your library, settings and keybinds, but no music files.",
-            )
-            .mt(4.0),
-        )
+        .child(note(p, TextKey::BackupIncluded.text(locale)).mt(4.0))
         // The line stays when it is empty, so a result does not move the page.
         .child(
             col()
@@ -77,11 +93,12 @@ fn create_section(state: &State, p: &Palette, busy: bool) -> El {
 }
 
 fn automatic_section(state: &State, p: &Palette) -> El {
-    let choices = [(2, "2"), (5, "5"), (10, "10"), (25, "25"), (0, "ALL")].map(|(keep, caption)| {
+    let locale = state.settings.locale;
+    let choices = [(2, "2"), (5, "5"), (10, "10"), (25, "25"), (0, TextKey::BackupAll.text(locale))].map(|(keep, caption)| {
         let name = if keep == 0 {
-            "Keep all automatic backups".to_owned()
+            TextKey::BackupKeepAll.text(locale).to_owned()
         } else {
-            format!("Keep {keep} automatic backups")
+            TextKey::BackupKeepCount.with(locale, &[&keep.to_string()])
         };
         disabled_during_job(
             settings_segmented_button(
@@ -110,19 +127,20 @@ fn automatic_section(state: &State, p: &Palette) -> El {
         .key("settings-automatic-backups")
         .w_full()
         .shrink_by(0.0)
-        .child(heading(p, "AUTOMATIC BACKUPS"))
-        .child(setting_line(p, "Number to keep", row().gap(2.0).children(choices)).mt(4.0))
+        .child(heading(p, TextKey::BackupAutomaticHeading.text(locale)))
         .child(
-            note(
+            setting_line(
                 p,
-                "SLKTR makes one before big changes, such as an import or a reset.",
+                TextKey::BackupNumberToKeep.text(locale),
+                row().gap(2.0).children(choices),
             )
-            .mt(3.0),
+            .mt(4.0),
         )
-        .child(note(p, "It never deletes the backups you make.").mt(2.0))
+        .child(note(p, TextKey::BackupBeforeChanges.text(locale)).mt(3.0))
+        .child(note(p, TextKey::BackupKeepsManual.text(locale)).mt(2.0))
 }
 
-fn recent_heading(p: &Palette, busy: bool) -> El {
+fn recent_heading(locale: Locale, p: &Palette, busy: bool) -> El {
     let choose = |key, caption, name: &str, zipped| {
         care_button(
             tiny_button_tx(
@@ -143,23 +161,31 @@ fn recent_heading(p: &Palette, busy: bool) -> El {
         .shrink_by(0.0)
         .gap(4.0)
         .child(
-            heading_row(p, "RECENT BACKUPS", 20.0)
+            heading_row(p, TextKey::BackupRecentHeading.text(locale), 20.0)
                 .justify_between()
                 .child(
                     row()
                         .gap(4.0)
                         .items_center()
-                        .child(label("Restore another", TYPE_META, 500.0, p.dim).mr(5.0))
+                        .child(
+                            label(
+                                TextKey::BackupRestoreAnother.text(locale),
+                                TYPE_META,
+                                500.0,
+                                p.dim,
+                            )
+                            .mr(5.0),
+                        )
                         .child(choose(
                             "settings-care-restore-zip",
                             "ZIP...",
-                            "Restore from a ZIP archive",
+                            TextKey::BackupRestoreZip.text(locale),
                             true,
                         ))
                         .child(choose(
                             "settings-care-restore-folder",
-                            "FOLDER...",
-                            "Restore from a backup folder",
+                            TextKey::BackupFolderPicker.text(locale),
+                            TextKey::BackupRestoreFolder.text(locale),
                             false,
                         )),
                 ),
@@ -167,30 +193,34 @@ fn recent_heading(p: &Palette, busy: bool) -> El {
         .child(hairline(p))
 }
 
-fn backup_row(p: &Palette, file: &BackupFile, busy: bool) -> El {
-    let when = day_and_time(&file.made_at);
+fn backup_row(locale: Locale, p: &Palette, file: &BackupFile, busy: bool) -> El {
+    let when = day_and_time(locale, &file.made_at);
     let folder = file.path.parent().unwrap_or(&file.path).display();
     let place = if file.automatic {
-        "SLKTR settings folder".to_owned()
+        TextKey::BackupSettingsFolder.text(locale).to_owned()
     } else {
         folder.to_string()
     };
-    let form = if file.zipped { "ZIP" } else { "Folder" };
-    let maker = if file.automatic {
-        "Automatic"
+    let form = if file.zipped {
+        "ZIP"
     } else {
-        "Made by you"
+        TextKey::BackupFolderKind.text(locale)
+    };
+    let maker = if file.automatic {
+        TextKey::BackupAutomatic.text(locale)
+    } else {
+        TextKey::BackupMadeByYou.text(locale)
     };
     let source = file.path.clone();
     let restore = disabled_during_job(
         warning_button(
             p,
             format!("settings-care-restore-{}", file.path.display()),
-            "RESTORE",
+            TextKey::BackupRestoreButton.text(locale),
             p.amber,
             move |state: &mut State| state.preview_care_restore(source.clone()),
         )
-        .label(format!("Restore the backup from {when}")),
+        .label(TextKey::BackupRestoreAt.with(locale, &[&when])),
         busy,
     )
     .tooltip(TooltipId::CareRestore);
@@ -250,11 +280,12 @@ fn backup_row(p: &Palette, file: &BackupFile, busy: bool) -> El {
 }
 
 fn recent_section(state: &State, p: &Palette, busy: bool) -> El {
+    let locale = state.settings.locale;
     let section = col()
         .key("settings-recent-backups")
         .w_full()
         .shrink_by(0.0)
-        .child(recent_heading(p, busy));
+        .child(recent_heading(locale, p, busy));
     let message = |title: &str, detail: Option<&str>| {
         col()
             .w_full()
@@ -265,12 +296,12 @@ fn recent_section(state: &State, p: &Palette, busy: bool) -> El {
             .children(detail.map(|detail| label(detail, TYPE_META, 500.0, p.dim)))
     };
     match state.care.backups.as_deref() {
-        None => section.child(message("Looking for backups...", None)),
+        None => section.child(message(TextKey::BackupLooking.text(locale), None)),
         Some([]) => section.child(message(
-            "No backups yet",
-            Some("Create one above, or let SLKTR make one before a big change."),
+            TextKey::BackupEmpty.text(locale),
+            Some(TextKey::BackupEmptyHint.text(locale)),
         )),
-        Some(files) => section.children(files.iter().map(|file| backup_row(p, file, busy))),
+        Some(files) => section.children(files.iter().map(|file| backup_row(locale, p, file, busy))),
     }
 }
 

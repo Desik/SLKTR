@@ -14,6 +14,7 @@ use crate::track_meta::{
     HotCue, ImportedPlaylist, ImportedTrack, LibraryRowId, TrackAnalysis, is_valid_bpm,
     path_cache_key,
 };
+use slktr_core::i18n::Text;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -2353,7 +2354,7 @@ impl AutoDjEngine {
         self.invalidate_label_cache();
         // Set last, so nothing on this start path overwrites it.
         if let Some(warning) = self.incoming_fader_warning(&state.params) {
-            state.status = warning;
+            state.status = Text::from(warning);
         }
     }
 
@@ -4450,7 +4451,7 @@ mod tests {
 
             state.handle_manual_crossfader_touch();
 
-            assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
+            assert_eq!(state.status.en(), "AUTO: MANUAL TAKEOVER");
             assert_close(
                 state.params.get(ParamId::DECK_FADERS[0]),
                 -2.5,

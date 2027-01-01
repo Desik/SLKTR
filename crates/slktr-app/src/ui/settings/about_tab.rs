@@ -7,7 +7,8 @@ use crate::State;
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label};
 use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cursor, El, Icon, col, el, icon, row};
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::{Locale, TooltipId};
 
 /// The three dub stripes in one colour, without the badge behind them.
 static STRIPES: Icon = Icon {
@@ -37,7 +38,7 @@ fn centered(p: &Palette, text: &str, size: f32, weight: f32, color: Option<Color
     label(text, size, weight, color.unwrap_or(p.muted)).shrink_by(0.0)
 }
 
-fn identity(p: &Palette) -> El {
+fn identity(locale: Locale, p: &Palette) -> El {
     col()
         .w_full()
         .shrink_by(0.0)
@@ -47,31 +48,40 @@ fn identity(p: &Palette) -> El {
         .child(
             icon(&STRIPES, 72.0)
                 .color(p.ink)
-                .label("SLKTR logo")
+                .label(TextKey::AboutLogo.text(locale))
                 .shrink_by(0.0),
         )
         .child(centered(p, "SLKTR", 52.0, 900.0, Some(p.ink)))
         .child(
             centered(
                 p,
-                &format!("Version {}", env!("CARGO_PKG_VERSION")),
+                &TextKey::AboutVersion.with(locale, &[env!("CARGO_PKG_VERSION")]),
                 13.0,
                 800.0,
                 Some(p.ink),
             )
             .pt(10.0),
         )
-        .child(centered(p, "Made by Desik", TYPE_BUTTON_SMALL, 500.0, None).pt(8.0))
+        .child(
+            centered(
+                p,
+                TextKey::AboutMadeBy.text(locale),
+                TYPE_BUTTON_SMALL,
+                500.0,
+                None,
+            )
+            .pt(8.0),
+        )
         .child(centered(
             p,
-            "Source code licensed under the MIT License",
+            TextKey::AboutLicense.text(locale),
             TYPE_BUTTON_SMALL,
             500.0,
             None,
         ))
 }
 
-fn links(p: &Palette) -> El {
+fn links(locale: Locale, p: &Palette) -> El {
     row()
         .w_full()
         .shrink_by(0.0)
@@ -92,7 +102,7 @@ fn links(p: &Palette) -> El {
             link(
                 p,
                 "settings-about-check-updates",
-                "Check for Updates",
+                TextKey::AboutCheckUpdates.text(locale),
                 p.ink,
             )
             .on_press(State::check_updates_now)
@@ -103,7 +113,7 @@ fn links(p: &Palette) -> El {
         )
 }
 
-fn artwork(p: &Palette) -> El {
+fn artwork(locale: Locale, p: &Palette) -> El {
     col()
         .w_full()
         .shrink_by(0.0)
@@ -112,7 +122,7 @@ fn artwork(p: &Palette) -> El {
         .pt(10.0)
         .child(centered(
             p,
-            "SLKTR logo and brand artwork",
+            TextKey::AboutArtwork.text(locale),
             TYPE_BUTTON_SMALL,
             500.0,
             None,
@@ -121,10 +131,11 @@ fn artwork(p: &Palette) -> El {
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let shows = |words| state.settings_shows(SettingsTab::About, words);
     let mut body = pane();
     if shows("about version") {
-        body = body.child(identity(p));
+        body = body.child(identity(locale, p));
     }
     body = body.child(
         col()
@@ -134,17 +145,18 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
             .pt(14.0)
             .gap(8.0)
             .child(hairline(p))
-            .child(links(p))
+            .child(links(locale, p))
             .child(hairline(p)),
     );
     // Always here: the automatic checks switch must not wait for a result that may never come.
     let update = &state.update;
     body.child(crate::ui::update_badge::update_section(
+        state.settings.locale,
         p,
         state.settings.check_for_updates,
         update.checking,
         update.latest_version.as_deref(),
         update.update_available,
     ))
-    .child(artwork(p))
+    .child(artwork(locale, p))
 }

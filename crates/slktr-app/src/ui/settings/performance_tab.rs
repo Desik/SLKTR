@@ -8,6 +8,7 @@ use crate::State;
 use crate::preset::{PerformanceSettings, WaveformFpsCap};
 use crate::ui::theme::{Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
 use rune::{Color, El, col, el, row};
+use slktr_core::i18n::TextKey;
 use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
 use slktr_ui::settings::{ToggleSwitchSpec, toggle_switch};
 use std::cell::RefCell;
@@ -89,6 +90,7 @@ fn switch(
 }
 
 fn graphics(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let settings = state.settings.performance;
     let caps = WaveformFpsCap::ALL.map(|cap| {
         let key = match cap {
@@ -107,23 +109,23 @@ fn graphics(state: &State, p: &Palette) -> El {
             },
         )
     });
-    section(p, "GRAPHICS & RENDERING")
+    section(p, TextKey::PerformanceGraphics.text(locale))
         .child(setting_line(
             p,
-            "Waveform Refresh Cap",
+            TextKey::PerformanceWaveRefresh.text(locale),
             row().gap(2.0).children(caps),
         ))
         .child(switch(
             p,
             "settings-performance-minimized",
-            "Reduce rendering when minimized",
+            TextKey::PerformanceMinimized.text(locale),
             settings.reduce_when_minimized,
             |performance| performance.reduce_when_minimized ^= true,
         ))
         .child(switch(
             p,
             "settings-performance-previews",
-            "Pause hidden previews",
+            TextKey::PerformanceHiddenPreview.text(locale),
             settings.pause_hidden_previews,
             |performance| performance.pause_hidden_previews ^= true,
         ))
@@ -141,6 +143,7 @@ fn readout(p: &Palette, name: &str, value: String) -> El {
 }
 
 fn budget(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let cap = state.settings.performance.waveform_fps_cap;
     let average = FRAMES.with_borrow(|frames| frames.average_ms);
     let target = cap.frame_budget_ms();
@@ -159,20 +162,24 @@ fn budget(state: &State, p: &Palette) -> El {
         Some(ms) if cap.target_fps().is_some() && ms > target * 1.05 => p.amber,
         _ => p.green,
     };
-    section(p, "LIVE RENDER BUDGET")
+    section(p, TextKey::PerformanceBudget.text(locale))
         .child(readout(
             p,
-            "Frame time",
+            TextKey::PerformanceFrameTime.text(locale),
             average.map_or_else(|| "—".to_owned(), |ms| format!("{ms:.1} ms")),
         ))
         .child(readout(
             p,
-            "Effective FPS",
+            TextKey::PerformanceFps.text(locale),
             average
                 .filter(|ms| *ms > 0.0)
                 .map_or_else(|| "—".to_owned(), |ms| format!("{:.0}", 1_000.0 / ms)),
         ))
-        .child(readout(p, "Target budget", target_text))
+        .child(readout(
+            p,
+            TextKey::PerformanceTarget.text(locale),
+            target_text,
+        ))
         .child(
             row()
                 .key("settings-performance-budget-bar")
@@ -184,7 +191,7 @@ fn budget(state: &State, p: &Palette) -> El {
         )
         .child(
             label(
-                "Time between interface updates while Settings is open.",
+                TextKey::PerformanceFrameHint.text(locale),
                 TYPE_META,
                 500.0,
                 p.muted,

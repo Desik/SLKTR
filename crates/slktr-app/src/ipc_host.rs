@@ -27,6 +27,7 @@ use slktr_core::audio::routing::{
     ChannelPair, DeviceRef, HotplugState as CoreHotplugState, InputMode, OutputAssignment,
 };
 use slktr_core::audio::track::{ENGINE_RATE, ENGINE_RATES};
+use slktr_core::i18n::Text;
 use slktr_core::params::IsolatorMode as CoreIsolatorMode;
 use slktr_core::tooltips::{Locale as CoreLocale, TooltipMode as CoreTooltipMode};
 use slktr_ipc::protocol::{
@@ -568,11 +569,11 @@ impl State {
         let failed_start = self.ipc.library_error.is_some()
             || output.starts_with("Silent output")
             || output.starts_with("Audio unavailable");
-        self.status = if failed_start {
-            format!("{} {notice}.", self.status)
+        self.status = Text::from(if failed_start {
+            format!("{} {notice}.", self.status.en())
         } else {
-            format!("{notice}. {}", self.status)
-        };
+            format!("{notice}. {}", self.status.en())
+        });
     }
 
     pub(crate) fn start_ipc(&mut self, endpoint: Endpoint) -> Result<(), IpcError> {
@@ -800,7 +801,7 @@ impl State {
                 if self.beat_jump_checked(deck, params.beats) {
                     Ok(Reply::ACK)
                 } else {
-                    Err(RpcError::rejected(self.status.clone()))
+                    Err(RpcError::rejected(self.status.en()))
                 }
             }
             Command::DeckInstantDouble(params) => {
@@ -810,7 +811,7 @@ impl State {
                 if self.instant_double(params.source().index()) {
                     Ok(Reply::ACK)
                 } else {
-                    Err(RpcError::rejected(self.status.clone()))
+                    Err(RpcError::rejected(self.status.en()))
                 }
             }
             Command::MicStatus(_) => Ok(Reply::MicStatus(Box::new(self.ipc_mic_status()))),
@@ -1138,7 +1139,7 @@ impl State {
         {
             Ok(request)
         } else {
-            Err(RpcError::rejected(self.status.clone()))
+            Err(RpcError::rejected(self.status.en()))
         }
     }
 
@@ -1280,7 +1281,7 @@ impl State {
                 self.settings.locale = locale;
                 self.tooltip.dismiss();
                 if let Err(error) = crate::preset::save_settings(&self.settings) {
-                    self.status = format!("Could not save settings: {error}");
+                    self.status = Text::from(format!("Could not save settings: {error}"));
                 }
             }
         }
@@ -2275,14 +2276,14 @@ impl State {
         }
         self.apply_reloaded(*snapshot);
         if let Err(error) = self.persistence.send(LibraryJob::AdoptReload(token)) {
-            self.status = error;
+            self.status = Text::from(error);
         }
         let counts = ReloadResult {
             tracks: self.library.total_track_count(),
             crates: self.library.custom_crates.len(),
             smart_crates: self.library.smart_crates.len(),
         };
-        self.status = format!("Library reloaded: {} tracks.", counts.tracks);
+        self.status = Text::from(format!("Library reloaded: {} tracks.", counts.tracks));
         for caller in flight.callers {
             caller.answer(Ok(Answer::Reply(Reply::Reload(counts))));
         }

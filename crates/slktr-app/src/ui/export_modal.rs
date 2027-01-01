@@ -13,10 +13,11 @@ use crate::recording::export::{
 };
 use crate::recording::{clock, file_size, local_time};
 use rune::{Color, Cursor, El, ScrollSpec, TextEdit, col, el, row};
+use slktr_core::i18n::TextKey;
 use slktr_core::recording::export::{
     ExportChoices, ExportReport, FileStage, MainFormat, Mp3Preset, Normalize, Stem,
 };
-use slktr_core::tooltips::TooltipId;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use slktr_ui::scrollbar::with_scroll_bar_keyed;
 use std::path::Path;
@@ -190,20 +191,26 @@ fn one_of<T: Copy + PartialEq + 'static>(
         )
 }
 
-fn files_page(p: &Palette, take: &TakeExport) -> El {
+fn files_page(locale: Locale, p: &Palette, take: &TakeExport) -> El {
     let choices = &take.choices;
-    let name = text_field(p, &take.name, "export-name", "File name", "File name")
-        .autofocus()
-        .grow(1.0)
-        .min_w(0.0)
-        .on_edit(|state: &mut State| -> &mut TextEdit {
-            &mut state.take_export_mut().expect("export window open").name
-        })
-        .on_input_change(|state: &mut State, _| {
-            if let Some(take) = state.take_export_mut() {
-                take.touched();
-            }
-        });
+    let name = text_field(
+        p,
+        &take.name,
+        "export-name",
+        TextKey::ExportFilename.text(locale),
+        TextKey::ExportFilename.text(locale),
+    )
+    .autofocus()
+    .grow(1.0)
+    .min_w(0.0)
+    .on_edit(|state: &mut State| -> &mut TextEdit {
+        &mut state.take_export_mut().expect("export window open").name
+    })
+    .on_input_change(|state: &mut State, _| {
+        if let Some(take) = state.take_export_mut() {
+            take.touched();
+        }
+    });
     let folder = take.folder.display().to_string();
     let folder = row()
         .grow(1.0)
@@ -228,23 +235,28 @@ fn files_page(p: &Palette, take: &TakeExport) -> El {
                 ),
         )
         .child(
-            button(p, "export-folder", "CHANGE...", Tone::Plain)
-                .h(24.0)
-                .min_h(24.0)
-                .on_press(|state: &mut State, tx: &mut rune::Tx| state.choose_export_folder(tx)),
+            button(
+                p,
+                "export-folder",
+                TextKey::ExportChangeFolder.text(locale),
+                Tone::Plain,
+            )
+            .h(24.0)
+            .min_h(24.0)
+            .on_press(|state: &mut State, tx: &mut rune::Tx| state.choose_export_folder(tx)),
         );
 
     let mut page = col()
         .w_full()
         .shrink_by(0.0)
         .pt(4.0)
-        .child(line(p, "Name", name, None))
-        .child(line(p, "Folder", folder, None))
+        .child(line(p, TextKey::ExportName.text(locale), name, None))
+        .child(line(p, TextKey::ExportFolder.text(locale), folder, None))
         .child(section(p, "AUDIO"));
     if take.multitrack() {
         let stems = [
             ("MASTER", Stem::Master),
-            ("MUSIC ONLY", Stem::MusicOnly),
+            (TextKey::ExportMusicOnly.text(locale), Stem::MusicOnly),
             ("MIC", Stem::Mic),
         ];
         let stems = row()
@@ -255,7 +267,13 @@ fn files_page(p: &Palette, take: &TakeExport) -> El {
                     p,
                     format!("export-stem-{}", stem as usize),
                     caption,
-                    format!("Export {}", stem_name(stem)),
+                    TextKey::ExportStemAction.with(
+                        locale,
+                        &[match stem {
+                            Stem::MusicOnly => caption,
+                            _ => stem_name(stem),
+                        }],
+                    ),
                     choices.stems.contains(&stem),
                     false,
                     move |take| {
@@ -272,13 +290,13 @@ fn files_page(p: &Palette, take: &TakeExport) -> El {
         page = page
             .child(line(
                 p,
-                "Audio to export",
+                TextKey::ExportAudioToExport.text(locale),
                 stems.tooltip(TooltipId::ExportStems),
                 None,
             ))
             .child(
                 label(
-                    "Master is your full mix in one file.",
+                    TextKey::ExportMasterNote.text(locale),
                     TYPE_META,
                     500.0,
                     p.muted,
@@ -293,13 +311,13 @@ fn files_page(p: &Palette, take: &TakeExport) -> El {
     let main = one_of(
         p,
         "main",
-        "Full quality",
+        TextKey::ExportFullQuality.text(locale),
         &[
             ("WAV 16-BIT", MainFormat::Wav16),
             ("WAV 24-BIT", MainFormat::Wav24),
             ("WAV 32-BIT FLOAT", MainFormat::Wav32Float),
             ("FLAC", MainFormat::Flac),
-            ("OFF", MainFormat::Off),
+            (TextKey::SwitchOff.text(locale), MainFormat::Off),
         ],
         choices.main,
         false,
@@ -311,7 +329,7 @@ fn files_page(p: &Palette, take: &TakeExport) -> El {
         "mp3",
         "MP3",
         &[
-            ("OFF", None),
+            (TextKey::SwitchOff.text(locale), None),
             ("320 KBPS", Some(Mp3Preset::Kbps320)),
             ("V0", Some(Mp3Preset::V0)),
         ],
@@ -322,17 +340,20 @@ fn files_page(p: &Palette, take: &TakeExport) -> El {
     let mp3_note = if problem.is_some() {
         let khz = f64::from(take.format().sample_rate) / 1_000.0;
         (
-            format!("Not at {khz} kHz. MP3 supports 32, 44.1 and 48 kHz."),
+            TextKey::ExportMp3Rate.with(locale, &[&khz.to_string()]),
             p.amber,
         )
     } else {
-        ("V0: smaller, about the same sound".to_owned(), p.muted)
+        (TextKey::ExportV0Note.text(locale).to_owned(), p.muted)
     };
     let trim = one_of(
         p,
         "trim",
-        "Trim silence",
-        &[("OFF", false), ("ON", true)],
+        TextKey::ExportTrimSilence.text(locale),
+        &[
+            (TextKey::SwitchOff.text(locale), false),
+            (TextKey::SwitchOn.text(locale), true),
+        ],
         choices.trim_silence,
         false,
         |choices, on| choices.trim_silence = on,
@@ -340,9 +361,9 @@ fn files_page(p: &Palette, take: &TakeExport) -> El {
     let level = one_of(
         p,
         "level",
-        "Highest level",
+        TextKey::ExportHighestLevel.text(locale),
         &[
-            ("KEEP", Normalize::Off),
+            (TextKey::ExportKeepButton.text(locale), Normalize::Off),
             ("-0.3 dB", Normalize::Minus03),
             ("-1.0 dB", Normalize::Minus1),
         ],
@@ -356,7 +377,7 @@ fn files_page(p: &Palette, take: &TakeExport) -> El {
             p,
             format!("export-list-{index}"),
             caption,
-            format!("Save a {caption} tracklist"),
+            TextKey::ExportTracklistAction.with(locale, &[caption]),
             on,
             false,
             move |take| flip(&mut take.choices),
@@ -370,45 +391,45 @@ fn files_page(p: &Palette, take: &TakeExport) -> El {
         .child(list(2, "JSON", lists.json, |c| c.tracklist.json ^= true));
     page.child(line(
         p,
-        "Full quality",
+        TextKey::ExportFullQuality.text(locale),
         main.tooltip(TooltipId::ExportMain),
         None,
     ))
     .child(line(
         p,
-        "Also save MP3",
+        TextKey::ExportAlsoMp3.text(locale),
         mp3.tooltip(TooltipId::ExportMp3),
         Some((&mp3_note.0, mp3_note.1)),
     ))
     .child(line(
         p,
-        "Trim silence",
+        TextKey::ExportTrimSilence.text(locale),
         trim.tooltip(TooltipId::ExportTrim),
         None,
     ))
     .child(line(
         p,
-        "Highest level",
+        TextKey::ExportHighestLevel.text(locale),
         level.tooltip(TooltipId::ExportLevel),
         Some((
             if choices.main == MainFormat::Wav32Float {
-                "32-bit float can hold peaks above 0 dB"
+                TextKey::ExportFloatPeaks.text(locale)
             } else {
-                "SLKTR always prevents clipping"
+                TextKey::ExportPreventClipping.text(locale)
             },
             p.muted,
         )),
     ))
-    .child(section(p, "TRACKLIST FILES"))
+    .child(section(p, TextKey::ExportTracklistFiles.text(locale)))
     .child(line(
         p,
-        "Save next to audio",
+        TextKey::ExportNextToAudio.text(locale),
         lists.tooltip(TooltipId::ExportLists),
-        Some(("TXT: for Mixcloud and YouTube", p.muted)),
+        Some((TextKey::ExportTxtNote.text(locale), p.muted)),
     ))
 }
 
-fn list_row(p: &Palette, rate: u32, index: usize, entry: &ListRow) -> El {
+fn list_row(locale: Locale, p: &Palette, rate: u32, index: usize, entry: &ListRow) -> El {
     let time = clock((entry.frame / u64::from(rate.max(1))) as usize);
     let (caption, color) = match (entry.kind, entry.deck) {
         (RowKind::Marker(_), _) => ("MARKER", p.amber),
@@ -427,8 +448,8 @@ fn list_row(p: &Palette, rate: u32, index: usize, entry: &ListRow) -> El {
             p,
             &entry.text,
             format!("export-track-{index}"),
-            format!("Name at {time}"),
-            "Unknown track",
+            TextKey::ExportNameAt.with(locale, &[&time]),
+            TextKey::ExportUnknownTrack.text(locale),
         )
         .grow(1.0)
         .min_w(0.0)
@@ -445,9 +466,9 @@ fn list_row(p: &Palette, rate: u32, index: usize, entry: &ListRow) -> El {
         .key(format!("export-track-{index}-out"))
         .role("button")
         .label(if out {
-            "Put back in the tracklist"
+            TextKey::ExportRestoreEntry.text(locale)
         } else {
-            "Leave out of the tracklist"
+            TextKey::ExportLeaveOutEntry.text(locale)
         })
         .focusable(true)
         .press_on_return()
@@ -504,7 +525,7 @@ fn list_row(p: &Palette, rate: u32, index: usize, entry: &ListRow) -> El {
         .child(remove)
 }
 
-fn list_page(p: &Palette, take: &TakeExport) -> El {
+fn list_page(locale: Locale, p: &Palette, take: &TakeExport) -> El {
     let page = col().w_full().shrink_by(0.0).pt(9.0).gap(6.0);
     if take.rows.is_empty() {
         return page.child(
@@ -532,11 +553,11 @@ fn list_page(p: &Palette, take: &TakeExport) -> El {
             take.rows
                 .iter()
                 .enumerate()
-                .map(|(index, entry)| list_row(p, rate, index, entry)),
+                .map(|(index, entry)| list_row(locale, p, rate, index, entry)),
         );
     page.child(
         label(
-            "Click a name to change it. The audio stays the same.",
+            TextKey::ExportEditTracklist.text(locale),
             TYPE_META,
             500.0,
             p.muted,
@@ -549,7 +570,7 @@ fn list_page(p: &Palette, take: &TakeExport) -> El {
         p,
         &take.scroll,
         "export-list",
-        "Tracklist scroll bar",
+        TextKey::ExportTracklistScrollbar.text(locale),
         rows,
     ))
 }
@@ -632,7 +653,7 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-fn running_body(p: &Palette, take: &TakeExport) -> El {
+fn running_body(locale: Locale, p: &Palette, take: &TakeExport) -> El {
     let stage = |index| {
         take.control
             .as_ref()
@@ -644,10 +665,10 @@ fn running_body(p: &Palette, take: &TakeExport) -> El {
         .shrink_by(0.0)
         .children(take.running.iter().enumerate().map(|(index, path)| {
             let (mark, color, note) = match stage(index) {
-                FileStage::Waiting => ("", p.muted, "Waiting"),
-                FileStage::Writing => ("•", p.amber, "Writing"),
-                FileStage::Checking => ("•", p.amber, "Checking"),
-                FileStage::Checked => ("✓", p.green, "Checked"),
+                FileStage::Waiting => ("", p.muted, TextKey::ExportWaiting.text(locale)),
+                FileStage::Writing => ("•", p.amber, TextKey::ExportWriting.text(locale)),
+                FileStage::Checking => ("•", p.amber, TextKey::ExportChecking.text(locale)),
+                FileStage::Checked => ("✓", p.green, TextKey::ExportChecked.text(locale)),
             };
             file_row(p, &file_name(path), mark, color, !mark.is_empty(), note)
         }))
@@ -657,13 +678,18 @@ fn running_body(p: &Palette, take: &TakeExport) -> El {
                 .pt(14.0)
                 .pb(7.0)
                 .justify_between()
-                .child(label("Exporting", TYPE_BUTTON, 750.0, p.ink))
+                .child(label(
+                    TextKey::RecordExporting.text(locale),
+                    TYPE_BUTTON,
+                    750.0,
+                    p.ink,
+                ))
                 .child(mono(format!("{percent}%"), TYPE_BUTTON, 750.0, p.green)),
         )
         .child(
             el().key("export-progress")
                 .role("progressbar")
-                .label(format!("Export {percent}%"))
+                .label(TextKey::ExportProgress.with(locale, &[&percent.to_string()]))
                 .w_full()
                 .h(8.0)
                 .shrink_by(0.0)
@@ -673,7 +699,7 @@ fn running_body(p: &Palette, take: &TakeExport) -> El {
         )
         .child(
             label(
-                "Your original recording stays until every file is checked and you delete it.",
+                TextKey::ExportOriginalKept.text(locale),
                 TYPE_BUTTON_SMALL,
                 500.0,
                 p.muted,
@@ -682,7 +708,7 @@ fn running_body(p: &Palette, take: &TakeExport) -> El {
         )
 }
 
-fn failed_body(p: &Palette, take: &TakeExport, error: &str) -> El {
+fn failed_body(locale: Locale, p: &Palette, take: &TakeExport, error: &str) -> El {
     let text = |text: &str, color| label(text, TYPE_BUTTON_SMALL, 500.0, color).wrap().w_full();
     col()
         .w_full()
@@ -691,7 +717,7 @@ fn failed_body(p: &Palette, take: &TakeExport, error: &str) -> El {
         .gap(7.0)
         .child(
             label(
-                &format!("The export stopped. {error}"),
+                &TextKey::ExportStopped.with(locale, &[error]),
                 TYPE_BUTTON,
                 750.0,
                 p.red,
@@ -700,17 +726,16 @@ fn failed_body(p: &Palette, take: &TakeExport, error: &str) -> El {
             .w_full(),
         )
         .child(text(
-            &format!(
-                "Your original recording is safe: {}, {}.",
-                clock(take.seconds() as usize),
-                file_size(take.bytes())
+            &TextKey::ExportOriginalSafe.with(
+                locale,
+                &[&clock(take.seconds() as usize), &file_size(take.bytes())],
             ),
             p.ink,
         ))
-        .child(text("SLKTR removed the unfinished files.", p.muted))
+        .child(text(TextKey::ExportUnfinishedRemoved.text(locale), p.muted))
 }
 
-fn done_body(p: &Palette, take: &TakeExport, report: &ExportReport) -> El {
+fn done_body(locale: Locale, p: &Palette, take: &TakeExport, report: &ExportReport) -> El {
     let small = |bytes: u64| {
         if bytes < 1_000_000 {
             format!("{} KB", bytes.div_ceil(1_000))
@@ -724,7 +749,7 @@ fn done_body(p: &Palette, take: &TakeExport, report: &ExportReport) -> El {
             .w_full()
             .shrink_by(0.0)
     };
-    let notes = report_notes(report, take.format().sample_rate);
+    let notes = report_notes(locale, report, take.format().sample_rate);
     let mut body = col()
         .w_full()
         .shrink_by(0.0)
@@ -739,14 +764,19 @@ fn done_body(p: &Palette, take: &TakeExport, report: &ExportReport) -> El {
                 .gap(5.0)
                 .children(notes.iter().map(|note| text(note, p.muted)))
                 .child(text(
-                    &format!("Original recording: {}", file_size(take.bytes())),
+                    &TextKey::ExportOriginalSize.with(locale, &[&file_size(take.bytes())]),
                     p.muted,
                 )),
         );
     // Amber text in a box, right above the buttons.
     for (key, warning) in [
-        ("export-loss-warning", take.warning()),
-        ("export-notice", take.notice.clone()),
+        ("export-loss-warning", take.warning(locale)),
+        (
+            "export-notice",
+            take.notice
+                .as_ref()
+                .map(|notice| notice.get(locale).to_owned()),
+        ),
     ] {
         if let Some(warning) = warning.filter(|_| key == "export-notice" || !take.saved.is_empty())
         {
@@ -785,40 +815,49 @@ pub(super) fn footer_note(text: &str, color: Color) -> El {
         .min_w(0.0)
 }
 
-fn plural(count: usize, one: &str) -> String {
-    format!("{count} {one}{}", if count == 1 { "" } else { "s" })
+fn counted(locale: Locale, count: usize, one: TextKey, many: TextKey) -> String {
+    let key = if count == 1 { one } else { many };
+    key.with(locale, &[&count.to_string()])
 }
 
 fn setup_footer(state: &State, p: &Palette, take: &TakeExport) -> El {
+    let locale = state.settings.locale;
     let (files, audio) = take.planned();
     let (space, tight) = state.export_space(take);
     let (note, color) = if let Some(notice) = &take.notice {
-        (notice.clone(), p.amber)
+        (notice.get(locale).to_owned(), p.amber)
     } else if !take.replace.is_empty() {
-        let one = take.replace.len() == 1;
-        let text = format!(
-            "{} with {} already.",
-            plural(take.replace.len(), "file"),
-            if one {
-                "this name exists"
-            } else {
-                "these names exist"
-            }
+        let text = counted(
+            locale,
+            take.replace.len(),
+            TextKey::ExportOneConflict,
+            TextKey::ExportManyConflicts,
         );
         (text, p.amber)
     } else if files.is_empty() {
         let text = if take.multitrack() && take.choices.stems.is_empty() {
-            "Choose Master, Music Only or Mic."
+            TextKey::ExportChooseStem.text(locale)
         } else {
-            "Choose a full-quality format or MP3."
+            TextKey::ExportChooseFormat.text(locale)
         };
         (text.to_owned(), p.amber)
     } else if take.page == ExportPage::Tracklist {
         let (tracks, markers) = take.counts();
         let text = format!(
-            "{}, {} · times shift with trimmed silence",
-            plural(tracks, "track"),
-            plural(markers, "marker")
+            "{}, {} · {}",
+            counted(
+                locale,
+                tracks,
+                TextKey::ExportOneTrack,
+                TextKey::ExportManyTracks
+            ),
+            counted(
+                locale,
+                markers,
+                TextKey::ExportOneMarker,
+                TextKey::ExportManyMarkers
+            ),
+            TextKey::ExportTrimTimes.text(locale)
         );
         (text, p.muted)
     } else {
@@ -826,17 +865,40 @@ fn setup_footer(state: &State, p: &Palette, take: &TakeExport) -> El {
         let lists = if lists == 0 {
             String::new()
         } else {
-            format!(", {}", plural(lists, "tracklist"))
+            format!(
+                ", {}",
+                counted(
+                    locale,
+                    lists,
+                    TextKey::ExportOneList,
+                    TextKey::ExportManyLists
+                )
+            )
         };
-        let text = format!("{}{lists} · {space}", plural(audio, "audio file"));
+        let text = format!(
+            "{}{lists} · {space}",
+            counted(
+                locale,
+                audio,
+                TextKey::ExportOneAudio,
+                TextKey::ExportManyAudio
+            )
+        );
         (text, if tight { p.amber } else { p.muted })
     };
     let go = if take.replace.is_empty() {
-        button(p, "export-start", "EXPORT", Tone::Primary)
+        button(
+            p,
+            "export-start",
+            TextKey::ExportAction.text(locale),
+            Tone::Primary,
+        )
     } else {
-        let caption = format!(
-            "REPLACE {}",
-            plural(take.replace.len(), "FILE").to_uppercase()
+        let caption = counted(
+            locale,
+            take.replace.len(),
+            TextKey::ExportReplaceOne,
+            TextKey::ExportReplaceMany,
         );
         button(p, "export-start", &caption, Tone::Warning)
     };
@@ -851,66 +913,112 @@ fn setup_footer(state: &State, p: &Palette, take: &TakeExport) -> El {
         .gap(8.0)
         .child(footer_note(&note, color))
         .child(
-            button(p, "export-cancel", "CANCEL", Tone::Plain)
-                .tooltip(TooltipId::ExportClose)
-                .on_press(State::close_editor),
+            button(
+                p,
+                "export-cancel",
+                TextKey::CancelButton.text(locale),
+                Tone::Plain,
+            )
+            .tooltip(TooltipId::ExportClose)
+            .on_press(State::close_editor),
         )
         .child(go.tooltip(TooltipId::ExportStart))
 }
 
 fn footer(state: &State, p: &Palette, take: &TakeExport) -> El {
+    let locale = state.settings.locale;
     let bar = row().w_full().items_center().gap(8.0);
     match &take.view {
         ExportView::Setup => setup_footer(state, p, take),
         ExportView::Running => bar
-            .child(footer_note("You can keep mixing.", p.muted))
+            .child(footer_note(TextKey::ExportKeepMixing.text(locale), p.muted))
             .child(
-                button(p, "export-stop", "CANCEL EXPORT", Tone::Plain)
-                    .tooltip(TooltipId::ExportCancel)
-                    .on_press(State::cancel_export),
+                button(
+                    p,
+                    "export-stop",
+                    TextKey::ExportCancel.text(locale),
+                    Tone::Plain,
+                )
+                .tooltip(TooltipId::ExportCancel)
+                .on_press(State::cancel_export),
             )
             .child(
-                button(p, "export-hide", "HIDE", Tone::Primary)
-                    .autofocus()
-                    .tooltip(TooltipId::ExportHide)
-                    .on_press(State::close_editor),
+                button(
+                    p,
+                    "export-hide",
+                    TextKey::ExportHideButton.text(locale),
+                    Tone::Primary,
+                )
+                .autofocus()
+                .tooltip(TooltipId::ExportHide)
+                .on_press(State::close_editor),
             ),
         ExportView::Failed(_) => bar
             .child(spacer())
             .child(
-                button(p, "export-close-failed", "CLOSE", Tone::Plain)
-                    .tooltip(TooltipId::ExportKeep)
-                    .on_press(State::close_editor),
+                button(
+                    p,
+                    "export-close-failed",
+                    TextKey::ExportCloseButton.text(locale),
+                    Tone::Plain,
+                )
+                .tooltip(TooltipId::ExportKeep)
+                .on_press(State::close_editor),
             )
             .child(
-                button(p, "export-back", "BACK TO EXPORT", Tone::Primary)
-                    .autofocus()
-                    .tooltip(TooltipId::ExportMore)
-                    .on_press(State::export_more),
+                button(
+                    p,
+                    "export-back",
+                    TextKey::ExportBack.text(locale),
+                    Tone::Primary,
+                )
+                .autofocus()
+                .tooltip(TooltipId::ExportMore)
+                .on_press(State::export_more),
             ),
         ExportView::Done(_) => {
             let mut bar = bar
                 .child(
-                    button(p, "export-open-folder", "OPEN FOLDER", Tone::Plain)
-                        .on_press(State::open_export_folder),
+                    button(
+                        p,
+                        "export-open-folder",
+                        TextKey::ExportOpenFolder.text(locale),
+                        Tone::Plain,
+                    )
+                    .on_press(State::open_export_folder),
                 )
                 .child(spacer())
                 .child(
-                    button(p, "export-more", "EXPORT MORE", Tone::Plain)
-                        .tooltip(TooltipId::ExportMore)
-                        .on_press(State::export_more),
+                    button(
+                        p,
+                        "export-more",
+                        TextKey::ExportMore.text(locale),
+                        Tone::Plain,
+                    )
+                    .tooltip(TooltipId::ExportMore)
+                    .on_press(State::export_more),
                 )
                 .child(
-                    button(p, "export-keep", "KEEP", Tone::Plain)
-                        .autofocus()
-                        .tooltip(TooltipId::ExportKeep)
-                        .on_press(State::close_editor),
+                    button(
+                        p,
+                        "export-keep",
+                        TextKey::ExportKeepButton.text(locale),
+                        Tone::Plain,
+                    )
+                    .autofocus()
+                    .tooltip(TooltipId::ExportKeep)
+                    .on_press(State::close_editor),
                 );
             if !take.saved.is_empty() {
                 bar = bar.child(
-                    button(p, "export-delete-original", "DELETE ORIGINAL", Tone::Danger)
-                        .tooltip(TooltipId::ExportDeleteOriginal)
-                        .on_press(State::delete_original),
+                    button(
+                        p,
+                        "export-delete-original",
+                        TextKey::ExportDeleteOriginal.text(locale),
+                        Tone::Danger,
+                    )
+                    .tooltip(TooltipId::ExportDeleteOriginal)
+                    .on_press(State::delete_original),
                 );
             }
             bar
@@ -919,20 +1027,21 @@ fn footer(state: &State, p: &Palette, take: &TakeExport) -> El {
 }
 
 pub(crate) fn export_modal(state: &State, window_controls: El) -> Option<El> {
+    let locale = state.settings.locale;
     if !state.export_window_open() {
         return None;
     }
     let take = state.take_export.as_deref()?;
     let p = &state.active_palette;
     let title = if matches!(take.view, ExportView::Done(_)) {
-        "EXPORT COMPLETE"
+        TextKey::ExportComplete.text(locale)
     } else {
-        "EXPORT RECORDING"
+        TextKey::ExportRecording.text(locale)
     };
     let close = el()
         .key("export-close")
         .role("button")
-        .label("Close the export window")
+        .label(TextKey::ExportClose.text(locale))
         .focusable(true)
         .press_on_return()
         .size(24.0, 24.0)
@@ -953,14 +1062,14 @@ pub(crate) fn export_modal(state: &State, window_controls: El) -> Option<El> {
         "{} · {} · {} kHz",
         clock(take.seconds() as usize),
         if take.multitrack() {
-            "Multitrack"
+            TextKey::RecordMultitrack.text(locale)
         } else {
-            "Full mix"
+            TextKey::RecordFullMix.text(locale)
         },
         f64::from(format.sample_rate) / 1_000.0
     );
-    if let Some(when) = local_time::spoken(take.started_unix) {
-        facts.push_str(&format!(" · recorded {when}"));
+    if let Some(when) = local_time::spoken(locale, take.started_unix) {
+        facts.push_str(&TextKey::ExportRecordedAt.with(locale, &[&when]));
     }
     let mut card = col()
         .key("export-card")
@@ -991,25 +1100,25 @@ pub(crate) fn export_modal(state: &State, window_controls: El) -> Option<El> {
                 .child(tab(
                     p,
                     "export-tab-files",
-                    "FILES".into(),
+                    TextKey::ExportFilesTab.text(locale).to_owned(),
                     take.page == ExportPage::Files,
                     ExportPage::Files,
                 ))
                 .child(tab(
                     p,
                     "export-tab-tracklist",
-                    format!("TRACKLIST {}", tracks + markers),
+                    TextKey::ExportTracklistCount.with(locale, &[&(tracks + markers).to_string()]),
                     take.page == ExportPage::Tracklist,
                     ExportPage::Tracklist,
                 )),
         );
     }
     let body = match &take.view {
-        ExportView::Setup if take.page == ExportPage::Files => files_page(p, take),
-        ExportView::Setup => list_page(p, take),
-        ExportView::Running => running_body(p, take),
-        ExportView::Failed(error) => failed_body(p, take, error),
-        ExportView::Done(report) => done_body(p, take, report),
+        ExportView::Setup if take.page == ExportPage::Files => files_page(locale, p, take),
+        ExportView::Setup => list_page(locale, p, take),
+        ExportView::Running => running_body(locale, p, take),
+        ExportView::Failed(error) => failed_body(locale, p, take, error),
+        ExportView::Done(report) => done_body(locale, p, take, report),
     };
     let card = card
         .child(rule(p))

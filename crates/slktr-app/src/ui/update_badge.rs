@@ -8,7 +8,8 @@ use super::theme::{HARDWARE_RADIUS, ICON_XS, Palette, TYPE_BUTTON, TYPE_META, la
 use super::tooltip::TooltipExt;
 use crate::State;
 use rune::{Cursor, El, col, icon, row};
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::{Locale, TooltipId};
 
 /// Same height as the version badge's neighbours in the header wing.
 const PILL_H: f32 = 22.0;
@@ -23,15 +24,20 @@ fn display_version(tag: &str) -> String {
 
 /// Outlined `↑ v0.3.0` pill that opens the release page. Show it in place of the version badge,
 /// so the header wing keeps nearly the same width.
-pub(super) fn update_available_pill(p: &Palette, latest_version: &str, release_url: &str) -> El {
+pub(super) fn update_available_pill(
+    locale: Locale,
+    p: &Palette,
+    latest_version: &str,
+    release_url: &str,
+) -> El {
     let version = display_version(latest_version);
     row()
         .key("header-update-available")
         .role("button")
-        .label(format!("Update available: SLKTR {version}"))
+        .label(TextKey::UpdateAvailableLabel.with(locale, &[&version]))
         .tooltip_with_note(
             TooltipId::FooterUpdateBadge,
-            format!("SLKTR {version} is available · {release_url}"),
+            TextKey::UpdateAvailableLink.with(locale, &[&version, release_url]),
         )
         .focusable(true)
         .h(PILL_H)
@@ -59,6 +65,7 @@ pub(super) fn update_available_pill(p: &Palette, latest_version: &str, release_u
 /// Two rows for Settings / About: the on/off setting with `CHECK NOW`, and the result
 /// of the last check with `VIEW` when a newer release exists.
 pub(super) fn update_section(
+    locale: Locale,
     p: &Palette,
     check_enabled: bool,
     checking: bool,
@@ -66,12 +73,13 @@ pub(super) fn update_section(
     update_available: bool,
 ) -> El {
     let (status, color) = match latest_version {
-        _ if checking => ("Checking…".to_owned(), p.muted),
-        Some(latest) if update_available => {
-            (format!("{} is available", display_version(latest)), p.green)
-        }
-        Some(_) => ("SLKTR is up to date".to_owned(), p.muted),
-        None => ("No update information yet".to_owned(), p.dim),
+        _ if checking => (TextKey::UpdateChecking.text(locale).to_owned(), p.muted),
+        Some(latest) if update_available => (
+            TextKey::UpdateAvailableStatus.with(locale, &[&display_version(latest)]),
+            p.green,
+        ),
+        Some(_) => (TextKey::UpdateCurrent.text(locale).to_owned(), p.muted),
+        None => (TextKey::UpdateUnknown.text(locale).to_owned(), p.dim),
     };
     let setting = row()
         .w_full()
@@ -80,21 +88,34 @@ pub(super) fn update_section(
         .gap(6.0)
         .items_center()
         .child(
-            label("AUTOMATIC UPDATE CHECKS", TYPE_BUTTON, 700.0, p.ink)
-                .grow(1.0)
-                .min_w(0.0),
+            label(
+                TextKey::UpdateAutomatic.text(locale),
+                TYPE_BUTTON,
+                700.0,
+                p.ink,
+            )
+            .grow(1.0)
+            .min_w(0.0),
         )
         .child(
             popover_segmented_button(
                 p,
                 "settings-update-toggle",
-                if check_enabled { "ON" } else { "OFF" },
+                if check_enabled {
+                    TextKey::SwitchOn
+                } else {
+                    TextKey::SwitchOff
+                }
+                .text(locale),
                 check_enabled,
                 p.green,
                 move |state| state.set_check_for_updates(!check_enabled),
             )
-            .label("Check for updates automatically")
-            .tooltip_with_note(TooltipId::CheckUpdatesToggle, "Checks once a day.")
+            .label(TextKey::UpdateAutomaticLabel.text(locale))
+            .tooltip_with_note(
+                TooltipId::CheckUpdatesToggle,
+                TextKey::UpdateDaily.text(locale),
+            )
             .min_w(36.0),
         );
     let result = row()
@@ -114,12 +135,12 @@ pub(super) fn update_section(
             tiny_button(
                 p,
                 "settings-update-view",
-                "VIEW",
+                TextKey::UpdateView.text(locale),
                 false,
                 p.green,
                 State::open_update_release_url,
             )
-            .label("Open the release page")
+            .label(TextKey::UpdateOpenRelease.text(locale))
             .tooltip(TooltipId::FooterUpdateBadge)
         }));
     col().w_full().gap(2.0).child(setting).child(result)

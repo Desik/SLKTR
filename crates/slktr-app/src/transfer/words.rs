@@ -78,17 +78,10 @@ pub(crate) fn program(locale: Locale, format: ExchangeFormat) -> &'static str {
 /// Why a library that was found has no REVIEW button.
 pub(crate) fn blocked(locale: Locale, reason: Blocked) -> &'static str {
     match reason {
-        Blocked::UnknownVersion => pick(
-            locale,
-            reason.message(),
-            "SLKTR no puede leer esta versión.",
-        ),
-        Blocked::OneLibrary => pick(
-            locale,
-            reason.message(),
-            "Las memorias USB OneLibrary aún no son compatibles.",
-        ),
+        Blocked::UnknownVersion => TextKey::TransferUnknownVersion,
+        Blocked::OneLibrary => TextKey::TransferOneLibrary,
     }
+    .text(locale)
 }
 
 /// The program in a sentence. A playlist file is not a program.
@@ -247,7 +240,7 @@ pub(crate) fn not_changed(locale: Locale, reason: &str) -> String {
         .rsplit_once("was not changed: ")
         .map_or(reason, |(_, reason)| reason);
     let (en, es) = match reason {
-        "it is on a deck" => ("on a deck", "en un deck"),
+        "it is on a deck" => ("on a deck", "en un plato"),
         "it is read-only or not a file" => ("read-only", "solo lectura"),
         "another program changed the file" => ("another program uses it", "otro programa lo usa"),
         "SLKTR cannot write cues into this kind of file" => ("not supported", "no compatible"),
@@ -259,6 +252,28 @@ pub(crate) fn not_changed(locale: Locale, reason: &str) -> String {
         format!("Not changed: {en}"),
         format!("Sin cambios: {es}"),
     )
+}
+
+/// An application-level reason. Preserve unexpected system and parser details.
+pub(crate) fn failure(locale: Locale, reason: &str) -> String {
+    let detail = reason.trim().trim_end_matches('.');
+    let key = match detail {
+        "Engine DJ has this library open. Close Engine DJ and try again" => {
+            TextKey::TransferEngineOpen
+        }
+        "The library is not available" => TextKey::TransferLibraryUnavailable,
+        "SLKTR had a problem. Try again" => TextKey::TransferProblemTryAgain,
+        _ => {
+            let mut letters = detail.chars();
+            let first: String = letters
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .collect();
+            return format!("{first}{}.", letters.as_str());
+        }
+    };
+    key.text(locale).to_owned()
 }
 
 /// As many letters as one line of the window holds.
@@ -294,38 +309,60 @@ fn left_name(locale: Locale, name: &str) -> String {
         return name.to_owned();
     }
     for (en, es) in [
-        (" on a deck", " en un deck"),
+        (" on a deck", " en un plato"),
         (" not found", " sin encontrar"),
     ] {
         if let Some(count) = name.strip_suffix(en) {
             return format!("{count}{es}");
         }
     }
-    match name {
-        "key" => "tono",
-        "rating" => "nota",
-        "tags" => "etiquetas",
-        "play history" => "historial",
-        "comments" => "comentarios",
-        "genre" => "género",
-        "album" => "álbum",
-        "title" => "título",
-        "artist" => "artista",
-        "time signature" => "compás",
-        "position of the first beat" => "posición del primer beat",
-        "exact track color" => "color exacto",
-        "second entry of one file" => "archivos repetidos",
-        "folders" => "carpetas",
-        "composer" => "compositor",
-        "label" => "sello",
-        "year" => "año",
-        "grouping" => "grupo",
-        "album artist" => "artista del álbum",
-        "original artist" => "artista original",
-        "intro and outro" => "intro y outro",
-        other => other,
-    }
-    .to_owned()
+    let key = match name.to_ascii_lowercase().as_str() {
+        "key" => TextKey::TransferFieldKey,
+        "rating" => TextKey::TransferFieldRating,
+        "tags" => TextKey::TransferFieldTags,
+        "play history" => TextKey::TransferFieldPlayHistory,
+        "comments" => TextKey::TransferFieldComments,
+        "genre" => TextKey::TransferFieldGenre,
+        "album" => TextKey::TransferFieldAlbum,
+        "title" => TextKey::TransferFieldTitle,
+        "artist" => TextKey::TransferFieldArtist,
+        "time signature" => TextKey::TransferFieldTimeSignature,
+        "position of the first beat" => TextKey::TransferFieldPositionOfTheFirstBeat,
+        "exact track color" => TextKey::TransferFieldExactTrackColor,
+        "second entry of one file" => TextKey::TransferFieldSecondEntryOfOneFile,
+        "folders" => TextKey::TransferFieldFolders,
+        "composer" => TextKey::TransferFieldComposer,
+        "label" => TextKey::TransferFieldLabel,
+        "year" => TextKey::TransferFieldYear,
+        "grouping" => TextKey::TransferFieldGrouping,
+        "album artist" | "album_artist" => TextKey::TransferFieldAlbumArtist,
+        "original artist" => TextKey::TransferFieldOriginalArtist,
+        "intro and outro" => TextKey::TransferFieldIntroAndOutro,
+        "tracknumber" | "track_number" | "track number" => TextKey::TransferFieldTrackNumber,
+        "discnumber" | "disc_number" | "disc number" => TextKey::TransferFieldDiscNumber,
+        "remix" | "mix" => TextKey::TransferFieldRemix,
+        "remixer" => TextKey::TransferFieldRemixer,
+        "producer" => TextKey::TransferFieldProducer,
+        "catalog_no" => TextKey::TransferFieldCatalogNumber,
+        "key_lyrics" => TextKey::TransferFieldKeyLyrics,
+        "release_date" => TextKey::TransferFieldReleaseDate,
+        "playcount" | "play count" => TextKey::TransferFieldPlayCount,
+        "user1" => TextKey::TransferFieldUserOne,
+        "user2" => TextKey::TransferFieldUserTwo,
+        "jump cues" => TextKey::TransferFieldJumpCues,
+        "label color" => TextKey::TransferFieldLabelColor,
+        "length" => TextKey::TransferFieldLength,
+        "remix set" => TextKey::TransferFieldRemixSet,
+        "stems" => TextKey::TransferFieldStems,
+        "fluid beat grid" => TextKey::TransferFieldFluidBeatGrid,
+        "custommix" | "custom mix" => TextKey::TransferFieldCustomMix,
+        "automix points" => TextKey::TransferFieldAutomixPoints,
+        "repeated playlist tracks" => TextKey::TransferFieldRepeatedPlaylistTracks,
+        "beat grid" => TextKey::TransferFieldBeatGrid,
+        "color" => TextKey::TransferFieldColor,
+        _ => return name.to_owned(),
+    };
+    key.text(locale).to_owned()
 }
 
 fn sentence(locale: Locale, warning: &Warning, shown: usize) -> String {
@@ -333,7 +370,12 @@ fn sentence(locale: Locale, warning: &Warning, shown: usize) -> String {
     let one = warning.count == 1;
     let mut names = warning.examples[..shown]
         .iter()
-        .map(|name| left_name(locale, name))
+        .map(|name| match warning.kind {
+            WarningKind::NotInFormat
+            | WarningKind::UnsupportedField
+            | WarningKind::MarksRefused => left_name(locale, name),
+            _ => name.clone(),
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let more = warning.examples.len() - shown;
@@ -500,7 +542,7 @@ fn sentence(locale: Locale, warning: &Warning, shown: usize) -> String {
             let what = c(("hot cue", "hot cue"), ("hot cues", "hot cues"));
             en_es(
                 format!("{what} {are} kept, but the deck shows four."),
-                format!("{what} en reserva: el deck muestra cuatro."),
+                format!("{what} en reserva: el plato muestra cuatro."),
             )
         }
         RepeatedCueSlot => {

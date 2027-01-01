@@ -2,6 +2,7 @@
 
 use super::*;
 use slktr_core::backup::{automatic_snapshot, restore, snapshot};
+use slktr_core::i18n::Text;
 
 type Completion = Box<dyn FnOnce(&mut State) + Send>;
 type Operation = Box<dyn FnOnce(Result<&mut LibraryStore, String>) -> Completion + Send>;
@@ -126,7 +127,7 @@ impl State {
             replaces_library,
             label,
         });
-        self.status = format!("{label}…");
+        self.status = Text::from(format!("{label}…"));
         self.view_dirty = true;
         Ok(())
     }
@@ -183,7 +184,7 @@ impl State {
             if job.replaces_library {
                 self.persistence.save = SaveState::Unavailable;
             }
-            self.status = format!("{} failed: {fault}", job.label);
+            self.status = Text::from(format!("{} failed: {fault}", job.label));
         }
     }
 

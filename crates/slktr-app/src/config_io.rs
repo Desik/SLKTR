@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use slktr_core::i18n::Text;
 use std::path::{Path, PathBuf};
 
 use rune::{FileDialogOptions, Tx};
@@ -146,9 +147,9 @@ impl State {
     /// Saves the settings and reports a failure.
     pub(crate) fn save_settings(&mut self) {
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = format!("Could not save settings: {error}");
+            self.status = Text::from(format!("Could not save settings: {error}"));
             self.diagnostics_log
-                .error(LogCategory::Config, self.status.clone());
+                .error(LogCategory::Config, self.status.en());
         }
     }
 
@@ -202,11 +203,11 @@ impl State {
         let wanted = self.settings.effective_skin_id();
         let fell_back =
             builtin_theme(&wanted).is_none() && self.active_skin_name == Theme::Matte.label();
-        self.status = if fell_back {
+        self.status = Text::from(if fell_back {
             format!("Could not load skin {wanted}; showing Matte. See Diagnostics.")
         } else {
             format!("Skin: {}.", self.active_skin_name)
-        };
+        });
         self.save_settings();
     }
 
@@ -285,7 +286,7 @@ impl State {
     fn portable_failed(&mut self, message: String) {
         self.diagnostics_log
             .error(LogCategory::Config, message.clone());
-        self.status = message;
+        self.status = Text::from(message);
     }
 
     pub(crate) fn adopt_restored_settings(&mut self, mut settings: AppSettings) {
@@ -316,7 +317,7 @@ impl State {
             Ok(()) => {
                 self.status = "Settings exported.".into();
                 self.diagnostics_log
-                    .info(LogCategory::Config, self.status.clone());
+                    .info(LogCategory::Config, self.status.en());
             }
             Err(error) => self.portable_failed(format!("Could not export the settings: {error}")),
         }
@@ -391,7 +392,7 @@ impl State {
         }
         self.diagnostics_log
             .info(LogCategory::Config, status.clone());
-        self.status = status;
+        self.status = Text::from(status);
     }
 
     /// Shows an imported routing as unapplied edits on Audio Routing, so APPLY measures it

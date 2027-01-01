@@ -9,7 +9,8 @@ use super::tooltip::TooltipExt;
 use crate::smart_crate::{MatchMode, TextMatchOp, evaluate_smart_crate};
 use crate::{SmartCrateRuleDraft, SmartCrateRuleField, State};
 use rune::{Color, Cursor, El, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, text_input};
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use slktr_ui::pill::{CycleButton, cycle_button as cycle_face};
 
@@ -158,12 +159,12 @@ pub(super) fn text_field(
         .radius(HARDWARE_RADIUS)
 }
 
-fn text_match_op_label(op: TextMatchOp) -> &'static str {
+fn text_match_op_label(locale: Locale, op: TextMatchOp) -> &'static str {
     match op {
-        TextMatchOp::Contains => "Contains",
-        TextMatchOp::Equals => "Equals",
-        TextMatchOp::NotContains => "Not Contains",
-        TextMatchOp::NotEquals => "Not Equals",
+        TextMatchOp::Contains => TextKey::SmartCrateContains.text(locale),
+        TextMatchOp::Equals => TextKey::SmartCrateEquals.text(locale),
+        TextMatchOp::NotContains => TextKey::SmartCrateNotContains.text(locale),
+        TextMatchOp::NotEquals => TextKey::SmartCrateNotEquals.text(locale),
     }
 }
 
@@ -176,7 +177,7 @@ fn next_text_match_op(op: TextMatchOp) -> TextMatchOp {
     }
 }
 
-fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
+fn rule_controls(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
     match rule.field {
         SmartCrateRuleField::Bpm => {
             let min = text_field(
@@ -184,7 +185,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
                 &rule.bpm_min,
                 format!("smart-crate-rule-{index}-bpm-min"),
                 format!("Rule {} minimum BPM", index + 1),
-                "Min",
+                TextKey::SmartCrateBpmMinimum.text(locale),
             )
             .w(64.0)
             .min_w(64.0)
@@ -200,7 +201,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
                 &rule.bpm_max,
                 format!("smart-crate-rule-{index}-bpm-max"),
                 format!("Rule {} maximum BPM", index + 1),
-                "Max",
+                TextKey::SmartCrateBpmMaximum.text(locale),
             )
             .w(64.0)
             .min_w(64.0)
@@ -215,7 +216,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
                 p,
                 format!("smart-crate-rule-{index}-half-double"),
                 "½×/2×",
-                "Toggle half and double time BPM matching".to_owned(),
+                TextKey::SmartCrateToggleHalfDouble.text(locale).to_owned(),
                 rule.half_double,
                 p.amber,
                 move |state: &mut State| {
@@ -233,7 +234,12 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .child(min)
-                .child(label("to", TYPE_META, 600.0, p.dim))
+                .child(label(
+                    TextKey::SmartCrateBpmTo.text(locale),
+                    TYPE_META,
+                    600.0,
+                    p.dim,
+                ))
                 .child(max)
                 .child(half_double)
         }
@@ -243,7 +249,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
                 &rule.key,
                 format!("smart-crate-rule-{index}-key"),
                 format!("Rule {} key (for example 8A or Am)", index + 1),
-                "8A or Am",
+                TextKey::SmartCrateExampleKey.text(locale),
             )
             .w(74.0)
             .min_w(74.0)
@@ -257,8 +263,8 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
             let harmonic = toggle_chip(
                 p,
                 format!("smart-crate-rule-{index}-harmonic"),
-                "HARMONIC",
-                "Toggle harmonic key matching".to_owned(),
+                TextKey::SmartCrateHarmonic.text(locale),
+                TextKey::SmartCrateToggleHarmonic.text(locale).to_owned(),
                 rule.harmonic,
                 p.green,
                 move |state: &mut State| {
@@ -279,7 +285,7 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
                 .child(harmonic)
         }
         SmartCrateRuleField::Genre | SmartCrateRuleField::RiddimTag => {
-            let operator_label = text_match_op_label(rule.op);
+            let operator_label = text_match_op_label(locale, rule.op);
             let op_button = cycle_button(
                 p,
                 format!("smart-crate-rule-{index}-operator"),
@@ -300,9 +306,9 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
                 },
             );
             let placeholder = if rule.field == SmartCrateRuleField::Genre {
-                "Genre value (e.g. dub)"
+                TextKey::SmartCrateGenreExample.text(locale)
             } else {
-                "Riddim or tag value (e.g. steppers)"
+                TextKey::SmartCrateTagExample.text(locale)
             };
             let value = text_field(
                 p,
@@ -331,12 +337,18 @@ fn rule_controls(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
     }
 }
 
-fn rule_row(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
+fn rule_row(locale: Locale, p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
     let field = rule.field;
+    let caption = match field {
+        SmartCrateRuleField::Bpm => field.label(),
+        SmartCrateRuleField::Key => TextKey::LibraryColumnKey.text(locale),
+        SmartCrateRuleField::Genre => TextKey::SmartCrateGenre.text(locale),
+        SmartCrateRuleField::RiddimTag => TextKey::SmartCrateRiddimTag.text(locale),
+    };
     let field_button = cycle_button(
         p,
         format!("smart-crate-rule-{index}-field"),
-        field.label(),
+        caption,
         format!(
             "Rule {} field: {}, click to cycle",
             index + 1,
@@ -356,7 +368,7 @@ fn rule_row(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
     let remove = el()
         .key(format!("smart-crate-rule-{index}-remove"))
         .role("button")
-        .label("Remove rule")
+        .label(TextKey::SmartCrateRemoveRule.text(locale))
         .focusable(true)
         .press_on_return()
         .size(24.0, 24.0)
@@ -391,7 +403,7 @@ fn rule_row(p: &Palette, index: usize, rule: &SmartCrateRuleDraft) -> El {
         .fill(p.panel_hi)
         .border(1.0, p.line)
         .child(field_button)
-        .child(rule_controls(p, index, rule))
+        .child(rule_controls(locale, p, index, rule))
         .child(remove)
 }
 
@@ -425,21 +437,22 @@ pub(super) fn editor_overlay(
 }
 
 pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El> {
+    let locale = state.settings.locale;
     let p = &state.active_palette;
     let modal = state.smart_crate_editor()?;
     let preview_crate = modal.to_smart_crate();
     let match_count =
         evaluate_smart_crate(&state.library, &state.analysis_cache, &preview_crate).len();
     let preview_text = if match_count == 1 {
-        "1 track matches".to_owned()
+        TextKey::SmartCrateSingleMatch.text(locale).to_owned()
     } else {
-        format!("{match_count} tracks match")
+        TextKey::SmartCrateMatchCount.with(locale, &[&match_count.to_string()])
     };
     let editing = modal.id.is_some();
     let title = if editing {
-        "EDIT SMART CRATE"
+        TextKey::SmartCrateEdit.text(locale)
     } else {
-        "NEW SMART CRATE"
+        TextKey::SmartCrateNew.text(locale)
     };
 
     let header = row()
@@ -453,8 +466,8 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
         p,
         &modal.name,
         SMART_CRATE_NAME_KEY,
-        "Smart Crate name",
-        "Crate name...",
+        TextKey::SmartCrateName.text(locale),
+        TextKey::LibraryCrateName.text(locale),
     )
     .autofocus()
     .grow(1.0)
@@ -475,9 +488,14 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
         .items_center()
         .gap(8.0)
         .child(
-            label("NAME", TYPE_META, 750.0, p.muted)
-                .w(74.0)
-                .shrink_by(0.0),
+            label(
+                TextKey::SmartCrateNameLabel.text(locale),
+                TYPE_META,
+                750.0,
+                p.muted,
+            )
+            .w(74.0)
+            .shrink_by(0.0),
         )
         .child(name_input);
 
@@ -493,8 +511,8 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
         .child(toggle_chip(
             p,
             "smart-crate-match-all".to_owned(),
-            "ALL",
-            "Match all rules".to_owned(),
+            TextKey::SmartCrateAll.text(locale),
+            TextKey::SmartCrateMatchAll.text(locale).to_owned(),
             all_active,
             p.deck_a,
             |state: &mut State| {
@@ -507,8 +525,8 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
         .child(toggle_chip(
             p,
             "smart-crate-match-any".to_owned(),
-            "ANY",
-            "Match any rule".to_owned(),
+            TextKey::SmartCrateAny.text(locale),
+            TextKey::SmartCrateMatchAny.text(locale).to_owned(),
             !all_active,
             p.amber,
             |state: &mut State| {
@@ -523,33 +541,44 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
         .items_center()
         .gap(8.0)
         .child(
-            label("MATCH", TYPE_META, 750.0, p.muted)
-                .w(74.0)
-                .shrink_by(0.0),
+            label(
+                TextKey::SmartCrateMatchLabel.text(locale),
+                TYPE_META,
+                750.0,
+                p.muted,
+            )
+            .w(74.0)
+            .shrink_by(0.0),
         )
         .child(match_toggle)
         .child(label(
             if all_active {
-                "All rules must match"
+                TextKey::SmartCrateAllHint.text(locale)
             } else {
-                "Any rule can match"
+                TextKey::SmartCrateAnyHint.text(locale)
             },
             TYPE_META,
             550.0,
             p.dim,
         ));
 
-    let rules_count = format!(
-        "{} rule{}",
-        modal.rules.len(),
-        if modal.rules.len() == 1 { "" } else { "s" }
-    );
+    let count_key = if modal.rules.len() == 1 {
+        TextKey::SmartCrateRuleCount
+    } else {
+        TextKey::SmartCrateRulesCount
+    };
+    let rules_count = count_key.with(locale, &[&modal.rules.len().to_string()]);
     let rules_header = row()
         .w_full()
         .items_center()
         .justify_between()
         .gap(6.0)
-        .child(label("RULES", TYPE_META, 750.0, p.muted))
+        .child(label(
+            TextKey::SmartCrateRules.text(locale),
+            TYPE_META,
+            750.0,
+            p.muted,
+        ))
         .child(label(&rules_count, TYPE_META, 550.0, p.dim));
 
     let visible_rules = modal.rules.len().min(VISIBLE_RULES);
@@ -567,7 +596,7 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
             .items_center()
             .justify_center()
             .child(label(
-                "No rules yet — add a rule to start matching tracks.",
+                TextKey::SmartCrateRulesEmpty.text(locale),
                 TYPE_BUTTON_SMALL,
                 550.0,
                 p.dim,
@@ -582,7 +611,7 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
                     .rules
                     .iter()
                     .enumerate()
-                    .map(|(index, rule)| rule_row(p, index, rule)),
+                    .map(|(index, rule)| rule_row(locale, p, index, rule)),
             )
     };
     let rules_scroll = col()
@@ -596,14 +625,17 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
 
     let add_rule = text_button(
         TextButton {
-            label: "Add rule".to_owned(),
+            label: TextKey::SmartCrateAddRule.text(locale).to_owned(),
             height: Some(26.0),
             min_height: Some(26.0),
             pad_x: 10.0,
             font: TYPE_BUTTON_SMALL,
             weight: 750.0,
             press_on_return: true,
-            ..TextButton::new("smart-crate-add-rule", "+ Add Rule")
+            ..TextButton::new(
+                "smart-crate-add-rule",
+                TextKey::SmartCrateAddRuleButton.text(locale),
+            )
         },
         TextButtonColors {
             fill: p.panel_hi,
@@ -627,7 +659,12 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
         .w_full()
         .items_center()
         .gap(6.0)
-        .child(label("LIVE MATCH", TYPE_META, 750.0, p.dim))
+        .child(label(
+            TextKey::SmartCratePreview.text(locale),
+            TYPE_META,
+            750.0,
+            p.dim,
+        ))
         .child(mono(preview_text, TYPE_BUTTON_SMALL, 750.0, p.deck_a));
 
     let mut footer = row().w_full().items_center().gap(8.0);
@@ -635,7 +672,7 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
         footer = footer.child(modal_button(
             p,
             "smart-crate-delete",
-            "DELETE",
+            TextKey::ConfirmDelete.text(locale),
             ModalButtonKind::Danger,
             State::delete_smart_crate_from_modal,
         ));
@@ -646,7 +683,7 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
             modal_button(
                 p,
                 "smart-crate-cancel",
-                "CANCEL",
+                TextKey::CancelButton.text(locale),
                 ModalButtonKind::Neutral,
                 State::close_editor,
             )
@@ -656,7 +693,7 @@ pub(crate) fn smart_crate_modal(state: &State, window_controls: El) -> Option<El
             modal_button(
                 p,
                 "smart-crate-save",
-                "SAVE",
+                TextKey::RecordSave.text(locale),
                 ModalButtonKind::Primary,
                 State::save_smart_crate_modal,
             )
@@ -715,9 +752,10 @@ fn tag_field_row(p: &Palette, caption: &'static str, input: El) -> El {
 }
 
 pub(crate) fn track_tag_modal(state: &State, window_controls: El) -> Option<El> {
+    let locale = state.settings.locale;
     let p = &state.active_palette;
     let modal = state.track_tag_editor()?;
-    let title = "EDIT TAGS / RIDDIM";
+    let title = TextKey::TrackTagsEdit.text(locale);
 
     let header = row()
         .w_full()
@@ -734,7 +772,7 @@ pub(crate) fn track_tag_modal(state: &State, window_controls: El) -> Option<El> 
         p,
         &modal.genre,
         TRACK_TAG_GENRE_KEY,
-        "Genre",
+        TextKey::TrackTagsGenre.text(locale),
         "Dub / Steppers",
     )
     .autofocus()
@@ -775,7 +813,7 @@ pub(crate) fn track_tag_modal(state: &State, window_controls: El) -> Option<El> 
         p,
         &modal.tags,
         "track-tag-tags-input",
-        "Tags, comma separated",
+        TextKey::TrackTagsCsv.text(locale),
         "Roots, Steppers, Dub",
     )
     .grow(1.0)
@@ -800,14 +838,14 @@ pub(crate) fn track_tag_modal(state: &State, window_controls: El) -> Option<El> 
         .child(modal_button(
             p,
             "track-tag-cancel",
-            "CANCEL",
+            TextKey::CancelButton.text(locale),
             ModalButtonKind::Neutral,
             State::close_editor,
         ))
         .child(modal_button(
             p,
             "track-tag-save",
-            "SAVE",
+            TextKey::RecordSave.text(locale),
             ModalButtonKind::Primary,
             State::save_track_tag_modal,
         ));

@@ -15,7 +15,8 @@ use crate::ui::theme::{Palette, TYPE_BUTTON_SMALL, TYPE_META, label};
 use crate::ui::tooltip::{TooltipExt, tr};
 use crate::{PendingModal, State};
 use rune::{Color, Cursor, El, col, el, row};
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::button::button_face;
 
 const FOLDER_WORDS: &str = "folders add folder remove analysis analyze";
@@ -145,11 +146,11 @@ pub(super) fn note(p: &Palette, message: &str) -> El {
         .wrap()
 }
 
-fn folders_heading(p: &Palette, paused: bool) -> El {
+fn folders_heading(locale: Locale, p: &Palette, paused: bool) -> El {
     let add = compact_button(tiny_button_tx(
         p,
         "settings-add-folder",
-        "+ ADD FOLDER",
+        TextKey::LibraryAddFolder.text(locale),
         false,
         p.green,
         |_, tx| choose_crate_folder(tx),
@@ -159,26 +160,37 @@ fn folders_heading(p: &Palette, paused: bool) -> El {
         .w_full()
         .gap(3.0)
         .child(
-            heading_row(p, "FOLDERS AND ANALYSIS", 20.0)
+            heading_row(p, TextKey::LibraryFoldersAnalysis.text(locale), 20.0)
                 .justify_between()
                 .child(disabled_during_job(add, paused)),
         )
         .child(hairline(p))
 }
 
-fn folder_row(p: &Palette, index: usize, folder: PathBuf, tracks: usize, paused: bool) -> El {
+fn folder_row(
+    locale: Locale,
+    p: &Palette,
+    index: usize,
+    folder: PathBuf,
+    tracks: usize,
+    paused: bool,
+) -> El {
     let path = folder.display().to_string();
-    let noun = if tracks == 1 { "track" } else { "tracks" };
+    let noun = if tracks == 1 {
+        TextKey::LibraryTrack.text(locale)
+    } else {
+        TextKey::LibraryTracks.text(locale)
+    };
     let remove = warning_button(
         p,
         format!("settings-folder-remove-{index}"),
-        "REMOVE",
+        TextKey::LibraryRemoveFolderButton.text(locale),
         p.amber,
         move |state: &mut State| {
             state.ask(PendingModal::RemoveFolder(folder.clone()));
         },
     )
-    .label(format!("Remove folder {path}"))
+    .label(TextKey::LibraryRemoveFolder.with(locale, &[&path]))
     .text_tooltip(
         tr(
             "Remove this folder from the library",
@@ -217,30 +229,35 @@ fn folder_row(p: &Palette, index: usize, folder: PathBuf, tracks: usize, paused:
 }
 
 fn folders_section(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let paused = state.library_writes_paused();
     let mut section = col()
         .w_full()
         .shrink_by(0.0)
-        .child(folders_heading(p, paused).mb(2.0));
+        .child(folders_heading(locale, p, paused).mb(2.0));
     if state.library.folders.is_empty() {
-        section = section.child(note(p, "No folders yet. Press + ADD FOLDER.").py(6.0));
+        section = section.child(note(p, TextKey::LibraryFoldersEmpty.text(locale)).py(6.0));
     }
     let counts = folder_counts(state);
     for (index, (folder, tracks)) in state.library.folders.iter().zip(counts).enumerate() {
         section = section
-            .child(folder_row(p, index, folder.clone(), tracks, paused))
+            .child(folder_row(locale, p, index, folder.clone(), tracks, paused))
             .child(hairline(p));
     }
     let analyzing = state.bulk_analysis_active();
     section.child(
         setting_line(
             p,
-            "Analyze the tracks in the library view",
+            TextKey::LibraryAnalyzeHint.text(locale),
             disabled_during_job(
                 compact_button(tiny_button(
                     p,
                     "settings-analyze",
-                    if analyzing { "CANCEL" } else { "ANALYZE" },
+                    if analyzing {
+                        TextKey::CancelButton.text(locale)
+                    } else {
+                        TextKey::LibraryAnalyze.text(locale)
+                    },
                     analyzing,
                     p.green,
                     State::toggle_analysis,
@@ -261,6 +278,7 @@ pub(super) fn care_button(button: El, tooltip: TooltipId, busy: bool) -> El {
 
 /// One result. It opens its list when there is something in it.
 fn health_count(state: &State, p: &Palette, kind: ListKind, name: &'static str) -> El {
+    let locale = state.settings.locale;
     let count = state.care_count(kind);
     let number = count.map_or_else(|| "–".into(), |count| count.to_string());
     let found = count.is_some_and(|count| count > 0);
@@ -282,7 +300,7 @@ fn health_count(state: &State, p: &Palette, kind: ListKind, name: &'static str) 
     let link = row()
         .key(format!("settings-care-list-{kind:?}"))
         .role("button")
-        .label(format!("Show {number} {name}"))
+        .label(TextKey::LibraryShowCount.with(locale, &[&number.to_string(), name]))
         .focusable(true)
         .press_on_return()
         .focus_border(p.focus_ring)
@@ -302,10 +320,11 @@ fn health_count(state: &State, p: &Palette, kind: ListKind, name: &'static str) 
 }
 
 fn health_counts(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let duplicates = if state.care_count(ListKind::Duplicates) == Some(1) {
-        "duplicate group"
+        TextKey::LibraryDuplicateGroup.text(locale)
     } else {
-        "duplicate groups"
+        TextKey::LibraryDuplicateGroups.text(locale)
     };
     let count = |kind, name| health_count(state, p, kind, name);
     col()
@@ -314,27 +333,36 @@ fn health_counts(state: &State, p: &Palette) -> El {
         .child(
             row()
                 .w_full()
-                .child(count(ListKind::Missing, "missing files").w(138.0))
-                .child(count(ListKind::Unreadable, "empty / unreadable").w(152.0))
+                .child(count(ListKind::Missing, TextKey::LibraryMissingFiles.text(locale)).w(138.0))
+                .child(
+                    count(
+                        ListKind::Unreadable,
+                        TextKey::LibraryUnreadableFiles.text(locale),
+                    )
+                    .w(152.0),
+                )
                 .child(count(ListKind::Duplicates, duplicates).grow(1.0)),
         )
         .child(
             row()
                 .w_full()
-                .child(count(ListKind::Orphans, "orphaned records").w(138.0))
-                .child(count(ListKind::Artwork, "stale artwork entries").grow(1.0)),
+                .child(count(ListKind::Orphans, TextKey::LibraryOrphans.text(locale)).w(138.0))
+                .child(
+                    count(ListKind::Artwork, TextKey::LibraryStaleArtwork.text(locale)).grow(1.0),
+                ),
         )
 }
 
 /// What the last audit found, or what an audit is for before the first one.
 fn audit_line(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     match state.last_audit() {
-        None => note(p, "Optional audio audit reports possible bandwidth limits."),
+        None => note(p, TextKey::LibraryAuditHint.text(locale)),
         Some(time) => {
             let name = if state.care_count(ListKind::Audio) == Some(1) {
-                "possible bandwidth limit"
+                TextKey::LibraryBandwidthLimit.text(locale)
             } else {
-                "possible bandwidth limits"
+                TextKey::LibraryBandwidthLimits.text(locale)
             };
             row()
                 .w_full()
@@ -342,7 +370,7 @@ fn audit_line(state: &State, p: &Palette) -> El {
                 .child(health_count(state, p, ListKind::Audio, name).grow(1.0))
                 .child(
                     label(
-                        &format!("Last audit {}", day_and_time(time)),
+                        &TextKey::LibraryLastAudit.with(locale, &[&day_and_time(locale, time)]),
                         TYPE_META,
                         500.0,
                         p.dim,
@@ -354,17 +382,17 @@ fn audit_line(state: &State, p: &Palette) -> El {
 }
 
 fn health_section(state: &State, p: &Palette, busy: bool) -> El {
+    let locale = state.settings.locale;
     let last_scan = match state.care.last_scan.as_str() {
-        "" => "Never scanned".to_owned(),
-        message if message.starts_with("Last scan ") => message.to_owned(),
-        time => format!("Last scan {}", day_and_time(time)),
+        "" => TextKey::LibraryNeverScanned.text(locale).to_owned(),
+        time => TextKey::LibraryLastScan.with(locale, &[&day_and_time(locale, time)]),
     };
     col()
         .key("settings-library-health")
         .w_full()
         .shrink_by(0.0)
         .child(
-            heading_row(p, "LIBRARY HEALTH", 20.0)
+            heading_row(p, TextKey::LibraryHealth.text(locale), 20.0)
                 .gap(8.0)
                 .child(el().grow(1.0))
                 .child(
@@ -377,7 +405,7 @@ fn health_section(state: &State, p: &Palette, busy: bool) -> El {
                     tiny_button(
                         p,
                         "settings-care-scan",
-                        "RUN SCAN",
+                        TextKey::LibraryRunScan.text(locale),
                         false,
                         p.green,
                         State::care_scan,
@@ -399,7 +427,7 @@ fn health_section(state: &State, p: &Palette, busy: bool) -> El {
                     tiny_button_tx(
                         p,
                         "settings-care-relink",
-                        "SMART RELINK",
+                        TextKey::LibrarySmartRelink.text(locale),
                         false,
                         p.green,
                         State::care_relink,
@@ -411,7 +439,7 @@ fn health_section(state: &State, p: &Palette, busy: bool) -> El {
                     tiny_button(
                         p,
                         "settings-care-merge",
-                        "MERGE DUPLICATES",
+                        TextKey::LibraryMergeDuplicates.text(locale),
                         false,
                         p.amber,
                         State::care_merge,
@@ -424,9 +452,9 @@ fn health_section(state: &State, p: &Palette, busy: bool) -> El {
                         p,
                         "settings-care-audit",
                         if state.care.auditing {
-                            "STOP AUDIT"
+                            TextKey::LibraryStopAudit.text(locale)
                         } else {
-                            "DEEP AUDIO AUDIT"
+                            TextKey::LibraryDeepAudit.text(locale)
                         },
                         state.care.auditing,
                         p.green,
@@ -439,7 +467,7 @@ fn health_section(state: &State, p: &Palette, busy: bool) -> El {
         .child(audit_line(state, p).mt(3.0))
 }
 
-fn transfer_section(p: &Palette) -> El {
+fn transfer_section(locale: Locale, p: &Palette) -> El {
     let open = |key, caption, tab, tooltip| {
         compact_button(tiny_button(p, key, caption, false, p.green, move |state| {
             state.open_transfer(tab);
@@ -449,22 +477,22 @@ fn transfer_section(p: &Palette) -> El {
     col()
         .w_full()
         .shrink_by(0.0)
-        .child(heading(p, "OTHER DJ PROGRAMS"))
+        .child(heading(p, TextKey::LibraryOtherPrograms.text(locale)))
         .child(
             setting_line(
                 p,
-                "Bring in or hand over a library",
+                TextKey::LibraryTransferHint.text(locale),
                 row()
                     .gap(6.0)
                     .child(open(
                         "settings-import",
-                        "IMPORT...",
+                        TextKey::LibraryImportDialogButton.text(locale),
                         Tab::Import,
                         TooltipId::TransferOpen,
                     ))
                     .child(open(
                         "settings-export",
-                        "EXPORT...",
+                        TextKey::LibraryExportDialogButton.text(locale),
                         Tab::Export,
                         TooltipId::TransferExport,
                     )),
@@ -473,17 +501,17 @@ fn transfer_section(p: &Palette) -> El {
         )
 }
 
-fn loading_section(p: &Palette) -> El {
+fn loading_section(locale: Locale, p: &Palette) -> El {
     col()
         .w_full()
         .shrink_by(0.0)
-        .child(heading(p, "LOADING"))
+        .child(heading(p, TextKey::LibraryLoading.text(locale)))
         .child(
             setting_line(
                 p,
-                "Double-click a track",
+                TextKey::LibraryDoubleClick.text(locale),
                 label(
-                    "Loads an empty or paused deck",
+                    TextKey::LibraryLoadIdle.text(locale),
                     TYPE_BUTTON_SMALL,
                     500.0,
                     p.muted,
@@ -493,15 +521,15 @@ fn loading_section(p: &Palette) -> El {
         )
 }
 
-fn played_row(p: &Palette, paused: bool) -> El {
+fn played_row(locale: Locale, p: &Palette, paused: bool) -> El {
     setting_line(
         p,
-        "Played tracks",
+        TextKey::LibraryPlayedTracks.text(locale),
         disabled_during_job(
             warning_button(
                 p,
                 "settings-clear-played",
-                "CLEAR PLAYED",
+                TextKey::LibraryClearPlayed.text(locale),
                 p.red,
                 |state: &mut State| state.ask(PendingModal::ClearPlayed),
             )
@@ -512,7 +540,7 @@ fn played_row(p: &Palette, paused: bool) -> El {
     .min_h(36.0)
 }
 
-fn reset_row(p: &Palette, busy: bool) -> El {
+fn reset_row(locale: Locale, p: &Palette, busy: bool) -> El {
     row()
         .w_full()
         .min_h(36.0)
@@ -524,14 +552,19 @@ fn reset_row(p: &Palette, busy: bool) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(label("Reset library", TYPE_BUTTON_SMALL, 500.0, p.muted))
-                .child(note(p, "Creates a backup before reset.")),
+                .child(label(
+                    TextKey::LibraryReset.text(locale),
+                    TYPE_BUTTON_SMALL,
+                    500.0,
+                    p.muted,
+                ))
+                .child(note(p, TextKey::LibraryBackupBeforeReset.text(locale))),
         )
         .child(disabled_during_job(
             warning_button(
                 p,
                 "settings-reset-library",
-                "RESET LIBRARY",
+                TextKey::LibraryResetButton.text(locale),
                 p.red,
                 |state: &mut State| state.ask(PendingModal::ResetLibrary),
             )
@@ -544,7 +577,7 @@ fn reset_row(p: &Palette, busy: bool) -> El {
 pub(super) fn care_status(state: &State, p: &Palette) -> Option<El> {
     (!state.care.status.is_empty()).then(|| {
         label(
-            &state.care.status,
+            state.care.status.get(state.settings.locale),
             TYPE_META,
             500.0,
             if state.care.failed { p.red } else { p.muted },
@@ -557,6 +590,7 @@ pub(super) fn care_status(state: &State, p: &Palette) -> Option<El> {
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let shows = |words| state.settings_shows(SettingsTab::Library, words);
     let busy = state.library_job_busy();
     let health = shows(HEALTH_WORDS);
@@ -571,10 +605,10 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
         body = body.children(care_status(state, p));
     }
     if shows(TRANSFER_WORDS) {
-        body = body.child(transfer_section(p));
+        body = body.child(transfer_section(locale, p));
     }
     if shows(LOADING_WORDS) {
-        body = body.child(loading_section(p));
+        body = body.child(loading_section(locale, p));
     }
     let played = shows(PLAYED_WORDS);
     let reset = shows(RESET_WORDS);
@@ -583,9 +617,9 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
             col()
                 .w_full()
                 .shrink_by(0.0)
-                .child(heading(p, "LIBRARY MAINTENANCE"))
-                .children(played.then(|| played_row(p, state.library_writes_paused())))
-                .children(reset.then(|| reset_row(p, busy))),
+                .child(heading(p, TextKey::LibraryMaintenance.text(locale)))
+                .children(played.then(|| played_row(locale, p, state.library_writes_paused())))
+                .children(reset.then(|| reset_row(locale, p, busy))),
         );
     }
     body

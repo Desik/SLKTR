@@ -6,9 +6,9 @@ use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON, TYPE_META, TYPE_PANEL_
 use super::tooltip::{TooltipExt, tr};
 use super::transfer_modal;
 use crate::recording::clock;
-use crate::transfer::words;
-use crate::{EXIT_CONFIRM_ACTIVE, EXIT_CONFIRM_TITLE, PendingModal, State};
+use crate::{PendingModal, State};
 use rune::{Color, El, col, el, row};
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -76,10 +76,11 @@ fn modal_button(p: &Palette, key: &'static str, caption: &str, accent: Option<Co
 }
 
 fn cancel_caption(state: &State) -> &'static str {
-    words::pick(state.settings.locale, "CANCEL", "CANCELAR")
+    TextKey::CancelButton.text(state.settings.locale)
 }
 
 pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
+    let locale = state.settings.locale;
     let kind = ConfirmKind::from_state(state)?;
     let p = &state.active_palette;
     let mut reasons: Vec<&'static str> = Vec::new();
@@ -103,45 +104,43 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             // Global Stop leaves the recorder and unsaved takes intact.
             let (playing, live, loops, _) = state.close_activity_snapshot();
             reasons = crate::close_activity_reasons_for(
+                locale,
                 playing,
                 live,
                 loops,
                 crate::CloseRecordingState::Idle,
             );
             (
-                "STOP ALL AUDIO?",
-                "Pause both decks, stop samples, mute live inputs and clear FX tails.".to_owned(),
+                TextKey::ConfirmStopAudio.text(locale),
+                TextKey::ConfirmStopAudioDetail.text(locale).to_owned(),
             )
         }
         ConfirmKind::Exit => {
             reasons = state.exit_confirm_reasons();
             let detail = if reasons.is_empty() {
-                crate::exit_confirm_detail(&reasons)
+                crate::exit_confirm_detail(locale, &reasons)
             } else {
-                EXIT_CONFIRM_ACTIVE.to_owned()
+                TextKey::ConfirmExitActive.text(locale).to_owned()
             };
-            (EXIT_CONFIRM_TITLE, detail)
+            (TextKey::ConfirmExitTitle.text(locale), detail)
         }
         ConfirmKind::ReplacePreset => (
-            "REPLACE USER PRESET?",
-            "The sound you saved before will be lost. To keep both, cancel and use Export."
-                .to_owned(),
+            TextKey::ConfirmReplacePreset.text(locale),
+            TextKey::ConfirmReplacePresetDetail.text(locale).to_owned(),
         ),
         ConfirmKind::ClearPlayed => (
-            "CLEAR PLAYED TRACKS?",
-            "All PLAYED marks will be removed, so AutoDJ can pick those tracks again. You cannot undo this."
-                .to_owned(),
+            TextKey::ConfirmClearPlayed.text(locale),
+            TextKey::ConfirmClearPlayedDetail.text(locale).to_owned(),
         ),
         ConfirmKind::ResetLibrary => (
-            "RESET LIBRARY?",
-            "Folders, crates, cues, analysis and the queue will be cleared. Your music files stay on your disk. SLKTR saves a backup first."
-                .to_owned(),
+            TextKey::ConfirmResetLibrary.text(locale),
+            TextKey::ConfirmResetLibraryDetail.text(locale).to_owned(),
         ),
         ConfirmKind::DiscardRecording => (
-            "DELETE RECORDING?",
-            format!(
-                "This recording is {} long. It will be deleted from your disk. You cannot undo this.",
-                clock(state.recording_view.waiting_seconds as usize)
+            TextKey::ConfirmDeleteRecording.text(locale),
+            TextKey::ConfirmDeleteRecordingDetail.with(
+                locale,
+                &[&clock(state.recording_view.waiting_seconds as usize)],
             ),
         ),
         ConfirmKind::RemoveFolder => {
@@ -150,10 +149,8 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 _ => String::new(),
             };
             (
-                "REMOVE FOLDER?",
-                format!(
-                    "{folder}\nIts tracks leave the library, your crates and the queue. Your music files, hot cues and analysis stay."
-                ),
+                TextKey::ConfirmRemoveFolder.text(locale),
+                TextKey::ConfirmRemoveFolderDetail.with(locale, &[&folder]),
             )
         }
     };
@@ -185,7 +182,12 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
                 pad_x: 5.0,
                 pad_y: 2.0,
                 shrink: false,
-                ..Badge::tinted("AUDIO ACTIVE", p.amber, 0.12, 0.65)
+                ..Badge::tinted(
+                    TextKey::ConfirmActiveAudio.text(locale),
+                    p.amber,
+                    0.12,
+                    0.65,
+                )
             },
         ));
     }
@@ -225,62 +227,118 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
     };
     let (cancel, confirm) = match kind {
         ConfirmKind::Stop => (
-            modal_button(p, "stop-cancel", "CANCEL", None).tooltip(TooltipId::ExitModalCancel),
-            modal_button(p, "stop-confirm", "STOP", Some(p.red))
-                .tooltip(TooltipId::FooterStopAll)
-                .on_press(|state: &mut State| state.resolve_stop(true)),
+            modal_button(p, "stop-cancel", TextKey::CancelButton.text(locale), None)
+                .tooltip(TooltipId::ExitModalCancel),
+            modal_button(
+                p,
+                "stop-confirm",
+                TextKey::ConfirmStop.text(locale),
+                Some(p.red),
+            )
+            .tooltip(TooltipId::FooterStopAll)
+            .on_press(|state: &mut State| state.resolve_stop(true)),
         ),
         ConfirmKind::Exit => {
-            let cancel = modal_button(p, "exit-confirm-cancel", "CANCEL", None)
-                .label("Cancel closing SLKTR (Esc)")
-                .tooltip(TooltipId::ExitModalCancel);
-            let exit = modal_button(p, "exit-confirm-exit", "EXIT", Some(p.red))
-                .label("Exit SLKTR")
-                .tooltip(TooltipId::ExitModalConfirm)
-                .on_press(|state: &mut State, tx: &mut rune::Tx| {
-                    state.confirm_exit_confirmation();
-                    tx.close_window();
-                });
+            let cancel = modal_button(
+                p,
+                "exit-confirm-cancel",
+                TextKey::CancelButton.text(locale),
+                None,
+            )
+            .label("Cancel closing SLKTR (Esc)")
+            .tooltip(TooltipId::ExitModalCancel);
+            let exit = modal_button(
+                p,
+                "exit-confirm-exit",
+                TextKey::ConfirmExit.text(locale),
+                Some(p.red),
+            )
+            .label(TextKey::ConfirmExitAction.text(locale))
+            .tooltip(TooltipId::ExitModalConfirm)
+            .on_press(|state: &mut State, tx: &mut rune::Tx| {
+                state.confirm_exit_confirmation();
+                tx.close_window();
+            });
             (cancel, exit)
         }
         ConfirmKind::ReplacePreset => (
-            modal_button(p, "preset-replace-cancel", "CANCEL", None)
-                .label("Cancel replacing the user preset")
-                .tooltip_with_note(
-                    TooltipId::PresetReplace,
-                    "Keeps the preset you saved before.",
-                ),
-            modal_button(p, "preset-replace-confirm", "REPLACE", Some(p.red))
-                .label("Replace the user preset")
-                .tooltip(TooltipId::PresetReplace)
-                .on_press(|state: &mut State| state.resolve_preset_save(true)),
+            modal_button(
+                p,
+                "preset-replace-cancel",
+                TextKey::CancelButton.text(locale),
+                None,
+            )
+            .label(TextKey::ConfirmReplaceCancel.text(locale))
+            .tooltip_with_note(
+                TooltipId::PresetReplace,
+                "Keeps the preset you saved before.",
+            ),
+            modal_button(
+                p,
+                "preset-replace-confirm",
+                TextKey::ConfirmReplace.text(locale),
+                Some(p.red),
+            )
+            .label(TextKey::ConfirmReplaceAction.text(locale))
+            .tooltip(TooltipId::PresetReplace)
+            .on_press(|state: &mut State| state.resolve_preset_save(true)),
         ),
         ConfirmKind::ClearPlayed => (
-            modal_button(p, "clear-played-cancel", "CANCEL", None)
-                .label("Cancel clearing played tracks")
-                .text_tooltip(tr("Keep the PLAYED marks", "Conservar las marcas"), None),
-            modal_button(p, "clear-played-confirm", "CLEAR", Some(p.red))
-                .label("Clear played tracks")
-                .tooltip(TooltipId::QueueClearPlayed)
-                .on_press(|state: &mut State| state.resolve_clear_played(true)),
+            modal_button(
+                p,
+                "clear-played-cancel",
+                TextKey::CancelButton.text(locale),
+                None,
+            )
+            .label(TextKey::ConfirmClearCancel.text(locale))
+            .text_tooltip(tr("Keep the PLAYED marks", "Conservar las marcas"), None),
+            modal_button(
+                p,
+                "clear-played-confirm",
+                TextKey::ConfirmClear.text(locale),
+                Some(p.red),
+            )
+            .label(TextKey::ConfirmClearAction.text(locale))
+            .tooltip(TooltipId::QueueClearPlayed)
+            .on_press(|state: &mut State| state.resolve_clear_played(true)),
         ),
         ConfirmKind::ResetLibrary => (
-            modal_button(p, "reset-library-cancel", "CANCEL", None)
-                .label("Cancel resetting the library")
-                .text_tooltip(tr("Keep the library", "Conservar la biblioteca"), None),
-            modal_button(p, "reset-library-confirm", "RESET", Some(p.red))
-                .label("Reset the library")
-                .tooltip(TooltipId::ResetLibrary)
-                .on_press(|state: &mut State| state.resolve_library_reset(true)),
+            modal_button(
+                p,
+                "reset-library-cancel",
+                TextKey::CancelButton.text(locale),
+                None,
+            )
+            .label(TextKey::ConfirmResetCancel.text(locale))
+            .text_tooltip(tr("Keep the library", "Conservar la biblioteca"), None),
+            modal_button(
+                p,
+                "reset-library-confirm",
+                TextKey::ResetButton.text(locale),
+                Some(p.red),
+            )
+            .label(TextKey::ConfirmResetAction.text(locale))
+            .tooltip(TooltipId::ResetLibrary)
+            .on_press(|state: &mut State| state.resolve_library_reset(true)),
         ),
         ConfirmKind::DiscardRecording => (
-            modal_button(p, "discard-recording-cancel", "CANCEL", None)
-                .label("Cancel deleting the recording")
-                .text_tooltip(tr("Keep the recording", "Conservar la grabación"), None),
-            modal_button(p, "discard-recording-confirm", "DELETE", Some(p.red))
-                .label("Delete the recording")
-                .tooltip(TooltipId::FooterRecordDiscard)
-                .on_press(|state: &mut State| state.resolve_discard_take(true)),
+            modal_button(
+                p,
+                "discard-recording-cancel",
+                TextKey::CancelButton.text(locale),
+                None,
+            )
+            .label(TextKey::ConfirmDiscardCancel.text(locale))
+            .text_tooltip(tr("Keep the recording", "Conservar la grabación"), None),
+            modal_button(
+                p,
+                "discard-recording-confirm",
+                TextKey::ConfirmDelete.text(locale),
+                Some(p.red),
+            )
+            .label(TextKey::ConfirmDiscardAction.text(locale))
+            .tooltip(TooltipId::FooterRecordDiscard)
+            .on_press(|state: &mut State| state.resolve_discard_take(true)),
         ),
         ConfirmKind::LargeRemoval => (
             modal_button(p, "large-removal-cancel", cancel_caption(state), None)
@@ -343,22 +401,32 @@ pub(crate) fn exit_confirm_modal(state: &State) -> Option<El> {
             .on_press(|state: &mut State| state.resolve_usb_replace_tracks(true)),
         ),
         ConfirmKind::RemoveFolder => (
-            modal_button(p, "remove-folder-cancel", "CANCEL", None)
-                .label("Cancel removing the folder")
-                .text_tooltip(tr("Keep the folder", "Conservar la carpeta"), None),
-            modal_button(p, "remove-folder-confirm", "REMOVE", Some(p.amber))
-                .label("Remove the folder from the library")
-                .text_tooltip(
-                    tr(
-                        "Remove this folder from the library",
-                        "Quitar esta carpeta de la biblioteca",
-                    ),
-                    Some(tr(
-                        "The files stay on your disk.",
-                        "Los archivos siguen en tu disco.",
-                    )),
-                )
-                .on_press(|state: &mut State| state.resolve_remove_folder(true)),
+            modal_button(
+                p,
+                "remove-folder-cancel",
+                TextKey::CancelButton.text(locale),
+                None,
+            )
+            .label(TextKey::ConfirmFolderCancel.text(locale))
+            .text_tooltip(tr("Keep the folder", "Conservar la carpeta"), None),
+            modal_button(
+                p,
+                "remove-folder-confirm",
+                TextKey::LibraryRemoveFolderButton.text(locale),
+                Some(p.amber),
+            )
+            .label(TextKey::ConfirmFolderAction.text(locale))
+            .text_tooltip(
+                tr(
+                    "Remove this folder from the library",
+                    "Quitar esta carpeta de la biblioteca",
+                ),
+                Some(tr(
+                    "The files stay on your disk.",
+                    "Los archivos siguen en tu disco.",
+                )),
+            )
+            .on_press(|state: &mut State| state.resolve_remove_folder(true)),
         ),
     };
     let actions = row()

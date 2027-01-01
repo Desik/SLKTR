@@ -4,6 +4,7 @@
 use super::*;
 use crate::importers::TrackMove;
 use slktr_core::backup::{BackupFile, recent};
+use slktr_core::i18n::Text;
 use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -579,7 +580,7 @@ impl State {
             Err(error) => {
                 let (retry, seconds) = self.persistence.back_off();
                 self.persistence.save.abandon(retry);
-                self.status = save_failed_text(&error, seconds);
+                self.status = Text::from(save_failed_text(&error, seconds));
                 false
             }
         }
@@ -599,7 +600,7 @@ impl State {
             Err(error) => {
                 let (retry, seconds) = self.persistence.back_off();
                 self.persistence.save.finish(version, false, retry);
-                self.status = save_failed_text(error, seconds);
+                self.status = Text::from(save_failed_text(error, seconds));
                 true
             }
         }
@@ -609,13 +610,13 @@ impl State {
     /// a save that always crashes cannot spin.
     fn library_worker_died(&mut self, fault: &str) {
         eprintln!("slktr library: worker stopped: {fault}");
-        self.status = if self.persistence.save.is_unsaved() {
+        self.status = Text::from(if self.persistence.save.is_unsaved() {
             let (retry, seconds) = self.persistence.back_off();
             self.persistence.save.abandon(retry);
             save_failed_text(&format!("the library worker stopped ({fault})"), seconds)
         } else {
             format!("The library worker stopped ({fault}). It restarts when needed.")
-        };
+        });
         self.fail_ipc_reload("Library worker stopped");
         self.finish_relink(Err("the library worker stopped".into()));
         self.fail_library_maintenance(fault);

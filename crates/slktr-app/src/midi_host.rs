@@ -625,7 +625,7 @@ impl State {
             self.status = match saved {
                 Ok(()) => "MIDI bound (14-bit high-resolution CC).".into(),
                 Err(error) => {
-                    format!("MIDI bound (14-bit); could not save mapping: {error}")
+                    format!("MIDI bound (14-bit); could not save mapping: {error}").into()
                 }
             };
             return true;
@@ -649,8 +649,10 @@ impl State {
             let new_key = self.mapping.binding_key_for_target(target);
             self.on_mapping_binding_changed(new_key);
             self.status = match saved {
-                Ok(()) => format!("MIDI bound to {name}."),
-                Err(error) => format!("MIDI bound to {name}; could not save mapping: {error}"),
+                Ok(()) => format!("MIDI bound to {name}.").into(),
+                Err(error) => {
+                    format!("MIDI bound to {name}; could not save mapping: {error}").into()
+                }
             };
             learned = true;
         }
@@ -1016,7 +1018,7 @@ impl State {
                 format!("{} cannot be MIDI learned", target.canonical_key()),
             ));
         }
-        self.status = format!("MIDI learn armed for {}.", target.canonical_key());
+        self.status = format!("MIDI learn armed for {}.", target.canonical_key()).into();
         *changed = true;
         Ok(self.ipc_midi_learn_status())
     }
@@ -1123,7 +1125,7 @@ impl State {
             },
         };
         self.learn.clear_armed();
-        self.status = format!("MIDI bound to {}.", target.canonical_key());
+        self.status = format!("MIDI bound to {}.", target.canonical_key()).into();
         *changed = true;
 
         Ok(MidiLearnStatusResult {
@@ -1189,7 +1191,7 @@ impl State {
             let _ = preset::save_default_mapping(&self.mapping);
         }
         self.sync_midi_feedback();
-        self.status = format!("Loaded MIDI preset {name}.");
+        self.status = format!("Loaded MIDI preset {name}.").into();
         *changed = true;
         Ok(self.ipc_midi_status())
     }
@@ -1504,10 +1506,10 @@ mod tests {
             state.autodj.config.auto_enabled = true;
             send(&mut state, cc(1, 1, 127));
             assert!(state.autodj.config.auto_enabled);
-            assert_ne!(state.status, "AUTO: MANUAL TAKEOVER");
+            assert_ne!(state.status.en(), "AUTO: MANUAL TAKEOVER");
             send(&mut state, cc(1, 1, 0));
             assert!(!state.autodj.config.auto_enabled);
-            assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
+            assert_eq!(state.status.en(), "AUTO: MANUAL TAKEOVER");
             assert_eq!(state.params.get(ParamId::CROSSFADER), -1.0);
 
             // Crossfader with PICKUP off.
@@ -1517,7 +1519,7 @@ mod tests {
             state.autodj.config.auto_enabled = true;
             send(&mut state, cc(1, 1, 127));
             assert!(!state.autodj.config.auto_enabled);
-            assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
+            assert_eq!(state.status.en(), "AUTO: MANUAL TAKEOVER");
             assert_eq!(state.params.get(ParamId::CROSSFADER), 1.0);
 
             // 14-bit control needs its own pickup before it stops AutoDJ.

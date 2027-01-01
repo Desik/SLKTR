@@ -23,6 +23,7 @@ use crate::ui::settings::{DiagnosticsPage, SettingsTab};
 use crate::{
     BulkAnalysisJob, LibraryMenu, MasterSideMode, PendingModal, RecordingUi, State, recording,
 };
+use slktr_core::i18n::{Text, TextKey};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -360,9 +361,9 @@ pub(crate) fn apply_dj_stage_env(state: &mut State) {
         }
     }
     state.status = if let Some(n) = stress_count {
-        format!("Phase 3 stress fixture active ({n} virtualized tracks, 140.0 BPM / 8A).")
+        format!("Phase 3 stress fixture active ({n} virtualized tracks, 140.0 BPM / 8A).").into()
     } else {
-        "Library ready.".into()
+        TextKey::StatusLibraryReady.into()
     };
 }
 
@@ -626,7 +627,7 @@ pub(crate) fn apply_crate_stage_env(state: &mut State) {
     };
     let scan = scan_folder(Path::new(&root));
     if let Some(error) = &scan.root_error {
-        state.status = format!("Crate staging could not read {root}: {error}");
+        state.status = Text::from(format!("Crate staging could not read {root}: {error}"));
         return;
     }
     let added = state.crate_for_mut(deck).add_scan(scan);
@@ -641,10 +642,10 @@ pub(crate) fn apply_crate_stage_env(state: &mut State) {
     }
     state.library_visible = true;
     state.crate_deck = deck;
-    state.status = format!(
+    state.status = Text::from(format!(
         "Crate {} staged: {added} track(s) from {root}",
         if deck == 0 { "A" } else { "B" }
-    );
+    ));
 }
 
 /// Snapshot / verification hook: `SLKTR_STAGE_SMART_CRATES=sidebar|modal` seeds genre, riddim
@@ -784,5 +785,7 @@ pub(crate) fn apply_smart_crate_stage_env(state: &mut State) {
         state.open_smart_crate_modal_edit(&id);
     }
     let count = state.smart_crate_count(&id);
-    state.status = format!("Smart Crate staged: 140 Dub / Steppers ({count} tracks).");
+    state.status = Text::from(format!(
+        "Smart Crate staged: 140 Dub / Steppers ({count} tracks)."
+    ));
 }

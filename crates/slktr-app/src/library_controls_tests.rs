@@ -24,7 +24,7 @@ fn poll_until(state: &mut State, what: &str, done: impl Fn(&State) -> bool) {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "{what}: {}",
-            state.status
+            state.status.en()
         );
         state.poll(started.elapsed().as_secs_f64(), &mut Tx::default());
         std::thread::sleep(Duration::from_millis(2));
@@ -171,9 +171,9 @@ fn picking_a_track_loads_it_paused_on_the_right_deck() {
         let n = || Key::Text("n".into());
 
         assert!(press(&mut state, n(), false));
-        assert_eq!(loops(&state), [true, false], "{}", state.status);
+        assert_eq!(loops(&state), [true, false], "{}", state.status.en());
         assert!(press(&mut state, Key::Text("N".into()), true));
-        assert_eq!(loops(&state), [true, true], "{}", state.status);
+        assert_eq!(loops(&state), [true, true], "{}", state.status.en());
         assert!(press(&mut state, n(), false));
         assert_eq!(loops(&state), [false, true]);
         // The whole-track loop has its own keys.
@@ -239,8 +239,8 @@ fn library_edits_keep_track_data() {
         assert_eq!(state.library_bpm_multiplier(&tracks[2]), None);
         state.library_set_bpm_multiplier(&tracks[1..], BpmMultiplier::Half);
         let row = state.library_row_view(row_of(&state, &tracks[1])).unwrap();
-        assert_eq!(row.bpm_text, "70", "{}", state.status);
-        assert!(state.flush_library_save_now(), "{}", state.status);
+        assert_eq!(row.bpm_text, "70", "{}", state.status.en());
+        assert!(state.flush_library_save_now(), "{}", state.status.en());
         let saved = LibraryDb::open(&file).unwrap().load().unwrap().analysis;
         let stored = |path| saved.get(path).map(|analysis| analysis.bpm_multiplier);
         assert_eq!(stored(&tracks[0]), Some(BpmMultiplier::Normal));
@@ -302,7 +302,7 @@ fn library_edits_keep_track_data() {
         state.relink_missing(after.clone());
         poll_until(&mut state, "relink", |state| state.relink_job.is_none());
         assert_eq!(
-            state.status,
+            state.status.en(),
             "Relinked 1 track(s). 1 not found in that folder."
         );
         assert!(
@@ -318,7 +318,7 @@ fn library_edits_keep_track_data() {
                 .missing
         );
 
-        assert!(state.flush_library_save_now(), "{}", state.status);
+        assert!(state.flush_library_save_now(), "{}", state.status.en());
         let saved = LibraryDb::open(&file).unwrap().load().unwrap();
         let cues = |analysis: &TrackAnalysis| (analysis.hot_cues.len(), analysis.tags.len());
         assert_eq!(saved.analysis.get(&moved).map(cues), Some((1, 1)));

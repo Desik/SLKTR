@@ -193,7 +193,12 @@ impl State {
 
     fn list_review(&self, kind: ListKind, rows: Vec<ReviewRow>) -> Review {
         let count = rows.len();
-        let last_scan = || format!("Last scan {}.", day_and_time(&self.care.last_scan));
+        let last_scan = || {
+            format!(
+                "Last scan {}.",
+                day_and_time(self.settings.locale, &self.care.last_scan)
+            )
+        };
         let (title, subtitle, footer, apply) = match kind {
             ListKind::Missing => (
                 "MISSING FILES",

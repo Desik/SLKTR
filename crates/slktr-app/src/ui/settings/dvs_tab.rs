@@ -18,6 +18,8 @@ use rune::{Color, Cursor, El, canvas_with, col, el, row};
 use slktr_core::audio::dvs::{
     DvsDeckSettings, DvsMode, DvsTelemetrySnapshot, LockState, PhonoEq, SignalLossPolicy,
 };
+use slktr_core::i18n::TextKey;
+use slktr_core::say;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::settings::{ToggleSwitchSpec, toggle_switch};
 
@@ -167,6 +169,7 @@ fn deck_tab(state: &State, p: &Palette, deck: usize) -> El {
 }
 
 fn top_strip(state: &State, p: &Palette, enable: bool) -> El {
+    let locale = state.settings.locale;
     let mut strip = row().w_full().shrink_by(0.0).items_center().gap(8.0);
     if enable {
         strip = strip
@@ -174,13 +177,18 @@ fn top_strip(state: &State, p: &Palette, enable: bool) -> El {
                 switch(
                     p,
                     "settings-dvs-enable".to_owned(),
-                    "Enable DVS".to_owned(),
+                    TextKey::DvsEnable.text(locale).to_owned(),
                     state.settings.dvs_enabled,
                     toggle_dvs,
                 )
                 .tooltip(TooltipId::DvsEnableToggle),
             )
-            .child(label("Enable DVS", TYPE_BUTTON_SMALL, 500.0, p.muted));
+            .child(label(
+                TextKey::DvsEnable.text(locale),
+                TYPE_BUTTON_SMALL,
+                500.0,
+                p.muted,
+            ));
     }
     strip.child(el().grow(1.0).min_w(0.0)).child(
         row()
@@ -194,6 +202,7 @@ fn top_strip(state: &State, p: &Palette, enable: bool) -> El {
 
 /// The scope with its tags, and the L and R meters under it.
 fn scope_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnapshot) -> El {
+    let locale = state.settings.locale;
     let accent = deck_accent(p, deck);
     let settings = state.dvs_settings(deck);
     let handles = state.engine.dvs_read_handles();
@@ -257,7 +266,12 @@ fn scope_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnap
                 .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
                 .center()
                 .inert()
-                .child(label("No signal", TYPE_META, 500.0, p.muted)),
+                .child(label(
+                    TextKey::DvsNoSignal.text(locale),
+                    TYPE_META,
+                    500.0,
+                    p.muted,
+                )),
         );
     }
     let threshold = settings.threshold_db();
@@ -333,6 +347,7 @@ fn option_row(p: &Palette, name: &str, control: El) -> El {
 
 /// Deck state, input, telemetry, timecode format and RIAA: the right half of the hero card.
 fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnapshot) -> El {
+    let locale = state.settings.locale;
     let accent = deck_accent(p, deck);
     let settings = state.dvs_settings(deck);
     let reading = settings.mode != DvsMode::Int;
@@ -344,22 +359,14 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
         ("Waiting", p.amber)
     };
     let (health, health_color) = match phase_health(snap) {
-        _ if !reading => ("INT mode", p.muted),
-        PhaseHealth::Reversed => ("Try Swap L/R", p.red),
-        PhaseHealth::Distorted => ("Check needle", p.red),
-        PhaseHealth::NoSignal => ("No signal", p.muted),
-        PhaseHealth::Good => ("Signal healthy", p.muted),
+        _ if !reading => (TextKey::DvsIntMode, p.muted),
+        PhaseHealth::Reversed => (TextKey::DvsTrySwap, p.red),
+        PhaseHealth::Distorted => (TextKey::DvsCheckNeedle, p.red),
+        PhaseHealth::NoSignal => (TextKey::DvsNoSignal, p.muted),
+        PhaseHealth::Good => (TextKey::DvsSignalGood, p.muted),
     };
     let pair = state.hardware_input_pair_label(deck);
-    let input = format!("In {pair} · {health}");
-    let salud = match health {
-        "INT mode" => "Modo INT",
-        "Try Swap L/R" => "Prueba Swap L/R",
-        "Check needle" => "Revisa la aguja",
-        "No signal" => "Sin señal",
-        _ => "Señal correcta",
-    };
-    let input_help = tr(input.clone(), format!("Entrada {pair} · {salud}"));
+    let input = say!(TextKey::DvsInput, pair, health);
     let riaa = settings.riaa == PhonoEq::Riaa;
     let head = row()
         .w_full()
@@ -389,11 +396,11 @@ fn info_column(state: &State, p: &Palette, deck: usize, snap: &DvsTelemetrySnaps
         .items_center()
         .gap(6.0)
         .child(
-            label(&input, TYPE_META, 500.0, health_color)
+            label(input.get(locale), TYPE_META, 500.0, health_color)
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0)
-                .text_tooltip(input_help, None),
+                .text_tooltip(input, None),
         )
         .child(
             chip(

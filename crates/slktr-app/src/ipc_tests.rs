@@ -342,6 +342,8 @@ fn deck_commands_drive_guard_and_report_failures() {
 
         let (mut state, mut client, _) = serve(None);
         let renders = audio_renders(&state);
+        // The screen speaks Spanish. Remote control and its errors stay in English.
+        state.settings.locale = slktr_core::tooltips::Locale::Es;
 
         let missing = dir.0.join("missing.wav");
         let message = drive(&mut state, || {
@@ -540,6 +542,7 @@ fn deck_commands_drive_guard_and_report_failures() {
         std::fs::write(&corrupt, b"not a valid wav file").unwrap();
 
         let (mut state, mut client, _) = serve(None);
+        state.settings.locale = slktr_core::tooltips::Locale::Es;
         let loaded = load_tone(&mut state, &mut client, &good);
         assert_eq!(loaded.title.as_deref(), Some("tone"));
         assert_eq!(loaded.load_error, None);

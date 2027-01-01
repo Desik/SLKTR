@@ -12,7 +12,9 @@ use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, l
 use crate::ui::tooltip::TooltipExt;
 use crate::{RecordingUi, State};
 use rune::{El, col, row};
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::say;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::settings::{ToggleSwitchSpec, segmented_control, toggle_switch};
 
 const TRACK_SECONDS: [u32; 3] = [10, 12, 15];
@@ -27,6 +29,7 @@ fn line(p: &Palette, name: &str, value: &str, color: rune::Color) -> El {
 }
 
 fn status_card(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let view = &state.recording_view;
     // A running take keeps its own format, even if the setting changes.
     let bytes_a_second = match (state.recording, view.progress.bytes_per_second) {
@@ -34,25 +37,34 @@ fn status_card(state: &State, p: &Palette) -> El {
         _ => bytes_per_second(state.engine.sample_rate(), state.settings.record_multitrack),
     };
     let (status, color, bytes) = match state.recording {
-        RecordingUi::Idle => ("Ready".to_owned(), p.muted, None),
+        RecordingUi::Idle => (TextKey::RecordReady.text(locale).to_owned(), p.muted, None),
         RecordingUi::Capturing(seconds) => (
-            format!("Recording {}", clock(seconds)),
+            TextKey::RecordCapturing.with(locale, &[&clock(seconds)]),
             p.red,
             Some(seconds as u64 * view.progress.bytes_per_second),
         ),
-        RecordingUi::Finishing => ("Finishing".to_owned(), p.amber, None),
+        RecordingUi::Finishing => (
+            TextKey::RecordFinishing.text(locale).to_owned(),
+            p.amber,
+            None,
+        ),
         RecordingUi::Pending(_) => (
-            format!("Not saved: {}", clock(view.waiting_seconds as usize)),
+            TextKey::RecordNotSaved.with(locale, &[&clock(view.waiting_seconds as usize)]),
             p.amber,
             Some(view.waiting_bytes),
         ),
-        RecordingUi::Exporting(_) => ("Exporting".to_owned(), p.green, Some(view.waiting_bytes)),
+        RecordingUi::Exporting(_) => (
+            TextKey::RecordExporting.text(locale).to_owned(),
+            p.green,
+            Some(view.waiting_bytes),
+        ),
     };
     let space = view.progress.free_bytes.map(|free| {
-        let (text, low) = space_left(free, bytes_a_second);
+        let (text, low) = space_left(locale, free, bytes_a_second);
         (text, if low { p.amber } else { p.green })
     });
-    let (space, space_color) = space.unwrap_or_else(|| ("Not known".to_owned(), p.muted));
+    let (space, space_color) =
+        space.unwrap_or_else(|| (TextKey::RecordUnknownSpace.text(locale).to_owned(), p.muted));
     col()
         .w_full()
         .shrink_by(0.0)
@@ -60,24 +72,37 @@ fn status_card(state: &State, p: &Palette) -> El {
         .gap(6.0)
         .radius(HARDWARE_RADIUS)
         .border(1.0, p.line)
-        .child(line(p, "Status", &status, color))
+        .child(line(p, TextKey::RecordStatus.text(locale), &status, color))
         .child(hairline(p))
-        .children(bytes.map(|bytes| line(p, "File size", &file_size(bytes), p.muted)))
-        .child(line(p, "Space left", &space, space_color))
+        .children(bytes.map(|bytes| {
+            line(
+                p,
+                TextKey::RecordFileSize.text(locale),
+                &file_size(bytes),
+                p.muted,
+            )
+        }))
+        .child(line(
+            p,
+            TextKey::RecordSpaceLeft.text(locale),
+            &space,
+            space_color,
+        ))
 }
 
 fn folder_controls(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let folder = state.settings.recording_folder.as_ref();
     let choose = tiny_button_tx(
         p,
         "recording-folder",
-        "CHOOSE FOLDER",
+        TextKey::RecordChooseFolder.text(locale),
         false,
         p.green,
-        |state, tx| {
+        move |state, tx| {
             tx.open_folder(
                 rune::FileDialogOptions {
-                    title: "Choose a recording folder".into(),
+                    title: TextKey::RecordChooseFolderTitle.text(locale).into(),
                     directory: state.settings.recording_folder.clone(),
                     ..Default::default()
                 },
@@ -88,7 +113,7 @@ fn folder_controls(state: &State, p: &Palette) -> El {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        state.status = format!("Could not choose recording folder: {error}")
+                        state.status = say!(TextKey::RecordChooseFolderError, &error.to_string())
                     }
                 },
             );
@@ -98,7 +123,7 @@ fn folder_controls(state: &State, p: &Palette) -> El {
         tiny_button(
             p,
             "recording-folder-reset",
-            "RESET",
+            TextKey::ResetButton.text(locale),
             false,
             p.amber,
             |state| {
@@ -110,11 +135,15 @@ fn folder_controls(state: &State, p: &Palette) -> El {
     col()
         .w_full()
         .shrink_by(0.0)
-        .child(setting_line(p, "Save folder", buttons))
+        .child(setting_line(
+            p,
+            TextKey::RecordSaveFolder.text(locale),
+            buttons,
+        ))
         .child(note(
             p,
             &folder.map_or_else(
-                || "System default".to_owned(),
+                || TextKey::RecordSystemDefault.text(locale).to_owned(),
                 |path| path.display().to_string(),
             ),
         ))
@@ -126,6 +155,7 @@ fn switch(
     name: &str,
     on: bool,
     tip: TooltipId,
+    locale: Locale,
     flip: fn(&mut State),
 ) -> El {
     let control = toggle_switch(
@@ -134,8 +164,8 @@ fn switch(
             key: key.to_owned(),
             label: name.to_owned(),
             on,
-            on_label: "ON".to_owned(),
-            off_label: "OFF".to_owned(),
+            on_label: TextKey::SwitchOn.text(locale).to_owned(),
+            off_label: TextKey::SwitchOff.text(locale).to_owned(),
             disabled: false,
             accent: None,
         },
@@ -149,10 +179,11 @@ fn switch(
 
 /// Quick Save, and what it would make now.
 fn quick_save(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let settings = &state.settings;
     let makes = settings.record_quick_save.then(|| {
         let choices = quick_choices(&settings.record_export, state.engine.sample_rate());
-        describe(&choices, settings.record_multitrack)
+        describe(locale, &choices, settings.record_multitrack)
     });
     col()
         .w_full()
@@ -160,12 +191,13 @@ fn quick_save(state: &State, p: &Palette) -> El {
         .child(switch(
             p,
             "recording-quick-save",
-            "Quick Save",
+            TextKey::RecordQuickSave.text(locale),
             settings.record_quick_save,
             TooltipId::RecordQuickSave,
+            locale,
             |state| state.settings.record_quick_save ^= true,
         ))
-        .child(note(p, "SAVE exports at once, then deletes the original."))
+        .child(note(p, TextKey::RecordQuickSaveNote.text(locale)))
         .children(makes.map(|makes| {
             label(&makes, TYPE_META, 700.0, p.ink)
                 .key("recording-quick-save-makes")
@@ -176,6 +208,7 @@ fn quick_save(state: &State, p: &Palette) -> El {
 }
 
 fn track_seconds(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let now = state.settings.record_track_seconds;
     let active = TRACK_SECONDS
         .iter()
@@ -183,7 +216,7 @@ fn track_seconds(state: &State, p: &Palette) -> El {
         .unwrap_or(usize::MAX);
     setting_line(
         p,
-        "Add to tracklist after",
+        TextKey::RecordTracklistThreshold.text(locale),
         segmented_control(
             p,
             "recording-track-seconds",
@@ -199,6 +232,7 @@ fn track_seconds(state: &State, p: &Palette) -> El {
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let a_minute = file_size(bytes_per_second(state.engine.sample_rate(), true) * 60);
     let section = |title| {
         col()
@@ -210,23 +244,24 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
         .gap(21.0)
         .child(status_card(state, p))
         .child(
-            section("WHILE RECORDING")
+            section(TextKey::RecordWhileRecording.text(locale))
                 .child(switch(
                     p,
                     "recording-multitrack",
-                    "Multitrack",
+                    TextKey::RecordMultitrack.text(locale),
                     state.settings.record_multitrack,
                     TooltipId::RecordMultitrack,
+                    locale,
                     |state| state.settings.record_multitrack ^= true,
                 ))
                 .child(note(
                     p,
-                    &format!("Also records music and mic separately. {a_minute} a minute."),
+                    &TextKey::RecordMultitrackNote.with(locale, &[&a_minute]),
                 ))
                 .child(track_seconds(state, p).mt(6.0)),
         )
         .child(
-            section("AFTER RECORDING")
+            section(TextKey::RecordAfterRecording.text(locale))
                 .child(quick_save(state, p))
                 .child(folder_controls(state, p).mt(6.0)),
         )

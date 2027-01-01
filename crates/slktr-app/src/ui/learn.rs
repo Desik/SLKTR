@@ -10,6 +10,7 @@ use crate::midi::mapping::{
 };
 use rune::{Color, Cursor, El, el, row};
 use slktr_core::actions::ActionId;
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::TooltipId;
 use slktr_ipc::protocol::MidiSetParams;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -164,7 +165,7 @@ impl KeyModeControl for El {
             p.amber.alpha(IDLE_ALPHA)
         };
         let chord = chord_caption(state, id);
-        let name = id.meta().label;
+        let name = super::settings::localized_action_name(id, state.settings.locale);
         // A control with nothing to act on right now can still be given a key.
         self.disabled(false).child(
             highlight(color)
@@ -215,20 +216,29 @@ fn mode_bar(key: &'static str, badge: &'static str, color: Color, ink: Color) ->
 /// The footer while `KEY` mode is on: the armed action and its key, or a key conflict to settle,
 /// then `EXIT`. It has the height and place of the MIDI Learn bar.
 pub(super) fn key_mode_bar(state: &State) -> El {
+    let locale = state.settings.locale;
     let p = &state.active_palette;
     let conflict = state.keybind_conflict;
     let color = if conflict.is_some() { p.red } else { p.amber };
     let (target, detail, help) = if let Some((target, chord, other)) = conflict {
-        let other = other.meta().label;
-        let detail = format!("{chord} is already used by {other}");
-        let help = tr(detail.clone(), format!("{chord} ya la usa {other}"));
+        let other_en = other.meta().label;
+        let other = super::settings::localized_action_name(other, locale);
+        let detail = TextKey::LearnKeyInUse.with(locale, &[&chord.to_string(), &other]);
+        let help = tr(
+            format!("{chord} is already used by {other_en}"),
+            format!("{chord} ya la usa {other}"),
+        );
         (Some(target), detail, help)
     } else if let Some(target) = state.keybind_capture {
         let detail = "Press a key · Backspace removes it · Esc cancels";
         let help = tr(detail, "Pulsa una tecla · Retroceso la quita · Esc cancela");
         (Some(target), detail.to_owned(), help)
-    } else if state.status.starts_with("Could not save shortcuts") {
-        (None, state.status.clone(), Text::from(state.status.clone()))
+    } else if state.keybinds_unsaved {
+        (
+            None,
+            state.status.get(locale).to_owned(),
+            state.status.clone(),
+        )
     } else {
         let detail = "Click a highlighted control, then press its key · Esc exits";
         let help = tr(
@@ -245,18 +255,28 @@ pub(super) fn key_mode_bar(state: &State) -> El {
             .label(accessible)
             .text_tooltip(tr(accessible, spanish), None)
     };
-    let mut bar = mode_bar("key-mode-bar", "KEY MODE", color, p.bg);
+    let mut bar = mode_bar(
+        "key-mode-bar",
+        TextKey::LearnKeyMode.text(locale),
+        color,
+        p.bg,
+    );
     if let Some(target) = target {
         bar = bar
             .child(
-                label(target.meta().label, 13., 750., p.ink)
-                    .truncate()
-                    .max_w(220.)
-                    .key("key-mode-target"),
+                label(
+                    &super::settings::localized_action_name(target, locale),
+                    13.,
+                    750.,
+                    p.ink,
+                )
+                .truncate()
+                .max_w(220.)
+                .key("key-mode-target"),
             )
             .child(
                 mono(
-                    format!("Current: {}", chord_caption(state, target)),
+                    TextKey::LearnCurrentKey.with(locale, &[&chord_caption(state, target)]),
                     12.,
                     650.,
                     p.muted,
@@ -361,7 +381,10 @@ pub(super) fn feedback(state: &State) -> Option<El> {
             );
             (detail.to_owned(), help)
         } else {
-            (state.status.clone(), Text::from(state.status.clone()))
+            (
+                state.status.get(state.settings.locale).to_owned(),
+                state.status.clone(),
+            )
         };
         return Some(
             mode_bar("learn-feedback", "MIDI LEARN", p.learn, p.bg).child(
@@ -507,7 +530,10 @@ fn dedup_names(names: &mut Vec<String>) {
 
 fn set_midi(state: &mut State, params: MidiSetParams) {
     if let Err(error) = state.ipc_midi_set(params, &mut false) {
-        state.status = format!("Could not change the MIDI setting: {}", error.message);
+        state.status = Text::from(format!(
+            "Could not change the MIDI setting: {}",
+            error.message
+        ));
     }
 }
 

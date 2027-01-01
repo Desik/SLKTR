@@ -4,12 +4,15 @@ use super::{clock, file_size, local_time, sentence};
 use crate::overlays::Editor;
 use crate::{RecordingUi, State};
 use rune::{TextEdit, Tx};
+use slktr_core::i18n::{Text, TextKey};
 use slktr_core::recording::TakeFormat;
 use slktr_core::recording::export::{
     ExportChoices, ExportControl, ExportError, ExportReport, ExportRequest, FileStage, MainFormat,
     Mp3Preset, Stem, TakeSource, estimated_bytes, mp3_problem, planned_files, unused_name,
 };
 use slktr_core::recording::tracklist::TakeLog;
+use slktr_core::say;
+use slktr_core::tooltips::Locale;
 use slktr_ui::scrollbar::ScrollBarState;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,7 +79,7 @@ pub(crate) struct TakeExport {
     /// Files that the next export would replace. The button says so.
     pub replace: Vec<PathBuf>,
     /// Why the last button did nothing.
-    pub notice: Option<String>,
+    pub notice: Option<Text>,
     pub control: Option<Arc<ExportControl>>,
     /// The audio files of the running export.
     pub running: Vec<PathBuf>,
@@ -108,42 +111,47 @@ pub(crate) const fn main_name(main: MainFormat) -> &'static str {
     }
 }
 
-fn list_names(names: &[&str]) -> String {
+fn list_names(locale: Locale, names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [one] => (*one).to_owned(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+        [first @ .., last] => TextKey::ExportListAnd.with(locale, &[&first.join(", "), last]),
     }
 }
 
 /// What DELETE ORIGINAL would lose, in plain words. `None` when every recorded track is saved in
 /// full quality.
-pub(crate) fn loss_warning(multitrack: bool, saved: &[SavedFile]) -> Option<String> {
+pub(crate) fn loss_warning(
+    locale: Locale,
+    multitrack: bool,
+    saved: &[SavedFile],
+) -> Option<String> {
     let recorded = if multitrack { &STEMS[..] } else { &STEMS[..1] };
     let missing: Vec<&str> = recorded
         .iter()
         .filter(|stem| !saved.iter().any(|file| file.full_quality == Some(**stem)))
-        .map(|stem| stem_name(*stem))
+        .map(|stem| match stem {
+            Stem::MusicOnly => TextKey::ExportMusicStem.text(locale),
+            Stem::Master | Stem::Mic => stem_name(*stem),
+        })
         .collect();
     if missing.is_empty() {
         return None;
     }
     if missing.len() < recorded.len() {
-        return Some(format!(
-            "{} {} not saved in full quality. Only the original has {}.",
-            list_names(&missing),
-            if missing.len() == 1 { "is" } else { "are" },
-            if missing.len() == 1 { "it" } else { "them" },
-        ));
-    }
-    Some(format!(
-        "You saved only {}. The original is your only full-quality copy.",
-        if saved.len() == 1 {
-            "an MP3"
+        let key = if missing.len() == 1 {
+            TextKey::ExportLostOneStem
         } else {
-            "MP3 files"
-        }
-    ))
+            TextKey::ExportLostMultipleStems
+        };
+        return Some(key.with(locale, &[&list_names(locale, &missing)]));
+    }
+    let key = if saved.len() == 1 {
+        TextKey::ExportMp3OnlyOne
+    } else {
+        TextKey::ExportMp3OnlyMultiple
+    };
+    Some(key.text(locale).to_owned())
 }
 
 /// What Quick Save makes: always full quality and every recorded track.
@@ -160,7 +168,7 @@ pub(crate) fn quick_choices(last: &ExportChoices, sample_rate: u32) -> ExportCho
 }
 
 /// "WAV 24-bit, MP3 320 · Master, music, mic · CUE, TXT". Quick Save always makes all three.
-pub(crate) fn describe(choices: &ExportChoices, multitrack: bool) -> String {
+pub(crate) fn describe(locale: Locale, choices: &ExportChoices, multitrack: bool) -> String {
     let mut audio = Vec::new();
     if choices.main != MainFormat::Off {
         audio.push(main_name(choices.main));
@@ -172,9 +180,9 @@ pub(crate) fn describe(choices: &ExportChoices, multitrack: bool) -> String {
     }
     let mut parts = vec![audio.join(", ")];
     let saved = if multitrack {
-        "Master, music, mic"
+        TextKey::RecordStemSummary.text(locale)
     } else {
-        "Full mix"
+        TextKey::RecordFullMix.text(locale)
     };
     parts.push(saved.to_owned());
     let lists = choices.tracklist;
@@ -371,8 +379,8 @@ impl TakeExport {
             .map_or(0, |control| (control.progress() * 100.0) as u32)
     }
 
-    pub fn warning(&self) -> Option<String> {
-        loss_warning(self.multitrack(), &self.saved)
+    pub fn warning(&self, locale: Locale) -> Option<String> {
+        loss_warning(locale, self.multitrack(), &self.saved)
     }
 
     /// Adds the checked files of one export. A file made again counts once.
@@ -410,32 +418,26 @@ impl TakeExport {
 }
 
 /// The lines under the files: what changed on the way, so that nothing passes in silence.
-pub(crate) fn report_notes(report: &ExportReport, sample_rate: u32) -> Vec<String> {
+pub(crate) fn report_notes(locale: Locale, report: &ExportReport, sample_rate: u32) -> Vec<String> {
     let mut notes = Vec::new();
     if report.silent {
-        notes.push(
-            "This recording is silent. The files have its full length, and nothing was trimmed."
-                .into(),
-        );
+        notes.push(TextKey::ExportSilentNote.text(locale).into());
     }
     let lowered = |db: Option<f32>| db.map(|db| format!("{:.1} dB", (-db).max(0.1)));
     if let Some(db) = lowered(report.master_gain_db) {
-        notes.push(format!("The Master is {db} quieter, to prevent clipping."));
+        notes.push(TextKey::ExportMasterLevelNote.with(locale, &[&db]));
     }
     if let Some(db) = lowered(report.stem_gain_db) {
-        notes.push(format!(
-            "Music Only and Mic are {db} quieter, both by the same amount, to prevent clipping."
-        ));
+        notes.push(TextKey::ExportStemLevelNote.with(locale, &[&db]));
     }
     if let Some(db) = lowered(report.mp3_gain_db) {
-        notes.push(format!("MP3 is up to {db} quieter, to prevent clipping."));
+        notes.push(TextKey::ExportMp3LevelNote.with(locale, &[&db]));
     }
     let cut = |frames: u64| clock((frames / u64::from(sample_rate.max(1))) as usize);
     if report.trimmed_start + report.trimmed_end > 0 {
-        notes.push(format!(
-            "Silence trimmed: {} at the start, {} at the end.",
-            cut(report.trimmed_start),
-            cut(report.trimmed_end)
+        notes.push(TextKey::ExportTrimmedNote.with(
+            locale,
+            &[&cut(report.trimmed_start), &cut(report.trimmed_end)],
         ));
     }
     notes
@@ -501,7 +503,7 @@ impl State {
             .editor()
             .is_some_and(|editor| !matches!(editor, Editor::Export))
         {
-            self.status = "Close the open window first. The recording is safe.".into();
+            self.status = TextKey::ExportCloseFirst.into();
         } else if self.prepare_export(id) {
             self.open_editor(Editor::Export);
         }
@@ -593,15 +595,13 @@ impl State {
                 take.replace.clear();
                 self.recording = RecordingUi::Exporting(id);
                 self.status = if quick {
-                    "Quick Save is exporting the recording. The original stays until every file \
-                     is checked."
-                        .into()
+                    TextKey::ExportQuickRunningStatus.into()
                 } else {
-                    "Exporting the recording. The original stays until you delete it.".into()
+                    TextKey::ExportRunningStatus.into()
                 };
             }
             Err(error) => {
-                self.status = format!("Could not export. {}", sentence(&error));
+                self.status = say!(TextKey::ExportErrorStatus, &sentence(&error));
                 take.notice = Some(self.status.clone());
             }
         }
@@ -649,33 +649,35 @@ impl State {
                 let count = report.files.len();
                 let folder = take.folder.display().to_string();
                 let silent = if report.silent {
-                    " The recording is silent."
+                    TextKey::ExportSilentStatus.into()
                 } else {
-                    ""
+                    Text::default()
                 };
                 take.view = ExportView::Done(Box::new(report));
-                self.status = format!("Exported and checked {count} files in {folder}.{silent}");
+                self.status = say!(
+                    TextKey::ExportFinishedStatus,
+                    &count.to_string(),
+                    &folder,
+                    &silent
+                );
                 if quick {
-                    self.finish_quick_save(id, count, &folder, silent);
+                    self.finish_quick_save(id, count, &folder, &silent);
                 } else if hidden {
-                    self.status
-                        .push_str(" Press EXPORTED to keep or delete the original.");
+                    self.status.push(TextKey::ExportKeepOrDeleteStatus);
                 }
             }
             Err(ExportError::Cancelled) => {
                 take.view = ExportView::Setup;
-                self.status = "Export cancelled. The recording is still waiting.".into();
+                self.status = TextKey::ExportCancelledStatus.into();
                 take.notice = Some(self.status.clone());
             }
             Err(ExportError::Exists(files)) => {
                 take.view = ExportView::Setup;
                 take.replace = files;
-                self.status =
-                    "Files with these names exist already. The recording is still waiting.".into();
+                self.status = TextKey::ExportExistsStatus.into();
             }
             Err(ExportError::Failed(error)) => {
-                self.status =
-                    format!("The export stopped. {error} The recording is still waiting.");
+                self.status = say!(TextKey::ExportStoppedStatus, &error);
                 take.view = ExportView::Failed(error);
             }
         }
@@ -687,31 +689,29 @@ impl State {
             if self.export_window_open() {
                 self.close_editor();
             }
-            self.status =
-                "The export stopped unexpectedly. SLKTR offers the recording at the next start."
-                    .into();
+            self.status = TextKey::ExportUnexpectedStatus.into();
         }
     }
 
     /// Every file passed its check. The original goes only if they are all still there.
-    fn finish_quick_save(&mut self, id: u64, count: usize, folder: &str, silent: &str) {
+    fn finish_quick_save(&mut self, id: u64, count: usize, folder: &str, silent: &Text) {
+        let locale = self.settings.locale;
         let Some(take) = self.take_export_mut() else {
             return;
         };
         let gone = take.drop_missing();
-        if !gone.is_empty() || take.warning().is_some() {
-            self.status = format!(
-                "Quick Save kept the original, because these files are gone: {}.",
-                gone.join(", ")
-            );
+        if !gone.is_empty() || take.warning(locale).is_some() {
+            self.status = say!(TextKey::ExportQuickKeptStatus, gone.join(", "));
             return;
         }
         match self.engine.discard_recording(id) {
             Ok(()) => {
                 self.forget_take();
-                self.status = format!(
-                    "Quick Save made and checked {count} files in {folder}. The original is \
-                     deleted.{silent}"
+                self.status = say!(
+                    TextKey::ExportQuickDoneStatus,
+                    count.to_string(),
+                    folder,
+                    silent
                 );
             }
             Err(error) => self.discard_failed(&error),
@@ -732,12 +732,11 @@ impl State {
         let gone = take.drop_missing();
         if !gone.is_empty() {
             let one = gone.len() == 1;
-            let notice = format!(
-                "The original was not deleted, because {} gone or changed: {}.",
+            let notice = say!(
                 if one {
-                    "this exported file is"
+                    TextKey::ExportOriginalKeptOne
                 } else {
-                    "these exported files are"
+                    TextKey::ExportOriginalKeptMany
                 },
                 gone.join(", ")
             );
@@ -749,7 +748,9 @@ impl State {
         match self.engine.discard_recording(id) {
             Ok(()) => {
                 self.forget_take();
-                self.status = format!("Original recording deleted. Your files are in {folder}.");
+                self.status = Text::from(format!(
+                    "Original recording deleted. Your files are in {folder}."
+                ));
             }
             Err(error) => self.discard_failed(&error),
         }
@@ -766,10 +767,10 @@ impl State {
 
     pub(super) fn discard_failed(&mut self, error: &str) {
         self.forget_take();
-        self.status = format!(
+        self.status = Text::from(format!(
             "Could not delete the recording. {} SLKTR offers it again at the next start.",
             sentence(error)
-        );
+        ));
     }
 
     pub(crate) fn choose_export_folder(&mut self, tx: &mut Tx) {
@@ -778,7 +779,9 @@ impl State {
         };
         let id = take.id;
         let options = rune::FileDialogOptions {
-            title: "Choose a folder for the export".into(),
+            title: TextKey::ExportChooseFolder
+                .text(self.settings.locale)
+                .into(),
             directory: Some(take.folder.clone()),
             ..Default::default()
         };
@@ -793,7 +796,9 @@ impl State {
                     state.recording_view.space_checked = None;
                 }
                 Ok(None) => {}
-                Err(error) => take.notice = Some(format!("Could not choose a folder: {error}")),
+                Err(error) => {
+                    take.notice = Some(say!(TextKey::RecordChooseFolderError, error.to_string()))
+                }
             }
         });
     }
@@ -803,18 +808,23 @@ impl State {
             return;
         };
         if let Err(error) = show_folder(&take.folder) {
-            self.status = format!("Could not open the folder: {error}");
+            self.status = Text::from(format!("Could not open the folder: {error}"));
         }
     }
 
     /// "about 1.2 GB · 212 GB free", and whether it does not fit.
     pub(crate) fn export_space(&self, take: &TakeExport) -> (String, bool) {
         let needed = take.estimated_bytes();
-        let mut text = format!("about {}", file_size(needed));
+        let locale = self.settings.locale;
+        let needed_text = file_size(needed);
+        let estimate = TextKey::ExportEstimate.with(locale, &[&needed_text]);
         let free = self.recording_view.progress.free_bytes;
-        if let Some(free) = free {
-            text.push_str(&format!(" · {} free", file_size(free)));
-        }
+        let text = match free {
+            Some(free) => {
+                TextKey::ExportEstimateAndSpace.with(locale, &[&estimate, &file_size(free)])
+            }
+            None => estimate,
+        };
         (text, free.is_some_and(|free| free < needed))
     }
 }
@@ -903,7 +913,14 @@ pub(crate) fn stage(state: &mut State, stage: &str, multitrack: bool, sample_rat
     state.recording_view.waiting_seconds = take.seconds();
     state.recording_view.waiting_bytes = take.bytes();
     state.recording = RecordingUi::Pending(1);
-    state.status = "Recording stopped (1:02:34). SAVE it, or × to delete it.".into();
+    state.status = crate::recording::stop_message(&crate::audio::engine::StoppedTake {
+        id: Some(1),
+        seconds: 3_754.0,
+        bytes: 0,
+        lost_seconds: 0.0,
+        reason: crate::audio::engine::StopReason::User,
+        error: None,
+    });
     let mut open = true;
     match stage {
         "tracklist" => take.page = ExportPage::Tracklist,
@@ -913,8 +930,7 @@ pub(crate) fn stage(state: &mut State, stage: &str, multitrack: bool, sample_rat
             take.control = Some(Arc::new(ExportControl::staged(460, 2)));
             take.view = ExportView::Running;
             state.recording = RecordingUi::Exporting(1);
-            state.status =
-                "Exporting the recording. The original stays until you delete it.".into();
+            state.status = TextKey::ExportRunningStatus.into();
             open = stage == "running";
         }
         "failed" => take.view = ExportView::Failed("The drive is full.".into()),
@@ -960,7 +976,7 @@ pub(crate) fn stage(state: &mut State, stage: &str, multitrack: bool, sample_rat
             }
             take.view = ExportView::Done(Box::new(report));
             open = stage != "exported";
-            state.status = "Exported and checked the files in D:\\Recordings.".into();
+            state.status = say!(TextKey::ExportFinishedStatus, "8", r"D:\Recordings", "");
             if !open {
                 state.status = "Exported and checked 4 files in D:\\Recordings. Press EXPORTED to \
                                 keep or delete the original."
@@ -1009,20 +1025,23 @@ mod tests {
         let music = saved("b.wav", Some(Stem::MusicOnly));
         let mic = saved("c.flac", Some(Stem::Mic));
         assert_eq!(
-            loss_warning(false, std::slice::from_ref(&mp3)).unwrap(),
+            loss_warning(Locale::En, false, std::slice::from_ref(&mp3)).unwrap(),
             "You saved only an MP3. The original is your only full-quality copy."
         );
-        assert_eq!(loss_warning(false, std::slice::from_ref(&master)), None);
         assert_eq!(
-            loss_warning(true, std::slice::from_ref(&master)).unwrap(),
+            loss_warning(Locale::En, false, std::slice::from_ref(&master)),
+            None
+        );
+        assert_eq!(
+            loss_warning(Locale::En, true, std::slice::from_ref(&master)).unwrap(),
             "Music Only and Mic are not saved in full quality. Only the original has them."
         );
         assert_eq!(
-            loss_warning(true, &[master.clone(), music.clone(), mp3]).unwrap(),
+            loss_warning(Locale::En, true, &[master.clone(), music.clone(), mp3]).unwrap(),
             "Mic is not saved in full quality. Only the original has it."
         );
         // Exports of the same take add up.
-        assert_eq!(loss_warning(true, &[master, music, mic]), None);
+        assert_eq!(loss_warning(Locale::En, true, &[master, music, mic]), None);
     }
 
     #[test]
@@ -1037,11 +1056,11 @@ mod tests {
         assert_eq!(quick.main, MainFormat::Wav24);
         assert_eq!(quick.stems, STEMS);
         assert_eq!(
-            describe(&quick, true),
+            describe(Locale::En, &quick, true),
             "WAV 24-bit, MP3 V0 · Master, music, mic · CUE, TXT"
         );
         assert_eq!(
-            describe(&quick, false),
+            describe(Locale::En, &quick, false),
             "WAV 24-bit, MP3 V0 · Full mix · CUE, TXT"
         );
         // MP3 does not exist at 96 kHz.
@@ -1146,7 +1165,7 @@ mod tests {
             assert!(
                 matches!(self.state.recording, RecordingUi::Exporting(_)),
                 "{}",
-                self.state.status
+                self.state.status.en()
             );
             let started = std::time::Instant::now();
             while matches!(self.state.recording, RecordingUi::Exporting(_)) {
@@ -1191,7 +1210,7 @@ mod tests {
         for end in ["wav", "mp3"] {
             assert_eq!(made.iter().filter(|name| name.ends_with(end)).count(), 3);
         }
-        assert!(test.state.status.contains("The original is deleted"));
+        assert!(test.state.status.en().contains("The original is deleted"));
     }
 
     #[test]
@@ -1205,7 +1224,7 @@ mod tests {
         test.state.toggle_recording();
         test.finish();
         assert!(test.kept());
-        assert!(test.state.status.contains("still waiting"));
+        assert!(test.state.status.en().contains("still waiting"));
         // SAVE now shows what went wrong instead of trying the same again.
         test.state.toggle_recording();
         assert!(test.state.export_window_open());
@@ -1225,30 +1244,34 @@ mod tests {
         assert_eq!(test.state.recording, RecordingUi::Exporting(id));
 
         test.state.toggle_recording();
-        assert!(test.state.status.contains("still exporting"), "REC");
+        assert!(test.state.status.en().contains("still exporting"), "REC");
         assert!(test.state.record_start().is_err());
         assert!(!test.state.export_window_open(), "no window over the mix");
         test.state.ask_discard_take(id);
-        assert!(test.state.status.contains("Cancel the export"), "×");
+        assert!(test.state.status.en().contains("Cancel the export"), "×");
         assert!(test.state.modal.is_none());
         test.state.start_export();
         test.state.delete_original();
         assert_eq!(test.state.recording, RecordingUi::Exporting(id));
 
         test.finish();
-        assert!(test.state.status.contains("EXPORTED"));
+        assert!(test.state.status.en().contains("EXPORTED"));
         assert!(test.kept());
 
         // One file is gone, so the original stays.
         test.state.open_export(id);
         assert!(matches!(test.take().view, ExportView::Done(_)));
-        assert_eq!(test.take().warning(), None);
+        assert_eq!(test.take().warning(Locale::En), None);
         let wav = test.take().saved[0].path.clone();
         std::fs::remove_file(&wav).unwrap();
         test.state.delete_original();
         assert!(test.kept());
         let notice = test.take().notice.clone().unwrap();
-        assert!(notice.contains(&*wav.file_name().unwrap().to_string_lossy()));
+        assert!(
+            notice
+                .en()
+                .contains(&*wav.file_name().unwrap().to_string_lossy())
+        );
 
         // EXPORT MORE makes it again. The tracklist files exist, so it asks to replace them.
         test.state.export_more();
@@ -1273,7 +1296,7 @@ mod tests {
         test.state.start_export();
         test.finish();
         assert_eq!(
-            test.take().warning().unwrap(),
+            test.take().warning(Locale::En).unwrap(),
             "You saved only an MP3. The original is your only full-quality copy."
         );
         test.state.export_more();
@@ -1288,7 +1311,7 @@ mod tests {
         };
         test.state.start_export();
         test.finish();
-        assert_eq!(test.take().warning(), None);
+        assert_eq!(test.take().warning(Locale::En), None);
         assert!(test.kept());
     }
 }

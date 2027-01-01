@@ -17,6 +17,7 @@ use crate::preset::{ConsoleMode, LayoutMode};
 use crate::{DropdownId, HeaderPopover, MasterSideMode, State};
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, el, icon, row, text};
 use slktr_core::actions::ActionId;
+use slktr_core::i18n::TextKey;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::badge::{Badge, badge};
 pub(super) use slktr_ui::button::keycap;
@@ -79,11 +80,12 @@ fn version_badge(p: &Palette) -> El {
 
 /// Opens and closes Settings.
 fn settings_button(p: &Palette, state: &State) -> El {
+    let locale = state.settings.locale;
     let open = state.settings_open();
     row()
         .key("header-settings-btn")
         .role("button")
-        .label("Settings")
+        .label(TextKey::HeaderSettings.text(locale))
         .tooltip(TooltipId::HamburgerMenu)
         .checked(open)
         .focusable(true)
@@ -219,6 +221,7 @@ pub(super) fn curve_button(p: &Palette, caption: &str, choice: usize, active: bo
 }
 
 fn left_group(p: &Palette, state: &State, c: bool) -> El {
+    let locale = state.settings.locale;
     let single = state.settings.layout == LayoutMode::SingleDeck;
     let sel = state.console_mode() == ConsoleMode::Selector;
     let curve = state.params.get_choice(ParamId::CROSSFADER_CURVE);
@@ -271,7 +274,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         p.deck_b,
                         if c { 24. } else { 48. },
                     )
-                    .label("Single-deck layout")
+                    .label(TextKey::HeaderSingleDeck.text(locale))
                     .tooltip(TooltipId::LayoutSingleDeck)
                     .on_press(|s: &mut State| s.set_layout(LayoutMode::SingleDeck)),
                 )
@@ -285,7 +288,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         p.deck_b,
                         if c { 24. } else { 48. },
                     )
-                    .label("Dual-deck layout")
+                    .label(TextKey::HeaderDualDeck.text(locale))
                     .tooltip(TooltipId::LayoutDualDeck)
                     .on_press(|s: &mut State| s.set_layout(LayoutMode::DualDeck)),
                 )
@@ -306,7 +309,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         p.amber,
                         if c { 32. } else { 60. },
                     )
-                    .label("Selector mode")
+                    .label(TextKey::HeaderSelectorMode.text(locale))
                     .tooltip(TooltipId::ConsoleSelector)
                     .on_press(|s: &mut State| s.set_console_mode(ConsoleMode::Selector)),
                 )
@@ -320,7 +323,7 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
                         p.amber,
                         if c { 28. } else { 54. },
                     )
-                    .label("DJ mode")
+                    .label(TextKey::HeaderDjMode.text(locale))
                     .tooltip(TooltipId::ConsoleMaster)
                     .on_press(|s: &mut State| s.set_console_mode(ConsoleMode::Dj)),
                 ),
@@ -345,7 +348,9 @@ fn left_group(p: &Palette, state: &State, c: bool) -> El {
 }
 fn brand(p: &Palette, state: &State) -> El {
     let badge = match state.available_update() {
-        Some((version, url)) => super::update_badge::update_available_pill(p, version, url),
+        Some((version, url)) => {
+            super::update_badge::update_available_pill(state.settings.locale, p, version, url)
+        }
         None => version_badge(p),
     };
     row()

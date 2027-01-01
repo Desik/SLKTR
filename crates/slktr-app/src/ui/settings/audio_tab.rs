@@ -16,7 +16,8 @@ use slktr_core::asio_detect::{
     ASIO4ALL_URL, AudioBackend, FLEXASIO_URL, SLKTR_ASIO_GUIDE_URL, asio_status_copy,
 };
 use slktr_core::audio::track::ENGINE_RATE;
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::{Text, TextKey};
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ipc::protocol::{AudioStatusResult, HotplugState};
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
@@ -211,6 +212,7 @@ fn backend_switcher(p: &Palette, ui: &AudioRoutingUiState, compiled: &[AudioBack
 }
 
 fn asio_section(p: &Palette, state: &State) -> El {
+    let locale = state.settings.locale;
     let probe = state.asio_probe();
     let probing = state.asio_probing();
     let drivers: Vec<&str> = probe.map_or_else(Vec::new, |snapshot| {
@@ -234,7 +236,7 @@ fn asio_section(p: &Palette, state: &State) -> El {
     let drivers_text = if probing || probe.is_none() {
         "Scanning...".to_owned()
     } else if drivers.is_empty() {
-        "No ASIO drivers detected".to_owned()
+        TextKey::AudioNoAsio.text(locale).to_owned()
     } else {
         drivers.join(" · ")
     };
@@ -294,7 +296,7 @@ fn asio_section(p: &Palette, state: &State) -> El {
         }
         actions = actions.child(asio_chip(
             "audio-settings-asio-rescan",
-            "RESCAN ASIO",
+            TextKey::AudioRescanAsio.text(locale),
             !probing,
             TooltipId::AudioAsioRescan,
             |state: &mut State| state.trigger_asio_rescan(),
@@ -317,7 +319,7 @@ fn asio_section(p: &Palette, state: &State) -> El {
                 ))
                 .child(asio_chip(
                     "audio-settings-asio-guide",
-                    "ASIO GUIDE",
+                    TextKey::AudioAsioGuide.text(locale),
                     true,
                     TooltipId::AudioAsioGuide,
                     |state: &mut State| state.open_external_url(SLKTR_ASIO_GUIDE_URL),
@@ -373,8 +375,13 @@ fn asio_section(p: &Palette, state: &State) -> El {
             .fill(p.well)
             .border(1.0, p.line)
             .child(
-                label("DETECTED DRIVERS", TYPE_META, 700.0, p.muted)
-                    .key("audio-settings-asio-drivers-title"),
+                label(
+                    TextKey::AudioDrivers.text(locale),
+                    TYPE_META,
+                    700.0,
+                    p.muted,
+                )
+                .key("audio-settings-asio-drivers-title"),
             )
             .child(
                 label(&drivers_text, TYPE_BUTTON_SMALL, 500.0, drivers_ink)
@@ -387,14 +394,19 @@ fn asio_section(p: &Palette, state: &State) -> El {
 
 // ── Sections ────────────────────────────────────────────────────────────────────────────────
 
-fn active_badge(p: &Palette, engine: AudioEngineState, status: &AudioStatusResult) -> El {
+fn active_badge(
+    locale: Locale,
+    p: &Palette,
+    engine: AudioEngineState,
+    status: &AudioStatusResult,
+) -> El {
     let (text, color) = match (engine, status.hotplug) {
-        (AudioEngineState::Stopped, _) => ("STOPPED", p.red),
-        (AudioEngineState::Stalled, _) => ("STALLED", p.amber),
-        (_, HotplugState::Ready) => ("ACTIVE", p.green),
-        (_, HotplugState::Fallback) => ("FALLBACK", p.amber),
-        (_, HotplugState::Lost) => ("LOST", p.red),
-        (_, HotplugState::Recovering) => ("WAIT", p.amber),
+        (AudioEngineState::Stopped, _) => (TextKey::AudioStopped.text(locale), p.red),
+        (AudioEngineState::Stalled, _) => (TextKey::AudioStalled.text(locale), p.amber),
+        (_, HotplugState::Ready) => (TextKey::AudioActive.text(locale), p.green),
+        (_, HotplugState::Fallback) => (TextKey::AudioFallback.text(locale), p.amber),
+        (_, HotplugState::Lost) => (TextKey::AudioLost.text(locale), p.red),
+        (_, HotplugState::Recovering) => (TextKey::AudioWait.text(locale), p.amber),
     };
     badge(p, Badge::well(text, color)).key("audio-settings-engine")
 }
@@ -405,9 +417,10 @@ fn device_section(
     ui: &AudioRoutingUiState,
     status: &AudioStatusResult,
 ) -> El {
+    let locale = state.settings.locale;
     let connected = match &status.output {
-        Some(output) => format!("Connected · {output}"),
-        None => "No output device connected".to_owned(),
+        Some(output) => TextKey::AudioConnected.with(locale, &[output]),
+        None => TextKey::AudioNoOutput.text(locale).to_owned(),
     };
     col()
         .w_full()
@@ -419,12 +432,17 @@ fn device_section(
                 .items_center()
                 .gap(6.0)
                 .child(
-                    label("Audio Backend & Device", TYPE_BUTTON_SMALL, 700.0, p.ink)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
+                    label(
+                        TextKey::AudioBackendDevice.text(locale),
+                        TYPE_BUTTON_SMALL,
+                        700.0,
+                        p.ink,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
                 )
-                .child(active_badge(p, state.audio_engine_state(), status))
+                .child(active_badge(locale, p, state.audio_engine_state(), status))
                 .child(backend_switcher(p, ui, AudioBackend::compiled())),
         )
         .child(
@@ -442,7 +460,7 @@ fn device_section(
                     button(
                         p,
                         "audio-settings-rescan",
-                        "Rescan Devices",
+                        TextKey::AudioRescanDevices.text(locale),
                         false,
                         true,
                         State::rescan_audio_routing,
@@ -458,8 +476,9 @@ fn rate_section(
     ui: &AudioRoutingUiState,
     status: &AudioStatusResult,
 ) -> El {
+    let locale = state.settings.locale;
     let latency = match status.output_latency_ms {
-        Some(ms) => format!("Estimated output latency: {ms:.1} ms"),
+        Some(ms) => TextKey::AudioEstimatedLatency.with(locale, &[&format!("{ms:.1}")]),
         None => buffer_hint(ui.draft.buffer_frames, ui.draft_rate()),
     };
     row()
@@ -473,7 +492,7 @@ fn rate_section(
                 .min_w(0.0)
                 .gap(2.0)
                 .child(label(
-                    "Sample Rate & Buffer",
+                    TextKey::AudioSampleRateBuffer.text(locale),
                     TYPE_BUTTON_SMALL,
                     700.0,
                     p.ink,
@@ -577,13 +596,14 @@ impl State {
         }
         self.settings.deck_mixer.split_mono_cue = on;
         if let Err(error) = self.save_mixer_choice() {
-            self.status = format!("Could not save settings: {error}");
+            self.status = Text::from(format!("Could not save settings: {error}"));
         }
     }
 }
 
 /// Split-mono cueing: name and switch, at the right end of the row.
 fn split_control(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let on = state
         .params
         .get_bool(crate::params::ParamId::CUE_SPLIT_MONO);
@@ -591,7 +611,7 @@ fn split_control(state: &State, p: &Palette) -> El {
         p,
         ToggleSwitchSpec {
             key: "settings-split-mono".to_owned(),
-            label: "Split-mono cueing".to_owned(),
+            label: TextKey::AudioSplitMono.text(locale).to_owned(),
             on,
             on_label: "ON".to_owned(),
             off_label: "OFF".to_owned(),
@@ -622,9 +642,12 @@ fn split_control(state: &State, p: &Palette) -> El {
 }
 
 /// LIVE while the capture stream is open, WAIT while SLKTR waits for a lost input to return.
-fn input_state_badge(p: &Palette, capture: &CaptureState) -> Option<El> {
+fn input_state_badge(locale: Locale, p: &Palette, capture: &CaptureState) -> Option<El> {
     if capture.is_failure() {
-        Some(badge(p, Badge::well("WAIT", p.amber)))
+        Some(badge(
+            p,
+            Badge::well(TextKey::AudioWait.text(locale), p.amber),
+        ))
     } else {
         capture
             .device()
@@ -654,7 +677,8 @@ fn slot_name(slot: Slot) -> &'static str {
 
 /// One bus on one line: name and state badge, device, channel pair.
 fn route_row(state: &State, p: &Palette, ui: &AudioRoutingUiState, slot: Slot) -> El {
-    let badge = capture_of(state, slot).and_then(|capture| input_state_badge(p, capture));
+    let badge = capture_of(state, slot)
+        .and_then(|capture| input_state_badge(state.settings.locale, p, capture));
     let name = row()
         .w(BUS_W)
         .min_w(BUS_W)
@@ -691,6 +715,7 @@ fn route_row(state: &State, p: &Palette, ui: &AudioRoutingUiState, slot: Slot) -
 }
 
 fn matrix(state: &State, p: &Palette, ui: &AudioRoutingUiState) -> El {
+    let locale = state.settings.locale;
     let group = |title: &str, slots: [Slot; 3]| {
         col()
             .w_full()
@@ -703,8 +728,8 @@ fn matrix(state: &State, p: &Palette, ui: &AudioRoutingUiState) -> El {
         .w_full()
         .shrink_by(0.0)
         .gap(8.0)
-        .child(group("OUTPUTS", Slot::OUTPUTS))
-        .child(group("LIVE & MIC INPUTS", Slot::INPUTS))
+        .child(group(TextKey::AudioOutputs.text(locale), Slot::OUTPUTS))
+        .child(group(TextKey::AudioLiveInputs.text(locale), Slot::INPUTS))
 }
 
 /// What the user should know now, worst first, with APPLY and REVERT while there is something to
@@ -715,6 +740,7 @@ fn banner(
     ui: &AudioRoutingUiState,
     status: &AudioStatusResult,
 ) -> Option<El> {
+    let locale = state.settings.locale;
     let mut lines = Vec::new();
     if let Some(error) = &ui.error {
         lines.push((p.red, error.clone()));
@@ -736,16 +762,11 @@ fn banner(
         HotplugState::Ready => {}
         HotplugState::Fallback => lines.push((
             p.amber,
-            "A chosen output is not available, so SLKTR uses a substitute. Your choice is kept."
-                .to_owned(),
+            TextKey::AudioOutputSubstitute.text(locale).to_owned(),
         )),
-        HotplugState::Lost => lines.push((
-            p.red,
-            "Audio output lost. Reconnect the device, or choose another one and press APPLY."
-                .to_owned(),
-        )),
+        HotplugState::Lost => lines.push((p.red, TextKey::AudioOutputLost.text(locale).to_owned())),
         HotplugState::Recovering => {
-            lines.push((p.amber, "Reconnecting to the chosen output.".to_owned()));
+            lines.push((p.amber, TextKey::AudioReconnecting.text(locale).to_owned()));
         }
     }
     let mut waiting = false;
@@ -778,7 +799,7 @@ fn banner(
     if status.device_generation != ui.devices.generation {
         lines.push((
             p.amber,
-            "The device list has changed. Press Rescan Devices to update it.".to_owned(),
+            TextKey::AudioDevicesChanged.text(locale).to_owned(),
         ));
     }
     if let Some(notice) = &ui.notice {
@@ -787,7 +808,10 @@ fn banner(
     let pending = !ui.changed_params().is_empty();
     let retry = status.hotplug != HotplugState::Ready;
     if pending {
-        lines.push((p.muted, "Changes are not applied yet.".to_owned()));
+        lines.push((
+            p.muted,
+            TextKey::AudioChangesPending.text(locale).to_owned(),
+        ));
     }
     let edge = lines.first()?.0;
     let mut card = col()
@@ -831,7 +855,7 @@ fn banner(
                 button(
                     p,
                     "audio-settings-cancel",
-                    "REVERT",
+                    TextKey::AudioRevert.text(locale),
                     false,
                     true,
                     State::reload_audio_routing_ui,
@@ -842,7 +866,7 @@ fn banner(
                 button(
                     p,
                     "audio-settings-apply",
-                    "APPLY",
+                    TextKey::AudioApply.text(locale),
                     true,
                     problem.is_none(),
                     State::apply_audio_routing_draft,

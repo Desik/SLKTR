@@ -101,6 +101,8 @@ use sample_loads::SampleLoads;
 use slktr_core::actions::{ActionCategory, ActionId, KeyChord, KeyCode};
 use slktr_core::audio::dvs::DvsMode;
 use slktr_core::audio::routing::HotplugState;
+use slktr_core::i18n::{Text, TextKey};
+use slktr_core::say;
 use slktr_core::tooltips::{Locale, TooltipMode};
 use slktr_core::update_check::{
     UpdateChecker, UpdateSnapshot, open_local_manual, open_release_url, resolve_manual_path,
@@ -173,12 +175,10 @@ const SKIN_CHECK_SECONDS: f64 = 2.0;
 /// A full two-unit throw (Deck A to Deck B) takes this long at the UI poll rate.
 const AUTO_CROSSFADE_SECONDS: f32 = 1.5;
 /// Title shown in the custom in-app exit confirmation modal.
-pub(crate) const EXIT_CONFIRM_TITLE: &str = "EXIT SLKTR?";
 /// Clean status line when no audio or recording is active.
+#[cfg(test)]
 pub(crate) const EXIT_CONFIRM_CLEAN: &str = "Close SLKTR and stop the audio engine?";
 /// Warning lead when closing would interrupt active audio or recording.
-pub(crate) const EXIT_CONFIRM_ACTIVE: &str =
-    "Active audio will be stopped. Closing SLKTR will interrupt:";
 /// A manual crossfader write is treated as a cancel if it differs from our last ramp write.
 const AUTO_CROSSFADE_WRITE_EPSILON: f32 = 1.0e-4;
 
@@ -1047,6 +1047,8 @@ pub struct State {
     pub library_creating_crate: bool,
     /// The action waiting for its new key in Settings > Keybinds.
     pub(crate) keybind_capture: Option<ActionId>,
+    /// The last change of a shortcut could not be saved.
+    pub(crate) keybinds_unsaved: bool,
     /// `(action, chord, action that has it)`, waiting for SWAP or CANCEL.
     pub(crate) keybind_conflict: Option<(ActionId, KeyChord, ActionId)>,
     pub(crate) keybind_search: TextEdit,
@@ -1220,7 +1222,7 @@ pub struct State {
     pub fx_hold: [bool; 2],
     pub(crate) source_override: bool,
 
-    pub status: String,
+    pub status: Text,
     pub(crate) care: library_care::Care,
     pub(crate) settings_ui: ui::settings::SettingsState,
     /// The Audio Routing draft. It outlives the popup.
@@ -1409,10 +1411,10 @@ impl State {
         if enabled && let Some(checker) = &self.update_checker {
             checker.check_if_due();
         }
-        self.status = match preset::save_settings(&self.settings) {
+        self.status = Text::from(match preset::save_settings(&self.settings) {
             Ok(()) => format!("Update checks {}.", if enabled { "on" } else { "off" }),
             Err(error) => format!("Could not save settings: {error}"),
-        };
+        });
     }
 
     pub fn check_updates_now(&mut self) {
@@ -1429,7 +1431,7 @@ impl State {
             .as_deref()
             .is_some_and(open_release_url);
         if !opened {
-            self.status = "Could not open the release page.".to_owned();
+            self.status = TextKey::StatusReleaseOpenFailed.into();
         }
     }
 
@@ -1442,12 +1444,12 @@ impl State {
         if local_opened || open_release_url("https://slktr.app/docs/") {
             return;
         }
-        self.status = "Could not open the SLKTR manual.".to_owned();
+        self.status = TextKey::StatusManualOpenFailed.into();
     }
 
     pub(crate) fn open_external_url(&mut self, url: &str) {
         if !open_release_url(url) {
-            self.status = format!("Could not open {url}.");
+            self.status = Text::from(format!("Could not open {url}."));
         }
     }
 
@@ -1808,6 +1810,7 @@ impl State {
             library_bpm_window_active: false,
             library_creating_crate: false,
             keybind_capture: None,
+            keybinds_unsaved: false,
             keybind_conflict: None,
             keybind_search: TextEdit::default(),
             keybind_category: None,
@@ -1914,7 +1917,7 @@ impl State {
             deck_backspinning,
             fx_hold: [false; 2],
             source_override,
-            status,
+            status: status.into(),
             exit_confirmed: false,
             track_drag_hover: None,
             modal: None,
@@ -2078,11 +2081,12 @@ impl State {
             let _ = preset::save_settings(&state.settings);
         }
         if let Some(error) = state.persistence.take_failure_note() {
-            state.status =
-                format!("The last library changes were not saved when SLKTR closed: {error}");
+            state.status = Text::from(format!(
+                "The last library changes were not saved when SLKTR closed: {error}"
+            ));
         }
         if let Some(notice) = state.engine.take_skipped_asio_notice() {
-            state.status = notice;
+            state.status = Text::from(notice);
         }
         state.start_file_check();
         // Tests share one settings folder, so they must not adopt each other's takes.
@@ -2105,10 +2109,10 @@ impl State {
         if !self.learn.arm(id) {
             return false;
         }
-        self.status = format!(
+        self.status = Text::from(format!(
             "MIDI learn: {} armed. Move a control or send CC/Note. Backspace clears.",
             id.name()
-        );
+        ));
         true
     }
 
@@ -2166,15 +2170,15 @@ impl State {
         match self.engine.set_mic_enabled(next) {
             Ok(()) => {
                 self.mic_input_status = self.engine.mic_input_state();
-                self.status = if next {
+                self.status = Text::from(if next {
                     format!("Mic ON ({}).", self.mic_input_device_name())
                 } else {
                     "Mic OFF.".to_owned()
-                };
+                });
             }
             Err(failure) => {
                 self.mic_input_status = failure.clone();
-                self.status = format!("Mic: {failure}");
+                self.status = Text::from(format!("Mic: {failure}"));
             }
         }
     }
@@ -2192,17 +2196,17 @@ impl State {
                 self.settings.audio_routing.mic.device =
                     name.map(slktr_core::audio::routing::DeviceRef::from_name);
                 self.settings.mirror_routing_to_legacy_fields();
-                self.status = match preset::save_settings(&self.settings) {
+                self.status = Text::from(match preset::save_settings(&self.settings) {
                     Ok(()) => format!("Mic input: {}", self.mic_input_device_name()),
                     Err(error) => format!("Mic input changed; could not save settings: {error}"),
-                };
+                });
                 self.mic_input_status = self.engine.mic_input_state();
                 self.sync_audio_routing_ui();
             }
             Err(failure) => {
-                self.status = format!("Mic input: {failure}");
+                self.status = Text::from(format!("Mic input: {failure}"));
                 self.diagnostics_log
-                    .error(diagnostics::LogCategory::Audio, self.status.clone());
+                    .error(diagnostics::LogCategory::Audio, self.status.en());
                 self.mic_input_status = failure;
             }
         }
@@ -2220,11 +2224,11 @@ impl State {
             self.params.set_bool(*master, enable && index == deck);
         }
         self.sound_preset_active = None;
-        self.status = if enable {
+        self.status = Text::from(if enable {
             format!("{} is the master clock.", deck_label(deck))
         } else {
             "Master clock released.".to_owned()
-        };
+        });
     }
 
     pub fn fx_hold_active(&self, deck: usize) -> bool {
@@ -2240,7 +2244,7 @@ impl State {
         }
         self.fx_hold[deck] = held;
         self.engine.set_deck_fx_hold(deck, held);
-        self.status = if held {
+        self.status = Text::from(if held {
             format!(
                 "{} FX HOLD: {}.",
                 deck_label(deck),
@@ -2252,7 +2256,7 @@ impl State {
             )
         } else {
             format!("{} FX HOLD released.", deck_label(deck))
-        };
+        });
     }
 
     pub(crate) fn enter_key_mode(&mut self) {
@@ -2267,7 +2271,7 @@ impl State {
         self.close_top_popover();
         self.cancel_keybind_capture();
         self.key_mode = true;
-        self.status = "Key mode on. Click a highlighted control, then press a key.".into();
+        self.status = TextKey::StatusKeyModeOn.into();
     }
 
     pub(crate) fn exit_key_mode(&mut self) {
@@ -2276,7 +2280,7 @@ impl State {
         }
         self.key_mode = false;
         self.cancel_keybind_capture();
-        self.status = "Key mode off.".into();
+        self.status = TextKey::StatusKeyModeOff.into();
     }
 
     pub(crate) fn toggle_key_mode(&mut self) {
@@ -2315,13 +2319,13 @@ impl State {
             self.status =
                 "MIDI learn on. Click a control, then move a controller or send a note.".into();
         } else {
-            self.status = "MIDI learn off.".into();
+            self.status = TextKey::StatusMidiLearnOff.into();
         }
     }
 
     pub fn clear_armed_mapping(&mut self) {
         let Some(target) = self.learn.selected() else {
-            self.status = "MIDI learn: no control is armed.".into();
+            self.status = TextKey::StatusMidiNoControl.into();
             return;
         };
         let name = match target {
@@ -2336,19 +2340,21 @@ impl State {
         };
         self.learn.clear_armed();
         match preset::save_default_mapping(&self.mapping) {
-            Ok(()) => self.status = format!("Cleared MIDI bindings for {name}."),
+            Ok(()) => self.status = Text::from(format!("Cleared MIDI bindings for {name}.")),
             Err(error) => {
-                self.status = format!("Cleared in memory; could not save mapping: {error}")
+                self.status = Text::from(format!(
+                    "Cleared in memory; could not save mapping: {error}"
+                ))
             }
         }
     }
 
     pub fn toggle_play(&mut self, deck: usize) {
         if self.deck_source_live(deck) {
-            self.status = format!(
+            self.status = Text::from(format!(
                 "{} is in LIVE mode; play and pause are FILE actions.",
                 deck_label(deck)
-            );
+            ));
             return;
         }
         self.disengage_manual_override();
@@ -2359,11 +2365,11 @@ impl State {
         self.engine.toggle_play_deck(deck);
         self.deck_playing[deck] = self.engine.is_playing_deck(deck);
         let label = deck_label(deck);
-        self.status = if self.deck_playing[deck] {
+        self.status = Text::from(if self.deck_playing[deck] {
             format!("{label} playing. Cut the bands, then throw a hit into echo.")
         } else {
             format!("{label} paused. The echo and reverb tails keep running.")
-        };
+        });
     }
 
     pub fn show_exit_confirm(&self) -> bool {
@@ -2447,7 +2453,7 @@ impl State {
     /// an empty list so closing needs no prompt.
     fn close_activity_reasons(&self) -> Vec<&'static str> {
         let (playing, live, looping_pads, recording) = self.close_activity_snapshot();
-        close_activity_reasons_for(playing, live, looping_pads, recording)
+        close_activity_reasons_for(self.settings.locale, playing, live, looping_pads, recording)
     }
 
     /// Status lines shown by the custom exit confirmation modal. Empty for a clean close.
@@ -2505,20 +2511,20 @@ impl State {
             self.midi_host.soft_takeover.reset_param(id);
         }
         self.settings.isolator_mode = mode;
-        self.status = match self.save_mixer_choice() {
+        self.status = Text::from(match self.save_mixer_choice() {
             Ok(()) => format!("Isolator: {}.", mode.label()),
             Err(error) => format!(
                 "Isolator: {}; could not save settings: {error}",
                 mode.label()
             ),
-        };
+        });
     }
 
     /// Chooses whether a deck's top-right knob is its trim or its channel fader.
     pub fn set_deck_knob_mode(&mut self, deck: usize, mode: DeckKnobMode) {
         self.settings.deck_knob_mode[deck] = mode;
         if let Err(error) = self.save_mixer_choice() {
-            self.status = format!("Could not save settings: {error}");
+            self.status = say!(TextKey::StatusSettingsSaveFailed, &error.to_string());
         }
     }
 
@@ -2589,10 +2595,10 @@ impl State {
             self.crate_deck = active_deck;
         }
         self.sync_single_deck_audio();
-        self.status = match preset::save_settings(&self.settings) {
+        self.status = Text::from(match preset::save_settings(&self.settings) {
             Ok(()) => format!("Console layout: {}.", layout.label()),
             Err(error) => format!("Could not save settings: {error}"),
-        };
+        });
     }
 
     pub fn toggle_layout(&mut self) {
@@ -2608,10 +2614,10 @@ impl State {
         self.close_dropdown();
         self.settings.console_mode = mode;
         self.master_side_mode = [MasterSideMode::for_console_mode(mode); 2];
-        self.status = match preset::save_settings(&self.settings) {
+        self.status = Text::from(match preset::save_settings(&self.settings) {
             Ok(()) => format!("Console mode: {}.", mode.label()),
             Err(error) => format!("Could not save settings: {error}"),
-        };
+        });
     }
 
     pub fn master_side_mode(&self, deck: usize) -> MasterSideMode {
@@ -2621,14 +2627,14 @@ impl State {
     pub fn set_master_side_mode(&mut self, deck: usize, mode: MasterSideMode) {
         let deck = deck.min(1);
         self.master_side_mode[deck] = mode;
-        self.status = format!(
+        self.status = Text::from(format!(
             "{} master bank: {}.",
             deck_label(deck),
             match mode {
                 MasterSideMode::Fx => "FX",
                 MasterSideMode::Iso => "ISO",
             }
-        );
+        ));
     }
 
     pub fn toggle_console_mode(&mut self) {
@@ -2642,9 +2648,9 @@ impl State {
         self.library_cancel_create_crate();
         if self.library_visible {
             self.queue_panel_open = true;
-            self.status = "Library view active.".to_owned();
+            self.status = TextKey::StatusLibraryActive.into();
         } else {
-            self.status = "Isolators visible.".to_owned();
+            self.status = TextKey::StatusIsolatorsVisible.into();
         }
         self.settings.layout_config.show_library = self.library_visible;
         self.save_layout();
@@ -2713,7 +2719,7 @@ impl State {
         self.settings.sampler_hidden = self.sampler_visible();
         self.settings.layout_config.show_sampler = !self.settings.sampler_hidden;
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = format!("Could not save sampler preference: {error}");
+            self.status = Text::from(format!("Could not save sampler preference: {error}"));
         }
     }
     fn toggle_analysis(&mut self) {
@@ -3091,7 +3097,7 @@ impl State {
                 self.library.invalidate_indexes();
                 self.rebuild_library_cache();
                 self.schedule_library_save();
-                self.status = format!("Smart Crate saved: {saved_name}");
+                self.status = say!(TextKey::StatusSmartCrateSaved, &saved_name);
             }
             Err(error) => {
                 if let Some(modal) = self.smart_crate_editor_mut() {
@@ -3112,7 +3118,7 @@ impl State {
             self.clear_library_selection();
             self.rebuild_library_cache();
             self.schedule_library_save();
-            self.status = "Smart Crate deleted.".into();
+            self.status = TextKey::StatusSmartCrateDeleted.into();
         }
         removed
     }
@@ -3123,7 +3129,7 @@ impl State {
         };
         self.close_editor();
         if !self.delete_smart_crate(&id) {
-            self.status = "Smart Crate no longer exists.".into();
+            self.status = TextKey::StatusSmartCrateMissing.into();
         }
     }
 
@@ -3189,7 +3195,7 @@ impl State {
         self.rebuild_library_cache();
         self.schedule_library_save();
         let title = self.library.title_for_path(&path);
-        self.status = format!("Saved tags: {title}");
+        self.status = say!(TextKey::StatusTagsSaved, &title);
     }
 
     fn begin_crate_edit(&mut self, rename: Option<String>, paths: Vec<PathBuf>) {
@@ -3300,7 +3306,7 @@ impl State {
         let changed = match action {
             CreateCrate(name) => {
                 if !self.library.create_custom_crate(&name) {
-                    self.status = "Enter a unique crate name.".into();
+                    self.status = TextKey::StatusCrateNameTaken.into();
                     return;
                 }
                 let tracks = std::mem::take(&mut self.library_new_tracks);
@@ -3312,7 +3318,7 @@ impl State {
             }
             RenameCrate(id, name) => {
                 if !self.library.rename_custom_crate(&id, &name) {
-                    self.status = "Enter a unique crate name.".into();
+                    self.status = TextKey::StatusCrateNameTaken.into();
                     return;
                 }
                 if self.library_selection == Source::CustomCrate(id) {
@@ -3484,7 +3490,7 @@ impl State {
             return;
         };
         if row.missing {
-            self.status = format!("{} is missing. Use RELINK to find it.", row.title);
+            self.status = say!(TextKey::StatusTrackMissing, &row.title);
             return;
         }
         self.load_track(deck, row.path);
@@ -3517,7 +3523,7 @@ impl State {
         let was_live = self.deck_source_live(deck);
         // Refuse before touching anything: the load in progress and its AutoDJ preload go on.
         if self.engine.deck_loading(deck) {
-            self.status = "Could not load that file: this deck is already loading".into();
+            self.status = TextKey::StatusDeckLoading.into();
             return;
         }
         self.execute_track_load(deck, DeckLoad::background(path), was_live);
@@ -3579,11 +3585,11 @@ impl State {
             return;
         };
         let added = self.library.toggle_prepare(&row.path);
-        self.status = if added {
+        self.status = Text::from(if added {
             format!("Added to Prepare: {}", row.title)
         } else {
             format!("Removed from Prepare: {}", row.title)
-        };
+        });
         self.rebuild_library_cache();
         self.schedule_library_save();
     }
@@ -3627,7 +3633,7 @@ impl State {
             return;
         }
         if self.library.clear_prepare() {
-            self.status = "Cleared Prepare queue.".into();
+            self.status = TextKey::StatusQueueCleared.into();
             self.rebuild_library_cache();
             self.schedule_library_save();
         }
@@ -3671,11 +3677,11 @@ impl State {
                     }
                     TrackDragPayload::LibraryTrack { path, title } => {
                         let ok = self.library.insert_prepare_at(&path, insert_index);
-                        self.status = if ok {
+                        self.status = Text::from(if ok {
                             format!("Queued: {title}")
                         } else {
                             format!("Already in the queue: {title}")
-                        };
+                        });
                         ok
                     }
                 };
@@ -3691,7 +3697,7 @@ impl State {
             }
             TrackDropTarget::UserCrate(name) => {
                 let path = payload.path().to_path_buf();
-                self.status = match self.add_to_user_crate(&name, vec![path]) {
+                self.status = Text::from(match self.add_to_user_crate(&name, vec![path]) {
                     Some(0) => format!("Already in crate '{name}'"),
                     Some(_) => {
                         self.rebuild_library_cache();
@@ -3699,7 +3705,7 @@ impl State {
                         format!("Added '{}' to crate '{name}'", payload.title())
                     }
                     None => format!("Crate '{name}' no longer exists."),
-                };
+                });
             }
         }
     }
@@ -3834,12 +3840,13 @@ impl State {
             |state, result| match result {
                 Ok(()) => state.finish_library_reset(),
                 Err(error) => {
-                    state.status = state.log_library_fault("Library reset failed", &error);
+                    state.status =
+                        Text::from(state.log_library_fault("Library reset failed", &error));
                 }
             },
         );
         if let Err(error) = started {
-            self.status = self.log_library_fault("Library reset cancelled", &error);
+            self.status = Text::from(self.log_library_fault("Library reset cancelled", &error));
         }
     }
 
@@ -3877,7 +3884,7 @@ impl State {
         self.close_editor();
         self.smart_crate_counts.clear();
         self.rebuild_library_cache();
-        self.status = "Library reset.".into();
+        self.status = TextKey::StatusLibraryReset.into();
     }
 
     fn library_window_width(&self) -> f32 {
@@ -3901,7 +3908,7 @@ impl State {
         if self.settings.queue_panel_width != width {
             self.settings.queue_panel_width = width;
             if let Err(error) = preset::save_settings(&self.settings) {
-                self.status = format!("Could not save queue width: {error}");
+                self.status = Text::from(format!("Could not save queue width: {error}"));
             }
         }
     }
@@ -3927,7 +3934,7 @@ impl State {
         if self.settings.library_sidebar_width != clamped {
             self.settings.library_sidebar_width = clamped;
             if let Err(error) = preset::save_settings(&self.settings) {
-                self.status = format!("Could not save sidebar width: {error}");
+                self.status = Text::from(format!("Could not save sidebar width: {error}"));
             }
         }
     }
@@ -3938,15 +3945,15 @@ impl State {
         if self.settings.library_sidebar_width != default {
             self.settings.library_sidebar_width = default;
             if let Err(error) = preset::save_settings(&self.settings) {
-                self.status = format!("Could not save sidebar width: {error}");
+                self.status = Text::from(format!("Could not save sidebar width: {error}"));
             }
         }
-        self.status = "Library sidebar width reset.".into();
+        self.status = TextKey::StatusSidebarWidthReset.into();
     }
 
     pub fn library_relink_row(&mut self, index: usize, tx: &mut Tx) {
         if let Some(row) = self.library_row_view(index) {
-            self.status = format!("Choose the folder where {} is now.", row.title);
+            self.status = say!(TextKey::StatusChooseTrackFolder, &row.title);
         }
         ui::actions::relink_crate(tx);
     }
@@ -4114,10 +4121,10 @@ impl State {
         self.settings.theme = theme;
         self.settings.skin_id = None;
         self.reload_active_palette();
-        self.status = match preset::save_settings(&self.settings) {
+        self.status = Text::from(match preset::save_settings(&self.settings) {
             Ok(()) => format!("Skin: {}.", theme.label()),
             Err(error) => format!("Could not save settings: {error}"),
-        };
+        });
     }
 
     pub(crate) fn set_tooltip_mode(&mut self, mode: TooltipMode) {
@@ -4126,7 +4133,7 @@ impl State {
             self.tooltip.dismiss();
         }
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = format!("Could not save settings: {error}");
+            self.status = say!(TextKey::StatusSettingsSaveFailed, &error.to_string());
         }
     }
 
@@ -4134,7 +4141,7 @@ impl State {
         self.settings.locale = locale;
         self.tooltip.dismiss();
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = format!("Could not save settings: {error}");
+            self.status = say!(TextKey::StatusSettingsSaveFailed, &error.to_string());
         }
     }
 
@@ -4146,10 +4153,10 @@ impl State {
     pub fn cycle_input_routing(&mut self) {
         let routing = (self.params.get_choice(ParamId::INPUT_ROUTING) + 1) % 3;
         self.set_param(ParamId::INPUT_ROUTING, routing as f32);
-        self.status = format!(
+        self.status = Text::from(format!(
             "Live input routing: {}.",
             ParamId::INPUT_ROUTING.spec().variants[routing]
-        );
+        ));
     }
 
     pub fn set_filter_mode(&mut self, mode: usize) {
@@ -4168,11 +4175,11 @@ impl State {
         let master = self.params.get_choice(ParamId::DUB_FILTER_ROUTING) == 1;
         self.params
             .set(ParamId::DUB_FILTER_ROUTING, if master { 0.0 } else { 1.0 });
-        self.status = if master {
-            "Dub filter: music only. FX returns bypass the filter.".into()
+        self.status = Text::from(if master {
+            "Dub filter: music only. FX returns bypass the filter.".to_owned()
         } else {
-            "Dub filter: master. FX returns are filtered too.".into()
-        };
+            "Dub filter: master. FX returns are filtered too.".to_owned()
+        });
     }
 
     pub fn cycle_filter_lfo_wave(&mut self) {
@@ -4183,7 +4190,7 @@ impl State {
         let wave = (self.params.get_choice(ParamId::FILTER_LFO_WAVE) + 1) % variants.len();
         self.sound_preset_active = None;
         self.params.set(ParamId::FILTER_LFO_WAVE, wave as f32);
-        self.status = format!("Filter LFO: {}", variants[wave]);
+        self.status = Text::from(format!("Filter LFO: {}", variants[wave]));
     }
 
     pub fn toggle_echo_sync(&mut self) {
@@ -4200,11 +4207,11 @@ impl State {
                 .set(ParamId::ECHO_TIME_MS, milliseconds.clamp(20.0, 2_000.0));
         }
         self.params.set_bool(ParamId::ECHO_SYNC, !was_sync);
-        self.status = if was_sync {
-            "Echo time in milliseconds.".into()
+        self.status = Text::from(if was_sync {
+            "Echo time in milliseconds.".to_owned()
         } else {
-            "Echo locked to tempo.".into()
-        };
+            "Echo locked to tempo.".to_owned()
+        });
     }
 
     /// `CLK` selects the master-clock BPM source for Tape Echo. `ParamStore` keeps the invariant
@@ -4216,11 +4223,12 @@ impl State {
         self.sound_preset_active = None;
         let enable = !self.params.get_bool(ParamId::ECHO_CLOCK_SYNC);
         self.params.set_bool(ParamId::ECHO_CLOCK_SYNC, enable);
-        self.status = if enable {
-            "Echo clock lock on: Tape Echo follows the master clock with tempo sync enabled.".into()
+        self.status = Text::from(if enable {
+            "Echo clock lock on: Tape Echo follows the master clock with tempo sync enabled."
+                .to_owned()
         } else {
-            "Echo clock lock off; tempo sync unchanged.".into()
-        };
+            "Echo clock lock off; tempo sync unchanged.".to_owned()
+        });
     }
 
     pub fn cycle_echo_division(&mut self) {
@@ -4229,10 +4237,10 @@ impl State {
         }
         let division = (self.params.get_choice(ParamId::ECHO_DIVISION) + 1) % 3;
         self.params.set(ParamId::ECHO_DIVISION, division as f32);
-        self.status = format!(
+        self.status = Text::from(format!(
             "Echo division: {}",
             ParamId::ECHO_DIVISION.spec().variants[division]
-        );
+        ));
     }
 
     pub fn toggle_reverb_type(&mut self) {
@@ -4242,16 +4250,16 @@ impl State {
         let spring = self.params.get_choice(ParamId::REVERB_TYPE) == 0;
         self.params
             .set(ParamId::REVERB_TYPE, if spring { 1.0 } else { 0.0 });
-        self.status = if spring {
-            "Reverb: room (Freeverb).".into()
+        self.status = Text::from(if spring {
+            "Reverb: room (Freeverb).".to_owned()
         } else {
-            "Reverb: spring tank.".into()
-        };
+            "Reverb: spring tank.".to_owned()
+        });
     }
 
     pub fn tap_tempo(&mut self) {
         let Some(bpm) = self.tap_tempo.tap() else {
-            self.status = "Tap again to set the tempo.".into();
+            self.status = TextKey::StatusTempoAgain.into();
             return;
         };
         self.params.set(ParamId::TEMPO_BPM, bpm);
@@ -4262,7 +4270,7 @@ impl State {
         };
         self.params
             .set(ParamId::ECHO_TIME_MS, milliseconds.clamp(20.0, 2_000.0));
-        self.status = format!("Tempo {bpm:.1} BPM.");
+        self.status = Text::from(format!("Tempo {bpm:.1} BPM."));
     }
 
     pub fn toggle_siren_latch(&mut self) {
@@ -4274,11 +4282,11 @@ impl State {
         if !next {
             self.params.set_bool(ParamId::SIREN_TRIGGER, false);
         }
-        self.status = if next {
-            "Siren latch enabled. FIRE toggles the gate.".into()
+        self.status = Text::from(if next {
+            "Siren latch enabled. FIRE toggles the gate.".to_owned()
         } else {
-            "Siren latch disabled. Hold FIRE to play.".into()
-        };
+            "Siren latch disabled. Hold FIRE to play.".to_owned()
+        });
     }
 
     pub fn cycle_siren_waveform(&mut self) {
@@ -4288,7 +4296,7 @@ impl State {
         let variants = ParamId::SIREN_WAVEFORM.spec().variants;
         let waveform = (self.params.get_choice(ParamId::SIREN_WAVEFORM) + 1) % variants.len();
         self.params.set(ParamId::SIREN_WAVEFORM, waveform as f32);
-        self.status = format!("Siren waveform: {}", variants[waveform]);
+        self.status = Text::from(format!("Siren waveform: {}", variants[waveform]));
     }
 
     pub fn cycle_siren_lfo_shape(&mut self) {
@@ -4298,16 +4306,16 @@ impl State {
         let variants = ParamId::SIREN_LFO_SHAPE.spec().variants;
         let shape = (self.params.get_choice(ParamId::SIREN_LFO_SHAPE) + 1) % variants.len();
         self.params.set(ParamId::SIREN_LFO_SHAPE, shape as f32);
-        self.status = format!("Siren LFO: {}", variants[shape]);
+        self.status = Text::from(format!("Siren LFO: {}", variants[shape]));
     }
 
     pub fn toggle_sampler_through_kills(&mut self) {
         self.toggle_param(ParamId::SAMPLER_THROUGH_KILLS);
-        self.status = if self.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
-            "Sampler routed through the isolator: bands EQ and kill it.".into()
+        self.status = Text::from(if self.params.get_bool(ParamId::SAMPLER_THROUGH_KILLS) {
+            "Sampler routed through the isolator: bands EQ and kill it.".to_owned()
         } else {
-            "Sampler direct: it bypasses the isolator kills.".into()
-        };
+            "Sampler direct: it bypasses the isolator kills.".to_owned()
+        });
     }
 
     pub fn reset_clip(&mut self) {
@@ -4370,33 +4378,33 @@ impl State {
         let source_label = deck_label(source_deck);
         let target_label = deck_label(target);
         if self.settings.layout != LayoutMode::DualDeck {
-            self.status = "Instant Double is available in 2-Deck mode.".into();
+            self.status = TextKey::StatusDoubleNeedsDecks.into();
             return false;
         }
         if self.deck_source_live(0) || self.deck_source_live(1) {
-            self.status = "Instant Double is available in FILE mode only.".into();
+            self.status = TextKey::StatusDoubleFileOnly.into();
             return false;
         }
         if self.autodj.is_busy() {
-            self.status = "Instant Double unavailable during an AutoDJ transition.".into();
+            self.status = TextKey::StatusDoubleWaitAutoDj.into();
             return false;
         }
         if self.deck_loading(0) || self.deck_loading(1) {
-            self.status = "Wait for the deck to finish loading before Instant Double.".into();
+            self.status = TextKey::StatusDoubleWaitLoading.into();
             return false;
         }
         if self.deck_durations[source_deck] <= 0.0 {
-            self.status = format!("Load a track on {source_label} before Instant Double.");
+            self.status = say!(TextKey::StatusDoubleNeedsTrack, source_label);
             return false;
         }
         if self.engine.is_playing_deck(target) || self.deck_playing[target] {
-            self.status = format!("Pause {target_label} before Instant Double.");
+            self.status = say!(TextKey::StatusDoubleNeedsPause, target_label);
             return false;
         }
         let summary = match self.engine.instant_double(source_deck) {
             Ok(summary) => summary,
             Err(error) => {
-                self.status = format!("Instant Double failed: {error}");
+                self.status = Text::from(format!("Instant Double failed: {error}"));
                 return false;
             }
         };
@@ -4441,7 +4449,9 @@ impl State {
             self.publish_deck_analysis(target, path);
         }
         self.live_zoom_wave_rev[target].bump();
-        self.status = format!("Instant Double: Deck {source_label} → Deck {target_label}");
+        self.status = Text::from(format!(
+            "Instant Double: Deck {source_label} → Deck {target_label}"
+        ));
         true
     }
 
@@ -4494,7 +4504,7 @@ impl State {
             // So a cue set before the next poll captures the jump target.
             self.deck_positions[deck] = self.engine.position_deck_seconds(deck);
         } else {
-            self.status = "Beat Jump requires a BPM or beatgrid.".into();
+            self.status = TextKey::StatusBeatJumpNeedsGrid.into();
         }
         jumped
     }
@@ -4508,7 +4518,7 @@ impl State {
             usize::from(shift)
         };
         if self.deck_source_live(deck) {
-            self.status = "Auto loop needs a track. This deck is LIVE.".into();
+            self.status = TextKey::StatusLoopNeedsTrack.into();
         } else {
             self.beat_loop(deck, 0);
         }
@@ -4521,7 +4531,7 @@ impl State {
             if resize == 0 {
                 self.arm_learn(id);
             } else {
-                self.status = "MIDI learn: the loop length buttons cannot be mapped.".into();
+                self.status = TextKey::StatusLoopMidiUnavailable.into();
             }
             return;
         }
@@ -4563,14 +4573,14 @@ impl State {
             .deck_analysis(deck)
             .and_then(|a| a.beat_offset(start, i32::from(count)))
         else {
-            self.status = "Analyze the track before beat looping".into();
+            self.status = TextKey::StatusLoopNeedsAnalysis.into();
             return;
         };
         if end <= start
             || end > self.deck_durations[deck]
             || end > f64::from(ParamId::DECK_LOOP_ENDS[deck].spec().max)
         {
-            self.status = "Loop exceeds the remaining track".into();
+            self.status = TextKey::StatusLoopPastEnd.into();
             return;
         }
         self.loop_beats[deck] = count;
@@ -4583,7 +4593,11 @@ impl State {
     pub fn set_cue(&mut self, deck: usize) {
         let position = self.cue_position(deck, self.deck_positions[deck]);
         self.set_param(ParamId::DECK_CUE_POINTS[deck], position as f32);
-        self.status = format!("{} cue set at {}", deck_label(deck), format_time(position));
+        self.status = Text::from(format!(
+            "{} cue set at {}",
+            deck_label(deck),
+            format_time(position)
+        ));
     }
 
     pub fn jump_to_cue(&mut self, deck: usize) {
@@ -4596,19 +4610,31 @@ impl State {
         self.live_playhead_seconds[d].store(cue.to_bits(), Ordering::Relaxed);
         self.last_zoom_position[d] = cue;
         self.live_zoom_wave_rev[d].bump();
-        self.status = format!("{} jumped to cue {}", deck_label(deck), format_time(cue));
+        self.status = Text::from(format!(
+            "{} jumped to cue {}",
+            deck_label(deck),
+            format_time(cue)
+        ));
     }
 
     pub fn set_loop_a(&mut self, deck: usize) {
         let position = self.deck_positions[deck];
         self.set_param(ParamId::DECK_LOOP_STARTS[deck], position as f32);
-        self.status = format!("{} loop A at {}", deck_label(deck), format_time(position));
+        self.status = Text::from(format!(
+            "{} loop A at {}",
+            deck_label(deck),
+            format_time(position)
+        ));
     }
 
     pub fn set_loop_b(&mut self, deck: usize) {
         let position = self.deck_positions[deck];
         self.set_param(ParamId::DECK_LOOP_ENDS[deck], position as f32);
-        self.status = format!("{} loop B at {}", deck_label(deck), format_time(position));
+        self.status = Text::from(format!(
+            "{} loop B at {}",
+            deck_label(deck),
+            format_time(position)
+        ));
     }
 
     pub fn toggle_loop_ab(&mut self, deck: usize) {
@@ -4617,11 +4643,11 @@ impl State {
         }
         self.disengage_manual_override();
         self.toggle_param(ParamId::DECK_LOOP_ABS[deck]);
-        self.status = if self.params.get_bool(ParamId::DECK_LOOP_ABS[deck]) {
+        self.status = Text::from(if self.params.get_bool(ParamId::DECK_LOOP_ABS[deck]) {
             format!("{} A/B loop enabled", deck_label(deck))
         } else {
             format!("{} A/B loop disabled", deck_label(deck))
-        };
+        });
     }
 
     pub fn toggle_deck_loop(&mut self, deck: usize) {
@@ -4660,11 +4686,11 @@ impl State {
 
     pub fn toggle_cue_split(&mut self) {
         self.toggle_param(ParamId::CUE_SPLIT_MONO);
-        self.status = if self.params.get_bool(ParamId::CUE_SPLIT_MONO) {
-            "Headphone split mono: master left, cue mix right.".into()
+        self.status = Text::from(if self.params.get_bool(ParamId::CUE_SPLIT_MONO) {
+            "Headphone split mono: master left, cue mix right.".to_owned()
         } else {
-            "Headphone split off: normal stereo master.".into()
-        };
+            "Headphone split off: normal stereo master.".to_owned()
+        });
     }
 
     fn manual_control(id: ParamId) -> bool {
@@ -4717,10 +4743,10 @@ impl State {
             self.autodj = dj;
             self.apply_completed_autodj_target();
             if let Some(reason) = self.autodj.block_reason(self) {
-                self.status = reason.to_owned();
+                self.status = Text::from(reason.to_owned());
             } else {
                 let warning = self.autodj.incoming_fader_warning(&self.params);
-                self.status = warning.unwrap_or_else(|| "AutoDJ: ON.".into());
+                self.status = Text::from(warning.unwrap_or_else(|| "AutoDJ: ON.".into()));
             }
         }
     }
@@ -4802,11 +4828,11 @@ impl State {
             return;
         }
         self.params.set(ParamId::CROSSFADER, 0.0);
-        self.status = if had_takeover {
-            "AUTO: MANUAL TAKEOVER".into()
+        self.status = Text::from(if had_takeover {
+            "AUTO: MANUAL TAKEOVER".to_owned()
         } else {
-            "Crossfader centred.".into()
-        };
+            "Crossfader centred.".to_owned()
+        });
     }
 
     /// Starts the smooth UI-thread auto-crossfade. `target` is -1.0 for Deck A or +1.0 for
@@ -4821,7 +4847,7 @@ impl State {
             let mut dj = std::mem::take(&mut self.autodj);
             self.autodj_clock = self.engine.rendered_seconds();
             if let Err(reason) = dj.trigger(self, usize::from(side > 0.0)) {
-                self.status = reason.to_owned();
+                self.status = Text::from(reason.to_owned());
             }
             self.autodj = dj;
             return;
@@ -4829,10 +4855,10 @@ impl State {
         self.disengage_manual_override();
         self.auto_crossfade.start(side);
         self.sound_preset_active = None;
-        self.status = format!(
+        self.status = Text::from(format!(
             "Auto-crossfade to Deck {}.",
             if side < 0.0 { "A" } else { "B" }
-        );
+        ));
     }
 
     /// Drives the A/B crossfader buttons: lit while ramping to that side or parked there.
@@ -4855,11 +4881,11 @@ impl State {
         }
         let next = (self.params.get_choice(ParamId::CROSSFADER_CURVE) + 1) % 3;
         self.params.set(ParamId::CROSSFADER_CURVE, next as f32);
-        self.status = match next {
-            0 => "Crossfader curve: Blend (equal power).".into(),
-            1 => "Crossfader curve: Cut (sharp drop).".into(),
-            _ => "Crossfader curve: Linear.".into(),
-        };
+        self.status = Text::from(match next {
+            0 => "Crossfader curve: Blend (equal power).".to_owned(),
+            1 => "Crossfader curve: Cut (sharp drop).".to_owned(),
+            _ => "Crossfader curve: Linear.".to_owned(),
+        });
     }
 
     pub fn crossfader_curve_label(&self, compact: bool) -> &'static str {
@@ -4886,13 +4912,13 @@ impl State {
             let busy = dj.is_busy();
             self.autodj = dj;
             if !fired {
-                self.status = if busy {
-                    "MIX: transition already in progress.".into()
+                self.status = Text::from(if busy {
+                    "MIX: transition already in progress.".to_owned()
                 } else if self.deck_source_live(0) || self.deck_source_live(1) {
-                    "MIX unavailable while a deck is in LIVE mode.".into()
+                    "MIX unavailable while a deck is in LIVE mode.".to_owned()
                 } else {
-                    "MIX unavailable: load or queue a next track first.".into()
-                };
+                    "MIX unavailable: load or queue a next track first.".to_owned()
+                });
             }
         } else {
             self.toggle_mix_armed();
@@ -4902,49 +4928,49 @@ impl State {
     pub fn set_automix_type(&mut self, kind: autodj::AutomixType) {
         self.autodj.config.automix_type = kind;
         self.autodj.invalidate_caches();
-        self.status = format!("AutoDJ type: {}.", kind.label());
+        self.status = Text::from(format!("AutoDJ type: {}.", kind.label()));
     }
 
     pub fn set_trim_silence(&mut self, enabled: bool) {
         self.autodj.config.trim_silence = enabled;
         self.autodj.invalidate_caches();
-        self.status = if enabled {
-            "Trim silence (-48 dB): ON.".into()
+        self.status = Text::from(if enabled {
+            "Trim silence (-48 dB): ON.".to_owned()
         } else {
-            "Trim silence (-48 dB): OFF.".into()
-        };
+            "Trim silence (-48 dB): OFF.".to_owned()
+        });
     }
 
     pub fn set_transition_style(&mut self, style: autodj::TransitionStyle) {
         self.autodj.config.style = style;
         self.autodj.invalidate_caches();
-        self.status = format!("Mix style: {}.", style.label());
+        self.status = Text::from(format!("Mix style: {}.", style.label()));
     }
 
     pub fn set_transition_length(&mut self, length: autodj::TransitionLength) {
         self.autodj.config.length = length;
         self.autodj.invalidate_caches();
-        self.status = format!("Mix length: {}.", length.label());
+        self.status = Text::from(format!("Mix length: {}.", length.label()));
     }
 
     pub fn set_bpm_match(&mut self, mode: autodj::BpmMatchWindow) {
         self.autodj.config.bpm_window = mode;
         self.autodj.invalidate_caches();
-        self.status = format!("BPM match: {}.", mode.label());
+        self.status = Text::from(format!("BPM match: {}.", mode.label()));
     }
 
     pub fn toggle_mix_armed(&mut self) {
         self.autodj.config.mix_armed = !self.autodj.config.mix_armed;
-        self.status = if self.autodj.config.mix_armed {
+        self.status = Text::from(if self.autodj.config.mix_armed {
             format!("Mix armed ({}).", self.autodj.config.style.label())
         } else {
-            "Mix disarmed.".into()
-        };
+            "Mix disarmed.".to_owned()
+        });
     }
 
     pub fn cycle_mix_style(&mut self) {
         self.autodj.config.style = self.autodj.config.style.next();
-        self.status = format!("Mix style: {}.", self.autodj.config.style.label());
+        self.status = Text::from(format!("Mix style: {}.", self.autodj.config.style.label()));
     }
 
     pub fn set_dropdown_anchor(&mut self, id: DropdownId, rect: [f32; 4]) {
@@ -4995,7 +5021,7 @@ impl State {
             DropdownAction::SelectSampleKit(index) => {
                 let status = sample_kit::KITS
                     .get(index)
-                    .map_or_else(String::new, |kit| format!("Loading {}…", kit.0));
+                    .map_or_else(Text::default, |kit| format!("Loading {}…", kit.0).into());
                 self.start_kit_load(|| sample_kit::load(index), status);
             }
             DropdownAction::SelectOutput(index) => {
@@ -5072,7 +5098,8 @@ impl State {
                         &mut false,
                     )
                 {
-                    self.status = format!("Could not load MIDI preset: {}", error.message);
+                    self.status =
+                        Text::from(format!("Could not load MIDI preset: {}", error.message));
                 }
             }
             DropdownAction::SelectAudioMatrixDevice { slot, index } => {
@@ -5111,7 +5138,7 @@ impl State {
         self.sync_cached_audio_devices();
         if scanning {
             self.device_rescan_pending = true;
-            self.status = "Scanning audio devices…".to_owned();
+            self.status = "Scanning audio devices…".into();
         } else {
             self.device_rescan_pending = false;
             self.finish_device_scan_status();
@@ -5129,7 +5156,7 @@ impl State {
     }
 
     fn finish_device_scan_status(&mut self) {
-        self.status = if self.output_devices.is_empty() {
+        self.status = Text::from(if self.output_devices.is_empty() {
             "No audio output devices; using silent output.".to_owned()
         } else {
             format!(
@@ -5137,7 +5164,7 @@ impl State {
                 self.output_devices.len(),
                 self.phones_output_devices.len()
             )
-        };
+        });
     }
 
     /// Applies a finished background device enumeration. Also refreshes the open Settings
@@ -5174,13 +5201,15 @@ impl State {
         self.log_output_fallback();
         if let Some(selection) = restored {
             self.output_status = selection.note;
-            self.status = if self.engine.audio_hotplug_state() == HotplugState::Ready {
-                // Launching without the device set the older fields to the fallback.
-                self.settings.mirror_routing_to_legacy_fields();
-                format!("Output reconnected: {}", self.output_status)
-            } else {
-                self.output_status.clone()
-            };
+            self.status = Text::from(
+                if self.engine.audio_hotplug_state() == HotplugState::Ready {
+                    // Launching without the device set the older fields to the fallback.
+                    self.settings.mirror_routing_to_legacy_fields();
+                    format!("Output reconnected: {}", self.output_status)
+                } else {
+                    self.output_status.clone()
+                },
+            );
         }
         true
     }
@@ -5219,10 +5248,10 @@ impl State {
         self.main_ch34_available = self.engine.main_supports_ch34();
         self.output_status = selection.note.clone();
         self.log_output_fallback();
-        self.status = match preset::save_settings(&self.settings) {
+        self.status = Text::from(match preset::save_settings(&self.settings) {
             Ok(()) => selection.note,
             Err(error) => format!("{}; could not save settings: {error}", selection.note),
-        };
+        });
         self.sync_audio_routing_ui();
     }
 
@@ -5250,10 +5279,10 @@ impl State {
         } else {
             format!("PHONES OUT: {}.", selection.phones_output.label())
         };
-        self.status = match preset::save_settings(&self.settings) {
+        self.status = Text::from(match preset::save_settings(&self.settings) {
             Ok(()) => changed,
             Err(error) => format!("{changed}; could not save settings: {error}"),
-        };
+        });
         self.sync_audio_routing_ui();
     }
 
@@ -5295,19 +5324,19 @@ impl State {
                         name.map(slktr_core::audio::routing::DeviceRef::from_name);
                     self.settings.mirror_routing_to_legacy_fields();
                 }
-                self.status = match preset::save_settings(&self.settings) {
+                self.status = Text::from(match preset::save_settings(&self.settings) {
                     Ok(()) => format!(
                         "{} input: {}",
                         deck_label(deck),
                         self.deck_input_device_name(deck)
                     ),
                     Err(error) => format!("Input changed; could not save settings: {error}"),
-                };
+                });
                 self.deck_input_status[deck] = self.engine.deck_input_state(deck);
                 self.sync_audio_routing_ui();
             }
             Err(failure) => {
-                self.status = failure.to_string();
+                self.status = Text::from(failure.to_string());
                 self.deck_input_status[deck] = failure;
             }
         }
@@ -5328,14 +5357,14 @@ impl State {
         let power = !power;
         self.set_deck_input(deck, DeckInput::Live { power, muted });
         if power {
-            self.status = format!("{} live input ON.", deck_label(deck));
+            self.status = Text::from(format!("{} live input ON.", deck_label(deck)));
         } else {
             self.live_input_waveform[deck].fill(0.0);
             if let Ok(mut shared) = self.live_input_waveform_shared[deck].lock() {
                 shared.fill(0.0);
             }
             self.live_input_wave_rev[deck].bump();
-            self.status = format!("{} live input OFF (standby).", deck_label(deck));
+            self.status = Text::from(format!("{} live input OFF (standby).", deck_label(deck)));
         }
     }
 
@@ -5392,14 +5421,14 @@ impl State {
         match result {
             Ok(()) => {
                 self.deck_input_status[deck] = self.engine.deck_input_state(deck);
-                self.status = format!(
+                self.status = Text::from(format!(
                     "{} source: {}",
                     deck_label(deck),
                     if live { "LIVE" } else { "FILE" }
-                );
+                ));
             }
             Err(failure) => {
-                self.status = failure.to_string();
+                self.status = Text::from(failure.to_string());
                 self.deck_input_status[deck] = failure;
             }
         }
@@ -5416,7 +5445,7 @@ impl State {
     /// FILE decks and standby (OFF) LIVE decks are left untouched.
     pub fn toggle_live_mute(&mut self, deck: usize) {
         let deck = deck.min(1);
-        self.status = match self.deck_input(deck) {
+        self.status = Text::from(match self.deck_input(deck) {
             // FILE decks reject it, so playback is never confused with live-input silence.
             DeckInput::File => "LIVE input only.".to_owned(),
             DeckInput::Live { power: false, .. } => {
@@ -5434,7 +5463,7 @@ impl State {
                     format!("{} live input unmuted.", deck_label(deck))
                 }
             }
-        };
+        });
     }
 
     /// Clears live input dropouts, overruns and the latched clip flag for one deck.
@@ -5447,7 +5476,7 @@ impl State {
             &mut self.live_input_clip[deck],
         );
         self.live_input_stats[deck].set("UR 0 · OR 0");
-        self.status = format!("{} input health reset.", deck_label(deck));
+        self.status = Text::from(format!("{} input health reset.", deck_label(deck)));
     }
 
     /// Active LIVE device label for the deck header: "IN: <device>" or "IN: NO INPUT".
@@ -5540,7 +5569,7 @@ impl State {
         let deck = deck.min(1);
         let live = self.deck_source_live(deck);
         let armed = toggle_live_save_armed(&mut self.live_preset_save_armed[deck], live);
-        self.status = if !live {
+        self.status = Text::from(if !live {
             format!(
                 "{} is in FILE mode; live presets apply in LIVE.",
                 deck_label(deck)
@@ -5552,7 +5581,7 @@ impl State {
             )
         } else {
             format!("{} live preset SAVE cancelled.", deck_label(deck))
-        };
+        });
     }
 
     /// Recalls a quick Live Input Preset, or stores the current BUF/HPF/WIDTH into the slot
@@ -5586,13 +5615,13 @@ impl State {
             self.live_preset_active[deck] = Some(slot);
         }
         let verb = if recalled { "recalled" } else { "saved" };
-        self.status = format!(
+        self.status = Text::from(format!(
             "{} live preset {} {verb}: {} ({}).",
             deck_label(deck),
             slot + 1,
             preset.label,
             live_preset_values_text(preset.buf_ms, preset.hpf_hz, preset.width_pct, preset.riaa)
-        );
+        ));
     }
 
     /// Whether RESET is available: any live control is off its flat default, or a preset slot
@@ -5637,7 +5666,10 @@ impl State {
         self.engine.set_deck_live_riaa(deck, riaa);
         self.live_preset_active[deck] = active;
         self.refresh_live_input_info(deck);
-        self.status = format!("{} live controls reset to flat defaults.", deck_label(deck));
+        self.status = Text::from(format!(
+            "{} live controls reset to flat defaults.",
+            deck_label(deck)
+        ));
     }
 
     /// Re-applies each deck's source to the engine after a preset or snapshot restore: OFF and
@@ -5670,25 +5702,25 @@ impl State {
         };
         if self.learn.active() {
             self.learn.arm_action(action);
-            self.status = format!(
+            self.status = Text::from(format!(
                 "MIDI learn: {} armed. Send a Note On or CC.",
                 action_label(action)
-            );
+            ));
             return;
         }
         self.disengage_manual_override();
         if self.deck_source_live(deck) {
-            self.status = format!(
+            self.status = Text::from(format!(
                 "{} is in LIVE mode; backspin is a FILE action.",
                 deck_label(deck)
-            );
+            ));
             return;
         }
         if self.engine.trigger_backspin(deck) {
             self.deck_backspinning[deck] = true;
-            self.status = format!("{} backspin / pull-up.", deck_label(deck));
+            self.status = Text::from(format!("{} backspin / pull-up.", deck_label(deck)));
         } else if self.deck_durations[deck] <= 0.0 {
-            self.status = format!("Load a track on {} first.", deck_label(deck));
+            self.status = Text::from(format!("Load a track on {} first.", deck_label(deck)));
         }
     }
 
@@ -5742,26 +5774,29 @@ impl State {
 
     pub fn toggle_pad_edit_mode(&mut self) {
         self.pad_edit_mode = !self.pad_edit_mode;
-        self.status = if self.pad_edit_mode {
-            "Pad edit armed — touch any pad to select silently.".into()
+        self.status = Text::from(if self.pad_edit_mode {
+            "Pad edit armed — touch any pad to select silently.".to_owned()
         } else {
-            "Pad edit off — pads ready to play.".into()
-        };
+            "Pad edit off — pads ready to play.".to_owned()
+        });
     }
 
     pub fn stop_all_samples(&mut self) {
         self.engine.stop_all_samples();
-        self.status = "Stopped all sample pads.".into();
+        self.status = TextKey::StatusPadsStopped.into();
     }
 
     pub fn toggle_pad_cue(&mut self, slot: usize) {
         let slot = slot.min(PAD_COUNT - 1);
         if self.sample_names[slot].is_empty() {
-            self.status = format!("Pad {:02} is empty. Load a sound to cue.", slot + 1);
+            self.status = Text::from(format!(
+                "Pad {:02} is empty. Load a sound to cue.",
+                slot + 1
+            ));
             return;
         }
         let started = self.engine.toggle_cue_sample(slot);
-        self.status = if started {
+        self.status = Text::from(if started {
             format!(
                 "Headphone CUE pad {:02}: {} (headphones only)",
                 slot + 1,
@@ -5769,7 +5804,7 @@ impl State {
             )
         } else {
             format!("Stopped headphone CUE pad {:02}.", slot + 1)
-        };
+        });
     }
 
     pub fn pad_loop_active(&self, slot: usize) -> bool {
@@ -5784,7 +5819,7 @@ impl State {
         let slot = slot.min(PAD_COUNT - 1);
         if self.pad_edit_mode || self.shift_held {
             self.select_pad(slot);
-            self.status = format!("Editing pad {:02}.", slot + 1);
+            self.status = say!(TextKey::StatusEditingPad, &format!("{:02}", slot + 1));
         } else if self.sample_names[slot].is_empty() {
             self.select_pad(slot);
             ui::actions::choose_sample(tx, slot);
@@ -5905,7 +5940,7 @@ impl State {
             .to_uppercase();
         self.engine.stop_all_samples();
         if let Err(error) = self.put_empty_sample_bank() {
-            self.status = format!("Could not clear pads: {error}");
+            self.status = Text::from(format!("Could not clear pads: {error}"));
             return;
         }
         self.sample_kit = None;
@@ -5913,13 +5948,13 @@ impl State {
         self.last_hit_pad = None;
         self.reset_pad_params_to_defaults();
         let kit_file = self.snapshot_sample_kit(name.clone());
-        self.status = match sample_kit::save_file(path, &kit_file) {
+        self.status = Text::from(match sample_kit::save_file(path, &kit_file) {
             Ok(()) => format!(
                 "Created blank sample preset \"{name}\" at {}",
                 path.display()
             ),
             Err(error) => format!("Blank kit active; could not save: {error}"),
-        };
+        });
     }
 
     pub fn save_sample_kit_to(&mut self, path: &std::path::Path) {
@@ -5935,9 +5970,14 @@ impl State {
             Ok(()) => {
                 self.sample_kit = None;
                 self.custom_sample_kit_name = Some(name.clone());
-                self.status = format!("Sample preset \"{name}\" saved to {}", path.display());
+                self.status = Text::from(format!(
+                    "Sample preset \"{name}\" saved to {}",
+                    path.display()
+                ));
             }
-            Err(error) => self.status = format!("Could not save sample preset: {error}"),
+            Err(error) => {
+                self.status = Text::from(format!("Could not save sample preset: {error}"))
+            }
         }
     }
 
@@ -5955,14 +5995,14 @@ impl State {
         self.engine.stop_all_samples();
         self.reset_pad_params_to_defaults();
         if let Some(index) = self.sample_kit {
-            let status = format!("Resetting {}…", sample_kit::KITS[index].0);
+            let status = Text::from(format!("Resetting {}…", sample_kit::KITS[index].0));
             self.start_kit_load(|| sample_kit::load(index), status);
         } else if let Err(error) = self.put_empty_sample_bank() {
-            self.status = format!("Could not clear pads: {error}");
+            self.status = Text::from(format!("Could not clear pads: {error}"));
         } else {
             self.custom_sample_kit_name = None;
             self.last_hit_pad = None;
-            self.status = "Sample preset reset to empty defaults.".into();
+            self.status = TextKey::StatusPadsReset.into();
         }
     }
 
@@ -5974,7 +6014,7 @@ impl State {
         if !name.is_empty() {
             self.last_hit_pad = Some(slot);
         }
-        self.status = if name.is_empty() {
+        self.status = Text::from(if name.is_empty() {
             format!("Sample {:02} is empty. Load a sound first.", slot + 1)
         } else if self.pad_play_mode(slot) == PadPlayMode::Loop {
             if was_looping {
@@ -5984,7 +6024,7 @@ impl State {
             }
         } else {
             format!("Fired sample {:02}: {name}", slot + 1)
-        };
+        });
     }
 
     /// The active module preset's display name, with a tweak marker when its parameters drifted.
@@ -6020,7 +6060,7 @@ impl State {
         };
         self.sound_preset_active = None;
         self.module_presets[module.index()] = Some(index);
-        self.status = format!("{} preset: {name}", module.label());
+        self.status = Text::from(format!("{} preset: {name}", module.label()));
     }
 
     pub fn cycle_module_preset(&mut self, module: ModuleKind, forward: bool) {
@@ -6048,7 +6088,7 @@ impl State {
     pub fn toggle_fx_preset_favorite(&mut self, module: ModuleKind, index: usize) {
         self.settings.toggle_fx_favorite(module, index);
         if let Err(error) = preset::save_settings(&self.settings) {
-            self.status = format!("Could not save settings: {error}");
+            self.status = say!(TextKey::StatusSettingsSaveFailed, &error.to_string());
         }
     }
 
@@ -6104,9 +6144,9 @@ impl State {
                 // The persisted layout owns the unseen-crossfader override.
                 self.sync_single_deck_audio();
                 self.sync_preset_sources();
-                self.status = format!("Preset loaded: {}", snapshot.preset.name);
+                self.status = Text::from(format!("Preset loaded: {}", snapshot.preset.name));
             }
-            Err(error) => self.status = format!("Could not apply preset: {error}"),
+            Err(error) => self.status = Text::from(format!("Could not apply preset: {error}")),
         }
         if let Some(kit_index) = snapshot.sample_kit {
             let status = self.status.clone();
@@ -6124,9 +6164,9 @@ impl State {
                 self.sync_preset_sources();
                 let _ = self.engine.sync_mic_source();
                 self.mic_input_status = self.engine.mic_input_state();
-                self.status = format!("Preset loaded: {}", preset.name);
+                self.status = Text::from(format!("Preset loaded: {}", preset.name));
             }
-            Err(error) => self.status = format!("Could not apply preset: {error}"),
+            Err(error) => self.status = Text::from(format!("Could not apply preset: {error}")),
         }
     }
 
@@ -6160,9 +6200,12 @@ impl State {
             Ok(()) => {
                 self.user_preset_name = Some(preset.name.clone());
                 self.sound_preset_active = Some(SoundPresetChoice::User);
-                self.status = format!("Preset saved to {}", preset::preset_path().display());
+                self.status = Text::from(format!(
+                    "Preset saved to {}",
+                    preset::preset_path().display()
+                ));
             }
-            Err(error) => self.status = format!("Could not save preset: {error}"),
+            Err(error) => self.status = Text::from(format!("Could not save preset: {error}")),
         }
     }
 
@@ -6173,8 +6216,8 @@ impl State {
                 self.user_preset_name = Some(preset.name);
                 self.sound_preset_active = Some(SoundPresetChoice::User);
             }
-            Ok(None) => self.status = "No saved preset yet.".into(),
-            Err(error) => self.status = format!("Could not load preset: {error}"),
+            Ok(None) => self.status = TextKey::StatusNoSavedPreset.into(),
+            Err(error) => self.status = Text::from(format!("Could not load preset: {error}")),
         }
     }
 
@@ -6227,15 +6270,18 @@ impl State {
             Ok(()) => {
                 self.preset_file_name = Some(name.clone());
                 self.sound_preset_active = Some(SoundPresetChoice::File);
-                self.status = format!("Created new preset \"{name}\" at {}", path.display());
+                self.status = Text::from(format!(
+                    "Created new preset \"{name}\" at {}",
+                    path.display()
+                ));
             }
-            Err(error) => self.status = format!("Could not create preset: {error}"),
+            Err(error) => self.status = Text::from(format!("Could not create preset: {error}")),
         }
     }
 
     pub fn reset_preset_to_default(&mut self) {
         self.apply_factory_preset(0);
-        self.status = "Preset reset to Default.".into();
+        self.status = TextKey::StatusPresetReset.into();
     }
 
     pub fn export_preset_to(&mut self, path: &std::path::Path) {
@@ -6251,9 +6297,9 @@ impl State {
             Ok(()) => {
                 self.preset_file_name = Some(name.clone());
                 self.sound_preset_active = Some(SoundPresetChoice::File);
-                self.status = format!("Preset \"{name}\" saved to {}", path.display());
+                self.status = Text::from(format!("Preset \"{name}\" saved to {}", path.display()));
             }
-            Err(error) => self.status = format!("Could not save preset: {error}"),
+            Err(error) => self.status = Text::from(format!("Could not save preset: {error}")),
         }
     }
 
@@ -6273,7 +6319,7 @@ impl State {
                 self.apply_preset(&preset);
                 self.sound_preset_active = Some(SoundPresetChoice::File);
             }
-            Err(error) => self.status = format!("Could not load preset: {error}"),
+            Err(error) => self.status = Text::from(format!("Could not load preset: {error}")),
         }
     }
 
@@ -6284,7 +6330,9 @@ impl State {
         match preset::save_default_mapping(&self.mapping) {
             Ok(()) => self.status = "Built-in Akai mapping restored.".into(),
             Err(error) => {
-                self.status = format!("Built-in mapping restored; could not save: {error}")
+                self.status = Text::from(format!(
+                    "Built-in mapping restored; could not save: {error}"
+                ))
             }
         }
     }
@@ -6293,9 +6341,12 @@ impl State {
         self.learn.clear_armed();
         match preset::save_default_mapping(&self.mapping) {
             Ok(()) => {
-                self.status = format!("Mapping saved to {}", preset::mapping_path().display())
+                self.status = Text::from(format!(
+                    "Mapping saved to {}",
+                    preset::mapping_path().display()
+                ))
             }
-            Err(error) => self.status = format!("Could not save mapping: {error}"),
+            Err(error) => self.status = Text::from(format!("Could not save mapping: {error}")),
         }
     }
 
@@ -6306,18 +6357,18 @@ impl State {
                 self.mapping = mapping;
                 let name = mapping_preset_name(&self.mapping, None);
                 self.on_mapping_changed(Some(name));
-                self.status = "Mapping profile loaded.".into();
+                self.status = TextKey::StatusMidiMappingLoaded.into();
             }
-            Ok(None) => self.status = "No saved mapping profile yet.".into(),
-            Err(error) => self.status = format!("Could not load mapping: {error}"),
+            Ok(None) => self.status = TextKey::StatusNoMidiProfile.into(),
+            Err(error) => self.status = Text::from(format!("Could not load mapping: {error}")),
         }
     }
 
     pub fn export_mapping_to(&mut self, path: &std::path::Path) {
         self.learn.clear_armed();
         match preset::export_mapping(path, &self.mapping) {
-            Ok(()) => self.status = format!("Mapping exported to {}", path.display()),
-            Err(error) => self.status = format!("Could not export mapping: {error}"),
+            Ok(()) => self.status = Text::from(format!("Mapping exported to {}", path.display())),
+            Err(error) => self.status = Text::from(format!("Could not export mapping: {error}")),
         }
     }
 
@@ -6331,7 +6382,7 @@ impl State {
                 let _ = preset::save_default_mapping(&self.mapping);
                 self.status = "Mapping profile imported.".into();
             }
-            Err(error) => self.status = format!("Could not import mapping: {error}"),
+            Err(error) => self.status = Text::from(format!("Could not import mapping: {error}")),
         }
     }
 
@@ -6439,14 +6490,14 @@ impl State {
         };
         self.sync_crate_query_selection(deck);
         let reference = self.crate_reference_for(deck);
-        self.status = match (enabled, reference.key) {
+        self.status = Text::from(match (enabled, reference.key) {
             (true, Some(key)) => format!(
                 "Key match filter on: {} relative, compatible keys.",
                 key.notation(self.settings.key_notation)
             ),
-            (true, None) => "Key match filter on; load a reference track with a key.".into(),
-            (false, _) => "Key match filter off.".into(),
-        };
+            (true, None) => "Key match filter on; load a reference track with a key.".to_owned(),
+            (false, _) => "Key match filter off.".to_owned(),
+        });
     }
 
     pub fn toggle_crate_bpm_window(&mut self, deck: usize) {
@@ -6461,13 +6512,13 @@ impl State {
         };
         self.sync_crate_query_selection(deck);
         let reference = self.crate_reference_for(deck);
-        self.status = match (enabled, reference.bpm) {
+        self.status = Text::from(match (enabled, reference.bpm) {
             (true, Some(bpm)) => format!(
                 "BPM ±{DEFAULT_BPM_WINDOW_PCT:.0}% window on around {bpm:.1} BPM (half/double aware)."
             ),
-            (true, None) => "BPM window on; load a reference track with a BPM.".into(),
-            (false, _) => "BPM window off.".into(),
-        };
+            (true, None) => "BPM window on; load a reference track with a BPM.".to_owned(),
+            (false, _) => "BPM window off.".to_owned(),
+        });
     }
 
     pub fn cycle_crate_sort(&mut self, deck: usize) {
@@ -6478,7 +6529,7 @@ impl State {
             query.sort
         };
         self.sync_crate_query_selection(deck);
-        self.status = format!("Crate sort: {}.", crate_sort_description(sort));
+        self.status = Text::from(format!("Crate sort: {}.", crate_sort_description(sort)));
     }
 
     pub fn crate_scanning_deck(&self, deck: usize) -> bool {
@@ -6622,7 +6673,7 @@ impl State {
         entry.downbeat |= edits.downbeat;
         entry.hot_cues |= edits.hot_cues;
         self.republish_analysis_for_path(path);
-        self.status = message;
+        self.status = Text::from(message);
         self.save_crate();
     }
 
@@ -6632,7 +6683,7 @@ impl State {
         let path = match self.ensure_deck_analysis_entry(deck) {
             Ok(path) => path,
             Err(error) => {
-                self.status = error;
+                self.status = Text::from(error);
                 return;
             }
         };
@@ -6646,7 +6697,7 @@ impl State {
             analysis.set_downbeat(playhead)
         });
         if !changed {
-            self.status = format!("Could not set {} downbeat.", deck_label(deck));
+            self.status = Text::from(format!("Could not set {} downbeat.", deck_label(deck)));
             return;
         }
         self.mark_manual_analysis_edit(
@@ -6673,7 +6724,7 @@ impl State {
         let path = match self.editable_deck_path(deck) {
             Ok(path) => path,
             Err(error) => {
-                self.status = error;
+                self.status = Text::from(error);
                 return;
             }
         };
@@ -6683,13 +6734,16 @@ impl State {
             .and_then(|analysis| analysis.beat_grid.as_ref())
             .is_some_and(|grid| !grid.is_empty());
         if !has_grid {
-            self.status = format!("No beat grid is available on {}.", deck_label(deck));
+            self.status = Text::from(format!(
+                "No beat grid is available on {}.",
+                deck_label(deck)
+            ));
             return;
         }
         let path = match self.ensure_deck_analysis_entry(deck) {
             Ok(path) => path,
             Err(error) => {
-                self.status = error;
+                self.status = Text::from(error);
                 return;
             }
         };
@@ -6703,7 +6757,10 @@ impl State {
             .get_mut(&path)
             .and_then(|analysis| analysis.nudge_beat_grid(delta));
         let Some(applied) = applied else {
-            self.status = format!("No beat grid is available on {}.", deck_label(deck));
+            self.status = Text::from(format!(
+                "No beat grid is available on {}.",
+                deck_label(deck)
+            ));
             return;
         };
         let message = if applied.abs() < 1.0e-9 {
@@ -6750,11 +6807,11 @@ impl State {
         self.disengage_manual_override();
         let deck = deck.min(1);
         if slot >= HOT_CUE_SLOTS as usize {
-            self.status = format!("Hot cue slots are 1–{HOT_CUE_SLOTS}.");
+            self.status = Text::from(format!("Hot cue slots are 1–{HOT_CUE_SLOTS}."));
             return;
         }
         if let Err(error) = self.editable_deck_path(deck) {
-            self.status = error;
+            self.status = Text::from(error);
             return;
         }
         let Some(position) = self
@@ -6762,7 +6819,11 @@ impl State {
             .and_then(|analysis| analysis.hot_cue_for_slot(slot as u8))
             .map(|cue| cue.position_seconds)
         else {
-            self.status = format!("{} hot cue {} is empty.", deck_label(deck), slot + 1);
+            self.status = Text::from(format!(
+                "{} hot cue {} is empty.",
+                deck_label(deck),
+                slot + 1
+            ));
             return;
         };
         let duration = self.engine.duration_deck_seconds(deck).max(0.0);
@@ -6774,7 +6835,7 @@ impl State {
             self.live_playhead_seconds[d].store(target.to_bits(), Ordering::Relaxed);
             self.last_zoom_position[d] = target;
             self.live_zoom_wave_rev[d].bump();
-            self.status = format!(
+            self.status = Text::from(format!(
                 "{} hot cue {} at {}{}.",
                 deck_label(deck),
                 slot + 1,
@@ -6784,13 +6845,13 @@ impl State {
                 } else {
                     " (paused)"
                 }
-            );
+            ));
         } else {
-            self.status = format!(
+            self.status = Text::from(format!(
                 "Could not jump {} to hot cue {}.",
                 deck_label(deck),
                 slot + 1
-            );
+            ));
         }
     }
 
@@ -6798,13 +6859,13 @@ impl State {
     pub fn place_hot_cue(&mut self, deck: usize, slot: usize) {
         let deck = deck.min(1);
         if slot >= HOT_CUE_SLOTS as usize {
-            self.status = format!("Hot cue slots are 1–{HOT_CUE_SLOTS}.");
+            self.status = Text::from(format!("Hot cue slots are 1–{HOT_CUE_SLOTS}."));
             return;
         }
         let path = match self.ensure_deck_analysis_entry(deck) {
             Ok(path) => path,
             Err(error) => {
-                self.status = error;
+                self.status = Text::from(error);
                 return;
             }
         };
@@ -6814,11 +6875,11 @@ impl State {
             .get_mut(&path)
             .is_some_and(|analysis| analysis.place_hot_cue(slot as u8, playhead));
         if !placed {
-            self.status = format!(
+            self.status = Text::from(format!(
                 "{} hot cue {} already has a cue.",
                 deck_label(deck),
                 slot + 1
-            );
+            ));
             return;
         }
         self.mark_manual_analysis_edit(
@@ -6925,16 +6986,16 @@ impl State {
         }
         self.library.invalidate_indexes();
         self.save_crate();
-        self.status = format!("BPM {} on {changed} track(s).", multiplier.label());
+        self.status = Text::from(format!("BPM {} on {changed} track(s).", multiplier.label()));
     }
 
     pub fn set_key_notation(&mut self, notation: KeyNotation) {
         self.settings.key_notation = notation;
         let label = notation.label();
-        self.status = match preset::save_settings(&self.settings) {
+        self.status = Text::from(match preset::save_settings(&self.settings) {
             Ok(()) => format!("Key notation: {label}."),
             Err(error) => format!("Key notation: {label}; could not save settings: {error}"),
-        };
+        });
     }
 
     pub fn played_count(&self) -> usize {
@@ -7027,7 +7088,7 @@ impl State {
         }
         let mut crates = lists.map(CrateList::virtual_relink_snapshots);
         let (sender, receiver) = mpsc::channel();
-        self.status = format!("Looking for missing tracks in {}…", root.display());
+        self.status = Text::from(format!("Looking for missing tracks in {}…", root.display()));
         let spawned = std::thread::Builder::new()
             .name("slktr-relink".to_owned())
             .spawn(move || {
@@ -7107,7 +7168,7 @@ impl State {
         moves.retain(|found| !with_work.contains(&path_cache_key(&found.new)));
         report.occupied = all - moves.len();
         if moves.is_empty() {
-            self.status = report.text();
+            self.status = Text::from(report.text());
             return true;
         }
         match self.persistence.send(LibraryJob::MoveTracks(moves)) {
@@ -7115,7 +7176,7 @@ impl State {
                 self.status = "Saving the relinked tracks…".into();
                 self.relink_job = Some(RelinkJob::Saving(report));
             }
-            Err(error) => self.status = format!("Could not relink: {error}"),
+            Err(error) => self.status = Text::from(format!("Could not relink: {error}")),
         }
         true
     }
@@ -7150,7 +7211,7 @@ impl State {
         let moves = match saved {
             Ok(moves) => moves,
             Err(error) => {
-                self.status = format!("Could not relink, nothing changed: {error}");
+                self.status = Text::from(format!("Could not relink, nothing changed: {error}"));
                 return;
             }
         };
@@ -7177,7 +7238,7 @@ impl State {
         }
         self.save_crate();
         report.relinked += moves.len();
-        self.status = report.text();
+        self.status = Text::from(report.text());
     }
 
     /// Looks for library files that are gone. A slow or unplugged drive only delays the answer.
@@ -7280,7 +7341,7 @@ impl State {
             completed: 0,
             collector_done: false,
         });
-        self.status = format!("Checking {total_hint} tracks for analysis.");
+        self.status = Text::from(format!("Checking {total_hint} tracks for analysis."));
     }
 
     fn poll_bulk_analysis(&mut self) -> bool {
@@ -7301,11 +7362,11 @@ impl State {
             }
         }
         if job.collector_done && job.completed >= job.total {
-            self.status = if job.total == 0 {
-                "No tracks need analysis.".into()
+            self.status = Text::from(if job.total == 0 {
+                "No tracks need analysis.".to_owned()
             } else {
                 format!("Library analysis finished for {} tracks.", job.completed)
-            };
+            });
             self.rebuild_library_view_cache();
             return true;
         }
@@ -7422,8 +7483,10 @@ impl State {
                     changed = true;
                 }
                 Err(error) => {
-                    self.status =
-                        format!("Analysis failed for {}: {error}", outcome.path.display());
+                    self.status = Text::from(format!(
+                        "Analysis failed for {}: {error}",
+                        outcome.path.display()
+                    ));
                     changed = true;
                 }
             }
@@ -7532,7 +7595,7 @@ impl State {
         if !paths.is_empty()
             && let Err(error) = self.persistence.send(LibraryJob::Validate(paths))
         {
-            self.status = error;
+            self.status = Text::from(error);
         }
     }
 
@@ -7596,7 +7659,7 @@ impl State {
             }
             LibraryResult::DurationFailed(error) => {
                 self.schedule_library_save();
-                self.status = format!("Could not save track duration: {error}");
+                self.status = Text::from(format!("Could not save track duration: {error}"));
                 true
             }
             LibraryResult::Saved(version, result) => {
@@ -7658,10 +7721,10 @@ impl State {
             source: DeckLoadSource::Imported(id),
             ..DeckLoad::skip(path)
         };
-        self.status = match self.request_deck_load(deck, load) {
+        self.status = Text::from(match self.request_deck_load(deck, load) {
             Ok(_) => format!("Loading imported track on {}: {title}", deck_label(deck)),
             Err(error) => format!("Could not load imported track: {error}"),
-        };
+        });
     }
 
     /// The only way a file reaches a deck. Until the load lands, and if it is refused or fails,
@@ -7692,10 +7755,10 @@ impl State {
             (track.path.clone(), title, track.missing)
         };
         if missing {
-            self.status = format!(
+            self.status = Text::from(format!(
                 "Missing imported file: {} (use RELINK in the library to restore it).",
                 path.display()
-            );
+            ));
             return false;
         }
         self.load_virtual_track_for(deck, id, path, title);
@@ -7722,7 +7785,10 @@ impl State {
         self.crate_deck = self.crate_deck_target(deck);
         self.library_visible = true;
         self.sync_crate_query_selection(self.crate_deck);
-        self.status = format!("Enter loads on {}.", deck_label(self.active_crate_deck()));
+        self.status = Text::from(format!(
+            "Enter loads on {}.",
+            deck_label(self.active_crate_deck())
+        ));
     }
 
     fn crate_deck_target(&self, deck: usize) -> usize {
@@ -7794,10 +7860,10 @@ impl State {
         let started = Instant::now();
         let deck = deck.min(1);
         if self.deck_source_live(deck) {
-            self.status = format!(
+            self.status = Text::from(format!(
                 "{} is in LIVE mode; track stepping is a FILE action.",
                 deck_label(deck)
-            );
+            ));
             return None;
         }
         // Derive the stepping base from any in-flight load so rapid Next/Prev clicks advance
@@ -7824,17 +7890,20 @@ impl State {
                     return self.engine.unsettled_deck_load(deck);
                 }
             } else {
-                self.status = format!(
+                self.status = Text::from(format!(
                     "No playable imported track next to the current selection on {}.",
                     deck_label(deck)
-                );
+                ));
             }
             return None;
         }
         let crate_list = self.crate_for(deck);
         let len = crate_list.entries.len();
         if len == 0 {
-            self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
+            self.status = Text::from(format!(
+                "Crate {} is empty.",
+                if deck == 0 { "A" } else { "B" }
+            ));
             return None;
         }
         let base = match inflight_source {
@@ -7869,7 +7938,10 @@ impl State {
         self.disengage_manual_override();
         let deck = deck.min(1);
         let Some(entry) = self.crate_for(deck).entries.get(index).cloned() else {
-            self.status = format!("Crate {} is empty.", if deck == 0 { "A" } else { "B" });
+            self.status = Text::from(format!(
+                "Crate {} is empty.",
+                if deck == 0 { "A" } else { "B" }
+            ));
             return None;
         };
         // Select the crate entry and expand its ancestor folders in O(depth) without rebuilding
@@ -7889,16 +7961,16 @@ impl State {
         };
         match self.request_deck_load(deck, load) {
             Ok(request) => {
-                self.status = format!(
+                self.status = Text::from(format!(
                     "Loading crate {} track on {}: {}",
                     if deck == 0 { "A" } else { "B" },
                     deck_label(deck),
                     entry.title
-                );
+                ));
                 Some(request)
             }
             Err(error) => {
-                self.status = format!("Could not load crate track: {error}");
+                self.status = Text::from(format!("Could not load crate track: {error}"));
                 None
             }
         }
@@ -7926,14 +7998,14 @@ impl State {
             self.crate_for_mut(deck).reveal_entry(index);
         }
         self.save_crate();
-        self.status = if added == 0 {
-            "No new supported audio files were added.".into()
+        self.status = Text::from(if added == 0 {
+            "No new supported audio files were added.".to_owned()
         } else {
             format!(
                 "Added {added} track(s) to crate {}.",
                 if deck == 0 { "A" } else { "B" }
             )
-        };
+        });
         added
     }
 
@@ -7992,7 +8064,7 @@ impl State {
     pub fn handle_file_drop(&mut self, target: DropTarget, paths: &[PathBuf]) {
         self.clear_all_drag_hovers();
         if paths.is_empty() {
-            self.status = format!("Nothing was dropped on {}.", target_label(target));
+            self.status = Text::from(format!("Nothing was dropped on {}.", target_label(target)));
             return;
         }
         let accepts = match target {
@@ -8035,11 +8107,13 @@ impl State {
                 "Backing up before importing tracks",
                 move |state, result| match result {
                     Ok(()) => state.apply_file_drop(action, active_deck),
-                    Err(error) => state.status = format!("Track import cancelled: {error}"),
+                    Err(error) => {
+                        state.status = Text::from(format!("Track import cancelled: {error}"))
+                    }
                 },
             );
             if let Err(error) = started {
-                self.status = format!("Track import cancelled: {error}");
+                self.status = Text::from(format!("Track import cancelled: {error}"));
             }
         } else {
             self.apply_file_drop(action, active_deck);
@@ -8068,10 +8142,10 @@ impl State {
             DropTarget::SamplePad(_) => "one supported audio file",
             _ => "supported audio files or a folder",
         };
-        self.status = format!(
+        self.status = Text::from(format!(
             "Can't drop {names} on {}: expected {accepted} ({SUPPORTED_AUDIO_LABEL}).",
             target_label(target)
-        );
+        ));
     }
 
     /// Adds dropped files to `deck`'s list, which `save_crate` mirrors into the Unified Library.
@@ -8194,11 +8268,11 @@ impl State {
                 .pending_deck_drop()
                 .is_some_and(|pending| pending.deck == deck && &pending.path == first);
             if waiting {
-                self.status = format!(
+                self.status = Text::from(format!(
                     "Confirm to load {} on {}",
                     self.library.title_for_path(first),
                     deck_label(deck)
-                );
+                ));
             }
             // A load that lands queues its own analysis and reuses the decoded samples.
             if waiting || !self.deck_loading(deck) {
@@ -8207,10 +8281,10 @@ impl State {
             self.analyze_dropped_audio(extra);
         }
         if self.status.is_empty() {
-            self.status = format!("Nothing was loaded on {}", deck_label(deck));
+            self.status = Text::from(format!("Nothing was loaded on {}", deck_label(deck)));
         }
         if !notes.is_empty() {
-            self.status = format!("{} · {}", self.status, notes.join(" · "));
+            self.status.push(format!(" · {}", notes.join(" · ")));
         }
     }
 
@@ -8242,7 +8316,7 @@ impl State {
             batch.unsupported.len(),
             &mut notes,
         );
-        self.status = format!("Library: {}.", notes.join(" · "));
+        self.status = Text::from(format!("Library: {}.", notes.join(" · ")));
     }
 
     fn drop_batch_on_user_crate(&mut self, deck: usize, name: String, batch: DropBatch) {
@@ -8273,7 +8347,7 @@ impl State {
             batch.unsupported.len(),
             &mut notes,
         );
-        self.status = format!("Crate '{name}': {}.", notes.join(" · "));
+        self.status = Text::from(format!("Crate '{name}': {}.", notes.join(" · ")));
     }
 
     /// Folders are indexed into the library but not queued: a whole folder could bury the set.
@@ -8303,7 +8377,7 @@ impl State {
             batch.unsupported.len(),
             &mut notes,
         );
-        self.status = format!("Queue: {}.", notes.join(" · "));
+        self.status = Text::from(format!("Queue: {}.", notes.join(" · ")));
     }
 
     fn drop_batch_on_pad(&mut self, pad: usize, deck: usize, batch: DropBatch) {
@@ -8338,10 +8412,10 @@ impl State {
             &mut notes,
         );
         if self.status.is_empty() {
-            self.status = format!("Nothing was loaded on sample pad {:02}", pad + 1);
+            self.status = Text::from(format!("Nothing was loaded on sample pad {:02}", pad + 1));
         }
         if !notes.is_empty() {
-            self.status = format!("{} · {}", self.status, notes.join(" · "));
+            self.status.push(format!(" · {}", notes.join(" · ")));
         }
     }
 
@@ -8358,17 +8432,17 @@ impl State {
             user_crate,
         });
         if let Some(started) = self.begin_next_crate_scan(deck) {
-            self.status = format!(
+            self.status = Text::from(format!(
                 "Scanning crate {} folder: {}",
                 if deck == 0 { "A" } else { "B" },
                 started.display()
-            );
+            ));
         } else {
-            self.status = format!(
+            self.status = Text::from(format!(
                 "Queued crate {} folder: {}",
                 if deck == 0 { "A" } else { "B" },
                 path.display()
-            );
+            ));
         }
     }
 
@@ -8418,14 +8492,15 @@ impl State {
                             match backed_up {
                                 Ok(()) => state.apply_folder_import(deck, scan),
                                 Err(error) => {
-                                    state.status = format!("Folder import cancelled: {error}")
+                                    state.status =
+                                        Text::from(format!("Folder import cancelled: {error}"))
                                 }
                             }
                             state.advance_folder_import(deck);
                         },
                     );
                     if let Err(error) = started {
-                        self.status = format!("Folder import cancelled: {error}");
+                        self.status = Text::from(format!("Folder import cancelled: {error}"));
                         self.advance_folder_import(deck);
                     }
                 }
@@ -8434,10 +8509,10 @@ impl State {
                     self.advance_folder_import(deck);
                 }
                 Err(error) => {
-                    self.status = format!(
+                    self.status = Text::from(format!(
                         "Crate {} scan failed: {error}",
                         if deck == 0 { "A" } else { "B" }
-                    );
+                    ));
                     self.advance_folder_import(deck);
                 }
             }
@@ -8457,10 +8532,10 @@ impl State {
         let skipped = scan.skipped;
         let root_error = scan.root_error.clone();
         if let Some(error) = root_error {
-            self.status = format!(
+            self.status = Text::from(format!(
                 "Crate {crate_name} scan could not read {}: {error}",
                 folder.display()
-            );
+            ));
         } else {
             self.validate_analysis_cache_under(&folder);
             if had_tracks {
@@ -8502,21 +8577,18 @@ impl State {
                     if skipped == 1 { "y" } else { "ies" }
                 ));
             }
-            self.status = status;
+            self.status = Text::from(status);
         }
     }
 
     fn advance_folder_import(&mut self, deck: usize) {
         self.scanning_root[deck] = None;
         if let Some(next) = self.begin_next_crate_scan(deck) {
-            self.status = format!(
-                "{} Next: {}",
-                self.status,
-                next.file_name().map_or_else(
-                    || next.display().to_string(),
-                    |name| { name.to_string_lossy().into_owned() }
-                )
+            let next = next.file_name().map_or_else(
+                || next.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
             );
+            self.status.push(format!(" Next: {next}"));
         }
         self.crate_scanning[deck] =
             self.crate_scan[deck].is_some() || !self.crate_scan_queue[deck].is_empty();
@@ -8531,7 +8603,7 @@ impl State {
         list.auto_next = !list.auto_next;
         let on = list.auto_next;
         self.schedule_library_save();
-        self.status = if on {
+        self.status = Text::from(if on {
             format!(
                 "Crate {} auto-next on: its next track loads when {} ends.",
                 if deck == 0 { "A" } else { "B" },
@@ -8539,7 +8611,7 @@ impl State {
             )
         } else {
             format!("Crate {} auto-next off.", if deck == 0 { "A" } else { "B" })
-        };
+        });
     }
 
     fn save_crate(&mut self) {
@@ -8560,11 +8632,11 @@ impl State {
         load.artist = self.resolve_artist_for_path(deck, &load.path);
         match self.request_deck_load(deck, load) {
             Ok(request) => {
-                self.status = format!("Loading {label} on {}…", deck_label(deck));
+                self.status = Text::from(format!("Loading {label} on {}…", deck_label(deck)));
                 Some(request)
             }
             Err(error) => {
-                self.status = format!("Could not load that file: {error}");
+                self.status = Text::from(format!("Could not load that file: {error}"));
                 None
             }
         }
@@ -8572,7 +8644,7 @@ impl State {
 
     pub fn rescan_midi(&mut self) {
         self.midi.rescan();
-        self.status = self.midi.status().to_owned();
+        self.status = Text::from(self.midi.status().to_owned());
         self.log_missing_midi_input();
     }
 
@@ -8630,7 +8702,7 @@ impl State {
         if split_now != split {
             self.settings.deck_mixer.split_mono_cue = split_now;
             if let Err(error) = self.save_mixer_choice() {
-                self.status = format!("Could not save settings: {error}");
+                self.status = say!(TextKey::StatusSettingsSaveFailed, &error.to_string());
             }
         }
         handled
@@ -8678,18 +8750,18 @@ impl State {
                 }
                 let name = &self.deck_names[deck];
                 if !name.is_empty() && name != "No track loaded" {
-                    self.status = format!(
+                    self.status = Text::from(format!(
                         "{} loaded: {} ({})",
                         deck_label(deck),
                         name,
                         format_time(self.deck_durations[deck])
-                    );
+                    ));
                 }
                 changed = true;
             }
             if let Some((request, error)) = self.engine.take_deck_load_failure(deck) {
                 let message = format!("Could not load that file on {}: {error}", deck_label(deck));
-                self.status = message.clone();
+                self.status = Text::from(message.clone());
                 self.deck_last_load_error[deck] = Some(error);
                 // The file may be gone. The check runs on its own thread.
                 self.start_file_check();
@@ -8763,7 +8835,7 @@ impl State {
         let _ = crate_marked;
         let job = LibraryJob::Loaded(deck, request, path);
         if let Err(error) = self.persistence.send(job) {
-            self.status = error;
+            self.status = Text::from(error);
         }
         let swap_ms = swap_started.elapsed().as_secs_f64() * 1000.0;
         if swap_ms > 16.0 {
@@ -8863,20 +8935,20 @@ impl State {
                         self.load_virtual_neighbor_for(deck, id);
                     }
                     None => {
-                        self.status = format!(
+                        self.status = Text::from(format!(
                             "Auto-next: no playable imported track follows on {}.",
                             deck_label(deck)
-                        );
+                        ));
                     }
                 }
                 changed = true;
                 continue;
             }
             if self.crate_for(deck).entries.is_empty() {
-                self.status = format!(
+                self.status = Text::from(format!(
                     "Auto-next: crate {} is empty.",
                     if deck == 0 { "A" } else { "B" }
-                );
+                ));
             } else {
                 let (base, len) = {
                     let list = self.crate_for(deck);
@@ -9045,13 +9117,15 @@ impl State {
             self.phones_output_devices = self.engine.phones_output_devices();
             self.main_ch34_available = self.engine.main_supports_ch34();
             self.output_status = selection.note;
-            self.status = failure.message();
-            if failure.pauses_transport() {
-                self.status
-                    .insert_str(0, "OUTPUT LOST / Playback paused — ");
-                self.status.push_str("; ");
-                self.status.push_str(&self.output_status);
-            }
+            self.status = if failure.pauses_transport() {
+                say!(
+                    TextKey::StatusOutputLost,
+                    failure.message(),
+                    &self.output_status
+                )
+            } else {
+                failure.message().into()
+            };
             changed = true;
         } else {
             changed |= self.follow_output_devices();
@@ -9074,11 +9148,11 @@ impl State {
                     let deck_name = deck_label(deck);
                     let awaits_return =
                         self.deck_source_live(deck) || self.settings.dvs[deck].mode != DvsMode::Int;
-                    self.status = if awaits_return {
+                    self.status = Text::from(if awaits_return {
                         format!("{deck_name} {failure}. It comes back when you plug it in.")
                     } else {
                         format!("{deck_name} {failure}; switched to FILE.")
-                    };
+                    });
                     self.deck_input_status[deck] = failure;
                     changed = true;
                 } else {
@@ -9092,7 +9166,8 @@ impl State {
                         && awaits_return
                         && let Some(device) = self.deck_input_status[deck].device()
                     {
-                        self.status = format!("{} input is back: {device}.", deck_label(deck));
+                        self.status =
+                            Text::from(format!("{} input is back: {device}.", deck_label(deck)));
                     }
                 }
                 changed |= self.follow_deck_source(deck);
@@ -9920,10 +9995,13 @@ fn stop_latched_fx(params: &ParamStore) {
     params.set_bool(ParamId::REVERB_PUNCH, false);
 }
 
+#[cfg(test)]
 const CLOSE_CAPTURING: &str =
     "A recording is running. SLKTR stops it, keeps it and offers it at the next start.";
+#[cfg(test)]
 const CLOSE_UNSAVED: &str =
     "A recording is not saved. SLKTR keeps it and offers it at the next start.";
+#[cfg(test)]
 const CLOSE_EXPORTING: &str = "An export is running. Closing cancels it. SLKTR keeps the original recording and offers it at the next start.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9948,6 +10026,7 @@ impl CloseRecordingState {
 /// Lists what would be interrupted by closing. Recording wording is explicit: an active
 /// capture is stopped; a take that is not saved stays on disk for the next start.
 fn close_activity_reasons_for(
+    locale: Locale,
     playing: [bool; 2],
     live: [bool; 2],
     looping_pads: bool,
@@ -9955,39 +10034,39 @@ fn close_activity_reasons_for(
 ) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     if playing[0] {
-        reasons.push("Deck A is playing.");
+        reasons.push(TextKey::ConfirmExitDeckA.text(locale));
     }
     if playing[1] {
-        reasons.push("Deck B is playing.");
+        reasons.push(TextKey::ConfirmExitDeckB.text(locale));
     }
     if live[0] {
-        reasons.push("Deck A live input is active.");
+        reasons.push(TextKey::ConfirmExitLiveA.text(locale));
     }
     if live[1] {
-        reasons.push("Deck B live input is active.");
+        reasons.push(TextKey::ConfirmExitLiveB.text(locale));
     }
     if looping_pads {
-        reasons.push("Sampler loops are playing.");
+        reasons.push(TextKey::ConfirmExitSampler.text(locale));
     }
     match recording {
         CloseRecordingState::Idle => {}
         CloseRecordingState::Capturing => {
-            reasons.push(CLOSE_CAPTURING);
+            reasons.push(TextKey::ConfirmExitCapturing.text(locale));
         }
         CloseRecordingState::Unsaved => {
-            reasons.push(CLOSE_UNSAVED);
+            reasons.push(TextKey::ConfirmExitUnsaved.text(locale));
         }
         CloseRecordingState::Exporting => {
-            reasons.push(CLOSE_EXPORTING);
+            reasons.push(TextKey::ConfirmExitExporting.text(locale));
         }
     }
     reasons
 }
 
 /// Clean status line or interrupted-activity lines for the custom exit confirm modal.
-pub(crate) fn exit_confirm_detail(reasons: &[&'static str]) -> String {
+pub(crate) fn exit_confirm_detail(locale: Locale, reasons: &[&'static str]) -> String {
     if reasons.is_empty() {
-        EXIT_CONFIRM_CLEAN.to_owned()
+        TextKey::ConfirmExitClean.text(locale).to_owned()
     } else {
         reasons.join("\n")
     }
@@ -10249,11 +10328,15 @@ fn apply_sample_stage_env(state: &mut State) {
                 Ok(()) => {
                     state.sample_kit = Some(index);
                     state.custom_sample_kit_name = None;
-                    state.status = format!("Loaded {label} · {PAD_COUNT} pads");
+                    state.status = Text::from(format!("Loaded {label} · {PAD_COUNT} pads"));
                 }
-                Err(error) => state.status = format!("Could not load sample preset: {error}"),
+                Err(error) => {
+                    state.status = Text::from(format!("Could not load sample preset: {error}"))
+                }
             },
-            Err(error) => state.status = format!("Could not load sample preset: {error}"),
+            Err(error) => {
+                state.status = Text::from(format!("Could not load sample preset: {error}"))
+            }
         }
     }
     #[cfg(debug_assertions)]
@@ -11078,7 +11161,7 @@ mod tests {
         assert!(
             state.analysis_progress().done > 0 || analysis_progressed,
             "bulk analysis neither reported progress nor completed (status: {})",
-            state.status
+            state.status.en()
         );
         let start = Instant::now();
         state.library_action(CancelAnalysis);
@@ -11525,7 +11608,8 @@ mod tests {
                     ));
                 }
                 assert_eq!(
-                    state.status, "Deck B band kills are hidden in 1-Deck mode.",
+                    state.status.en(),
+                    "Deck B band kills are hidden in 1-Deck mode.",
                     "keys 5-8 report the guard instead of touching deck kills"
                 );
                 for deck in 0..2 {
@@ -11545,13 +11629,14 @@ mod tests {
         // Close guard is quiet when idle and lists every active source.
         {
             let idle = close_activity_reasons_for(
+                Locale::En,
                 [false; 2],
                 [false; 2],
                 false,
                 CloseRecordingState::Idle,
             );
             assert!(idle.is_empty());
-            assert_eq!(exit_confirm_detail(&idle), EXIT_CONFIRM_CLEAN);
+            assert_eq!(exit_confirm_detail(Locale::En, &idle), EXIT_CONFIRM_CLEAN);
 
             let cases = [
                 (
@@ -11591,15 +11676,17 @@ mod tests {
                 ),
             ];
             for (playing, live, loops, recording, expected) in cases {
-                let reasons = close_activity_reasons_for(playing, live, loops, recording);
+                let reasons =
+                    close_activity_reasons_for(Locale::En, playing, live, loops, recording);
                 assert_eq!(reasons, vec![expected]);
-                let detail = exit_confirm_detail(&reasons);
+                let detail = exit_confirm_detail(Locale::En, &reasons);
                 assert_eq!(detail, expected);
                 assert_ne!(detail, EXIT_CONFIRM_CLEAN);
             }
 
             // Recording wording is explicit and distinct between active capture and unsaved take.
             let capturing = close_activity_reasons_for(
+                Locale::En,
                 [false; 2],
                 [false; 2],
                 false,
@@ -11607,6 +11694,7 @@ mod tests {
             );
             assert_eq!(capturing, [CLOSE_CAPTURING]);
             let unsaved = close_activity_reasons_for(
+                Locale::En,
                 [false; 2],
                 [false; 2],
                 false,
@@ -11626,16 +11714,19 @@ mod tests {
             for ui in [RecordingUi::Finishing, RecordingUi::Pending(1)] {
                 let state = CloseRecordingState::from_ui(&ui);
                 assert_eq!(state, CloseRecordingState::Unsaved);
-                let reasons = close_activity_reasons_for([false; 2], [false; 2], false, state);
+                let reasons =
+                    close_activity_reasons_for(Locale::En, [false; 2], [false; 2], false, state);
                 assert_eq!(reasons, vec![CLOSE_UNSAVED]);
             }
 
             let exporting = CloseRecordingState::from_ui(&RecordingUi::Exporting(1));
-            let reasons = close_activity_reasons_for([false; 2], [false; 2], false, exporting);
+            let reasons =
+                close_activity_reasons_for(Locale::En, [false; 2], [false; 2], false, exporting);
             assert_eq!(reasons, [CLOSE_EXPORTING]);
 
             // Combined: every active reason appears in one dialog body.
             let combined = close_activity_reasons_for(
+                Locale::En,
                 [true, true],
                 [true, true],
                 true,
@@ -11655,7 +11746,7 @@ mod tests {
                     "missing {expected}: {combined:?}"
                 );
             }
-            let detail = exit_confirm_detail(&combined);
+            let detail = exit_confirm_detail(Locale::En, &combined);
             assert_eq!(detail.lines().count(), 6);
             assert!(detail.contains(CLOSE_CAPTURING));
         }
@@ -12184,7 +12275,7 @@ mod tests {
             state.handle_manual_crossfader_touch();
             assert!(!state.autodj.is_transitioning());
             assert!(!state.autodj_visual_state().auto_owns_crossfader);
-            assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
+            assert_eq!(state.status.en(), "AUTO: MANUAL TAKEOVER");
             assert_eq!(
                 state.autodj.footer_status(&state),
                 Some(("AUTO: MANUAL TAKEOVER".to_owned(), true))
@@ -12236,7 +12327,7 @@ mod tests {
                 Dispatch::Handled
             ));
             assert!(!state.autodj_visual_state().auto_owns_crossfader);
-            assert_eq!(state.status, "AUTO: MANUAL TAKEOVER");
+            assert_eq!(state.status.en(), "AUTO: MANUAL TAKEOVER");
 
             // 6) Track without BPM/beatgrid fires immediately with zero downbeat wait.
             state.analysis_cache.clear();
@@ -12312,9 +12403,9 @@ mod tests {
             state.status.clear();
             state.start_auto_crossfade(1.0);
             assert!(
-                state.status.starts_with("MIX:") && !state.status.trim().is_empty(),
+                state.status.en().starts_with("MIX:") && !state.status.is_empty(),
                 "rejected MIX trigger must publish a status reason, got {:?}",
-                state.status
+                state.status.en()
             );
             assert!(
                 state.autodj.is_transitioning(),
@@ -13216,7 +13307,7 @@ mod tests {
             state.params.set(ParamId::CROSSFADER, 0.8);
             state.toggle_auto_dj();
             assert!(state.autodj.config.auto_enabled);
-            assert_eq!(state.status, "AutoDJ: ON.");
+            assert_eq!(state.status.en(), "AutoDJ: ON.");
             let visual = state.cached_autodj_visual();
             assert!(visual.auto_owns_crossfader);
             assert_eq!(
@@ -13243,12 +13334,12 @@ mod tests {
             );
             wait_for_library_job(&mut state);
             assert!(
-                state.status.contains("Loading")
-                    && state.status.contains("added 2 more to library")
-                    && state.status.contains("1 file(s) not found")
-                    && state.status.contains("ignored 1 unsupported"),
+                state.status.en().contains("Loading")
+                    && state.status.en().contains("added 2 more to library")
+                    && state.status.en().contains("1 file(s) not found")
+                    && state.status.en().contains("ignored 1 unsupported"),
                 "{}",
-                state.status
+                state.status.en()
             );
             assert!(files[..3].iter().all(|path| library_has(&state, path)));
             assert!(!library_has(&state, &gone));
@@ -13270,9 +13361,9 @@ mod tests {
                 Some(&files[3])
             );
             assert!(
-                state.status.starts_with("Confirm to load"),
+                state.status.en().starts_with("Confirm to load"),
                 "{}",
-                state.status
+                state.status.en()
             );
             assert_eq!(state.deck_track_paths[1].as_ref(), Some(&files[0]));
             assert!(library_has(&state, &files[3]));
@@ -13291,11 +13382,11 @@ mod tests {
                 state.handle_file_drop(target.clone(), std::slice::from_ref(&text));
                 assert!(!state.drag_hover.any());
                 assert!(
-                    state.status.starts_with("Can't drop notes.txt on ")
-                        && state.status.contains(&target_label(target))
-                        && state.status.contains(SUPPORTED_AUDIO_LABEL),
+                    state.status.en().starts_with("Can't drop notes.txt on ")
+                        && state.status.en().contains(&target_label(target))
+                        && state.status.en().contains(SUPPORTED_AUDIO_LABEL),
                     "{}",
-                    state.status
+                    state.status.en()
                 );
             }
             assert_eq!(state.library.entries.len(), tracks);
@@ -13331,10 +13422,10 @@ mod tests {
             assert!(state.library.custom_crates[0].tracks.is_empty());
             assert!(state.library.prepare.is_empty());
             assert!(
-                state.status.contains("added 2 track(s)")
-                    && state.status.contains("ignored 1 unsupported"),
+                state.status.en().contains("added 2 track(s)")
+                    && state.status.en().contains("ignored 1 unsupported"),
                 "{}",
-                state.status
+                state.status.en()
             );
 
             // A named crate gets its tracks, and so does the library.
@@ -13349,9 +13440,12 @@ mod tests {
             wait_for_library_job(&mut state);
             assert_eq!(state.library.custom_crates[0].tracks, files[1..4]);
             assert!(
-                state.status.contains("added 1 track(s) · 1 already there"),
+                state
+                    .status
+                    .en()
+                    .contains("added 1 track(s) · 1 already there"),
                 "{}",
-                state.status
+                state.status.en()
             );
 
             // The queue appends in order, once.
@@ -13361,18 +13455,18 @@ mod tests {
             wait_for_library_job(&mut state);
             assert_eq!(state.library.prepare, files[3..5]);
             assert!(
-                state.status.contains("2 already queued"),
+                state.status.en().contains("2 already queued"),
                 "{}",
-                state.status
+                state.status.en()
             );
             assert!(library_has(&state, &files[4]));
 
             // A crate deleted mid-drag still leaves the files in the library.
             state.handle_file_drop(DropTarget::UserCrate("Gone".into()), &files[..1]);
             assert!(
-                state.status.contains("no longer exists"),
+                state.status.en().contains("no longer exists"),
                 "{}",
-                state.status
+                state.status.en()
             );
 
             // In-app track drags add once.
@@ -13381,9 +13475,9 @@ mod tests {
                 title: "track-0".into(),
             };
             state.handle_track_drop(drag(), TrackDropTarget::UserCrate("Set".into()));
-            assert_eq!(state.status, "Added 'track-0' to crate 'Set'");
+            assert_eq!(state.status.en(), "Added 'track-0' to crate 'Set'");
             state.handle_track_drop(drag(), TrackDropTarget::UserCrate("Set".into()));
-            assert_eq!(state.status, "Already in crate 'Set'");
+            assert_eq!(state.status.en(), "Already in crate 'Set'");
             assert_eq!(state.library.custom_crates[0].tracks.len(), 4);
 
             // A folder joins the crate when its background scan ends.
@@ -13614,7 +13708,8 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    state.status, "sentinel status",
+                    state.status.en(),
+                    "sentinel status",
                     "modal key press must not run a deck transport or pad action"
                 );
                 assert!(!state.engine.is_playing_deck(0) && !state.deck_playing[0]);
@@ -13819,7 +13914,7 @@ mod tests {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
                 "{}",
-                state.status
+                state.status.en()
             );
             state.poll_library_io();
             std::thread::sleep(Duration::from_millis(1));

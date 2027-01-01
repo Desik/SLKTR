@@ -278,6 +278,56 @@ fn slktr_ui_has_zero_slktr_dependencies() {
 }
 
 #[test]
+fn every_text_key_has_two_usable_translations_and_a_reference() {
+    use slktr_core::i18n::TextKey;
+    use slktr_core::tooltips::Locale;
+    use std::collections::HashSet;
+
+    fn placeholders(template: &str) -> Vec<usize> {
+        let mut indices: Vec<_> = template
+            .split('{')
+            .skip(1)
+            .map(|part| {
+                let (index, _) = part
+                    .split_once('}')
+                    .expect("placeholder has a closing brace");
+                index.parse().expect("placeholder index is a number")
+            })
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    let mut referenced = HashSet::new();
+    visit_rs_files(
+        &app_root().join("crates/slktr-app/src"),
+        &mut |_, source| {
+            for (index, prefix) in source.match_indices("TextKey::") {
+                let name: String = source[index + prefix.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                referenced.insert(name);
+            }
+        },
+    );
+
+    for &key in TextKey::ALL {
+        let en = key.text(Locale::En);
+        let es = key.text(Locale::Es);
+        assert!(!en.trim().is_empty() && !es.trim().is_empty(), "{key:?}");
+        let slots = placeholders(en);
+        assert_eq!(slots, placeholders(es), "{key:?}");
+        assert!(slots.iter().copied().eq(0..slots.len()), "{key:?}");
+        assert!(
+            referenced.contains(&format!("{key:?}")),
+            "{key:?} is unused"
+        );
+    }
+}
+
+#[test]
 fn every_tooltip_has_text_and_falls_back_to_english() {
     use slktr_core::tooltips::{Locale, TooltipId, tooltip_for};
 

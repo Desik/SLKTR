@@ -1,52 +1,16 @@
 //! Hover tooltips: a mix-friendly delay, immediate dismissal on any input, and a passive card
 //! drawn above everything that never takes pointer events.
 
-use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use rune::{BoolHandler, Cursor, El, PointerEvent, PointerHandler, WheelHandler, col, el, row};
 use slktr_core::actions::{ActionId, KeybindMap};
+use slktr_core::i18n::TextKey;
+pub(crate) use slktr_core::i18n::{Text, tr};
 use slktr_core::tooltips::{Locale, TooltipId, TooltipMode, tooltip_for};
 
 use super::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
 use crate::State;
-
-/// Tooltip text that is not in the [`TooltipId`] registry: a translated pair from [`tr`], or data
-/// such as a track or device name, which reads the same in every language.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Text {
-    en: Cow<'static, str>,
-    es: Cow<'static, str>,
-}
-
-impl Text {
-    fn get(&self, locale: Locale) -> &str {
-        match locale {
-            Locale::En => &self.en,
-            Locale::Es => &self.es,
-        }
-    }
-}
-
-/// English and Spanish tooltip text, picked when the card is drawn.
-pub(crate) fn tr(en: impl Into<Cow<'static, str>>, es: impl Into<Cow<'static, str>>) -> Text {
-    Text {
-        en: en.into(),
-        es: es.into(),
-    }
-}
-
-impl From<String> for Text {
-    fn from(data: String) -> Self {
-        tr(data.clone(), data)
-    }
-}
-
-impl From<&str> for Text {
-    fn from(data: &str) -> Self {
-        data.to_owned().into()
-    }
-}
 
 /// What a hovered control wants to say.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -572,9 +536,16 @@ fn attach(element: El, target: TooltipTarget) -> El {
 
 /// `TOOLTIPS  DETAILED | SIMPLE | OFF`, for the General section of the main menu.
 pub(crate) fn tooltip_mode_row(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let current = state.settings.tooltip_mode;
     let pills = TooltipMode::ALL.map(|mode| {
         let active = mode == current;
+        let name = match mode {
+            TooltipMode::Detailed => TextKey::TooltipDetailed,
+            TooltipMode::Simple => TextKey::TooltipSimple,
+            TooltipMode::Off => TextKey::SwitchOff,
+        }
+        .text(locale);
         row()
             .key(match mode {
                 TooltipMode::Detailed => "tooltip-mode-detailed",
@@ -582,7 +553,7 @@ pub(crate) fn tooltip_mode_row(state: &State, p: &Palette) -> El {
                 TooltipMode::Off => "tooltip-mode-off",
             })
             .role("button")
-            .label(mode.label())
+            .label(name)
             .checked(active)
             .focusable(true)
             .h(20.0)
@@ -595,7 +566,7 @@ pub(crate) fn tooltip_mode_row(state: &State, p: &Palette) -> El {
             .cursor(Cursor::Pointer)
             .on_press(move |state: &mut State| state.set_tooltip_mode(mode))
             .child(label(
-                mode.label(),
+                name,
                 TYPE_META,
                 800.0,
                 if active { p.ink } else { p.muted },
@@ -610,9 +581,14 @@ pub(crate) fn tooltip_mode_row(state: &State, p: &Palette) -> El {
         .gap(4.0)
         .items_center()
         .child(
-            label("TOOLTIPS", TYPE_BUTTON_SMALL, 700.0, p.ink)
-                .grow(1.0)
-                .min_w(0.0),
+            label(
+                TextKey::TooltipModeLabel.text(locale),
+                TYPE_BUTTON_SMALL,
+                700.0,
+                p.ink,
+            )
+            .grow(1.0)
+            .min_w(0.0),
         )
         .children(pills)
 }

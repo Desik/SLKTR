@@ -6,6 +6,7 @@
 
 use super::*;
 use rune::PhysicalKeyCode;
+use slktr_core::i18n::Text;
 
 /// A control that is on only while something holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,10 +294,10 @@ impl State {
             }
             LearnTarget::Action(action) => {
                 if self.learn.arm_action(action) {
-                    self.status = format!(
+                    self.status = Text::from(format!(
                         "MIDI learn: {} armed. Send a Note On or CC.",
                         action_label(action)
-                    );
+                    ));
                     return;
                 }
             }

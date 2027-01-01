@@ -15,6 +15,7 @@ use crate::params::{ParamId, format_gain_db};
 use crate::{DropdownId, State};
 use rune::{Color, Cursor, Drag, El, Live, col, el, row};
 use slktr_core::actions::ActionId;
+use slktr_core::i18n::Text;
 use slktr_core::tooltips::TooltipId;
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use std::path::PathBuf;
@@ -303,7 +304,7 @@ fn sample_pad(state: &State, index: usize) -> El {
         .on_secondary_press(
             move |state: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
                 state.select_pad(index);
-                state.status = format!("Editing pad {:02}.", index + 1);
+                state.status = Text::from(format!("Editing pad {:02}.", index + 1));
             },
         )
         .learn_arm(state, MidiAction::TriggerPad(index))

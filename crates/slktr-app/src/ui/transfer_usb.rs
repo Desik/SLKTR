@@ -97,8 +97,8 @@ fn changed_box(state: &State, look: Look, shown: &UsbShown) -> El {
     let keep = choice(
         p,
         "usb-keep-lists".into(),
-        look.t("KEEP THEM", "CONSERVAR"),
-        look.t("Lists on the drive", "Listas en la unidad"),
+        TextKey::TransferKeepThem.text(look.locale),
+        TextKey::TransferListsOnTheDrive.text(look.locale),
         !usb.replace_lists,
         false,
     )
@@ -106,8 +106,8 @@ fn changed_box(state: &State, look: Look, shown: &UsbShown) -> El {
     let replace = choice(
         p,
         "usb-replace-lists".into(),
-        look.t("REPLACE", "REEMPLAZAR"),
-        look.t("Lists on the drive", "Listas en la unidad"),
+        TextKey::TransferReplace.text(look.locale),
+        TextKey::TransferListsOnTheDrive.text(look.locale),
         usb.replace_lists,
         false,
     )
@@ -127,7 +127,7 @@ fn space_block(look: Look, shown: &UsbShown) -> El {
         (
             format!(
                 "{} {}",
-                look.t("Needs", "Necesita"),
+                TextKey::TransferNeeds.text(look.locale),
                 words::bytes(look.locale, shown.needed)
             ),
             p.green,
@@ -148,7 +148,7 @@ fn space_block(look: Look, shown: &UsbShown) -> El {
     let right = format!(
         "{} {}",
         words::bytes(look.locale, shown.free),
-        look.t("free", "libres")
+        TextKey::TransferFree.text(look.locale)
     );
     let size = shown.drive.size.max(1) as f32;
     let used = (shown.drive.size.saturating_sub(shown.drive.free) as f32 / size).clamp(0.0, 1.0);
@@ -201,17 +201,17 @@ fn checks(state: &State, look: Look) -> (El, f32) {
     let p = look.p;
     let usb = &state.transfer.usb;
     let mut height = 29.0;
-    let mut page =
-        col()
-            .w_full()
-            .shrink_by(0.0)
-            .child(heading(p, look.t("CHECK", "COMPROBACIÓN"), None));
+    let mut page = col().w_full().shrink_by(0.0).child(heading(
+        p,
+        TextKey::TransferCheck.text(look.locale),
+        None,
+    ));
     match &usb.plan {
         UsbPlanState::Waiting => {
             height += 22.0;
             page = page.child(
                 label(
-                    look.t("Checking…", "Comprobando…"),
+                    TextKey::TransferChecking2.text(look.locale),
                     TYPE_BUTTON_SMALL,
                     500.0,
                     p.muted,
@@ -235,7 +235,7 @@ fn checks(state: &State, look: Look) -> (El, f32) {
                 look,
                 "usb-open-new",
                 shown.new,
-                look.t("new", "nuevas"),
+                TextKey::TransferNew.text(look.locale),
                 p.green,
                 UsbPage::New,
             )];
@@ -244,7 +244,7 @@ fn checks(state: &State, look: Look) -> (El, f32) {
                     look,
                     "usb-open-unchanged",
                     shown.unchanged,
-                    look.t("unchanged", "sin cambios"),
+                    TextKey::TransferUnchanged.text(look.locale),
                     p.muted,
                     UsbPage::Unchanged,
                 ));
@@ -254,7 +254,7 @@ fn checks(state: &State, look: Look) -> (El, f32) {
                     look,
                     "usb-open-names",
                     shown.renamed,
-                    look.t("names changed", "nombres cambiados"),
+                    TextKey::TransferNamesChanged.text(look.locale),
                     p.ink,
                     UsbPage::Names,
                 ));
@@ -266,7 +266,7 @@ fn checks(state: &State, look: Look) -> (El, f32) {
                     look,
                     "usb-open-changed",
                     shown.changed,
-                    look.t("changed on the drive", "cambiadas en la unidad"),
+                    TextKey::TransferChangedOnTheDrive.text(look.locale),
                     p.amber,
                     UsbPage::Changed,
                 ));
@@ -276,7 +276,7 @@ fn checks(state: &State, look: Look) -> (El, f32) {
                     look,
                     "usb-open-newer",
                     shown.newer,
-                    look.t("for newer players only", "solo equipos nuevos"),
+                    TextKey::TransferForNewerPlayersOnly.text(look.locale),
                     p.amber,
                     UsbPage::Newer,
                 ));
@@ -286,7 +286,7 @@ fn checks(state: &State, look: Look) -> (El, f32) {
                     look,
                     "usb-open-missing",
                     shown.missing_total(),
-                    look.t("missing files", "sin archivo"),
+                    TextKey::TransferMissingFiles.text(look.locale),
                     p.amber,
                     UsbPage::Missing,
                 ));
@@ -324,7 +324,7 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
         DriveList::Loading => {
             let body = page.child(rule(p).mt(5.0)).child(centered(
                 look,
-                look.t("Looking for drives…", "Buscando unidades…"),
+                TextKey::TransferLookingForDrives.text(look.locale),
                 "",
             ));
             return tall(state, &state.transfer.page_scroll, 120.0, body);
@@ -332,10 +332,7 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
         DriveList::Failed(error) => {
             let body = page.child(rule(p).mt(5.0)).child(centered(
                 look,
-                look.t(
-                    "Could not ask the system for its drives.",
-                    "No se pudo preguntar al sistema por sus unidades.",
-                ),
+                TextKey::TransferCouldNotAskTheSystemForIts.text(look.locale),
                 error,
             ));
             return tall(state, &state.transfer.page_scroll, 120.0, body);
@@ -343,11 +340,8 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
         DriveList::Ready(drives) if drives.is_empty() => {
             let body = page.child(rule(p).mt(5.0)).child(centered(
                 look,
-                look.t("No USB drive found", "No se encontró ninguna unidad USB"),
-                look.t(
-                    "Connect one and search again.",
-                    "Conecta una y busca de nuevo.",
-                ),
+                TextKey::TransferNoUsbDriveFound.text(look.locale),
+                TextKey::TransferConnectOneAndSearchAgain.text(look.locale),
             ));
             return tall(state, &state.transfer.page_scroll, 120.0, body);
         }
@@ -384,7 +378,7 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
             p,
             format!("transfer-everything-{everything}"),
             caption,
-            look.t("What to export", "Qué exportar"),
+            TextKey::TransferWhatToExport.text(look.locale),
             export.everything == everything,
             false,
         )
@@ -394,10 +388,10 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
     };
     page = page.child(usb_line(
         p,
-        look.t("What to export", "Qué exportar"),
+        TextKey::TransferWhatToExport.text(look.locale),
         choices([
-            what(look.t("EVERYTHING", "TODO"), true),
-            what(look.t("CHOOSE CRATES", "ELEGIR CRATES"), false),
+            what(TextKey::TransferEverything.text(look.locale), true),
+            what(TextKey::TransferChooseCrates.text(look.locale), false),
         ])
         .tooltip(TooltipId::TransferWhat),
         Some((&amount, p.muted)),
@@ -422,7 +416,7 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
                 p,
                 format!("usb-drive-{index}"),
                 &caption,
-                look.t("Drive", "Unidad"),
+                TextKey::TransferDrive.text(look.locale),
                 on,
                 false,
             )
@@ -436,7 +430,7 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
     let search = small_button(
         p,
         "usb-search".into(),
-        look.t("SEARCH AGAIN", "BUSCAR DE NUEVO"),
+        TextKey::TransferSearchAgain.text(look.locale),
         Tone::Plain,
     )
     .on_press(|state: &mut State| state.usb_refresh_drives());
@@ -448,10 +442,15 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
             .shrink_by(0.0)
             .items_center()
             .child(
-                label(look.t("Drive", "Unidad"), TYPE_BUTTON_SMALL, 500.0, p.muted)
-                    .w(NAME_W)
-                    .min_w(NAME_W)
-                    .shrink_by(0.0),
+                label(
+                    TextKey::TransferDrive.text(look.locale),
+                    TYPE_BUTTON_SMALL,
+                    500.0,
+                    p.muted,
+                )
+                .w(NAME_W)
+                .min_w(NAME_W)
+                .shrink_by(0.0),
             )
             .child(
                 row()
@@ -519,14 +518,14 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
     };
     page = page.child(usb_line(
         p,
-        look.t("Lists for", "Listas para"),
+        TextKey::TransferListsFor.text(look.locale),
         choices([
             list_choice(CoreList::Rekordbox, "REKORDBOX XML", "rekordbox"),
             list_choice(CoreList::Serato, "SERATO", "serato"),
             list_choice(CoreList::EngineDj, "ENGINE DJ", "engine-dj"),
         ]),
         Some((
-            look.t("M3U8 is always included.", "M3U8 se incluye siempre."),
+            TextKey::TransferM3U8IsAlwaysIncluded.text(look.locale),
             p.muted,
         )),
     ));
@@ -561,10 +560,7 @@ pub(super) fn export_page(state: &State, look: Look) -> El {
             page = page.child(amber_box(
                 p,
                 "usb-pioneer",
-                look.t(
-                    "Rekordbox USB library found. It stays as it is.",
-                    "Hay una biblioteca USB de Rekordbox. No se toca.",
-                ),
+                TextKey::TransferRekordboxUsbLibraryFoundItStaysAs.text(look.locale),
                 None,
             ));
         }
@@ -591,7 +587,7 @@ pub(super) fn export_footer(state: &State, look: Look) -> El {
         let search = button(
             p,
             "usb-search-footer",
-            look.t("SEARCH AGAIN", "BUSCAR DE NUEVO"),
+            TextKey::TransferSearchAgain.text(look.locale),
             Tone::Primary,
         )
         .autofocus()
@@ -611,7 +607,8 @@ pub(super) fn export_footer(state: &State, look: Look) -> El {
         (notice.clone(), p.amber)
     } else if export.nothing_chosen() {
         (
-            look.t("Choose at least one crate.", "Elige al menos un crate.")
+            TextKey::TransferChooseAtLeastOneCrate
+                .text(look.locale)
                 .to_owned(),
             p.amber,
         )
@@ -619,22 +616,21 @@ pub(super) fn export_footer(state: &State, look: Look) -> El {
         (error.clone(), p.amber)
     } else if ready.is_some_and(|ready| !ready.shown.fits) {
         (
-            look.t(
-                "Choose fewer crates, or another drive.",
-                "Elige menos crates u otra unidad.",
-            )
-            .to_owned(),
+            TextKey::TransferChooseFewerCratesOrAnotherDrive
+                .text(look.locale)
+                .to_owned(),
             p.amber,
         )
     } else if ready.is_none() {
-        (look.t("Checking…", "Comprobando…").to_owned(), p.muted)
+        (
+            TextKey::TransferChecking2.text(look.locale).to_owned(),
+            p.muted,
+        )
     } else {
         (
-            look.t(
-                "SLKTR deletes nothing on the drive.",
-                "SLKTR no borra nada de la unidad.",
-            )
-            .to_owned(),
+            TextKey::TransferSlktrDeletesNothingOnTheDrive
+                .text(look.locale)
+                .to_owned(),
             p.muted,
         )
     };
@@ -642,7 +638,7 @@ pub(super) fn export_footer(state: &State, look: Look) -> El {
         .selected_drive()
         .map(words::drive_place)
         .unwrap_or_default();
-    let caption = format!("{} {place}", look.t("COPY TO", "COPIAR A"));
+    let caption = format!("{} {place}", TextKey::TransferCopyTo.text(look.locale));
     let can = ready.is_some_and(|ready| ready.shown.fits && (ready.plan.is_some() || ready.staged));
     let go = button(p, "usb-copy", &caption, Tone::Primary).tooltip(TooltipId::TransferExport);
     let go = if can {
@@ -672,16 +668,13 @@ fn rows_of(shown: &UsbShown, page: UsbPage) -> usize {
 
 pub(super) fn list_title(look: Look, page: UsbPage) -> String {
     match page {
-        UsbPage::New => look.t("NEW TRACKS", "PISTAS NUEVAS"),
-        UsbPage::Unchanged => look.t("UNCHANGED TRACKS", "PISTAS SIN CAMBIOS"),
-        UsbPage::Names => look.t(
-            "NAMES CHANGED ON THE DRIVE",
-            "NOMBRES CAMBIADOS EN LA UNIDAD",
-        ),
-        UsbPage::Newer => look.t("FOR NEWER PLAYERS ONLY", "SOLO EQUIPOS NUEVOS"),
-        UsbPage::Missing => look.t("MISSING FILES", "ARCHIVOS QUE FALTAN"),
-        UsbPage::Changed => look.t("CHANGED ON THE DRIVE", "CAMBIADAS EN LA UNIDAD"),
-        UsbPage::Main => look.t("USB DRIVE", "UNIDAD USB"),
+        UsbPage::New => TextKey::TransferNewTracks.text(look.locale),
+        UsbPage::Unchanged => TextKey::TransferUnchangedTracks.text(look.locale),
+        UsbPage::Names => TextKey::TransferNamesChangedOnTheDrive.text(look.locale),
+        UsbPage::Newer => TextKey::TransferForNewerPlayersOnly2.text(look.locale),
+        UsbPage::Missing => TextKey::TransferMissingFiles3.text(look.locale),
+        UsbPage::Changed => TextKey::TransferChangedOnTheDrive2.text(look.locale),
+        UsbPage::Main => TextKey::TransferUsbDrive.text(look.locale),
     }
     .to_owned()
 }
@@ -757,9 +750,9 @@ fn page_key(page: UsbPage) -> &'static str {
 
 fn right_heading(look: Look, page: UsbPage) -> &'static str {
     match page {
-        UsbPage::Names => look.t("NAME ON THE DRIVE", "NOMBRE EN LA UNIDAD"),
-        UsbPage::Newer | UsbPage::Missing => look.t("WHY", "POR QUÉ"),
-        _ => look.t("FILE ON THE DRIVE", "ARCHIVO EN LA UNIDAD"),
+        UsbPage::Names => TextKey::TransferNameOnTheDrive.text(look.locale),
+        UsbPage::Newer | UsbPage::Missing => TextKey::TransferWhy.text(look.locale),
+        _ => TextKey::TransferFileOnTheDrive.text(look.locale),
     }
 }
 
@@ -892,16 +885,16 @@ pub(super) fn list_page(state: &State, look: Look, page: UsbPage) -> El {
     let shown = &ready.shown;
     let count = rows_of(shown, page);
     if count == 0 {
-        return col().w_full().pt(9.0).child(look.text(
-            look.t("Nothing here now.", "Ahora no hay nada aquí."),
-            p.muted,
-        ));
+        return col()
+            .w_full()
+            .pt(9.0)
+            .child(look.text(TextKey::TransferNothingHereNow.text(look.locale), p.muted));
     }
     let height = (count as f32).min(USB_ROWS_SHOWN) * USB_ROW_H;
     let list_key = page_key(page);
     let rows = col()
         .key(list_key)
-        .label("Tracks")
+        .label(TextKey::TransferTracksAccessible.text(look.locale))
         .focusable(true)
         .focus_border(p.focus_ring)
         .w_full()
@@ -931,9 +924,14 @@ pub(super) fn list_page(state: &State, look: Look, page: UsbPage) -> El {
                 .h(28.0)
                 .items_center()
                 .child(
-                    label(look.t("TRACK", "PISTA"), TYPE_META, 750.0, p.muted)
-                        .grow(1.0)
-                        .min_w(0.0),
+                    label(
+                        TextKey::TransferTrack.text(look.locale),
+                        TYPE_META,
+                        750.0,
+                        p.muted,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
                 )
                 .child(
                     label(right_heading(look, page), TYPE_META, 750.0, p.muted)
@@ -954,8 +952,8 @@ pub(super) fn list_page(state: &State, look: Look, page: UsbPage) -> El {
         let keep = choice(
             p,
             "usb-keep-tracks".into(),
-            look.t("KEEP THEM", "CONSERVAR"),
-            look.t("Copies on the drive", "Copias en la unidad"),
+            TextKey::TransferKeepThem.text(look.locale),
+            TextKey::TransferCopiesOnTheDrive.text(look.locale),
             !usb.replace_tracks,
             false,
         )
@@ -963,8 +961,8 @@ pub(super) fn list_page(state: &State, look: Look, page: UsbPage) -> El {
         let replace = choice(
             p,
             "usb-replace-tracks".into(),
-            look.t("REPLACE", "REEMPLAZAR"),
-            look.t("Copies on the drive", "Copias en la unidad"),
+            TextKey::TransferReplace.text(look.locale),
+            TextKey::TransferCopiesOnTheDrive.text(look.locale),
             usb.replace_tracks,
             false,
         )
@@ -972,10 +970,7 @@ pub(super) fn list_page(state: &State, look: Look, page: UsbPage) -> El {
         body = body.child(amber_box(
             p,
             "usb-changed-tracks",
-            look.t(
-                "Another program changed these copies on the drive.",
-                "Otro programa cambió estas copias en la unidad.",
-            ),
+            TextKey::TransferAnotherProgramChangedTheseCopiesOnThe.text(look.locale),
             Some(choices([keep, replace])),
         ));
     }
@@ -984,10 +979,7 @@ pub(super) fn list_page(state: &State, look: Look, page: UsbPage) -> El {
 
 pub(super) fn list_footer(look: Look, page: UsbPage) -> El {
     let note = if page == UsbPage::Newer {
-        look.t(
-            "Check the manual of your player.",
-            "Consulta el manual de tu equipo.",
-        )
+        TextKey::TransferCheckTheManualOfYourPlayer.text(look.locale)
     } else {
         ""
     };
@@ -1085,7 +1077,7 @@ pub(super) fn copying_page(state: &State, look: Look) -> El {
         format!(
             "{} {} {}",
             look.n(progress.done.min(progress.total)),
-            look.t("of", "de"),
+            TextKey::TransferOf.text(look.locale),
             look.n(progress.total)
         )
     };
@@ -1098,7 +1090,7 @@ pub(super) fn copying_page(state: &State, look: Look) -> El {
         look,
         m_mark,
         m_color,
-        look.t("Copy the music", "Copiar la música"),
+        TextKey::TransferCopyTheMusic.text(look.locale),
         &music_right,
         m_strong,
     ));
@@ -1124,7 +1116,7 @@ pub(super) fn copying_page(state: &State, look: Look) -> El {
             look,
             l_mark,
             l_color,
-            look.t("Write the lists", "Escribir las listas"),
+            TextKey::TransferWriteTheLists.text(look.locale),
             "",
             l_strong,
         ))
@@ -1135,7 +1127,7 @@ pub(super) fn copying_page(state: &State, look: Look) -> El {
                 .pb(7.0)
                 .items_center()
                 .child(label(
-                    look.t("Copying", "Copiando"),
+                    TextKey::TransferCopying2.text(look.locale),
                     TYPE_BUTTON,
                     750.0,
                     p.ink,
@@ -1159,7 +1151,7 @@ pub(super) fn copying_page(state: &State, look: Look) -> El {
         )
         .child(
             label(
-                look.t("Do not remove the drive.", "No quites la unidad."),
+                TextKey::TransferDoNotRemoveTheDrive.text(look.locale),
                 TYPE_BUTTON_SMALL,
                 600.0,
                 p.amber,
@@ -1174,15 +1166,12 @@ pub(super) fn copying_footer(state: &State, look: Look) -> El {
     let stopping = state.transfer.cancelling();
     let (note, color) = if stopping {
         (
-            look.t("Finishing this file…", "Terminando este archivo…"),
+            TextKey::TransferFinishingThisFile.text(look.locale),
             p.muted,
         )
     } else {
         (
-            look.t(
-                "HIDE lets you keep mixing.",
-                "OCULTAR te deja seguir mezclando.",
-            ),
+            TextKey::TransferHideLetsYouKeepMixing.text(look.locale),
             p.muted,
         )
     };
@@ -1201,7 +1190,7 @@ pub(super) fn copying_footer(state: &State, look: Look) -> El {
 // ── Results ───────────────────────────────────────────────────────────────────────────────
 
 pub(super) fn done_title(look: Look) -> String {
-    look.t("COPY COMPLETE", "COPIA COMPLETA").to_owned()
+    TextKey::TransferCopyComplete.text(look.locale).to_owned()
 }
 
 pub(super) fn done_about(look: Look, done: &UsbDone) -> String {
@@ -1231,7 +1220,7 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
     );
     page = page.child(file_row(
         p,
-        look.t("Music", "Música"),
+        TextKey::TransferMusic.text(look.locale),
         "✓",
         p.green,
         true,
@@ -1240,7 +1229,7 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
     if !done.failed.is_empty() {
         page = page.child(file_row(
             p,
-            look.t("Not copied", "No copiadas"),
+            TextKey::TransferNotCopied.text(look.locale),
             "!",
             p.amber,
             true,
@@ -1257,7 +1246,7 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
     if !list_parts.is_empty() {
         page = page.child(file_row(
             p,
-            look.t("Lists", "Listas"),
+            TextKey::TransferLists.text(look.locale),
             "✓",
             p.green,
             true,
@@ -1267,7 +1256,7 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
     if done.missing > 0 {
         page = page.child(file_row(
             p,
-            look.t("Missing files", "Archivos que faltan"),
+            TextKey::TransferMissingFiles2.text(look.locale),
             "!",
             p.amber,
             true,
@@ -1345,10 +1334,7 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
     if done.wrote(CoreList::Rekordbox) {
         notes = notes.child(
             label(
-                look.t(
-                    "In Rekordbox, import SLKTR\\rekordbox.xml first. Players do not read it.",
-                    "En Rekordbox, importa primero SLKTR\\rekordbox.xml. Los equipos no lo leen.",
-                ),
+                TextKey::TransferInRekordboxImportSlktrRekordboxXmlFirst.text(look.locale),
                 TYPE_BUTTON_SMALL,
                 600.0,
                 p.amber,
@@ -1377,10 +1363,7 @@ pub(super) fn done_page(_state: &State, look: Look, done: &UsbDone) -> El {
                 link(
                     p,
                     "usb-copies".into(),
-                    look.t(
-                        "Copies of the replaced lists",
-                        "Copias de las listas reemplazadas",
-                    ),
+                    TextKey::TransferCopiesOfTheReplacedLists.text(look.locale),
                     p.muted,
                     "Open the folder with the copies of the replaced lists".into(),
                 )
@@ -1398,7 +1381,7 @@ pub(super) fn done_footer(look: Look) -> El {
             button(
                 p,
                 "usb-open-folder",
-                look.t("OPEN FOLDER", "ABRIR CARPETA"),
+                TextKey::TransferOpenFolder.text(look.locale),
                 Tone::Plain,
             )
             .on_press(State::open_usb_folder),
@@ -1406,10 +1389,7 @@ pub(super) fn done_footer(look: Look) -> El {
         .child(spacer())
         .child(
             label(
-                look.t(
-                    "Eject the drive before you remove it.",
-                    "Expulsa la unidad antes de quitarla.",
-                ),
+                TextKey::TransferEjectTheDriveBeforeYouRemoveIt.text(look.locale),
                 TYPE_META,
                 500.0,
                 p.muted,
@@ -1420,7 +1400,7 @@ pub(super) fn done_footer(look: Look) -> El {
 }
 
 pub(super) fn stopped_title(look: Look) -> String {
-    look.t("COPY STOPPED", "COPIA DETENIDA").to_owned()
+    TextKey::TransferCopyStopped.text(look.locale).to_owned()
 }
 
 pub(super) fn stopped_page(look: Look, stopped: &UsbStopped) -> El {
@@ -1541,12 +1521,17 @@ pub(super) fn stopped_footer(look: Look) -> El {
     let close = button(
         p,
         "usb-stopped-close",
-        look.t("CLOSE", "CERRAR"),
+        TextKey::TransferClose.text(look.locale),
         Tone::Plain,
     )
     .on_press(State::close_editor);
-    let go_on = button(p, "usb-go-on", look.t("GO ON", "CONTINUAR"), Tone::Primary)
-        .autofocus()
-        .on_press(State::go_on_usb);
+    let go_on = button(
+        p,
+        "usb-go-on",
+        TextKey::TransferGoOn.text(look.locale),
+        Tone::Primary,
+    )
+    .autofocus()
+    .on_press(State::go_on_usb);
     bar().child(spacer()).child(close).child(go_on)
 }

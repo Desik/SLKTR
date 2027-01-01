@@ -17,6 +17,7 @@ use crate::ui::theme::{
 };
 use crate::ui::tooltip::{TooltipExt, tr};
 use rune::{Color, Cursor, El, Shape, canvas_with, col, el, row};
+use slktr_core::i18n::{Text, TextKey};
 use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::popover::settings_segmented_button as popover_segmented_button;
 use slktr_ui::skin::SkinFile;
@@ -246,10 +247,10 @@ fn wave_strip(
     strip
 }
 
-fn mode_name(mode: WaveformMode) -> &'static str {
+fn mode_name(locale: Locale, mode: WaveformMode) -> &'static str {
     match mode {
         WaveformMode::Mono => "Mono",
-        WaveformMode::Freq3Band => "3-Band",
+        WaveformMode::Freq3Band => TextKey::AppearanceThreeBands.text(locale),
         WaveformMode::StemComposite | WaveformMode::StemSplit => "Stem Split",
     }
 }
@@ -288,7 +289,7 @@ fn preview(state: &State, p: &Palette) -> El {
     let title = format!(
         "{} / {}",
         state.active_skin_name.to_uppercase(),
-        mode_name(state.waveform_mode)
+        mode_name(state.settings.locale, state.waveform_mode)
     );
     let cues = cue_colors(p);
     col()
@@ -356,7 +357,7 @@ fn open_skins_folder(state: &mut State) {
     let opened = std::fs::create_dir_all(&dir)
         .and_then(|()| Command::new(program).arg(&dir).spawn().map(drop));
     if let Err(error) = opened {
-        state.status = format!("Could not open the skins folder: {error}");
+        state.status = Text::from(format!("Could not open the skins folder: {error}"));
     }
 }
 
@@ -411,17 +412,25 @@ fn skin_card(p: &Palette, skin: &Palette, key: String, name: &str, active: bool)
 }
 
 /// The card shown while the skins folder holds no usable file.
-fn empty_custom_card(p: &Palette) -> El {
+fn empty_custom_card(locale: Locale, p: &Palette) -> El {
     swatch_card(p, p.well, [p.line; 4], false)
         .key("settings-skin-custom")
         .role("button")
-        .label("Custom skin: open the skins folder")
+        .label(TextKey::AppearanceCustomOpen.text(locale))
         .focusable(true)
         .press_on_return()
         .hover_border(p.control_hover_line)
         .cursor(Cursor::Pointer)
         .on_press(open_skins_folder)
-        .child(label("Custom", TYPE_META, 500.0, p.muted).truncate())
+        .child(
+            label(
+                TextKey::AppearanceCustom.text(locale),
+                TYPE_META,
+                500.0,
+                p.muted,
+            )
+            .truncate(),
+        )
         .text_tooltip(
             tr(
                 "Add a skin file to the skins folder",
@@ -432,6 +441,7 @@ fn empty_custom_card(p: &Palette) -> El {
 }
 
 fn skin_section(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let selected = state.settings.effective_skin_id();
     let mut cards: Vec<El> = Theme::ALL
         .into_iter()
@@ -479,36 +489,44 @@ fn skin_section(state: &State, p: &Palette) -> El {
                 None,
             )
         }
-        None => empty_custom_card(p),
+        None => empty_custom_card(locale, p),
     });
 
     let mut header = section_row()
         .gap(5.0)
-        .child(section_title(p, "SKIN").grow(1.0));
+        .child(section_title(p, TextKey::AppearanceSkin.text(locale)).grow(1.0));
     if custom.len() > 1 {
         let next = custom[(shown + 1) % custom.len()].0.id.clone();
         header = header.child(
-            action_button(p, "settings-skin-next", "Next custom skin")
-                .on_press(move |state: &mut State| state.set_skin_id(&next))
-                .text_tooltip(
-                    tr(
-                        "Use the next skin file in the Custom card",
-                        "Usar el siguiente archivo de tema en la tarjeta Custom",
-                    ),
-                    None,
-                ),
-        );
-    }
-    header = header.child(
-        action_button(p, "settings-skins-folder", "Open skins folder")
-            .on_press(open_skins_folder)
+            action_button(
+                p,
+                "settings-skin-next",
+                TextKey::AppearanceNextSkin.text(locale),
+            )
+            .on_press(move |state: &mut State| state.set_skin_id(&next))
             .text_tooltip(
                 tr(
-                    "Open the folder for skin files",
-                    "Abrir la carpeta de archivos de tema",
+                    "Use the next skin file in the Custom card",
+                    "Usar el siguiente archivo de tema en la tarjeta Custom",
                 ),
                 None,
             ),
+        );
+    }
+    header = header.child(
+        action_button(
+            p,
+            "settings-skins-folder",
+            TextKey::AppearanceOpenSkinFolder.text(locale),
+        )
+        .on_press(open_skins_folder)
+        .text_tooltip(
+            tr(
+                "Open the folder for skin files",
+                "Abrir la carpeta de archivos de tema",
+            ),
+            None,
+        ),
     );
     debug_assert_eq!(cards.len(), SKINS_PER_ROW);
     col().w_full().shrink_by(0.0).gap(6.0).child(header).child(
@@ -524,10 +542,11 @@ fn skin_section(state: &State, p: &Palette) -> El {
 // ── Waveforms ────────────────────────────────────────────────────────────────────────────────
 
 fn display_row(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let modes = [
         (
             WaveformMode::Freq3Band,
-            "3-Band",
+            TextKey::AppearanceThreeBands.text(locale),
             "settings-wave-mode-3band",
         ),
         (WaveformMode::Mono, "Mono", "settings-wave-mode-mono"),
@@ -541,10 +560,14 @@ fn display_row(state: &State, p: &Palette) -> El {
     let styles = [
         (
             WaveformStyle::Continuous,
-            "Smooth",
+            TextKey::AppearanceSmooth.text(locale),
             "settings-wave-style-cont",
         ),
-        (WaveformStyle::Bars, "Bars", "settings-wave-style-bars"),
+        (
+            WaveformStyle::Bars,
+            TextKey::AppearanceBars.text(locale),
+            "settings-wave-style-bars",
+        ),
     ]
     .map(|(style, caption, key)| {
         segment(
@@ -558,12 +581,13 @@ fn display_row(state: &State, p: &Palette) -> El {
     });
     section_row()
         .gap(5.0)
-        .child(setting_name(p, "Display"))
+        .child(setting_name(p, TextKey::AppearanceDisplay.text(locale)))
         .child(segment_group().children(modes))
         .child(segment_group().children(styles))
 }
 
 fn color_cards(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let cards = [
         (
             Preset::RgbClassic,
@@ -574,7 +598,7 @@ fn color_cards(state: &State, p: &Palette) -> El {
         (
             Preset::Rekordbox3Band,
             WaveformColorPreset::Rekordbox3Band,
-            "3-Band",
+            TextKey::AppearanceThreeBands.text(locale),
             "settings-wave-color-rbx",
         ),
         (
@@ -638,7 +662,15 @@ fn color_cards(state: &State, p: &Palette) -> El {
         .child(
             section_row()
                 .gap(6.0)
-                .child(label("Waveform colors", TYPE_META, 500.0, p.muted).grow(1.0))
+                .child(
+                    label(
+                        TextKey::AppearanceWaveColors.text(locale),
+                        TYPE_META,
+                        500.0,
+                        p.muted,
+                    )
+                    .grow(1.0),
+                )
                 .child(label(
                     "Pick a palette to switch to color",
                     TYPE_META,
@@ -655,7 +687,7 @@ fn color_cards(state: &State, p: &Palette) -> El {
 fn tooltips_row(state: &State, p: &Palette) -> El {
     let languages = [
         (Locale::En, "settings-language-en", "English", "EN"),
-        (Locale::Es, "settings-language-es", "Spanish", "ES"),
+        (Locale::Es, "settings-language-es", "Español", "ES"),
     ]
     .map(|(locale, key, name, caption)| {
         popover_segmented_button(
@@ -675,6 +707,7 @@ fn tooltips_row(state: &State, p: &Palette) -> El {
 }
 
 fn keys_row(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     // A minor in each notation.
     let example = match state.settings.key_notation {
         KeyNotation::Camelot => "8A",
@@ -684,7 +717,11 @@ fn keys_row(state: &State, p: &Palette) -> El {
     let choices = [
         (KeyNotation::Camelot, "settings-keys-camelot", "Camelot"),
         (KeyNotation::OpenKey, "settings-keys-open", "Open Key"),
-        (KeyNotation::Standard, "settings-keys-standard", "Standard"),
+        (
+            KeyNotation::Standard,
+            "settings-keys-standard",
+            TextKey::AppearanceStandard.text(locale),
+        ),
     ]
     .map(|(notation, key, caption)| {
         segment(
@@ -699,7 +736,7 @@ fn keys_row(state: &State, p: &Palette) -> El {
     });
     section_row()
         .gap(8.0)
-        .child(setting_name(p, "Key notation"))
+        .child(setting_name(p, TextKey::AppearanceNotation.text(locale)))
         .child(
             mono(example.to_owned(), TYPE_BUTTON_SMALL, 800.0, p.deck_a)
                 .key("settings-keys-example"),
@@ -727,6 +764,7 @@ fn reset_appearance(state: &mut State) {
 }
 
 pub(super) fn view(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let shows = |words| state.settings_shows(SettingsTab::Appearance, words);
     let mut body = pane().gap(8.0);
     if shows(PREVIEW_WORDS) {
@@ -738,7 +776,9 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
     let display = shows(DISPLAY_WORDS);
     let colors = shows(COLOR_WORDS);
     if display || colors {
-        body = body.child(section_title(p, "WAVEFORMS")).child(hairline(p));
+        body = body
+            .child(section_title(p, TextKey::AppearanceWaveforms.text(locale)))
+            .child(hairline(p));
     }
     if display {
         body = body.child(display_row(state, p));
@@ -749,7 +789,9 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
     let tooltips = shows(TOOLTIP_WORDS);
     let keys = shows(KEY_WORDS);
     if tooltips || keys {
-        body = body.child(section_title(p, "INTERFACE")).child(hairline(p));
+        body = body
+            .child(section_title(p, TextKey::AppearanceInterface.text(locale)))
+            .child(hairline(p));
     }
     if tooltips {
         body = body.child(tooltips_row(state, p));
@@ -762,12 +804,19 @@ pub(super) fn view(state: &State, p: &Palette) -> El {
     }
     body.child(
         row().w_full().shrink_by(0.0).pt(4.0).child(
-            action_button(p, "settings-reset-appearance", "↺ Reset appearance")
-                .on_press(reset_appearance)
-                .text_tooltip(tr(
-                        "Restore the default skin, waveforms, tooltips, language and key notation",
-                        "Restaura el tema, las ondas, las ayudas, el idioma y la notación de tonalidad",
-                    ), None),
+            action_button(
+                p,
+                "settings-reset-appearance",
+                TextKey::AppearanceReset.text(locale),
+            )
+            .on_press(reset_appearance)
+            .text_tooltip(
+                tr(
+                    "Restore the default skin, waveforms, tooltips, language and key notation",
+                    "Restaura el tema, las ondas, las ayudas, el idioma y la notación de tonalidad",
+                ),
+                None,
+            ),
         ),
     )
 }

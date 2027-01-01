@@ -19,7 +19,8 @@ use crate::transfer::Tab;
 use crate::{AnalysisScope, LibraryAction, LibraryMenu, PendingModal, State};
 use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
 use slktr_core::actions::ActionId;
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 use std::borrow::Cow;
@@ -211,6 +212,7 @@ fn sort_header(
 }
 
 fn table_header(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let cols = TableColumns::for_state(state);
     let mut header = row()
         .key("library-table-header")
@@ -227,21 +229,21 @@ fn table_header(state: &State, p: &Palette) -> El {
             state,
             p,
             fixed_cell(cols.status_w),
-            "STATUS",
+            TextKey::LibraryColumnStatus.text(locale),
             LibrarySortColumn::Status,
         ))
         .child(sort_header(
             state,
             p,
             row().grow(3.0).min_w(cols.title_min_w),
-            "TITLE",
+            TextKey::LibraryColumnTitle.text(locale),
             LibrarySortColumn::Title,
         ))
         .child(sort_header(
             state,
             p,
             row().grow(2.0).min_w(cols.artist_min_w),
-            "ARTIST",
+            TextKey::LibraryColumnArtist.text(locale),
             LibrarySortColumn::Artist,
         ))
         .child(sort_header(
@@ -256,7 +258,7 @@ fn table_header(state: &State, p: &Palette) -> El {
             state,
             p,
             fixed_cell(key_w),
-            "KEY",
+            TextKey::LibraryColumnKey.text(locale),
             LibrarySortColumn::Key,
         ));
     }
@@ -271,7 +273,12 @@ fn table_header(state: &State, p: &Palette) -> El {
     }
     let load_cell = fixed_cell(cols.load_w).justify_center().h(22.0).min_h(22.0);
     let load_cell = if cols.single {
-        load_cell.child(label("LOAD", TYPE_META, 750.0, p.dim))
+        load_cell.child(label(
+            TextKey::LibraryColumnLoad.text(locale),
+            TYPE_META,
+            750.0,
+            p.dim,
+        ))
     } else {
         let deck = state.active_crate_deck();
         let (letter, color, accessible) = if deck == 0 {
@@ -304,17 +311,25 @@ fn table_header(state: &State, p: &Palette) -> El {
     header.child(load_cell)
 }
 
-fn status_badge(p: &Palette, status: LibraryTrackStatus) -> El {
+fn status_badge(locale: Locale, p: &Palette, status: LibraryTrackStatus) -> El {
     match status {
         LibraryTrackStatus::DeckA => badge(p, Badge::solid("DECK A", p.deck_a)),
         LibraryTrackStatus::DeckB => badge(p, Badge::solid("DECK B", p.deck_b)),
         LibraryTrackStatus::BothDecks => badge(p, Badge::solid("A + B", p.amber)),
-        LibraryTrackStatus::Missing => badge(p, Badge::solid("MISSING", p.red)),
+        LibraryTrackStatus::Missing => badge(
+            p,
+            Badge::solid(TextKey::LibraryStatusMissing.text(locale), p.red),
+        ),
         LibraryTrackStatus::Played => badge(
             p,
             Badge {
                 centered: true,
-                ..Badge::tinted("PLAYED", p.green, 0.18, 0.5)
+                ..Badge::tinted(
+                    TextKey::LibraryStatusPlayed.text(locale),
+                    p.green,
+                    0.18,
+                    0.5,
+                )
             },
         ),
         LibraryTrackStatus::None => el().size(0.0, 0.0),
@@ -427,7 +442,8 @@ fn render_row(state: &State, index: usize) -> El {
     let single = cols.single;
     let enter_deck = state.active_crate_deck();
     let single_b = single && enter_deck == 1;
-    let status_cell = fixed_cell(cols.status_w).child(status_badge(p, view.status));
+    let status_cell =
+        fixed_cell(cols.status_w).child(status_badge(state.settings.locale, p, view.status));
     let title_color = if selected { p.ink } else { p.ink.alpha(0.90) };
     let title = super::theme::reading_label(&title_text, 12.0, 500.0, title_color)
         .truncate()
@@ -1110,14 +1126,15 @@ fn empty_action_button(
 }
 
 fn first_run_empty_state(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let compact = state.window_size()[1] < 720.0;
     let add_folder = |compact: bool| {
         empty_action_button(
             p,
             "library-empty-add-folder",
             &super::icons::FOLDER_PLUS,
-            "ADD FOLDER",
-            "Add folder to library",
+            TextKey::LibraryAddFirstFolder.text(locale),
+            TextKey::LibraryAddFolderAction.text(locale),
             p.deck_a,
             compact,
             |_, tx| choose_crate_folder(tx),
@@ -1130,8 +1147,8 @@ fn first_run_empty_state(state: &State, p: &Palette) -> El {
             p,
             "library-empty-import-crates",
             &super::icons::IMPORT,
-            "IMPORT CRATES",
-            "Import crates into library",
+            TextKey::LibraryImportFirstCrate.text(locale),
+            TextKey::LibraryImportCratesAction.text(locale),
             p.deck_b,
             compact,
             |state, _| state.open_transfer(Tab::Import),
@@ -1165,9 +1182,14 @@ fn first_run_empty_state(state: &State, p: &Palette) -> El {
         .gap(4.0)
         .px(16.0)
         .clip_y()
-        .child(label("YOUR LIBRARY IS EMPTY", TYPE_BUTTON, 750.0, p.muted))
+        .child(label(
+            TextKey::LibraryFirstRunTitle.text(locale),
+            TYPE_BUTTON,
+            750.0,
+            p.muted,
+        ))
         .child(super::theme::reading_label(
-            "Add a folder of tracks or import a crate to get started.",
+            TextKey::LibraryFirstRunHint.text(locale),
             TYPE_META,
             550.0,
             p.dim,
@@ -1210,6 +1232,7 @@ pub(super) fn drop_highlight(
 }
 
 pub(crate) fn library_table(state: &State) -> El {
+    let locale = state.settings.locale;
     let p = &state.active_palette;
     let count = state.library_view_cache.rows.len();
     let body = if count == 0 {
@@ -1307,7 +1330,7 @@ pub(crate) fn library_table(state: &State) -> El {
                 p,
                 "library-table-drop-highlight",
                 p.deck_a,
-                Some("DROP AUDIO OR FOLDER TO IMPORT"),
+                Some(TextKey::LibraryDropAudio.text(locale)),
             )
         }))
 }

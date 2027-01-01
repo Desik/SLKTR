@@ -18,7 +18,8 @@ use crate::recording::{clock, space_is_low};
 use crate::{RecordingUi, State};
 use rune::{Cursor, El, col, el, icon, row, text};
 use slktr_core::actions::ActionId;
-use slktr_core::tooltips::TooltipId;
+use slktr_core::i18n::TextKey;
+use slktr_core::tooltips::{Locale, TooltipId};
 use slktr_ui::badge::{Badge, badge};
 use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 
@@ -26,6 +27,7 @@ use slktr_ui::button::{TextButton, TextButtonColors, text_button};
 const CHIP_H: f32 = 18.0;
 
 fn recording_controls(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     let active = match state.recording {
         RecordingUi::Pending(id) => {
             // An export finished while its window was hidden.
@@ -35,17 +37,31 @@ fn recording_controls(state: &State, p: &Palette) -> El {
                 .is_some_and(|take| matches!(take.view, ExportView::Done(_)));
             let save = if exported {
                 let open = move |state: &mut State| state.open_export(id);
-                tiny_button(p, "record", "EXPORTED", true, p.green, open)
-                    .label("Export finished. Keep or delete the original")
+                tiny_button(
+                    p,
+                    "record",
+                    TextKey::RecordExportedBadge.text(locale),
+                    true,
+                    p.green,
+                    open,
+                )
+                .label(TextKey::RecordExportFinished.text(locale))
             } else {
-                tiny_button(p, "record", "SAVE", true, p.amber, State::toggle_recording)
-                    .label("Save recording")
+                tiny_button(
+                    p,
+                    "record",
+                    TextKey::RecordSave.text(locale),
+                    true,
+                    p.amber,
+                    State::toggle_recording,
+                )
+                .label(TextKey::RecordSaveAction.text(locale))
             }
             .tooltip(TooltipId::FooterRecordSave);
             let discard = el()
                 .key("record-discard")
                 .role("button")
-                .label("Discard recording")
+                .label(TextKey::RecordDiscardAction.text(locale))
                 .tooltip(TooltipId::FooterRecordDiscard)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
@@ -61,14 +77,27 @@ fn recording_controls(state: &State, p: &Palette) -> El {
                 .gap(2.0)
                 .items_center()
                 .shrink_by(0.0)
-                .child(header_button(save, if exported { 72.0 } else { 44.0 }))
+                .child(header_button(
+                    save,
+                    match (locale, exported) {
+                        (Locale::En, true) => 72.0,
+                        (Locale::En, false) => 44.0,
+                        (Locale::Es, true) => 84.0,
+                        (Locale::Es, false) => 70.0,
+                    },
+                ))
                 .child(header_button(discard, 22.0));
         }
         RecordingUi::Exporting(id) => return export_progress(state, p, id),
         RecordingUi::Finishing => {
-            return label("Saving…", TYPE_META, 700.0, p.amber)
-                .key("saving-recording")
-                .shrink_by(0.0);
+            return label(
+                TextKey::RecordSaving.text(locale),
+                TYPE_META,
+                700.0,
+                p.amber,
+            )
+            .key("saving-recording")
+            .shrink_by(0.0);
         }
         RecordingUi::Capturing(_) => true,
         RecordingUi::Idle => false,
@@ -90,11 +119,12 @@ fn recording_controls(state: &State, p: &Palette) -> El {
 
 /// The export goes on while its window is hidden. A click opens the window.
 fn export_progress(state: &State, p: &Palette, id: u64) -> El {
+    let locale = state.settings.locale;
     let percent = state.take_export.as_ref().map_or(0, |take| take.percent());
     row()
         .key("export-footer-progress")
         .role("button")
-        .label(format!("Exporting {percent}%. Open the export window"))
+        .label(TextKey::RecordOpenExport.with(locale, &[&percent.to_string()]))
         .focusable(true)
         .press_on_return()
         .h(22.0)
@@ -118,7 +148,7 @@ fn export_progress(state: &State, p: &Palette, id: u64) -> El {
                 .child(el().h_full().w_frac(percent as f32 / 100.0).fill(p.green)),
         )
         .child(mono(
-            format!("EXPORTING {percent}%"),
+            TextKey::RecordProgress.with(locale, &[&percent.to_string()]),
             TYPE_META,
             700.0,
             p.green,
@@ -128,10 +158,11 @@ fn export_progress(state: &State, p: &Palette, id: u64) -> El {
 
 /// The master level next to the timer, so that a silent recording shows at once.
 fn record_level(state: &State, p: &Palette) -> El {
+    let locale = state.settings.locale;
     col()
         .key("record-level")
         .role("meter")
-        .label("Master level")
+        .label(TextKey::RecordMasterLevel.text(locale))
         .w(44.0)
         .gap(2.0)
         .shrink_by(0.0)
@@ -149,14 +180,15 @@ fn record_level(state: &State, p: &Palette) -> El {
 }
 
 fn mark_button(state: &State, p: &Palette, markers: usize) -> El {
+    let locale = state.settings.locale;
     let caption = if markers == 0 {
-        "MARK".to_owned()
+        TextKey::RecordMark.text(locale).to_owned()
     } else {
-        format!("MARK {markers}")
+        TextKey::RecordMarkCount.with(locale, &[&markers.to_string()])
     };
     text_button(
         TextButton {
-            label: format!("Add a recording marker. {markers} so far"),
+            label: TextKey::RecordAddMarker.with(locale, &[&markers.to_string()]),
             height: Some(22.0),
             min_height: Some(22.0),
             pad_x: 8.0,
@@ -176,16 +208,26 @@ fn mark_button(state: &State, p: &Palette, markers: usize) -> El {
 /// Stops all audio, not the recording. Named apart from the sampler's STOP ALL, which only stops
 /// samples, and outlined apart from the REC group.
 fn global_stop(state: &State, p: &Palette) -> El {
-    keycap(p, "global-stop", "STOP AUDIO", None, false, p.amber, 78.0)
-        .fill(p.amber.alpha(0.14))
-        .border(1.0, p.amber)
-        .tooltip(TooltipId::FooterStopAll)
-        .on_press(State::request_stop)
-        .learn_press(state, MidiAction::GlobalStop)
-        .key_mode_press(state, ActionId::GlobalStop)
+    let locale = state.settings.locale;
+    keycap(
+        p,
+        "global-stop",
+        TextKey::FooterStopAudio.text(locale),
+        None,
+        false,
+        p.amber,
+        if locale == Locale::Es { 100.0 } else { 78.0 },
+    )
+    .fill(p.amber.alpha(0.14))
+    .border(1.0, p.amber)
+    .tooltip(TooltipId::FooterStopAll)
+    .on_press(State::request_stop)
+    .learn_press(state, MidiAction::GlobalStop)
+    .key_mode_press(state, ActionId::GlobalStop)
 }
 
 pub(crate) fn footer(state: &State) -> El {
+    let locale = state.settings.locale;
     let p = &state.active_palette;
     let narrow = state.window_size()[0] < 1500.0;
     let learning = state.learn.active();
@@ -213,7 +255,7 @@ pub(crate) fn footer(state: &State) -> El {
         };
         let mut text = format!("REC   {}", clock(seconds));
         if let Some(minutes) = low {
-            text.push_str(&format!("   ·   {minutes} MIN LEFT"));
+            text.push_str(&TextKey::RecordMinutesLeft.with(locale, &[&minutes.to_string()]));
         }
         // Ahead of the button, so REC and STOP AUDIO stay put when a take starts.
         recording = recording.child(
@@ -249,7 +291,9 @@ pub(crate) fn footer(state: &State) -> El {
     recording = recording.child(recording_controls(state, p));
     let autodj_status = state.autodj.footer_status(state);
     let duplicate_status = autodj_status.as_ref().is_some_and(|(autodj_text, _)| {
-        autodj_text.trim().eq_ignore_ascii_case(state.status.trim())
+        autodj_text
+            .trim()
+            .eq_ignore_ascii_case(state.status.get(locale).trim())
     });
     if let Some((autodj_text, blocked)) = autodj_status {
         let colour = if blocked { p.amber } else { p.green };
@@ -295,7 +339,10 @@ pub(crate) fn footer(state: &State) -> El {
                 )
                 .child(
                     mono(
-                        format!("ANALYZING {}/{}", analysis.done, analysis.total),
+                        TextKey::FooterAnalyzing.with(
+                            locale,
+                            &[&analysis.done.to_string(), &analysis.total.to_string()],
+                        ),
                         TYPE_META,
                         700.0,
                         p.amber,
@@ -308,7 +355,7 @@ pub(crate) fn footer(state: &State) -> El {
     let status_text = if duplicate_status {
         ""
     } else {
-        state.status.as_str()
+        state.status.get(locale)
     };
     let mut status = text(status_text)
         .key("status")
@@ -318,7 +365,7 @@ pub(crate) fn footer(state: &State) -> El {
         .grow(1.0)
         .min_w(0.0);
     if !status_text.is_empty() {
-        status = status.dynamic_tooltip(status_text, None);
+        status = status.text_tooltip(&state.status, None);
     }
     // MIDI Learn lives inline in this single row: feedback takes the status slot, and the
     // learn/management controls sit to the left of REC and STOP AUDIO.
@@ -330,6 +377,12 @@ pub(crate) fn footer(state: &State) -> El {
         status
     };
     bar = bar.child(left);
+    let output_status = if let Some(rest) = state.output_status.strip_prefix("Audio engine running")
+    {
+        format!("{}{rest}", TextKey::FooterEngineRunning.text(locale))
+    } else {
+        state.output_status.clone()
+    };
     if learning {
         bar = bar.child(learn_bar(state));
     } else {
@@ -348,7 +401,7 @@ pub(crate) fn footer(state: &State) -> El {
                         .dynamic_tooltip(state.midi.status(), None),
                 )
                 .child(
-                    super::theme::reading_label(&state.output_status, TYPE_META, 500.0, p.dim)
+                    super::theme::reading_label(&output_status, TYPE_META, 500.0, p.dim)
                         .truncate()
                         .max_w(if narrow { 270.0 } else { 430.0 })
                         .key("footer-audio-status")
@@ -356,7 +409,7 @@ pub(crate) fn footer(state: &State) -> El {
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .on_press(|state: &mut State| state.open_settings(SettingsTab::Audio))
-                        .tooltip_with_note(TooltipId::AudioMatrix, state.output_status.clone()),
+                        .tooltip_with_note(TooltipId::AudioMatrix, output_status),
                 ),
         );
     }
