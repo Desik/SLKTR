@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Mutex, PoisonError};
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 mod staging;
 pub(crate) mod usb;
 pub(crate) mod words;

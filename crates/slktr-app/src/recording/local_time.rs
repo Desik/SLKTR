@@ -26,7 +26,7 @@ pub(crate) fn refresh() {
         });
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 pub(crate) fn stage(minutes: i32) {
     OFFSET.store(minutes, Ordering::Relaxed);
 }

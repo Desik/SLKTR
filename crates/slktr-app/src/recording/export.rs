@@ -484,7 +484,7 @@ pub(crate) struct EncoderCheck {
 
 impl EncoderCheck {
     /// For snapshots and tests, which do not look at the real computer.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     pub fn stage(encoder: &Mp3Encoder, state: EncoderState) -> Self {
         Self {
             asked: Some(encoder.clone()),

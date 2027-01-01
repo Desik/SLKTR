@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use super::SettingsTab;
 use super::hairline;
 use crate::ui::theme::{HARDWARE_RADIUS, Palette, TYPE_BUTTON_SMALL, TYPE_META, label, mono};
 use crate::{KeybindShow, State, preset};
@@ -11,7 +10,6 @@ use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row, text_input};
 use slktr_core::actions::{ActionCategory, ActionId, KeyChord, all_actions};
 use slktr_core::i18n::reason;
 use slktr_core::i18n::{TextKey, say};
-#[cfg(any(debug_assertions, test))]
 use slktr_core::tooltips::Locale;
 use slktr_ui::settings::KeybindCaptureSpec;
 
@@ -172,7 +170,7 @@ impl State {
     /// saved.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn stage_keybind_conflict(&mut self) {
-        self.open_settings(SettingsTab::Keybinds);
+        self.open_settings(super::SettingsTab::Keybinds);
         let other = ActionId::DeckPlayPause(1);
         if let Some(chord) = self.settings.keybinds.chord_for(other) {
             self.keybind_capture = None;
