@@ -25,15 +25,15 @@
 </p>
 </details>
 
-## What’s new in 0.2.4
+## What’s new in 0.2.5
 
-- **Cleaner, safer sound.** A new limiter catches peaks at once and rounds them softly, with no added delay. A **LIM** / **GR** bar beside **MASTER** shows when it works. Turning the booth up no longer clips loud peaks.
-- **A better tape echo and punches without clicks.** Choose **TAPE** to bend the pitch when you change the echo time, or **CLEAN** to move without the bend. The reverb, dub filter and siren are clearer and easier to control. **Aux Punch** fades in and out, and an open microphone now goes into it.
-- **New microphone effects and presets.** Shift your voice with **PITCH**, or add a megaphone sound with **VOICE**. Seven full sound presets cover more kinds of set, from **Open Format** to **Reggae / Dub**, and there are seven microphone presets.
+- **Record whole sets.** A recording can be as long as your drive has room for. After a crash, SLKTR offers the audio it saved. Export it as **WAV**, **FLAC** or **MP3**, with an automatic tracklist.
+- **Take your library anywhere.** Import from Rekordbox, Serato, Traktor, Engine DJ, VirtualDJ, Mixxx or Apple Music, and see what changes first. Export your crates for Rekordbox, Serato or Traktor, or copy them to a USB drive with the music.
+- **SLKTR in Spanish.** Choose **ES** in **Settings > Appearance**. The new **Backup** page saves and restores your library.
 
-> **Please read before a gig:** 0.2.4 was tested with simulated sound and devices, not with real equipment yet. Try it with your own setup first. The [changelog](CHANGELOG.md) has the details.
+> **Please read before a gig:** 0.2.5 was tested with made-up music, libraries and drives, not with real equipment yet. No export was opened in another DJ program yet. Keep a backup of your library and try your own setup first. The [changelog](CHANGELOG.md) has the details.
 >
-> **Upgrading?** **Heavy Dub**, **Siren / FX Ready**, **Sound System** and **Steppers / Club** have been replaced by new full sound presets. A favorite for a removed or renamed preset is dropped. The limiter ceiling is now `-1.0 dBFS` (it was `-0.3 dBFS`).
+> **Upgrading?** SLKTR changes your library to a new format and saves a copy of the old one first. Version 0.2.4 cannot open the new library.
 >
 > **Upgrading from 0.1.7 or earlier?** The library format moved to SQLite (`library.db`). Older `crate.json` libraries are not imported, so add your folders again. The old file is left untouched.
 
@@ -47,15 +47,15 @@ Read the [SLKTR Manual](https://slktr.app/docs/) online. It has numbered picture
 - **Playing:** [Decks and mixing](https://slktr.app/docs/decks-and-mixing/) · [Library, crates and AutoDJ](https://slktr.app/docs/library-and-autodj/) · [Effects, microphone and sampler](https://slktr.app/docs/mic-effects-and-sampler/)
 - **Your equipment:** [Audio setup](https://slktr.app/docs/audio-setup/) · [Timecode vinyl](https://slktr.app/docs/timecode-vinyl/) · [MIDI controllers](https://slktr.app/docs/midi-controllers/) · [Test your equipment](https://slktr.app/docs/equipment-tests/)
 - **Help:** [Troubleshooting](https://slktr.app/docs/troubleshooting/) · [Keyboard and mouse](https://slktr.app/docs/keyboard-and-mouse/) · [Settings, updates and files](https://slktr.app/docs/settings-and-files/)
-- **Technical:** [Signal flow](https://slktr.app/docs/signal-flow-and-fx/) · [Command line and AI assistants](https://slktr.app/docs/cli-and-mcp/)
+- **Technical:** [Signal flow](https://slktr.app/docs/signal-flow-and-fx/) · [Command line and AI assistants](https://slktr.app/docs/cli-and-mcp/) · [Translate SLKTR](https://slktr.app/docs/translations/)
 
 ## Downloads
 
 Each [release](https://github.com/Desik/SLKTR/releases) archive bundles `slktr`, `slktr-cli`, `slktr-mcp`, `Library/` (sample kits) and the manual. On macOS, the app and `Library/` are inside `SLKTR.app`.
 
-- **Windows (`x64`):** `SLKTR-0.2.4-windows-x64.zip`
-- **macOS (`arm64`):** `SLKTR-0.2.4-macos-arm64.zip`
-- **Linux (`x64`):** `SLKTR-0.2.4-linux-x64.tar.gz`
+- **Windows (`x64`):** `SLKTR-0.2.5-windows-x64.zip`
+- **macOS (`arm64`):** `SLKTR-0.2.5-macos-arm64.zip`
+- **Linux (`x64`):** `SLKTR-0.2.5-linux-x64.tar.gz`
 
 <details open>
 <summary><strong>Get started on Windows</strong></summary>
@@ -121,7 +121,9 @@ Your system needs:
 
 **Sort by riddim.** Right-click a track and choose **Edit Tags / Riddim...** to set its genre, riddim and tags. A Smart Crate then gathers every track that matches your BPM, key, genre, riddim or tag rules.
 
-**Import, analyze and harmonize.** Use **IMPORT** in the library to bring in crates and playlists from Rekordbox, Serato, Traktor, Engine DJ, VirtualDJ, Mixxx, Apple Music, Rekordbox USB drives or M3U8 files. You see what changes first. You can also export your crates for Rekordbox, Serato, Traktor or as M3U8. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds music files that you moved. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
+**Import, analyze and harmonize.** Use **IMPORT** in the library to bring in crates and playlists from Rekordbox, Serato, Traktor, Engine DJ, VirtualDJ, Mixxx, Apple Music, Rekordbox USB drives or M3U8 files. You see what changes first. You can also export your crates for Rekordbox, Serato, Traktor or as M3U8, or copy them to a USB drive. Embedded tags and background analysis fill in BPM, key and beat grids, cached once per file and shared across both decks. **ANALYZE**/**CANCEL** runs bulk analysis and **RELINK** finds music files that you moved. Search by title, artist, filename, folder or playlist; filter by compatible key or the `±6%` half/double-time BPM window; sort by BPM or Camelot key; and watch the key dots highlight exact, relative and adjacent matches against the master deck.
+
+**Check and protect your library.** **SETTINGS → Library** has a health scan for missing or unreadable files, identical files, broken entries and stale artwork. It also has **SMART RELINK** with a review before paths change, **MERGE DUPLICATES** and an optional **DEEP AUDIO AUDIT**. The **Backup** page saves your library and settings as a ZIP archive or folder, lists your newest backups, restores one after a review, and sets how many automatic backups SLKTR keeps. Play history is saved with your library, and **MIRROR** keeps tracks that you played.
 
 **Lock the clock and edit cues.** Choose **MASTER** on a deck, then **SYNC** the other deck to match tempo and beat phase; **KEY** keeps pitch steady while speed changes, and Tape Echo **CLK** locks repeats to the master clock. Each deck has four hot-cue pads. Hold `Shift` and click **Q** to set the first beat of the bar. You also get beat-grid ticks, downbeat markers, hot-cue flags and the live phase-lock indicator.
 
@@ -172,12 +174,12 @@ These are the keys SLKTR starts with. Change them in **SETTINGS → Keybinds**.
 <details>
 <summary><strong>Command line control · slktr-cli</strong></summary>
 
-`slktr-cli` sits in the same download as the app. Deck, Mic, FX, audio, DVS, MIDI, recording, settings and update commands need SLKTR to be open; library commands work either way. In PowerShell, from the extracted folder (on macOS and Linux, write `./slktr-cli`):
+`slktr-cli` sits in the same download as the app. Deck, Mic, FX, audio, DVS, MIDI, recording, settings and update commands need SLKTR to be open; library and USB commands work either way. In PowerShell, from the extracted folder (on macOS and Linux, write `./slktr-cli`):
 
 ```powershell
 .\slktr-cli ping                      # is SLKTR running?
 .\slktr-cli status                    # the app and both decks
-.\slktr-cli settings status           # tooltip mode and language
+.\slktr-cli settings status           # tooltip mode, language and isolator mode
 .\slktr-cli settings set --tooltip-mode simple --locale es
 .\slktr-cli update --check            # check for a newer release now
 
@@ -185,6 +187,10 @@ These are the keys SLKTR starts with. Change them in **SETTINGS → Keybinds**.
 .\slktr-cli library analyze           # new and changed tracks
 .\slktr-cli library search stalag --bpm-min 70 --bpm-max 80
 .\slktr-cli library tag "D:\Music\tune.flac" --riddim "Stalag" --add-tag steppers
+.\slktr-cli library health            # missing files, duplicates and broken entries
+.\slktr-cli library backup "D:\Backups" --zip
+.\slktr-cli library import "D:\Music\rekordbox.xml" --dry-run
+.\slktr-cli usb export E:\ --crate "Roots" --rekordbox
 
 .\slktr-cli deck load a "D:\Music\tune.flac"    # loads paused; waits for decode
 .\slktr-cli deck play a
@@ -210,7 +216,7 @@ These are the keys SLKTR starts with. Change them in **SETTINGS → Keybinds**.
 .\slktr-cli test                      # guided check of your own equipment
 ```
 
-`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, audio, DVS, MIDI, recording, settings, updates, crates and Smart Crates.
+`deck load` waits for decoding to finish and reports decode failures directly without replacing the active track. Add `--json` to any command for machine-readable output. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) or run `slktr-cli --help` for all commands, including pause, cue, Instant Double (`deck double a`), Mic, FX, audio, DVS, MIDI, recording, settings, updates, library health, backup, import and export, USB export, crates and Smart Crates.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -266,7 +272,7 @@ Linux:
 }
 ```
 
-The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, and tooltip mode and language; start, stop, mark and check a recording; check for updates; scan, analyze, search, tag, check, back up and restore your library; copy crates to a USB drive, import from and export to other DJ programs; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, recording, tooltip settings and update tools need SLKTR to be open. Library tools work without it. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) for all 58 tools and 3 resources.
+The assistant can read both decks, load, play, pause, cue, beat jump and Instant Double; read and control the Mic Channel, Sound System FX Rack, audio routing, DVS timecode settings (including Sticker Lock), MIDI ports, mappings and presets, tooltip detail, app language and isolator mode; start, stop, mark and check a recording; check for updates; scan, analyze, search, tag, check, back up and restore your library; copy crates to a USB drive, import from and export to other DJ programs; and read crates and create or change Smart Crates. Deck, Mic, FX, audio, DVS, MIDI, recording, app settings and update tools need SLKTR to be open. Library tools work without it. See [Command Line and AI Assistants](https://slktr.app/docs/cli-and-mcp/) for all 58 tools and 3 resources.
 
 It comes with some safeguards:
 
@@ -275,7 +281,7 @@ It comes with some safeguards:
 - Misspelled or unknown arguments are refused, and long result lists are capped.
 - SLKTR refuses to load onto a playing deck or change a **LIVE** deck.
 - SLKTR refuses audio routing changes that would interrupt a playing deck, unless the assistant sends `force: true`.
-- Tooltip changes through `slktr_app_set` need at least one of `tooltip_mode` and `locale`, and save to `settings.json` at once.
+- App setting changes through `slktr_app_set` need at least one of `tooltip_mode`, `locale` and `isolator_mode`, and save to `settings.json` at once.
 - Recording tools never delete a recording, never save one and never record over one that waits.
 - Updates only show status or start a background check. Neither tool downloads or installs anything.
 

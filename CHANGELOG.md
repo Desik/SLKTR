@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.2.5 - 2027-01-01
+
+Record your sets, take your library anywhere and use SLKTR in Spanish.
+
+This version passed its automated tests on Windows, macOS and Linux. They use made-up music, libraries and drives. No export was opened in another DJ program yet, and recordings, real Mixxx libraries and real Rekordbox USB drives were not tested on real equipment. LAME and FFmpeg were tried on Windows only. Keep a backup of your library, and try your own setup before a gig.
+
+### Before you update
+
+- SLKTR changes your library to a new format at the first start. It first saves a checked copy of the old library in `library.db.pre-v2`, in the settings folder.
+- Version 0.2.4 cannot open the new library. To go back, [put the copy back](docs/troubleshooting.md#go-back-to-version-024). Changes you made in 0.2.5 are not in it.
 
 ### Language
 
@@ -17,7 +26,7 @@
 ### Recording
 
 - **Record sets of any length.** The three-minute limit is gone. SLKTR writes to the drive while you play, until the drive is almost full.
-- **Recordings survive a crash.** SLKTR keeps an unsaved recording on the drive and offers it at the next start.
+- **Recover a recording after a crash.** SLKTR saves the recording to the drive while you play. After a crash, it offers what it saved at the next start. The last seconds can be missing.
 - **See the space left.** The Recording page shows the file size, the space left and how long that lasts. SLKTR warns you before the drive is full.
 - **Clear reasons.** If a recording stops by itself, SLKTR says why and keeps what it recorded. Audio lost to a slow drive becomes silence, so the timing stays right.
 - **× asks first.** Deleting a recording with **×** now needs a confirmation.
@@ -47,6 +56,7 @@
 - **See it before it happens.** A review shows what is new, updated or missing. **MERGE** removes nothing. **MIRROR** also removes what the source no longer has, shows it in red and asks twice before a large removal.
 - **Play history.** SLKTR saves how often and when you last played a track, and keeps it after a restart. **MIRROR** keeps the tracks that you played, and exports to Rekordbox and Traktor include the number of plays. **CLEAR PLAYED** resets only the marks that AutoDJ uses.
 - A deck and the automatic tracklist now use the title from your library when the music file has none.
+- Playlists whose names differ only in capital letters each get their own M3U8 file, also in Greek.
 - **RE-IMPORT in one click.** SLKTR remembers your sources and tells you when one has changed.
 - **Export your crates** for Rekordbox, Serato, Traktor or as M3U8 playlists. **LEFT OUT** names what the other program will not get. Serato crates are copied before they are replaced.
 - **Cues for Serato.** If you turn it on, an export also saves your hot cues and loops in the music files. It is off by default, asks first and has no undo.
