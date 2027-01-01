@@ -229,7 +229,8 @@ fn prefix_collision_and_failed_batch_leave_both_records() {
     );
     assert!(apply_relink(&mut db, &preview).is_err());
     assert_eq!(
-        count(&db, "SELECT count(*) FROM tracks WHERE path LIKE '%Old%'"),
+        // GLOB minds the letter case. The temporary folder of a Mac has "folders" in its path.
+        count(&db, "SELECT count(*) FROM tracks WHERE path GLOB '*Old*'"),
         3
     );
     assert_eq!(count(&db, "SELECT count(*) FROM tracks"), 4);

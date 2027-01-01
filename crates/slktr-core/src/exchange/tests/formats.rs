@@ -2,7 +2,7 @@
 
 use super::super::*;
 use super::{TempDir, slashes};
-use crate::track_meta::{BeatGridKind, MusicalKey};
+use crate::track_meta::{BeatGridKind, MusicalKey, path_cache_key};
 use std::path::{Path, PathBuf};
 
 const WINDOWS: &str = r"C:\Music\Roots & Culture\Río #1 100% <dub>.mp3";
@@ -140,6 +140,13 @@ fn rekordbox_golden_round_trip() {
     assert_eq!(back.source.vendor.as_deref(), Some("SLKTR"));
     for (index, track) in back.tracks.iter_mut().enumerate() {
         assert_eq!(track.external_id.take(), Some((index + 1).to_string()));
+        // An address has only `/`. Outside Windows, a Windows path keeps it, so that its file name
+        // can still be found. The library takes both spellings for one track.
+        let sent = &exchange.tracks[index].path;
+        assert_eq!(path_cache_key(&track.path), path_cache_key(sent));
+        #[cfg(windows)]
+        assert_eq!(&track.path, sent);
+        track.path.clone_from(sent);
     }
     assert_eq!(back.tracks, exchange.tracks);
     assert_eq!(back.playlists, exchange.playlists);

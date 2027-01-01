@@ -262,6 +262,9 @@ fn windows_names_its_folders_and_drives() {
     assert_eq!(texts(&places.drives), ["C:/", "E:/"]);
     assert_eq!(texts(&places.network), ["Z:/", "G:/", "H:/"]);
     assert!(places.drives_known);
+    assert!(places.is_network(Path::new(r"Z:\Music\_Serato_")));
+    // Only Windows takes `z:` and `Z:` for the same drive.
+    #[cfg(windows)]
     assert!(places.is_network(Path::new(r"z:\Music\_Serato_")));
     assert!(places.is_network(Path::new(r"\\server\dj\Music")));
     assert!(places.is_network(Path::new("//server/dj")));

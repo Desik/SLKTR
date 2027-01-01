@@ -41,9 +41,11 @@ jobs:
         run: cargo check -p slktr-core --locked
 
       - name: Tests
-        run: cargo test --workspace --locked
+        # One run shows the failures of every test program, and not only of the first.
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Headless UI smoke test (debug)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           cargo build --workspace --locked
@@ -128,9 +130,11 @@ jobs:
         run: cargo check -p slktr-core --locked
 
       - name: Tests
-        run: cargo test --workspace --locked
+        # One run shows the failures of every test program, and not only of the first.
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Headless UI smoke test (debug)
+        if: ${{ !cancelled() }}
         shell: bash
         env:
           SLKTR_LAYOUT: 2deck
@@ -210,7 +214,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --locked
+        # One run shows the failures of every test program, and not only of the first.
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Check packaging script syntax
         run: bash -n scripts/package-macos.sh
